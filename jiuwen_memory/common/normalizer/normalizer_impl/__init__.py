@@ -13,5 +13,8 @@ import_optional(".routing_normalizer", __name__)
 import_optional(".video_asr", __name__)
 import_optional(".token_plan_asr", __name__)
 import_optional(".video_normalizer", __name__)
+import_optional(".image_normalizer", __name__)
+
+import_optional(".audio_normalizer", __name__)
 
 __all__ = ["NormalizerProducer"]

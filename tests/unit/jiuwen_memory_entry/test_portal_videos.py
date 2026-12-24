@@ -1,10 +1,9 @@
 # White-box regression tests exercise internal recovery and failure paths.
-# pylint: disable=protected-access
+# pylint: disable=protected-access,huawei-protected-access
 """Video resource boundaries with real persistence and authenticated HTTP sessions."""
 
 import io
 import json
-import os
 import threading
 import time
 from contextlib import contextmanager
@@ -20,7 +19,7 @@ from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_ope
 import pytest
 import yaml
 
-from jiuwen_memory.api import LifecycleState, Scope, ValidationError
+from jiuwen_memory.api import LifecycleState, MediaCapabilities, Scope, ValidationError
 from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
 from jiuwen_memory.control.video_archive_impl.library import PREFIX, VideoError, VideoLibrary
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
@@ -30,23 +29,10 @@ from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
 from jiuwen_memory_entry.portal.video_impl.video_transport import parse_range
 from tests.support.whitebox import private_method
 
-
-@pytest.fixture(autouse=True)
-def mock_media_executables(monkeypatch):
-    """Media processes are simulated in this module, including binary discovery."""
-    for module in ("jiuwen_memory.control.video_archive_impl.library",
-                   "jiuwen_memory.common.media.media_impl.previews"):
-        monkeypatch.setattr(
-            f"{module}.resolve_executable",
-            lambda name: f"/mock-tools/{name}",
-        )
-
-
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("mock_media_executables")]
 SCOPE = Scope(org="local", user="developer")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="native local-media admission requires POSIX")
 def test_resource_roundtrip_through_native_ingest_and_memory(tmp_path, monkeypatch):
     """Real native task/extractor/store; only remote model output and media probe are controlled."""
     from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel
@@ -58,6 +44,16 @@ def test_resource_roundtrip_through_native_ingest_and_memory(tmp_path, monkeypat
     config = yaml.safe_load(
         (Path(__file__).parents[3] / "examples/config_multimodal.yml").read_text(encoding="utf-8")
     )["memory_api"]
+    # Keep the native video path; isolate models/storage unrelated to this test.
+    routes = config["normalizer"]["default"]["params"]["routes"]
+    config["normalizer"]["default"]["params"]["routes"] = {"video": routes["video"]}
+    config["globals"].pop("image_ingest", None)
+    config["pipeline"]["default"]["params"]["routes"].pop("audio", None)
+    config["pipeline"]["default"]["params"]["profiles"].pop("audio", None)
+    config["constructor"] = {"default": {"target": "hybrid"}}
+    config.pop("vision_embedder", None)
+    config["kv_store"] = {"default": {"target": "memory"}}
+    config["embedder"] = {"default": {"target": "hashing"}}
     params = config["normalizer"]["default"]["params"]["routes"]["video"]["params"]
     params.update(
         temp_root=str(tmp_path / "work"),
@@ -116,16 +112,26 @@ def test_resource_roundtrip_through_native_ingest_and_memory(tmp_path, monkeypat
             "resource detail must read native clip/event records"
         )
         assert all(m["tags"] == ["cat"] for m in result["memories"]), "tags must survive"
-        assert library.submit(resource["id"], SCOPE, kernel.api, security)["reused"], (
+        repeated = library.submit(resource["id"], SCOPE, kernel.api, security)
+        assert repeated["unit_ids"] == submitted["unit_ids"], (
             "repeat submission must reuse the native task"
         )
-        assert submitted["job_id"] == result["job_id"], "job association must remain stable"
+        assert submitted["job_id"] == result["job_id"], "direct add must not create a job"
         library.forget(resource["id"], SCOPE, kernel.api, security)
         with pytest.raises(VideoError):
             library.media(resource["id"], "original", SCOPE, kernel.api, security)
     finally:
         library.close()
         kernel.close()
+
+
+def _media(archive=None, *, enabled=False):
+    return SimpleNamespace(
+        video=SimpleNamespace(
+            archive=archive, prepare_ingest=Mock(side_effect=lambda uri, *a, **k: uri),
+        ),
+        capabilities=lambda: MediaCapabilities(video=enabled, video_embedding_configured=True),
+    )
 
 
 def test_video_categories_filter_before_pagination_and_manual_override_survives_restart(
@@ -136,7 +142,7 @@ def test_video_categories_filter_before_pagination_and_manual_override_survives_
     from jiuwen_memory_entry.portal.video_impl.video_sdk import dispatch_video
 
     library = VideoLibrary(settings(tmp_path))
-    api = SimpleNamespace(check_write=Mock(), video_resources=library)
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media(library))
     security = SimpleNamespace(
         auth=SimpleNamespace(
             actor=SimpleNamespace(
@@ -284,7 +290,7 @@ def probe_result():
 
 def test_resources_scope_isolation_upload_validation_and_restart(tmp_path, monkeypatch):
     library = VideoLibrary(settings(tmp_path))
-    api = SimpleNamespace(check_write=Mock(), supports_video_ingest=lambda: False)
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
     try:
         record = library.create({"name": "原视频.mp4", "size": 4}, SCOPE, api, None)
         with pytest.raises(VideoError):
@@ -322,7 +328,7 @@ def test_resources_scope_isolation_upload_validation_and_restart(tmp_path, monke
 
 def test_interrupted_upload_is_failed_and_partial_file_removed(tmp_path):
     library = VideoLibrary(settings(tmp_path))
-    api = SimpleNamespace(check_write=Mock())
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
     record = library.create({"name": "a.mp4", "size": 100}, SCOPE, api, None)
     path = library._path(library._owned(record["id"], SCOPE), SCOPE)
     partial = path.with_suffix(".mp4.part")
@@ -342,13 +348,8 @@ def test_native_submit_keeps_stable_payload_and_partial_write_guard(tmp_path, mo
     library = VideoLibrary(settings(tmp_path))
     api = SimpleNamespace(
         check_write=Mock(),
-        supports_video_ingest=lambda: True,
-        prepare_video_ingest=Mock(side_effect=lambda uri, *a, **k: uri),
-        submit_ingest=Mock(
-            return_value=SimpleNamespace(
-                job=SimpleNamespace(id="ing_test", status="pending"), reused=False
-            )
-        ),
+        media_resources=_media(library, enabled=True),
+        add=Mock(return_value=[SimpleNamespace(id="clm-1")]),
     )
     try:
         record = library.create({"name": "video.mp4", "size": 4, "tags": ["猫"]}, SCOPE, api, None)
@@ -362,32 +363,33 @@ def test_native_submit_keeps_stable_payload_and_partial_write_guard(tmp_path, mo
         )
         library.upload(record["id"], SCOPE, api, None, io.BytesIO(b"data"), 4, lambda _: None)
         result = library.submit(record["id"], SCOPE, api, None)
-        args = api.submit_ingest.call_args
+        args = api.add.call_args
         assert args.args[2].value == "video", "must explicitly use native video modality"
         assert args.kwargs["system_metadata"]["infer"] is True, "must use native extraction"
         assert args.kwargs["system_metadata"]["pipeline"] == "video", (
             "must select native video pipeline"
         )
         assert args.kwargs["tags"] == ["猫"], "user tags must reach the native task"
-        assert args.kwargs["source_ref"] == args.kwargs["payload_id"], (
-            "stable source and payload required"
-        )
-        api.job_status = Mock(
-            return_value=SimpleNamespace(
-                status=SimpleNamespace(value="failed"),
-                detail={"partial_write": "true", "retry_requires_reconciliation": "true"},
+        assert args.kwargs["system_metadata"]["payload_id"] == "portal-video-" + record["id"]
+        assert result["parse_state"] == "succeeded"
+        # Keep the read/modify/write atomic with background preview workers.
+        with library.lock:
+            item = library._owned(record["id"], SCOPE)
+            item.update(
+                parse_state="failed", partial_write=True, retry_requires_reconciliation=True,
             )
-        )
-        with pytest.raises(VideoError):
+            library._save(item)
+        with pytest.raises(VideoError, match="partial write") as rejected:
             library.submit(result["id"], SCOPE, api, None)
-        assert api.submit_ingest.call_count == 1, "partial writes must not be blindly resubmitted"
+        assert rejected.value.status == 409
+        assert api.add.call_count == 1, "partial writes must not be blindly resubmitted"
     finally:
         library.close()
 
 
 def test_expired_upload_reservations_cannot_be_reused(tmp_path):
     library = VideoLibrary(settings(tmp_path))
-    api = SimpleNamespace(check_write=Mock())
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
     try:
         record = library.create({"name": "old.mp4", "size": 4}, SCOPE, api, None)
         item = library._owned(record["id"], SCOPE)
@@ -404,9 +406,9 @@ def test_expired_upload_reservations_cannot_be_reused(tmp_path):
         library.close()
 
 
-def test_media_polling_cannot_resurrect_forgotten_resource(tmp_path):
+def test_media_read_cannot_resurrect_forgotten_resource(tmp_path, monkeypatch):
     library = VideoLibrary(settings(tmp_path))
-    api = SimpleNamespace(check_write=Mock())
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
     entered = threading.Event()
     release = threading.Event()
     forgotten = threading.Event()
@@ -414,17 +416,19 @@ def test_media_polling_cannot_resurrect_forgotten_resource(tmp_path):
     try:
         record = library.create({"name": "a.mp4", "size": 4}, SCOPE, api, None)
         item = library._owned(record["id"], SCOPE)
-        item.update(upload_state="uploaded", job_id="ing_test")
+        item.update(upload_state="uploaded", parse_state="succeeded")
         library._save(item)
         library._path(item, SCOPE).write_bytes(b"data")
 
-        def job_status(*args, **kwargs):
+        original_sync = library._sync
+
+        def sync(item, *args, **kwargs):
             if threading.current_thread().name == "media-test":
                 entered.set()
                 assert release.wait(5), "media race synchronization timed out"
-            return SimpleNamespace(status=SimpleNamespace(value="succeeded"), detail={})
+            return original_sync(item, *args, **kwargs)
 
-        api.job_status = job_status
+        monkeypatch.setattr(library, "_sync", sync)
 
         def stream():
             try:
@@ -602,13 +606,7 @@ def test_http_cookie_origin_upload_and_authenticated_range(tmp_path, monkeypatch
 
 def test_video_tags_follow_memory_truth_before_filter_and_pagination(tmp_path, monkeypatch):
     library = VideoLibrary(settings(tmp_path))
-    api = SimpleNamespace(
-        check_write=Mock(),
-        job_status=lambda *a, **k: SimpleNamespace(
-            status=SimpleNamespace(value="succeeded"),
-            detail={"unit_ids": "clip,event"},
-        ),
-    )
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
     state = {"clip": ["猫", "雪地"], "event": ["猫", "动物"]}
     monkeypatch.setattr(
         "jiuwen_memory.control.video_archive_impl.library.read_personal_record",
@@ -625,7 +623,7 @@ def test_video_tags_follow_memory_truth_before_filter_and_pagination(tmp_path, m
             {"name": "a.mp4", "size": 4, "tags": ["过时标签"]}, SCOPE, api, None
         )
         item = library._owned(resource["id"], SCOPE)
-        item.update(upload_state="uploaded", job_id="job")
+        item.update(upload_state="uploaded", parse_state="succeeded", unit_ids=["clip", "event"])
         library._save(item)
         result = library.list(SCOPE, api, None, text="动物")
         assert result["count"] == 1, "model tags must participate before count/pagination"
@@ -721,4 +719,178 @@ def test_filtered_resources_are_bounded_before_memory_reads(tmp_path):
         api.get.assert_not_called()
         assert library.list(SCOPE, api, None)["count"] == 1001
     finally:
+        library.close()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_sdk_portal_video_upload_requires_session_origin_and_waits_for_parse(shared):
+    import requests
+
+    from jiuwen_memory_entry.portal.hosting import _PortalServer, request_error
+    from jiuwen_memory_entry.portal.video_impl.video_sdk import dispatch_video
+
+    entered, complete = threading.Event(), threading.Event()
+    uploaded = []
+    library = SimpleNamespace(
+        capabilities=lambda _api: {
+            "available": True, "upload_enabled": True, "max_bytes": 512 * 1024**2,
+        },
+        create=lambda body, *_args: {"id": "clip", "name": body["name"]},
+        upload=lambda _id, _scope, _api, _security, stream, length, _timeout: uploaded.append(
+            stream.read(length)) or {"id": "clip", "upload_state": "uploaded"},
+        schedule_expiry=lambda *_args: None, kick_native=lambda *_args: None,
+    )
+
+    def parse(*_args):
+        entered.set()
+        assert complete.wait(2), "test must release the native add"
+        return {"id": "clip", "parse_state": "succeeded", "unit_ids": ["clm", "elm"]}
+
+    library.submit = parse
+    api = SimpleNamespace(media_resources=_media(library))
+    security = SimpleNamespace(auth=SimpleNamespace(actor=SCOPE))
+
+    def dispatch(verb, payload, binding, _peer):
+        if verb == "bootstrap":
+            return 200, {}
+        try:
+            return 200, dispatch_video(api, payload, SCOPE, security)
+        except Exception as error:
+            return request_error(error)
+
+    portal = _PortalServer(dispatch, port=0, shared=shared)
+    link = portal.launch_url(SCOPE)
+    base = link.split("/portal/")[0]
+    session = requests.Session()
+    session.trust_env = False
+    headers = {"Origin": base}
+    try:
+        r = session.post(f'{base}/portal/api/bootstrap', headers=headers,
+                         json={"token": parse_qs(urlsplit(link).fragment)["access"][0]})
+        r.raise_for_status()
+        if shared:
+            headers["X-Memory-Portal-Session"] = r.json()["session_token"]
+        url = f'{base}{PREFIX}/resources/clip/content'
+        assert requests.put(url, data=b"video", headers={"Origin": base}).status_code == 401
+        assert session.put(
+            url, data=b"video", headers={**headers, "Origin": "http://other"},
+        ).status_code == 404
+        capabilities = session.get(f'{base}{PREFIX}/capabilities', headers=headers).json()
+        assert capabilities["upload_enabled"] and capabilities["max_bytes"] == 32 * 1024**2
+        r = session.post(f'{base}{PREFIX}/resources', headers=headers,
+                         json={"name": "clip.mp4", "size": 4})
+        assert r.status_code == 201 and r.json()["id"] == "clip"
+        r = session.put(
+            url, headers={**headers, "Content-Type": "application/octet-stream"}, data=b"video",
+        )
+        assert r.status_code == 200 and uploaded == [b"video"]
+        result = []
+        thread = threading.Thread(target=lambda: result.append(session.post(
+            f'{base}{PREFIX}/resources/clip/ingest', headers=headers, json={})))
+        thread.start()
+        assert entered.wait(2), "native parsing must start"
+        assert not result, "ingest must not return an asynchronous task receipt"
+        complete.set()
+        thread.join(2)
+        assert not thread.is_alive()
+        assert result[0].json()["unit_ids"] == ["clm", "elm"]
+    finally:
+        complete.set()
+        session.close()
+        portal.close()
+
+
+def test_sdk_video_transport_rejects_oversized_content_and_foreign_actor():
+    from jiuwen_memory.api import PermissionDeniedError
+    from jiuwen_memory_entry.portal.video_impl.video_sdk import MAX_SDK_UPLOAD_BYTES, dispatch_video
+
+    api = SimpleNamespace(media_resources=_media(SimpleNamespace()))
+    security = SimpleNamespace(auth=SimpleNamespace(actor=SCOPE))
+    with pytest.raises(VideoError) as error:
+        dispatch_video(api, {"path": f'{PREFIX}/resources/clip/content', "method": "PUT",
+                             "content_length": MAX_SDK_UPLOAD_BYTES + 1}, SCOPE, security)
+    assert error.value.status == 413
+    with pytest.raises(PermissionDeniedError):
+        dispatch_video(api, {"path": f'{PREFIX}/resources', "method": "POST"},
+                       Scope(org="foreign", user=SCOPE.user), security)
+
+
+@pytest.mark.parametrize("tags", [["generated"], []])
+def test_direct_portal_add_tags_use_saved_memory_truth(tmp_path, monkeypatch, tags):
+    library = VideoLibrary(settings(tmp_path))
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
+    try:
+        resource = library.create({"name": "clip.mp4", "size": 4, "tags": ["initial"]},
+                                  SCOPE, api, None)
+        item = library._owned(resource["id"], SCOPE)
+        item.update(upload_state="uploaded", parse_state="succeeded", unit_ids=["clm"])
+        library._save(item)
+        monkeypatch.setattr(library, "records", lambda *_args: [SimpleNamespace(
+            id="clm", content="clip", tags=tags, lifecycle=LifecycleState.ACTIVE,
+            system_metadata={"memory_level": "clm", "video_category": "knowledge"},
+        )])
+        detail = library.detail(resource["id"], SCOPE, api, None)
+        assert detail["tags"] == tags, "direct add must not retain upload-initial tags"
+        assert detail["category"] == "knowledge"
+        if tags:
+            assert library.list(SCOPE, api, None, text="generated")["count"] == 1
+    finally:
+        library.close()
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_direct_portal_write_restart_recovers_only_without_active_lease(tmp_path, active):
+    from jiuwen_memory.storage.video_impl.video_resources import resource_lease
+
+    library = VideoLibrary(settings(tmp_path))
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
+    record = library.create({"name": "a.mp4", "size": 4}, SCOPE, api, None)
+    item = library._owned(record["id"], SCOPE)
+    item.update(upload_state="uploaded", parse_state="running", direct_write=True)
+    library._save(item)
+    lease = resource_lease(library.root, item["id"]) if active else None
+    reopened = None
+    try:
+        reopened = VideoLibrary(settings(tmp_path))
+        restored = reopened._owned(item["id"], SCOPE)
+        assert restored["parse_state"] == ("running" if active else "failed")
+        assert restored["retry_requires_reconciliation"] is (not active)
+        if active:
+            with pytest.raises(VideoError, match="another runtime"):
+                reopened.submit(item["id"], SCOPE, api, None)
+    finally:
+        if lease is not None:
+            lease.close()
+        if reopened is not None:
+            reopened.close()
+        library.close()
+
+
+def test_restart_rechecks_completed_write_after_acquiring_lease(tmp_path, monkeypatch):
+    import jiuwen_memory.control.video_archive_impl.library as archive
+
+    library = VideoLibrary(settings(tmp_path))
+    api = SimpleNamespace(check_write=Mock(), media_resources=_media())
+    record = library.create({"name": "a.mp4", "size": 4}, SCOPE, api, None)
+    item = library._owned(record["id"], SCOPE)
+    item.update(upload_state="uploaded", parse_state="running", direct_write=True)
+    library._save(item)
+    original_lease = archive.resource_lease
+
+    def completed_before_lease(root, resource_id):
+        item.update(parse_state="succeeded", unit_ids=["committed-clm"])
+        library._save(item)
+        return original_lease(root, resource_id)
+
+    monkeypatch.setattr(archive, "resource_lease", completed_before_lease)
+    reopened = None
+    try:
+        reopened = VideoLibrary(settings(tmp_path))
+        restored = reopened._owned(item["id"], SCOPE)
+        assert restored["parse_state"] == "succeeded"
+        assert restored["unit_ids"] == ["committed-clm"]
+        assert not restored["retry_requires_reconciliation"]
+    finally:
+        if reopened is not None:
+            reopened.close()
         library.close()

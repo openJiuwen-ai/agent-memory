@@ -14,10 +14,21 @@ from unittest.mock import Mock
 
 import pytest
 
-from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
+from jiuwen_memory.api import (
+    ConflictError,
+    MediaCapabilities,
+    PermissionDeniedError,
+    Scope,
+    ValidationError,
+)
 from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
 from jiuwen_memory.control.video_archive_impl.library import VideoLibrary
 from jiuwen_memory.control.video_archive_impl.native import prepare_archive_settings
+
+
+def _video_api(**kwargs):
+    media = SimpleNamespace(capabilities=lambda: MediaCapabilities(video_embedding_configured=True))
+    return SimpleNamespace(check_write=Mock(), media_resources=media, **kwargs)
 
 
 @pytest.mark.unit
@@ -80,7 +91,7 @@ def native_resource(tmp_path, monkeypatch):
         "jiuwen_memory.control.video_archive_impl.native.subprocess.run",
         Mock(return_value=SimpleNamespace(stdout=json.dumps(probe))),
     )
-    api = SimpleNamespace(check_write=Mock())
+    api = _video_api()
     security = SimpleNamespace(auth=SimpleNamespace(actor=scope))
     uri, rid = library.prepare_native(source.as_uri(), scope, api, security, {"payload_id": "p"})
     yield library, settings, scope, api, security, source, uri, rid
@@ -109,8 +120,7 @@ def test_interrupted_native_write_requires_reconciliation(native_resource):
 @pytest.mark.unit
 def test_missing_embedding_blocks_new_media_but_preserves_existing_resources(native_resource):
     library, _, scope, api, security, source, _, rid = native_resource
-    api.video_embedding_configured = False
-    api.supports_video_ingest = Mock(return_value=False)
+    api.media_resources.capabilities = MediaCapabilities
     assert "embedding" in library.capabilities(api)["missing"]
     operations = [
         lambda: library.create({}, scope, api, security),
@@ -212,7 +222,7 @@ def test_pending_http_parse_yields_archive_worker_to_another_scope(tmp_path, mon
         pending_seen.set()
         return SimpleNamespace(status=SimpleNamespace(value="running"), detail={})
 
-    api = SimpleNamespace(check_write=Mock(), job_status=pending_status)
+    api = _video_api(job_status=pending_status)
 
     def materialize(item, scope, *args):
         assert scope == bob, "the long-running parse cannot reach archiving yet"
@@ -249,7 +259,7 @@ def test_http_source_expiry_runs_without_another_portal_visit(
         "root": str(tmp_path), "reserve_bytes": 0, "storyboard_mode": True,
         "bindings": [{"scope": asdict(scope), "root": str(tmp_path / "imports")}],
     })
-    api = SimpleNamespace(check_write=Mock())
+    api = _video_api()
     attempted = Event()
     release = library.release_original
 
@@ -332,7 +342,7 @@ def test_video_resource_host_factory_uses_registered_selection(tmp_path, monkeyp
     constructed[0][0].build.assert_called_once_with(settings=settings)
     kernel = assemble_runtime(config=config)
     try:
-        assert kernel.api.video_resources is constructed[2][1]
+        assert kernel.api.media_resources.video.archive is constructed[2][1]
         constructed[2][0].prepare.assert_called_once_with()
         constructed[2][0].build.assert_called_once()
     finally:
@@ -355,7 +365,9 @@ def test_video_resource_host_factory_uses_registered_selection(tmp_path, monkeyp
 
 @pytest.mark.unit
 @pytest.mark.parametrize("boundary", ["stage", "probe", "digest"])
-def test_native_preparation_does_not_hold_global_portal_lock(native_resource, monkeypatch, boundary):
+def test_native_preparation_does_not_hold_global_portal_lock(
+    native_resource, monkeypatch, boundary,
+):
     from concurrent.futures import ThreadPoolExecutor
 
     from jiuwen_memory.control.video_archive_impl import native as module
@@ -430,7 +442,9 @@ def test_video_database_readers_continue_while_writer_is_pending(tmp_path):
 
 
 @pytest.mark.unit
-def test_close_waits_for_native_preparation_and_prevents_late_publication(native_resource, monkeypatch):
+def test_close_waits_for_native_preparation_and_prevents_late_publication(
+    native_resource, monkeypatch,
+):
     from concurrent.futures import ThreadPoolExecutor
 
     library, settings, scope, api, security, source, _, _ = native_resource

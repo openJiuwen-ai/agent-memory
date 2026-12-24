@@ -47,6 +47,17 @@ class IngestorProducer(Factory):
 
 
 class Ingestor(IngestOperator):
+    def structured_modalities(self):
+        return frozenset()
+
+    def prepare_image_query(self, payload):
+        raise NotImplementedError("image query admission is not configured")
+
+    def configure_image_snapshot(self, reader) -> None:
+        """Bind a trusted read-only source snapshot port at assembly time."""
+        if reader is not None:
+            raise NotImplementedError("ingestor does not support trusted image inputs")
+
     def local_media_preflight(self, modality: Modality) -> LocalMediaPreflight | None:
         """Declare admitted local media that this ingestor passes through as a structured unit."""
         return None

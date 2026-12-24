@@ -98,10 +98,19 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 if lease is None:
                     continue
                 try:
+                    current = db.execute(
+                        "SELECT data FROM resources WHERE id=? AND owner=?",
+                        (item["id"], owner),
+                    ).fetchone()
+                    if current is None:
+                        continue
+                    item = json.loads(current[0])
                     changed = False
                     if item.get("native_ingest"):
                         changed = self.apply_completion(item, Scope(**json.loads(owner)))
-                    if item.get("native_ingest") and item["parse_state"] in {"pending", "running"}:
+                    if (item.get("native_ingest") or item.get("direct_write")) and item[
+                        "parse_state"
+                    ] in {"pending", "running"}:
                         item.update(
                             parse_state="failed",
                             retry_requires_reconciliation=True,
@@ -236,14 +245,16 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
 
     def capabilities(self, api):
         missing = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
-        if not getattr(api, "video_embedding_configured", True):
+        resources = api.media_resources
+        caps = resources.capabilities() if resources is not None else None
+        if caps is None or not caps.video_embedding_configured:
             missing.append("embedding")
         parsing = [*missing, *self.parse_missing]
         updates = getattr(self, "model_updates", None)
         if updates is not None:
             parsing.extend(name + "_disabled" for name, enabled in updates.enabled.items()
                            if not enabled)
-        if not api.supports_video_ingest():
+        if caps is None or not caps.video:
             parsing.append("native_video_pipeline")
         return {
             "available": True,
@@ -283,8 +294,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         return item
 
     def create(self, body, scope, api, security):
-        if not getattr(api, "video_embedding_configured", True):
-            raise ValidationError("configure an Embedding model before adding video memories")
+        self.require_embedding(api)
         if not isinstance(body, dict) or body.keys() - {"name", "size", "project", "tags"}:
             raise ValidationError("invalid video upload fields")
         name = body.get("name")
@@ -337,8 +347,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         return self.dto(item)
 
     def upload(self, resource_id, scope, api, security, stream, length, set_timeout):
-        if not getattr(api, "video_embedding_configured", True):
-            raise ValidationError("configure an Embedding model before adding video memories")
+        self.require_embedding(api)
         with self.lock:
             item = self._owned(resource_id, scope)
             api.check_write(scope, security)
@@ -645,7 +654,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 slide for slide in result["slides"] if slide["memory_id"] in active_ids
             ]
             result["scope"] = asdict(scope)
-            if item.get("job_id") or item.get("native_ingest"):
+            if item["parse_state"] != "not_submitted":
                 # Once submitted, memory tags are authoritative, including an empty list.
                 result["tags"] = list(
                     dict.fromkeys(tag for memory in result["memories"] for tag in memory["tags"])
@@ -755,6 +764,18 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         return {"count": len(items), "items": items[offset:end_offset]}
 
     def submit(self, resource_id, scope, api, security):
+        api.check_write(scope, security)
+        with self.lock:
+            self._owned(resource_id, scope)
+            lease = resource_lease(self.root, resource_id)
+        if lease is None:
+            raise VideoError(409, "video write is active in another runtime")
+        try:
+            return self._submit_owned(resource_id, scope, api, security)
+        finally:
+            lease.close()
+
+    def _submit_owned(self, resource_id, scope, api, security):
         with self.lock:
             item = self._sync(self._owned(resource_id, scope), scope, api, security)
             if item["upload_state"] != "uploaded":
@@ -765,22 +786,28 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 raise VideoError(
                     409, "configure video understanding and ASR models, then restart service"
                 )
+            if item["parse_state"] == "running":
+                raise VideoError(409, "video write is already running")
+            if item["parse_state"] == "succeeded":
+                return {**self.dto(item), "written": len(item["unit_ids"]),
+                        "unit_ids": list(item["unit_ids"])}
             if item["retry_requires_reconciliation"]:
                 raise VideoError(409, "partial write requires reconciliation before retry")
-            uri = api.prepare_video_ingest(
+            uri = api.media_resources.video.prepare_ingest(
                 self._path(item, scope).as_uri(),
                 scope,
                 security=security,
                 project=item["project"],
             )
             payload_id = "portal-video-" + resource_id
-            submission = api.submit_ingest(
+            item.update(job_id=None, direct_write=True, parse_state="running", error=None)
+            self._save(item)
+        try:
+            units = api.add(
                 uri,
                 scope,
                 Modality.VIDEO,
                 security=security,
-                payload_id=payload_id,
-                source_ref=payload_id,
                 tags=item["tags"],
                 system_metadata={
                     "infer": True,
@@ -791,9 +818,28 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 },
                 user_metadata={"video_resource_id": resource_id},
             )
-            item.update(job_id=submission.job.id, parse_state=submission.job.status)
+        except BaseException as error:
+            with self.lock:
+                item = self._owned(resource_id, scope)
+                item.update(
+                    parse_state=("cancelled" if type(error).__name__ in {
+                        "CancelledError", "IngestCancelled",
+                    } else "failed"),
+                    error=type(error).__name__,
+                    unit_ids=list(getattr(error, "unit_ids", ())),
+                    partial_write=getattr(error, "partial_write", False),
+                    retry_requires_reconciliation=getattr(
+                        error, "retry_requires_reconciliation", False,
+                    ),
+                )
+                self._save(item)
+            raise
+        with self.lock:
+            item = self._owned(resource_id, scope)
+            item.update(job_id=None, parse_state="succeeded", unit_ids=[unit.id for unit in units])
             self._save(item)
-            return {**self.dto(item), "reused": submission.reused}
+            return {**self.dto(item), "written": len(units),
+                    "unit_ids": [unit.id for unit in units]}
 
     def retry_storyboard(self, resource_id, scope, api, security):
         with self.lock:

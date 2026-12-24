@@ -2,9 +2,11 @@
 
 import time
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import groupby
 from threading import Event
+from time import monotonic
 
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
 
@@ -32,11 +34,32 @@ def report_ingest_created(units: Iterable[MemoryUnit]) -> None:
         for scope, group in groupby(units, key=lambda unit: unit.scope):
             callback(scope, [unit.id for unit in group])
 
+ingest_deadline: ContextVar[float | None] = ContextVar("ingest_deadline", default=None)
+
+
+def new_ingest_deadline(seconds: float) -> float:
+    return monotonic() + seconds
+
+
+@contextmanager
+def ingest_time_budget(deadline: float | None):
+    previous = ingest_deadline.get()
+    if previous is not None:
+        deadline = previous if deadline is None else min(previous, deadline)
+    token = ingest_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        ingest_deadline.reset(token)
+
 
 def check_ingest_cancelled() -> None:
     signal = ingest_cancel_signal.get()
     if signal is not None and signal.is_set():
         raise IngestCancelled("ingest cancellation requested")
+    deadline = ingest_deadline.get()
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError("media write exceeded its total time budget")
 
 
 def wait_ingest_cancelled(seconds: float) -> None:

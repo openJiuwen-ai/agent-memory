@@ -2,6 +2,8 @@
 # ruff: noqa: E501
 
 CHAPTER_CHUNK = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 You are given a time-aligned transcript of a video.
 Each line contains a timestamp and the corresponding spoken content.
 
@@ -125,6 +127,8 @@ JSON schema:
 """
 
 CAPTION_PROMPT = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 # Role
 You convert the CURRENT video segment(clip) into a precise visual memory unit.
 
@@ -187,6 +191,8 @@ Focus on:
 
 
 SESSION_SUMMARY_PROMPT_TEMPLATE = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 # Role
 You are an event memory consolidation and reasoning assistant.
 Your task is to merge multiple short video segment descriptions into ONE coherent EVENT-level memory.
@@ -275,6 +281,8 @@ Return ONLY the following JSON:
 """
 
 TIME_SUMMARY_PROMPT = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 # Role
 You are a neutral video summarizer responsible for consolidating multiple atomic video segments
 that fall within the SAME FIXED TIME WINDOW into a coherent temporal summary.
@@ -309,6 +317,8 @@ Return ONLY the following JSON object:
 
 
 EVENT_RELATIONSHIP = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 You are an event relation classifier for long-form narrative videos.
 
 You will be given TWO events (Event A happens before Event B).
@@ -438,6 +448,8 @@ Output a JSON object with this exact schema:
 
 
 UPDATE_EVENT_TABLE_PROMPT = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 Update the Event Table (ET) after each clip.
 
 ET represents ONE ongoing chapter-worthy local unit in the video.
@@ -591,6 +603,8 @@ Return JSON only.
 """
 
 EVENT_LINK_WITH_ET_PROMPT_AIO = """
+输出语言要求：所有生成的描述、摘要、主题、环境和推理文字使用简体中文。
+保留 JSON 字段名、ID、时间格式和协议枚举；ASR 引用、OCR 原文及专有名称保持原文，不编造或翻译改写原始证据。
 # Role
 
 You are a delayed-confirmation boundary gate for video chaptering.

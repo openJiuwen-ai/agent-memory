@@ -41,6 +41,10 @@ class HashingEmbedder(Embedder):
     def health(self) -> None:
         return None
 
+    def space(self) -> str:
+        tokenizer = type(self._tokenizer)
+        return f"hashing-v1:{self._dim}:{tokenizer.__module__}.{tokenizer.__qualname__}"
+
     def dimension(self) -> int:
         return self._dim
 

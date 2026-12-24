@@ -121,7 +121,7 @@ def test_lock_release_failure_still_closes_shadow_and_reports_all_errors() -> No
         raise RuntimeError(name)
 
     shadow = SimpleNamespace(close=lambda: fail("shadow"))
-    api = SimpleNamespace(release_dreaming_lock=lambda: fail("leader"))
+    api = SimpleNamespace(media_resources=None, release_dreaming_lock=lambda: fail("leader"))
     kernel = _Kernel(
         api=api,
         kv=None,
@@ -144,7 +144,8 @@ def test_video_cleanup_failure_does_not_skip_shadow_cleanup() -> None:
         raise RuntimeError("video cleanup failed")
 
     shadow = SimpleNamespace(close=lambda: events.append("shadow"))
-    api = SimpleNamespace(video_resources=SimpleNamespace(close=fail_video))
+    video = SimpleNamespace(archive=SimpleNamespace(close=fail_video))
+    api = SimpleNamespace(media_resources=SimpleNamespace(video=video))
     kernel = _Kernel(
         api=api, kv=None,
         storage=SimpleNamespace(has_shadow_index=lambda: True, shadow_index=lambda: shadow),

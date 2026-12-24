@@ -195,6 +195,12 @@ def _check_binding(host: str) -> None:
 
 
 @mcp.tool()
+async def memory_audio_evidence(unit_id: str, scope: dict, ctx: Context = None) -> dict:
+    """Read authorized audio time evidence and the controlled original endpoint."""
+    return await _invoke("audio_evidence", {"unit_id": unit_id, "scope": scope}, ctx)
+
+
+@mcp.tool()
 async def memory_continuity_task(
     scope: dict, request: _api.TaskRequest, ctx: Context = None
 ) -> dict:
@@ -717,56 +723,6 @@ async def memory_check_write(
             "tags": tags,
             "system_metadata": system_metadata,
             "user_metadata": user_metadata,
-        },
-        context=ctx,
-    )
-
-
-# G.FNM.03（单工具入参数阈值 5）：本工具业务参数 9 个，超出阈值——工具集与
-# MemoryAPI 契约全量对齐（F03 决策 1）优先于参数数量指标，保持扁平协议不改公开
-# 请求形状；模型侧靠 docstring 的参数说明与 JSON 形状示例消化参数量。不采用
-# dataclass 参数袋压参：那会把公开请求从扁平 {"content", "scope", ...} 改成嵌套
-# {"args": {...}}，破坏既有 MCP 调用方（S09 第 14 条兼容要求）。
-@mcp.tool()
-async def memory_submit_ingest(  # pylint: disable=too-many-arguments,huawei-too-many-arguments
-    content: str,
-    scope: dict,
-    source: str,
-    payload_id: str,
-    source_ref: str,
-    assets: list[str] | None = None,
-    tags: list[str] | None = None,
-    system_metadata: dict | None = None,
-    user_metadata: dict | None = None,
-    occurred_at: str | None = None,
-    event_time: str | None = None,
-    ctx: Context = None,
-) -> dict:
-    """
-    提交长耗时摄入任务（文档/视频等多模态内容），返回任务信息。
-
-    content: 原始内容文本。scope: 归属坐标。source: 模态（text/document/audio/video）。
-    payload_id: 原文缓存标识。source_ref: 源资产引用（如 file:///...）。
-    assets: 可选资产引用列表。tags: 可选标签。
-    system_metadata / user_metadata: 可选元数据对象（值限标量）。
-    occurred_at: 可选 ISO 8601 消息发生时间，后台写入时原样传递。
-    event_time: 可选含时区 ISO 8601 事件时间（写入 t_event），入队前校验。
-    后台 add 会再鉴权一次；用 memory_job_status 查任务进度。
-    """
-    return await _invoke(
-        "submit_ingest",
-        {
-            "content": content,
-            "scope": scope,
-            "source": source,
-            "payload_id": payload_id,
-            "source_ref": source_ref,
-            "assets": assets,
-            "tags": tags,
-            "system_metadata": system_metadata,
-            "user_metadata": user_metadata,
-            "occurred_at": occurred_at,
-            "event_time": event_time,
         },
         context=ctx,
     )

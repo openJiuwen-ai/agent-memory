@@ -73,7 +73,7 @@ def test_code_tools_bind_project_and_report_actual_write_result(code_provider, m
                 "agent_label": "coding-agent",
             }
         for name in (
-            "agent_memory_conclude", "agent_memory_video_submit", "agent_memory_video_status",
+            "agent_memory_conclude", "agent_memory_video_submit",
         ):
             result = json.loads(await provider.handle_tool_call(name, {}))
             assert "error" in result

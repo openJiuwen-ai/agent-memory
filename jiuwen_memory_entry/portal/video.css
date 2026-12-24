@@ -47,3 +47,19 @@
 .media-model-panel .media-model-switch { margin-left:auto; }
 
 .media-model-switch{width:46px;min-width:46px;height:26px;min-height:26px;padding:3px;border:0;border-radius:999px;background:#c4c4c4;display:flex;align-items:center;justify-content:flex-start;overflow:hidden}.media-model-switch-knob{display:block;flex-shrink:0;width:20px;height:20px;border-radius:50%;background:#fff;transition:transform .15s}.media-model-switch[aria-checked=true]{background:var(--accent,#2563eb)}.media-model-switch[aria-checked=true] .media-model-switch-knob{transform:translateX(20px)}
+
+#multimodal-memories>section+section{margin-top:32px;padding-top:24px;border-top:1px solid var(--line,#e5e7eb)}
+
+.media-pending:not(:empty) { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr)); gap:12px; margin:12px 0 18px; }
+.media-transfer { display:flex; align-items:center; padding:12px; gap:14px; background:var(--surface,#fff); }
+.media-transfer > img, .media-transfer-icon { width:68px; height:68px; flex:none; object-fit:contain; background:#eef1f5; border-radius:8px; }
+.media-transfer-icon { display:grid; place-items:center; font-size:24px; color:#526280; }
+.media-transfer > div { min-width:0; flex:1; }
+.media-transfer strong { display:block; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.media-transfer [role=status] { display:block; margin-top:5px; font-size:13px; color:#526280; overflow-wrap:anywhere; }
+.media-transfer[aria-busy=false] [role=status] { color:#ad422f; }
+.media-transfer[aria-busy=true] [role=status]::before { content:""; display:inline-block; width:10px; height:10px; margin-right:7px; border:2px solid #ced7ee; border-top-color:#315bde; border-radius:50%; vertical-align:-2px; animation:media-spin .9s linear infinite; }
+.media-transfer .row:not(:empty) { margin-top:8px; gap:8px; }
+.media-transfer button { padding:4px 9px; min-height:28px; font-size:12px; }
+@keyframes media-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion:reduce) { .media-transfer[aria-busy=true] [role=status]::before { animation:none; } }

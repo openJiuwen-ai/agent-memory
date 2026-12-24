@@ -393,7 +393,8 @@ class _Registry:
             access.provider_bound
             or verb in PROFILE_SUMMARY_VERBS
             or verb in TASK_MEMORY_VERBS
-            or verb == "agent_connections"
+            or verb in {"agent_connections", "video_resources",
+                        "image_resources", "audio_resources"}
             or (access.experience_space is not None and verb in EXPERIENCE_VERBS)
         )
         with self.lock:

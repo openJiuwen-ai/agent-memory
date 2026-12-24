@@ -139,6 +139,8 @@
 
 - 启动器公共名称由 `HostSpec.launcher_names` 声明，自动发现、手动校验、安装和 Portal 共用该声明；Hook writer 的 `available(install=None)` 与 `unavailable_code` 使用统一契约，安装编排不比较具体宿主名，只有实际依赖启动器的不可用情况报告 `launcher_unavailable`。路径展开、解析或可执行检查的错误统一返回校验失败。手动覆盖只用于实际消费该路径的 Codex、DSH、Hermes，CLI 和 Portal 共用 `""/.exe/.cmd/.bat` 扩展名规则；WorkBuddy 不接受无效果的启动器覆盖。前台 `scan run --yes` 可显式消费应用包或手动启动器候选，不覆盖 `auto-connect=false`；后台扫描仍只消费自动资格为真的候选。已有安装被本轮未就绪探测匹配时，卡片保留该实例的 `instance_target` 供现有 `set_launcher` 入口使用；目标只来自当前 Portal 进程快照，不能由磁盘历史快照或历史安装记录生成。Portal `set_launcher` 只解析当前进程快照，并在操作槽位、停止状态和 Worker generation 门禁通过后写入，Worker 未被接受时恢复原授权；保存不附带后台扫描授权。Swarm 只恢复原批准实例时仍向探测视图传入应用目录和该实例覆盖。DSH 诊断按实例实际解析的启动器判断。实例键的首个 `|` 后为固定顺序的实例字段，配置根可包含 `|`，解析时从右侧按字段数拆分。
 
+- JiuwenSwarm Local 媒体入口复用 HTTP 的 `/v1/media` 路由和上传注册表；每次能力发现、预约、传输和提交都经 `scene_install` 校验当前连接、宿主、安装令牌及固定项目，org/user/已固定的 agent/session 不得改变。用已核实的安装项目补齐请求主体的 space，保留原角色和请求 ID，按目标 Scope 执行内核鉴权。模型能力未装配时按模态关闭，不改动默认文档服务配置，不继承宿主模型配置。
+
 ## 与其他子目录的边界
 
 内核（`jiuwen_memory/`）拥有授权、接续真源、存储与审计；本目录只做进程、发现、安装、hook 编排与迁移，不实现第二套授权。

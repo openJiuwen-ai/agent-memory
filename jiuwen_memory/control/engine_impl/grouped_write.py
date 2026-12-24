@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -29,11 +30,16 @@ from jiuwen_memory.common.errors import (
     ValidationError,
     WriteIncompleteError,
 )
-from jiuwen_memory.common.ingest_cancellation import IngestCancelled
+from jiuwen_memory.common.ingest_cancellation import (
+    IngestCancelled,
+    check_ingest_cancelled,
+    ingest_time_budget,
+    new_ingest_deadline,
+)
 from jiuwen_memory.common.log import get_logger, metadata_for_log
 from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.trace import TraceLevel, trace_event, traced
-from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Modality, Scope
+from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Modality, RawPayload, Scope
 from jiuwen_memory.construction import (
     EvolveMode,
     Evolver,
@@ -63,6 +69,7 @@ from jiuwen_memory.control.write_orchestrator_impl.signals import (
     DegradeEvent,
     WriteSignals,
 )
+from jiuwen_memory.retrieval.types import RetrievalResult
 from jiuwen_memory.storage.types import IndexRemoveMode
 
 logger = get_logger(__name__)
@@ -136,6 +143,90 @@ class GroupedWriteMixin:
     引擎需提供 ``self._executor``（``BlockingExecutor | None``）；为 ``None`` 时退回
     ``asyncio.to_thread``，保证旧装配与单测不依赖执行器也能工作。
     """
+
+    async def _recall_channels(self, scope, query, binding):
+        from jiuwen_memory.control.image_search import recall_images
+        from jiuwen_memory.retrieval.image_results import bound_image_budget
+        from jiuwen_memory.retrieval.types import DisclosureLevel
+
+        adaptive = query.disclosure == DisclosureLevel.ADAPTIVE
+        if query.top_k <= 0:
+            raise ValidationError("top_k must be positive")
+        if query.max_tokens is not None and query.max_tokens <= 0:
+            raise ValidationError("max_tokens must be positive")
+
+        port_method = getattr(type(self._index), "image_revision_port", None)
+        port = port_method(self._index) if port_method else None
+        mode = query.extensions.get("image_recall", "native")
+        if mode not in {"native", "visual", "hybrid"}:
+            raise ValidationError("invalid image recall mode")
+        if mode != "native" or query.extensions.get("image_query_uri"):
+            if port is None:
+                raise ValidationError("image recall is not configured")
+            if mode == "visual":
+                images = await asyncio.to_thread(recall_images, port, self._ingestor, scope, query)
+                return bound_image_budget(images, query.max_tokens, adaptive=adaptive)
+            # Admit URI before native text models, preserving Scope trust boundaries.
+            images_query = replace(query, max_tokens=(max(1, query.max_tokens // 2)
+                                   if query.max_tokens is not None else None))
+            images = await asyncio.to_thread(
+                recall_images, port, self._ingestor, scope, images_query,
+            )
+            native = self._retrieval_pipelines.retrieve(scope, images_query, binding)
+            from jiuwen_memory.retrieval.image_results import fuse_images
+
+            return bound_image_budget(fuse_images(native, images, query.top_k), query.max_tokens,
+                                      adaptive=adaptive)
+        native_query = replace(query, max_tokens=(max(1, query.max_tokens // 2)
+                               if port is not None and query.pipeline is None
+                               and query.max_tokens is not None else query.max_tokens))
+        native = self._retrieval_pipelines.retrieve(scope, native_query, binding)
+        if port is None or query.pipeline is not None or native.__class__ is not RetrievalResult:
+            return native
+        combined = await self._with_image_recall(native, scope, native_query)
+        return bound_image_budget(combined, query.max_tokens, adaptive=adaptive)
+
+    async def _with_image_recall(self, native, scope, query):
+        """Fuse the optional whole-image channel into the single query orchestration."""
+        explicit = query.extensions.get("image_recall", "native") != "native"
+        # Custom result subclasses keep their own recall contract.
+        if not explicit and (query.pipeline is not None or native.__class__ is not RetrievalResult):
+            return native
+        if not explicit and not query.text.strip() and not query.extensions.get("image_query_uri"):
+            return native
+        port_method = getattr(type(self._index), "image_revision_port", None)
+        builder = port_method(self._index) if port_method else None
+        if builder is None:
+            if any(key.startswith("image_") for key in query.extensions):
+                raise ValidationError("image recall is not configured")
+            return native
+        from jiuwen_memory.control.image_search import recall_images
+        from jiuwen_memory.retrieval.image_results import fuse_images
+
+        try:
+            images = await asyncio.to_thread(recall_images, builder, self._ingestor, scope, query)
+        except AgentMemoryError as exc:
+            if explicit:
+                raise
+            from jiuwen_memory.common.type_def import ChannelError, RecallChannel
+
+            return replace(native, errors=[*native.errors, ChannelError(
+                channel=RecallChannel.VECTOR, source="image",
+                error_type=type(exc).__name__, message="Optional image recall unavailable",
+            )])
+        if query.extensions.get("image_recall") == "visual":
+            return images
+        if not images.items:
+            return native
+        return fuse_images(native, images, query.top_k)
+
+    @property
+    def image_projection(self):
+        port_method = getattr(type(self._index), "image_revision_port", None)
+        port = port_method(self._index) if port_method else None
+        return port
+
+
 
     @property
     def write_signals(self) -> WriteSignals:
@@ -282,8 +373,52 @@ class GroupedWriteMixin:
         default = getattr(pipeline, "default_write_binding", None)
         return default() if callable(default) else None
 
+    def _ingest_payload(
+        self, item: BatchWriteItem, meta: dict, infer: bool,
+    ) -> tuple[RawPayload, PipelineBinding | None, bool]:
+        """Build a reference-only media payload. Admission stays in Ingest."""
+        if item.source == Modality.IMAGE:
+            meta.update(pipeline="image", infer=False)
+        audio_binding = None
+        audio_input = None
+        if item.source == Modality.AUDIO:
+            from jiuwen_memory.control.audio_ingest import audio_payload_metadata
+
+            item.source_ref = item.source_ref or item.content
+            meta.update(pipeline="audio", infer=True)
+            infer = True
+            audio_binding = self.audio_write_binding()
+
+            def audio_input():
+                return audio_payload_metadata(self, item, meta)[2]
+
+        is_media = item.source in {Modality.VIDEO, Modality.IMAGE, Modality.AUDIO}
+        payload_id = str(meta.get("payload_id", "")).strip() if is_media else ""
+        payload = RawPayload(
+            audio_input=audio_input,
+            id=payload_id or str(uuid.uuid4()),
+            scope=item.scope,
+            modality=item.source,
+            data=b"" if is_media else item.content.encode("utf-8"),
+            uri=item.content if is_media else "",
+            assets=list(item.assets or []),
+            system_metadata=meta,
+            user_metadata=dict(item.user_metadata or {}),
+            occurred_at=item.occurred_at,
+            event_time=item.event_time,
+            source_ref=item.source_ref,
+        )
+        return payload, audio_binding, infer
+
     async def _prepare_async(self, item: BatchWriteItem) -> PreparedWrite:
         """在 IO 泳道执行同步 prepare（ingest / watermark / payload 规约）。"""
+        if item.source == Modality.AUDIO and self.audio_ingest is not None:
+            deadline = new_ingest_deadline(self.audio_ingest.timeout_seconds)
+            with ingest_time_budget(deadline):
+                prepared = await self._run_blocking(_io_lane(), self._prepare, item)
+                check_ingest_cancelled()
+            prepared.extra["audio_deadline"] = deadline
+            return prepared
         return await self._run_blocking(_io_lane(), self._prepare, item)
 
     async def _execute_group(
@@ -349,46 +484,53 @@ class GroupedWriteMixin:
     # -- 各路径 -------------------------------------------------------------- #
 
     async def _evolve_units(self, segment: list[PreparedWrite], units, *, grouped, guard):
-        evolver = segment[0].evolver
+        deadline = getattr(segment[0], "extra", {}).get("audio_deadline")
+        with ingest_time_budget(deadline):
+            if deadline is not None:
+                check_ingest_cancelled()
+            evolver = segment[0].evolver
 
-        async def commit(fn, *args):
-            # 合并提取含候选生成和落盘两段，在 Evolver 的真实写入边界记账。
-            try:
-                with capture_ingest_receipts(grouped=grouped) as created_locally:
-                    result = await self._run_blocking(_llm_lane(), fn, *args)
-                extracted = _record_extract_result(
-                    segment, result.result if grouped else result, created_locally,
-                )
-            except ExtractNotCommittedError:
-                raise
-            except Exception as exc:  # 提交入口已执行，无法确认整批的落盘状态。
-                if isinstance(exc, IngestCancelled) and exc.before_memory_commit:
-                    raise
-                if grouped:
-                    state = ingest_cancellation.get()
-                    if state is not None:
-                        # 插件可能没有调用提交钩子。此时只标风险，不重新检查取消或覆盖原异常。
-                        state.write_started = True
-                    self.write_signals.record(
-                        DegradeEvent.UNKNOWN_NO_REPLAY, scope=_segment_scope(segment),
-                        batch_size=len(segment), reason=type(exc).__name__,
+            async def commit(fn, *args):
+                # 合并提取含候选生成和落盘两段，在 Evolver 的真实写入边界记账。
+                try:
+                    with capture_ingest_receipts(grouped=grouped) as created_locally:
+                        result = await self._run_blocking(_llm_lane(), fn, *args)
+                    extracted = _record_extract_result(
+                        segment, result.result if grouped else result, created_locally,
                     )
-                raise
-            return result if grouped else extracted
+                except ExtractNotCommittedError:
+                    raise
+                except Exception as exc:  # 提交入口已执行，无法确认整批的落盘状态。
+                    if isinstance(exc, IngestCancelled) and exc.before_memory_commit:
+                        raise
+                    if grouped:
+                        state = ingest_cancellation.get()
+                        if state is not None:
+                            # 插件可能没有调用提交钩子。此时只标风险，不重新检查取消或覆盖原异常。
+                            state.write_started = True
+                        self.write_signals.record(
+                            DegradeEvent.UNKNOWN_NO_REPLAY, scope=_segment_scope(segment),
+                            batch_size=len(segment), reason=type(exc).__name__,
+                        )
+                    raise
+                if deadline is not None:
+                    check_ingest_cancelled()
+                return result if grouped else extracted
 
-        if guard is None:
-            if grouped:
-                return await commit(evolver.evolve_grouped, units)
-            return await commit(evolver.evolve, units, EvolveMode.EXTRACT)
+            if guard is None:
+                if grouped:
+                    return await commit(evolver.evolve_grouped, units)
+                return await commit(evolver.evolve, units, EvolveMode.EXTRACT)
 
-        async def run_stage(fn, *args, committing=False):
-            # 只等待已提交给线程的工作；等锁期间可取消。已落盘的 ID 随提交一起记账。
-            work = commit(fn, *args) if committing else self._run_blocking(_llm_lane(), fn, *args)
-            return await finish_on_cancel(work)
+            async def run_stage(fn, *args, committing=False):
+                # 只等待已提交给线程的工作；等锁期间可取消。已落盘的 ID 随提交一起记账。
+                work = (commit(fn, *args) if committing
+                        else self._run_blocking(_llm_lane(), fn, *args))
+                return await finish_on_cancel(work)
 
-        return await evolver.evolve_document_facts(
-            units, grouped=grouped, run=run_stage, guard=guard,
-        )
+            return await evolver.evolve_document_facts(
+                units, grouped=grouped, run=run_stage, guard=guard,
+            )
 
     async def _execute_extract(
         self,
@@ -400,6 +542,10 @@ class GroupedWriteMixin:
         guard=None,
     ) -> None:
         units = [unit for entry in segment for unit in entry.units]
+        # Audio owns per-analysis receipts and coverage. Preserve each input's partial
+        # result instead of flattening it into a merged extraction receipt.
+        if any(entry.item.source == Modality.AUDIO for entry in segment):
+            merge = False
         if merge:
             try:
                 if await self._execute_dialogue(segment, outcomes, indices, merged=True):
@@ -407,7 +553,10 @@ class GroupedWriteMixin:
                 grouped = await self._evolve_units(segment, units, grouped=True, guard=guard)
             except ExtractNotCommittedError as exc:
                 cause = exc.__cause__
-                if len(segment) == 1 and isinstance(cause, (LLMTimeoutError, LLMServiceError)):
+                if len(segment) == 1 and (
+                    isinstance(cause, (LLMTimeoutError, LLMServiceError))
+                    or segment[0].item.source == Modality.AUDIO
+                ):
                     _set_failure(outcomes[indices[0]], cause)
                     return
                 self.write_signals.record(
@@ -448,6 +597,24 @@ class GroupedWriteMixin:
                         loader(entry.units[0].scope, unit_id) for unit_id in result.created_ids
                     ]
                 outcomes[index].units = [unit for unit in derived if unit is not None]
+                if entry.item.source == Modality.AUDIO:
+                    from jiuwen_memory.common.type_def.audio_evidence import (
+                        analysis_key,
+                        ledger_key,
+                    )
+                    evidence = self.audio_ingest.evidence
+                    ledger = evidence.get(
+                        entry.item.scope, ledger_key(entry.item.system_metadata["payload_id"])
+                    )
+                    analysis = evidence.get(
+                        entry.item.scope, analysis_key(ledger["asset_id"], ledger["analysis_id"])
+                    )
+                    if analysis["analysis_state"] == "partial":
+                        from jiuwen_memory.common.errors import BackendError
+
+                        raise BackendError(
+                            "audio coverage is partial; reconcile committed memory IDs"
+                        )
                 self._trace_segment([entry], result, merged=False)
             except Exception as exc:  # noqa: BLE001 —— 逐条隔离，不影响同批其他条目
                 _raise_if_cancelled(exc)
@@ -622,8 +789,10 @@ class GroupedWriteMixin:
         self, segment: list[PreparedWrite], outcomes: list[BatchWriteOutcome], indices: list[int],
     ) -> None:
         units = [unit for entry in segment for unit in entry.units]
-        begin_ingest_write()
         index_builder = segment[0].index_builder
+        owns_boundary = getattr(type(index_builder), "owns_commit_boundary", None)
+        if owns_boundary is None or not owns_boundary(index_builder, units):
+            begin_ingest_write()
         if (
             index_builder is not None
             and not supports_grouped_build(index_builder)
@@ -746,6 +915,13 @@ def _set_failure(outcome: BatchWriteOutcome, exc: Exception) -> None:
 
     非领域异常必须留下堆栈：回执对调用方屏蔽了原文，日志是唯一现场来源。
     """
+    if isinstance(exc, TimeoutError) and outcome.item.source in {
+        Modality.IMAGE, Modality.AUDIO, Modality.VIDEO,
+    }:
+        outcome.error = "Media write timed out."
+        outcome.error_type = "TimeoutError"
+        outcome.error_obj = TimeoutError(outcome.error)
+        return
     domain_error = isinstance(exc, AgentMemoryError)
     if not domain_error:
         # 只记位置与异常类型：记忆正文是隐私能力保护的数据，不能进运行日志。

@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""In-process background jobs for long-running ingest requests."""
+"""Deprecated SDK-only ingest queue, retained until the next breaking release."""
 
 from __future__ import annotations
 

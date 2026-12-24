@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md，docs/features/storage/F12-mysql-kv-backend.md，docs/features/storage/F14-mariadb-vector-backend.md，docs/features/storage/F15-mysql-fulltext-backend.md |
 ## Markdown 块更新契约
@@ -1398,3 +1398,49 @@ Swarm 内置 SDK 的经验文档模式将可用技能直接写入宿主技能库
 ### 内部文档块筛选
 
 领域存储的 `read_md_file` 可接收内部关键字参数 `body_contains: str | None = None`。非 None 时仅返回实际 Markdown 单个块正文包含完整选择器的索引单元；不得将不同块的行拼接匹配。该参数不能与 `line_range` 同用，混用抛 `ValidationError`。仍执行读取授权、Scope、文档路径及生命周期过滤；共享删除的最终唯一性和归属在存储写窗口重新校验。普通读取默认行为不变，公开 MemoryAPI 不增加此参数。
+
+## KV 媒体版本
+
+完整 Scope 是每次读写的物理命名空间。/media/by-source/image/{sha256(canonical_source_ref)}
+有效记录存 asset_id、active_revision、generation 与对应 MemoryUnit，是唯一生效真源；硬删后仅保留 asset_id、generation、deleted 的最小墓碑。
+/memory/{asset_id} 为不可变来源别名；media_revision KV 视图在普通 get/list/update/delete
+中解析或更新同一生效记录，因此 CAS 同时发布正文及原件版本，不依赖多键事务。
+
+/media/assets/{asset_id}/revisions/{rev}/original 保存有界原图 bytes；同 revision 的 /manifest
+保存 MIME、size_bytes、sha256、original_key 和 chunks 清单。较大原件存于 original/chunks/{n}，
+通过 original 逻辑键及 manifest 读取。analysis 附件同理，保存正文及文字/整图向量。
+所有分块写完并读回核验才发布，失败留下不可见候选，旧版本继续可读。原件 bytes/凭据
+不进入日志，不默认 Base64 嵌入正文或公开 JSON。KV key 不授予权限。
+
+必须验证原子单值 CAS、单值大小、分块大小、单 revision 容量与固定持久命名空间。
+SQLite fixed_path 或 PostgreSQL fixed_connection 可作持久后端；测试内存须显式
+allow_volatile=true。不改变既有 FS 抽象，远端 KV 媒体不要求持久本地 FS。
+
+media_revision KV 视图保留普通记录的 compare_exchange、compare_and_swap_many、原子批处理声明及 TTL 查询能力，不能使普通 TEXT 的条件更新或原子遗忘退化。图片别名不允许被通用条件操作覆盖，仍通过媒体发布边界。
+
+### 图片卡片预览与普通记录共存
+
+同 revision 的 `/preview` 保存 JPEG 展示副本及清单：先按 EXIF 定向，最长边不超过 1600 像素、编码不超过 512 KiB，透明底合成白色。原始证据和 media_sha256 保留原图含义。预览与原件、正文、向量一起准备并核验，之后才 CAS 发布；读取不能将不同 revision 混用。
+接入图片视图必须保留普通持久 KV 及其记录，不能用新图片库替换原库。普通 Markdown 与图片 KV 可共用领域存储：图片在 KV 中读取、计数及更新生命周期，普通文档仍由 Markdown/shadow 提供。
+
+
+## 音频直接写入与 KV 证据
+
+音频原件与双附件使用 scoped KV 的 /media/assets/{asset}/revisions/{analysis}/... 版本布局及有界分块清单；全部写完核验后条件发布 /media/by-source/audio/{source_hash}。分析清单及来源映射不假设多键原子性；未完成发布不进入检索/播放，旧 ID 绑定原分析版本。
+
+音频来源映射 CAS 成功后写入绑定分析清单摘要的不可变 published 标记；公开证据和项级提交要求该标记。曾成功发布的旧分析重试只复用其版本，不回退当前来源映射；仅有候选分析清单不能证明发布成功。
+
+
+## 音频上传与 Portal 播放
+
+Portal 音频上传和 Swarm 音频 profile 显式保留原件至同分析 revision 的 scoped KV。32 MiB 是 Portal 的上传/播放及共享信封预算，不改变核心音频存储的可配置上限。原件与双附件完成核验后发布，重启播放不重跑模型。普通 add 的 retain_original 默认仍为 false。
+
+
+## 多模态 revision 扩展边界
+
+图片附件分别保存 text_vector_space 和 vector_space；旧附件缺少文字空间时拒绝文字向量召回，需 rebuild。删除由已装配 MediaRevisionStore 核对 expected_revision 后 CAS。重建读取有效 revision 的受控原件生成双向量，经 CAS 发布，失败不覆盖旧数据。模型端点、名称、维数及相关参数构成稳定配置身份；服务商原地换权重无法自动检测，应使用固定模型版本并显式重建。
+
+
+## 媒体检视整改边界
+
+媒体 HARD 清理复用注入的 scoped KV，保留不含媒体明文的 source 摘要墓碑和 /media/purged/{asset_id} 防复活标记。媒体块及证据目录写入通过同一单键 CAS 状态登记在途写入；清理先关闭准入，有在途写入则显式 ConflictError，写入退出后重试清理。进程在登记后崩溃可能留下需核对的在途状态，禁止按超时猜测并误报清理成功。删除错误传播，重复调用可继续。来源映射按预期原值 CAS 删除，不能覆盖其他 asset 的并发重新绑定。该契约指通过 KV 后端删除记录，不承诺第三方后端的备份、事务日志或底层介质取证擦除。

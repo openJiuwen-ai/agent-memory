@@ -398,6 +398,13 @@ class OrchestratingEvolver(Evolver):
     （避免 construction 层依赖 control 层）。
     """
 
+    def audio_ingest_index(self):
+        if (not self._dedup_extract and Modality.AUDIO in self._extractor.structured_modalities()
+                and self._index.supports_audio_items()):
+            return self._index
+        return None
+
+
     def __init__(
         self,
         extractor: Extractor,

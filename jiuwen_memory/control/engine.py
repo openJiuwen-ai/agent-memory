@@ -6,7 +6,7 @@
 管理面均触及 IO——存储、向量库、LLM/embedding），事件循环形态（HTTP/
 MCP）可直接 await 非阻塞调用，CLI/脚本等同步形态由接口层 ``jiuwen_memory/api``
 自行桥接（如 ``asyncio.run``）：
-- write：权限校验 → Ingestor 规约（RawPayload → MemoryUnit，不落盘）
+- write：权限校验 → Ingestor 准入与规约（RawPayload → MemoryUnit，不提交本体）
   → 构建层落盘 + hot 轻量索引 → Scheduler 提交 background 重演进，
   返回插入的记忆单元；
 - recall：scope/权限校验 → Retriever 完整检索链路；
@@ -84,6 +84,28 @@ class EngineProducer(Factory):
 class MemoryEngine(ControlOperator):
     """编排接口层各语义；本身不实现具体能力，驱动各层算子完成。"""
 
+    def audio_write_binding(self):
+
+        service = self.audio_ingest
+        pipeline = self.pipeline
+        binding = pipeline.explicit_write_binding({"pipeline": "audio"}) if pipeline else None
+        invalid_request = (
+            service is None or binding is None or binding.name != "audio"
+            or Modality.AUDIO not in binding.evolver.structured_modalities()
+            or binding.evolver.audio_ingest_index() is not binding.index_builder
+            or Modality.AUDIO not in self._ingestor.structured_modalities()
+        )
+        if invalid_request:
+            raise UnsupportedCapabilityError("write_pipeline", "audio", type(self).__name__)
+        if binding.index_builder.audio_projection() is not service.projection:
+            raise ValidationError("audio ingest and index must share the same projection instance")
+        return binding
+
+    @property
+    def audio_ingest(self):
+        """Optional original-audio preparation service, configured by the engine."""
+        return None
+
     supports_default_memory_consolidation = False
 
     def supports_atomic_forget(self) -> bool:
@@ -138,6 +160,11 @@ class MemoryEngine(ControlOperator):
 
     def video_ingest_preflight(self) -> LocalMediaPreflight | None:
         """Return local-file admission for the explicit video write route, when available."""
+        return None
+
+    @property
+    def image_projection(self):
+        """Optional trusted whole-image read/recall port."""
         return None
 
     def candidate_scopes(self) -> list[Scope]:

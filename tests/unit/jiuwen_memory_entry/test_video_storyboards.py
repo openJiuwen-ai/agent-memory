@@ -10,7 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from jiuwen_memory.api import LifecycleState, MemoryUnit, Modality, Scope, Segment
+from jiuwen_memory.api import (
+    LifecycleState,
+    MediaCapabilities,
+    MemoryUnit,
+    Modality,
+    Scope,
+    Segment,
+)
 from jiuwen_memory.common.media.media_impl.storyboards import clip_recipe
 from jiuwen_memory.control.video_archive_impl.library import VideoError, VideoLibrary
 
@@ -57,11 +64,11 @@ def archive(tmp_path, monkeypatch):
             system_metadata={"memory_level": level, "start_seconds": start, "end_seconds": end},
         )
     api = SimpleNamespace(
+        media_resources=SimpleNamespace(
+            capabilities=lambda: MediaCapabilities(video=True, video_embedding_configured=True),
+        ),
         check_write=Mock(),
         get=lambda unit_id, scope, **kw: records.get(unit_id),
-        job_status=lambda *a, **kw: SimpleNamespace(
-            status=SimpleNamespace(value="succeeded"), detail={"unit_ids": "clip-b,event,clip-a"}
-        ),
     )
     created = library.create({"name": "test.mp4", "size": 4}, SCOPE, api, SECURITY)
     item = library._owned(created["id"], SCOPE)
@@ -91,7 +98,7 @@ def archive(tmp_path, monkeypatch):
         parse_state="succeeded",
         duration=4,
         sha256="source-digest",
-        job_id="job",
+        unit_ids=["clip-b", "event", "clip-a"],
     )
     library._save(item)
     try:
@@ -166,18 +173,14 @@ def test_failed_extraction_keeps_original_and_cleans_temporary_frames(archive, m
     assert not list(source.parent.glob(".story-*")), "partial frame work must be removed"
 
 
-def test_expired_failed_source_released_but_running_job_is_protected(archive):
+def test_expired_failed_source_released_but_running_add_is_protected(archive):
     library, api, item, source, _, _ = archive
-    api.job_status = Mock(
-        return_value=SimpleNamespace(status=SimpleNamespace(value="running"), detail={})
-    )
-    item.update(temporary_until=time.time() - 1, storyboard_state="failed")
+    item.update(temporary_until=time.time() - 1, storyboard_state="failed", parse_state="running")
     library._save(item)
     run_archive(library, api)
-    assert source.exists(), "TTL must never delete a running native job source"
-    api.job_status = Mock(
-        return_value=SimpleNamespace(status=SimpleNamespace(value="failed"), detail={})
-    )
+    assert source.exists(), "TTL must never delete a running native add source"
+    item.update(parse_state="failed")
+    library._save(item)
     run_archive(library, api)
     assert not source.exists(), "expired failed uploads must not accumulate forever"
     assert library._owned(item["id"], SCOPE)["storyboard_state"] == "source_expired"

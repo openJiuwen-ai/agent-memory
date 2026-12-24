@@ -144,6 +144,10 @@ class ForgetCapability:
 
 
 class Evolver(ConstructionOperator):
+    def audio_ingest_index(self):
+        """Optional write-bound audio ledger index; no generic dedup identity substitution."""
+        return None
+
     def structured_modalities(self) -> frozenset[Modality]:
         """Declare structured inputs supported by the EXTRACT path."""
         return frozenset()

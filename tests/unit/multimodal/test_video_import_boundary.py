@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 import json
-import time
 from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 import yaml
 
-from jiuwen_memory.api import assemble_runtime
+from jiuwen_memory.api import ValidationError, assemble_runtime
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
 from jiuwen_memory.common.security import internal_context
@@ -55,12 +54,32 @@ def media_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(VideoNormalizer, "_run_pipeline", pipeline)
     settings.setdefault("globals", {})["video_archive"] = False
+    settings["globals"].pop("image_ingest", None)
+    settings["normalizer"]["default"]["params"]["routes"].pop("image", None)
+    settings.pop("kv_store", None)
+    settings.pop("constructor", None)
+    settings["pipeline"]["default"]["params"]["routes"].pop("audio", None)
+    settings["pipeline"]["default"]["params"]["profiles"].pop("audio", None)
+    settings["engine"]["default"]["params"].pop("audio_ingest", None)
     runtime = assemble_runtime(config=settings)
     security = internal_context(ScopedAuthenticator(SCOPE))
     try:
         yield runtime.api, security, own, secret, calls
     finally:
         runtime.close()
+
+
+def test_video_preflight_without_archive_preserves_scope_checks(media_api):
+    api, security, own, secret, calls = media_api
+    resources = api.media_resources
+    assert resources.video.archive is None
+    assert resources.capabilities().video
+    assert resources.capabilities().video_embedding_configured
+    prepare = resources.video.prepare_ingest
+    assert prepare(own.as_uri(), SCOPE, security=security, project="") == own.as_uri()
+    with pytest.raises(PermissionDeniedError):
+        prepare(secret.as_uri(), SCOPE, security=security, project="")
+    assert not calls, "preflight must not invoke video models"
 
 
 @pytest.mark.parametrize("verb", ["add", "add_async", "batch_add", "batch_add_async"])
@@ -88,43 +107,13 @@ def test_canonical_writes_preserve_valid_media_and_reject_other_user_file(media_
     assert len(calls) == 1, "valid media must run the original perception pipeline once"
 
 
-def test_background_ingest_rejects_other_user_file_and_keeps_valid_job(media_api):
+def test_transport_rejects_legacy_ingest_and_job_polling(media_api):
     api, security, own, secret, calls = media_api
-
-    def submit(path, payload_id):
-        submission = invoke_api(
-            api,
-            "submit_ingest",
-            {
-                "content": path.as_uri(),
-                "source": "video",
-                "scope": asdict(SCOPE),
-                "payload_id": payload_id,
-                "source_ref": path.as_uri(),
-            },
-            security,
-        )
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            status = invoke_api(
-                api,
-                "job_status",
-                {
-                    "job_id": submission["job"]["id"],
-                    "scope": asdict(SCOPE),
-                },
-                security,
-            )
-            if status["status"] in {"succeeded", "failed"}:
-                return status
-            time.sleep(0.01)
-        raise TimeoutError("local mocked ingest job did not finish")
-
-    denied = submit(secret, "denied-video")
-    assert denied["status"] == "failed", "background ingest must preserve source denial"
-    assert not denied["detail"]["unit_ids"], "denied source must not persist memories"
-    assert not calls, "denied background source must not reach perception"
-    accepted = submit(own, "accepted-video")
-    assert accepted["status"] == "succeeded", "valid background video must remain supported"
-    assert accepted["detail"]["unit_ids"], "valid job must expose its persisted memory ids"
-    assert len(calls) == 1, "valid background video must run once"
+    for verb, payload in (
+        ("submit_ingest", {"content": own.as_uri(), "scope": asdict(SCOPE)}),
+        ("job_status", {"job_id": "ing_legacy", "scope": asdict(SCOPE)}),
+        ("job_cancel", {"job_id": "ing_legacy", "scope": asdict(SCOPE)}),
+    ):
+        with pytest.raises(ValidationError):
+            invoke_api(api, verb, payload, security)
+    assert not calls, "legacy transport must never invoke perception"

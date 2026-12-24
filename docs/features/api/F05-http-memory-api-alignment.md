@@ -4,12 +4,24 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-09-09 |
+| 日期 | 2026-12-21 |
 | 影响范围 | `jiuwen_memory_entry/http_server/`、`jiuwen_memory_entry/cli/`、`jiuwen_memory_entry/core/api_contract.py`、`jiuwen_memory_entry/core/error_response.py`、`docs/specs/S02-memory-api.md` |
 | 测试基线 | entry / common security / API 相关单测 680 项及真实 HTTP 异步写入集成测试 4 项通过，共 684 项；修改的 Python 文件 Ruff、编译及本地 CodeCheck 结构预检通过，未重跑全仓 UT，未执行云端 CodeCheck。（2026-11-04 CLI 超时改动：`test_cli.py` + `test_cli_tool.py` 167 项通过；变更文件 `ruff check` / `ruff format --check` 通过） |
 | Refs | #283（CLI 远程客户端固定 30 秒超时且无配置通道） |
 
 ## 背景
+
+### 可选多模态失败隔离
+
+Swarm 托管服务的多模态配置及组件装配属于可选能力。媒体设置恢复、媒体模型或组件
+初始化失败时，从未经媒体改写的原始文本配置重新装配；不关闭普通记忆、Portal、
+画像及经验能力，也不改动它们的认证、模型和持久存储配置。回退失败仍传播文本配置
+本身的错误，不把鉴权或存储故障当成功。回退不改写用户保存的媒体设置，修复后重启
+可重新加载；当前未加载的模态通过能力发现关闭，不提供可用工具或成功空回执。
+
+紧凑配置的单个模态合并在副本上完成，失败不泄漏部分配置；实际运行时装配无法完成
+时，托管宿主可以关闭本次全部可选媒体流程以保住文本服务。关闭媒体的回退装配不再
+消费 ASR 等环境变量，避免重新启用同一失败组件。
 
 改造前的 HTTP surface 已形成一套独立协议：范围使用 `target.tenant_id` / `target.scope`，
 部分参数使用 `item_id` / `k` / `hard` 等别名，`add` 还能根据视频参数改调
@@ -24,7 +36,7 @@ legacy handler 只注册部分 verb，导致 `MemoryAPI` 已有方法不能自�
 
 ### 1. 以 MemoryAPI 公开方法集作为路由注册表
 
-HTTP verb 集合直接取 `MemoryAPI.__abstractmethods__`。每个方法暴露为
+HTTP 核心动词取自 `MemoryAPI.__abstractmethods__`，另显式注册 `audio_evidence`。每个方法暴露为
 `POST /v1/<method_name>`。HTTP 层提供 `GET /healthz` 探活，离线包提供
 静态 OpenAPI 3.1。部署依赖探活和独立进程停机见[单实例 HTTP 交付](../entry/F14-deploy-wiring-and-delivery.md)。
 
@@ -71,8 +83,7 @@ HTTP 开发入口经配置适配器装配完整 `SecurityRuntime`，dev Authenti
 `request_id`。
 
 `async def` 不等于 job API：异步写入仍分别返回 `list[MemoryUnit]` 与
-`BatchWriteResult`。`evolve` 返回任务 ID、`submit_ingest` 返回 `IngestSubmission`，来自
-这两个方法自身的公开契约，HTTP 不额外产生 202、job ID 或轮询协议。
+`BatchWriteResult`。媒体写入同样返回原生结果。仅在接口本身约定时返回任务 ID，例如 `evolve`。
 
 ### 5. CLI 采用同一契约，不做旧格式转换
 
@@ -80,7 +91,7 @@ HTTP 和 CLI 都不再经过 `DispatchRequest` / shared handler。请求解析�
 原返回值序列化放在 `core/api_contract.py`，领域错误状态与脱敏放在 `core/error_response.py`。
 HTTP DTO 不再有独立文件，HTTP 与 CLI 不各自维护一套参数转换。
 
-CLI 当前暴露 38 个 API 同名命令；每个方法的参数由签名生成 `--<parameter_name>`，
+CLI 依据共享契约暴露同名命令；每个方法的参数由签名生成 `--<parameter_name>`，
 保留原字段、默认值和 JSON 嵌套关系。`unit_id` 不改成 `item_id`，`patch` / `selector`
 不再由 CLI 推导，字符串与枚举直接传文本，对象和集合使用 JSON。
 
@@ -124,7 +135,7 @@ legacy handler 的入口；旧远程客户端不能因此继续使用已升级�
 ### 把 `add_async` 转为提交任务并返回 202
 
 拒绝。`add_async` 的原返回类型是 `list[MemoryUnit]`，改成 job 会改变 API 语义。任务能力
-已经由 `submit_ingest`、`evolve`、`job_status` 和 `job_cancel` 明确表达。
+已经由 `evolve`、`job_status` 和 `job_cancel` 明确表达。
 
 ### 手写 36 份 HTTP DTO
 
@@ -133,7 +144,7 @@ legacy handler 的入口；旧远程客户端不能因此继续使用已升级�
 
 ## 验证
 
-- HTTP 方法集合与 `MemoryAPI.__abstractmethods__` 精确相等，当前为 38 个；
+- JSON 数据面契约覆盖所有抽象方法和显式登记的 `audio_evidence`。
 - 所有方法的请求字段集合与 API 签名精确相等（排除 `self`、`security`）；
 - 覆盖 `Scope`、`Context`、`BatchWriteItem`、`MemoryPatch`、`DeleteSelector`、`Grant`、
   `SpaceSpec`、`SpaceMember`、枚举、集合及时间转换；
@@ -195,3 +206,75 @@ legacy handler 的入口；旧远程客户端不能因此继续使用已升级�
   `_build_client` 尚无超时装配配置通道；等待按 `httpx` 的 per-phase timeout
   语义生效，宿主外层调用预算仍可能更早触发。
   SDK 进程内模式不经过 HTTP，不受这组 HTTP 读写超时配置影响。
+
+## Provider 媒体上传协议（2026-12-21）
+
+`POST /v1/<verb>` 镜像核心抽象方法。`audio_evidence` 由 `AudioResourceService.evidence`
+显式提供签名并复用统一认证与解析。媒体上传、原件、预览和能力探测不注册 JSON 动词。
+Provider（Jiuwen Swarm 的 `AgentMemoryMemoryProvider`）需要跨机器交付图片/音频/视频字节，
+因此 `http_server/media_ingest.py` 增加 `/v1/media` 前缀的四种专有操作，不恢复
+`submit_ingest`/`job_status` 旧链路：
+
+- `POST /v1/media/capabilities`：认证能力报告 `{protocol: 1, media: {image/audio/video:
+  {available, max_bytes, ...}}}`。各模态取 `api.media_resources.capabilities()` 对应的写入能力。视频上传还要求
+  VideoLibrary `upload_enabled` 且调用方完整五轴 scope key
+  命中 `library.bindings`（与 Portal 上传同一规则，绑定在服务端配置
+  `globals.local_media_roots`/`video_archive`）。可选请求体携带 `scope` 时必须与认证身份
+  的 org/user 一致，否则 403。
+- `POST /v1/media/uploads`：预约上传。服务端把引用（hex upload_id）绑定到认证主体、完整
+  目标 scope、模态、文件名、字节数与 1800 秒有效期；每主体至多 8 个 pending、非视频
+  缓冲上限 256 MiB。视频预约同时经 `library.create` 建立同 Portal 的磁盘预留与配额检查。
+- `PUT /v1/media/uploads/<upload_id>`：一次性 raw `application/octet-stream` 传输。视频字节
+  流式进入 VideoLibrary 托管存储（ffprobe 容器/编码/时长校验、sha256、盘配额）；
+  图片/音频进入有界内存注册表。image/audio 可带 `X-Upload-Sha256` 请求摘要，不符即 400。
+- `POST /v1/media/add`：提交引用执行原生写入并等待真实记忆 ID。视频走
+  `library.submit`（`media_resources.video.prepare_ingest` → `add`，payload_id 幂等）；图片/音频走
+  `api.media_resources.image.upload` / `api.media_resources.audio.upload`（可信 ContextVar 输入）。重复 add 回放
+  已存回执，不二次写入。视频首次提交完成后由服务端调度已有归档流程，生成预览、
+  雪碧图和片段截图，无需打开 Portal。调度失败不改变已提交的写入结果。
+
+认证与引用安全：路由仅接受 Provider 凭据（Bearer / X-Api-Key），携带浏览器 Portal 会话
+头一律 401；每个请求都重新认证。引用不是凭据——claim 时校验主体归属（他人引用 403）、
+状态与有效期（未知/过期 410）；add 的 scope 必须与预约一致（403）。错误经
+`error_response` 映射，`VideoResourceError` 用自带状态码，过期引用固定 410。
+
+客户端契约（`_HttpClient`）：`supports_*_ingest()` 改为经认证能力发现（TTL 300 秒缓存），
+404 表示服务端早于本协议——按模态 fail-closed 降级为纯文本，不影响文本记忆；
+401/403/网络失败同样只关闭媒体工具。同步宿主读取 `get_tool_schemas` 时可直接发现能力。
+异步宿主首次读取清单时若没有缓存，先声明视频、图片和音频工具，初始化时再认证并查询能力。
+发现与提交使用相同 Scope，切换后丢弃旧缓存，认证或网络失败后不沿用旧能力。
+非托管连接的媒体提交先按宿主配置的
+`media_roots`（scope 绑定：非空轴必须相等、空轴通配）校验本机 `file:///` 路径，拒绝
+符号链接与非常规文件，再走预约→传输→add 三步上传真实字节；托管 HTTP（Swarm 内置
+监听）保留 `/v1/add` 直传 URI，由服务端配置的 trusted local roots 读取。视频 PUT
+用有界异步分块流传输（AsyncClient 拒绝同步文件流），但必须携带显式
+`Content-Length` 头——httpx 对生成器 content 默认改用 Transfer-Encoding: chunked，
+服务端 `_octet_length` 契约（唯一 Content-Length、禁 chunked）会拒绝并断连。
+
+配置对齐要求：Provider 的 scope payload（org/user = 认证身份、agent/session 由部署决定）
+必须与服务端视频库绑定 scope 完全一致，否则 capabilities 如实报告 video 不可用。这是
+配置授权，不是 URL 属性；跨机器部署把 `identity_org`/`identity_user` 指向服务端认证身份。
+
+验证：`tests/unit/jiuwen_memory_entry/test_media_ingest.py`（协议边界）、
+`tests/unit/jiuwen_memory_adapter/test_media_upload_client.py`（客户端解析与传输，
+含视频 PUT 显式 Content-Length / 无 transfer-encoding 断言）、
+`security-plans/http-media-e2e/`（独立进程真实模型端到端：能力发现、三模态提交、
+单模态缺失降级、404 旧服务降级、重启后检索；结果与已知限制见其 `results.md`）。
+
+
+### Local 接入与兼容性补齐
+
+Local 共用上述传输协议，避免另建任务或令 Swarm 本机路径成为服务端任意读文件入口。Provider 首次发现能力时查找本机服务并以安装令牌读取实际主体、固定项目，再进行媒体能力发现；不再整体禁止 Local 视频或提前返回遗漏图片/音频工具。服务端对每次操作及回执重放重新核对安装连接、宿主、固定项目和主体；失效安装不能继续使用旧上传引用。
+
+普通安装令牌的主体可能没有 `space`，而记忆归属判定要求主体与目标所在空间相同。
+服务端核实安装后，使用固定项目构造本次请求的鉴权上下文，保留令牌的身份、角色和会话限制。
+视频预约、文件传输及三种媒体提交均沿用该上下文执行写入检查。测试替身也须实际调用
+`check_write`，以覆盖安装授权与内核写入鉴权之间的衔接。
+
+同一引用的 project/Scope 禁止在 add 或完成重放时改写；并发 add 只允许一次进入流水线。注册表仍是进程内有有效期的上传状态，不提供跨进程完成回执恢复。Local 的模型、媒体 KV 和服务端视频 Scope 绑定由 service.yaml 配置，客户端目录授权仅允许读取 Swarm workspace/sessions，不修改服务默认配置。
+
+Swarm external HTTP 通过原文本 Provider 的子类扩展媒体工具，仅媒体声明与调用委托给 Adapter。直接替换 Provider 会丢失 mem2 文本工具及 infer_turns/save_assistant_turns 行为，因此保留文本入口、轮次保存和原超时设置；Adapter 缺失仍降级为原文本 Provider。
+
+验证覆盖客户端能力发现、真实 Local HTTP 端点、安装令牌、三模态 bytes 交付与原生写入回执、范围/项目越权、断开/撤销/改项目/改宿主、完成回放与并发提交，以及 Swarm builtin Local / external HTTP 装配兼容。确定性协议测试中的模型写入为替身，不等同于网页和真实模型验收。
+
+能力响应只接受 protocol=1；拒绝未知版本或认证失败时清空旧能力缓存，避免异步刷新失败仍保留已启用的模态。Local 严格文档路由补齐图片 revision 的显式映射。真实 Local 模型验证中图片、音频各写入 1 条，视频写入 2 条，三种查询各命中 1 条，未覆盖网页上传交互。

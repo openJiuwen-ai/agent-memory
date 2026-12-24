@@ -5,11 +5,9 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
-from datetime import datetime
 
 from jiuwen_memory.common.errors import (
     RateLimitedError,
-    UnsupportedCapabilityError,
     ValidationError,
 )
 from jiuwen_memory.common.log import get_logger
@@ -25,11 +23,9 @@ from jiuwen_memory.common.security.types import Action, Grant, RequestSecurityCo
 from jiuwen_memory.common.type_def import (
     AuditEvent,
     MemoryUnit,
-    MetadataValueType,
-    Modality,
     Scope,
 )
-from jiuwen_memory.control.ingest_job import INGEST_JOB_PREFIX, IngestSubmission
+from jiuwen_memory.control.ingest_job import INGEST_JOB_PREFIX
 from jiuwen_memory.control.types import (
     Channel,
     JobInfo,
@@ -39,7 +35,6 @@ from jiuwen_memory.control.types import (
 from .local_support import (
     _ROOT,
     _evolve_space_action,
-    _reject_invalid_event_time,
     _TrustedRequestTarget,
     _unit_snapshot_permission_context,
 )
@@ -55,72 +50,6 @@ class AdminOpsMixin:
         # The engine compares digests while scanning candidates and deletes in a
         # subsequent command; no backend offers an atomic compare-and-delete.
         return False
-
-    def supports_video_ingest(self) -> bool:
-        updates = getattr(self.video_resources, "model_updates", None)
-        if updates is not None and not all(updates.enabled.values()):
-            return False
-        return self.video_embedding_configured and self._engine.video_ingest_preflight() is not None
-
-    def prepare_video_ingest(
-        self, uri: str, scope: Scope, *, security: RequestSecurityContext, project: str,
-    ) -> str:
-        metadata = {"infer": True, "pipeline": "video", "project": project}
-        self.check_write(scope, security, system_metadata=metadata)
-        if not self.video_embedding_configured:
-            raise ValidationError("configure an Embedding model before adding video memories")
-        updates = getattr(self.video_resources, "model_updates", None)
-        if updates is not None:
-            updates.check_enabled()
-        preflight = self._engine.video_ingest_preflight()
-        if preflight is None:
-            raise UnsupportedCapabilityError("local_ingest", "video", type(self._engine).__name__)
-        return preflight(uri, scope)
-
-    def submit_ingest(
-        self,
-        content: str,
-        scope: Scope,
-        source: Modality,
-        *,
-        security: RequestSecurityContext,
-        payload_id: str,
-        source_ref: str,
-        assets: list[str] | None = None,
-        tags: list[str] | None = None,
-        system_metadata: dict[str, MetadataValueType] | None = None,
-        user_metadata: dict[str, MetadataValueType] | None = None,
-        occurred_at: datetime | None = None,
-        event_time: datetime | None = None,
-    ) -> IngestSubmission:
-        _reject_invalid_event_time(event_time)
-        self.check_write(
-            scope,
-            security,
-            tags=tags,
-            system_metadata=system_metadata,
-            user_metadata=user_metadata,
-        )
-        # mutation 前审计完整性预检与故障隔离（R3，计划 §9.3）：入队本身是副作用，
-        # 任务体内再走的 add 有同一预检，此处先把故障挡在队列出現之前。
-        self._ensure_audit_integrity_healthy()
-        return self._ingest_jobs.submit(
-            payload_id=payload_id,
-            source_ref=source_ref,
-            scope=scope,
-            task=lambda: self.add(
-                content,
-                scope,
-                source,
-                security=security,
-                assets=assets,
-                tags=tags,
-                system_metadata=system_metadata,
-                user_metadata=user_metadata,
-                occurred_at=occurred_at,
-                event_time=event_time,
-            ),
-        )
 
     def job_status(
         self,

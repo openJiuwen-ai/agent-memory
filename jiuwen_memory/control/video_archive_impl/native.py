@@ -117,6 +117,12 @@ def archive_settings(globals_config):
 
 
 class NativeVideoMixin:
+    @staticmethod
+    def require_embedding(api):
+        resources = api.media_resources
+        if resources is None or not resources.capabilities().video_embedding_configured:
+            raise ValidationError("configure an Embedding model before adding video memories")
+
     def record_completion(self, resource_id, scope, units, failed=False):
         """Persist committed IDs independently of the resource database update."""
         receipt = {
@@ -209,8 +215,7 @@ class NativeVideoMixin:
         updates = getattr(self, "model_updates", None)
         if updates is not None:
             updates.check_enabled()
-        if not getattr(api, "video_embedding_configured", True):
-            raise ValidationError("configure an Embedding model before adding video memories")
+        self.require_embedding(api)
         # A Portal upload already has a resource row and a managed source.
         filename = Path(unquote(urlsplit(uri).path)).name
         with self._db() as db:

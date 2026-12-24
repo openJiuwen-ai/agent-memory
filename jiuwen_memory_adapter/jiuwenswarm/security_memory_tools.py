@@ -27,6 +27,8 @@ ACTIONS = {
     "agent_memory_coding_memory_write": {"content"},
     "agent_memory_coding_memory_edit": {"new_text"},
     "agent_memory_video_submit": set(),
+    "agent_memory_image_submit": set(),
+    "agent_memory_audio_submit": set(),
     "agent_memory_video_status": set(),
     "team_memory_write": {"content"},
     "team_memory_edit": {"new_text"},
@@ -132,7 +134,7 @@ def receipt(name, result):
     if result.get("success") is False:
         return encode_payload({"success": False, "error": "Memory operation failed"})
     fields = {"success", "count", "written", "status"}
-    if name.startswith("agent_memory_video_"):
+    if name.startswith(("agent_memory_video_", "agent_memory_image_", "agent_memory_audio_")):
         fields.update((
             "job_id", "unit_ids", "reused", "partial_write", "retry_requires_reconciliation",
         ))
@@ -144,8 +146,10 @@ async def execute_action(plugin, run, name, args, resolve):
     actor = run.actor
     provider, project, principal = resolve()
     check_arguments(provider, name, args)
-    if name == "agent_memory_video_submit" and not args["uri"].startswith("file:///"):
-        raise SecurityDenied("视频提交仅支持后端授权的本地文件")
+    if (name in {"agent_memory_video_submit", "agent_memory_image_submit",
+                 "agent_memory_audio_submit"}
+            and not args["uri"].startswith("file:///")):
+        raise SecurityDenied("媒体提交仅支持后端授权的本地文件")
     fixed = {k: v for k, v in args.items() if k not in ACTIONS[name]}
     body = {k: v for k, v in args.items() if k in ACTIONS[name]}
     guard = plugin.execution.guard
@@ -172,7 +176,11 @@ async def execute_action(plugin, run, name, args, resolve):
         arguments = {**fixed, **selected["body"]}
         check_arguments(provider, name, arguments)
         if project and name in {
-            "agent_memory_conclude", "agent_memory_edit_md_file", "agent_memory_video_submit",
+            "agent_memory_conclude",
+            "agent_memory_edit_md_file",
+            "agent_memory_video_submit",
+            "agent_memory_image_submit",
+            "agent_memory_audio_submit",
         }:
             arguments["project"] = project
         result = await provider.handle_tool_call(name, arguments)

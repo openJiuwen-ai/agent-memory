@@ -33,7 +33,9 @@ def test_document_is_openapi_3_1_with_info() -> None:
 
 def test_every_public_method_has_post_path() -> None:
     doc = _document()
-    verbs = set(MemoryAPI.__abstractmethods__) | {"read_config", "save_config", "test_config"}
+    verbs = set(MemoryAPI.__abstractmethods__) | {
+        "read_config", "save_config", "test_config", "audio_evidence",
+    }
     for verb in verbs:
         path = doc["paths"].get(f"/v1/{verb}")
         assert path is not None, f"缺少 /v1/{verb}"

@@ -6,7 +6,7 @@
 |---|-------------|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md)、docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -16,7 +16,7 @@
 视频 ASR 的 `token_plan` 实现复用 `transcribe(audio_path, language, chunk_seconds)` 契约，
 将本地音轨按最多 290 秒分段，使用 DashScope JSON Base64 请求，单段 WAV 上限 10 MiB。
 句子 begin_time/end_time 毫秒转换后加分段偏移，再输出统一视频相对时间；缺失结果结构、
-有文字无有效时间戳必须报错，显式空语音结果可返回空列表。仅当 HTTP 400 同时包含错误码 `CLIENT_ERROR` 和消息 `ASR_RESPONSE_HAVE_NO_WORDS` 时将当前分段视为无语音。每次请求前后检查摄入取消；
+有文字无有效时间戳必须报错，显式空语音结果可返回空列表。仅当 HTTP 400 同时包含错误码 `CLIENT_ERROR` 和消息 `ASR_RESPONSE_HAVE_NO_WORDS` 时将当前分段视为无语音。视频继续视觉规约，音频分块计入成功覆盖。每次请求前后检查摄入取消；
 POST 不做隐式重试，超时和 TLS 沿用 ASR 配置。提供方选择及 URL 契约见 S08。
 
 摄入控制器绑定任务局部的取消信号，common 只提供检查与可唤醒等待，不依赖 control。
@@ -885,3 +885,25 @@ PrivacyProtection 和 HumanAuthenticator 是独立安全横切契约，不加入
 
 视频规约模型租约在进入时复核运行时启停标记，停用后新的 normalize 拒绝，旧租约不重新读取开关。
 启停发布与客户端发布复用关闭屏障；仅切换标记不创建客户端，宿主恢复禁用标记时不得绑定到不存在的共享目标。
+
+## 单图可信输入与正文包络
+
+ImageInput 是 Ingest 每次重新创建的可信 bytes/MIME/SHA256/source_ref 和受信快照，
+不从客户端 metadata 反序列化。RawPayload.image_input 与 MemoryUnit.image_input 只在本次
+内存中流转，memory_codec 不序列化原件或私有快照。返回 API 前清除该临时字段。
+
+图片规范包络为 image-content/v2，严格只有 schema/content，content 为一份完整正文。
+不接受 max_items/items/regions/relations/image_item_id/image_evidence_ref；输出过预算、
+截断或不完整直接失败。Normalizer 的按次 NormalizationResult 与 structured_modalities
+声明共同约束整体交付；不根据正文是不是 JSON 决定是否切分。
+
+
+## 音频直接写入与 KV 证据
+
+AudioInput 为请求局部可信类型，不进入 MemoryUnit 序列化。audio-envelope/v1 仅含版本身份及附件引用；audio_transcript/audio_semantics 双附件保留 utterances、coverage 和 evidence_spans。音频项级字段为内核保留元数据，调用方不得伪造。
+
+
+
+## 多模态 revision 扩展边界
+
+Embedder.space() 是图片 revision 使用的可选编码空间身份能力；默认拒绝不支持的实现，不影响未启用图片 revision 的文本流水线。图片装配要求明确该身份。

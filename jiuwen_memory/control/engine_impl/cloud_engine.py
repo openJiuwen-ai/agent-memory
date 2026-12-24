@@ -34,7 +34,6 @@ from jiuwen_memory.common.type_def import (
     MemoryUnit,
     MetadataValueType,
     Modality,
-    RawPayload,
     Scope,
 )
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
@@ -50,6 +49,7 @@ from jiuwen_memory.construction.index_builder import (
     require_full_write_chain,
 )
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
+from jiuwen_memory.control.audio_ingest import build_audio_ingest
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.doc_mode_support import (
@@ -247,6 +247,11 @@ def _permission_context_from_unit(unit: MemoryUnit) -> PermissionContext:
 class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     """云侧读写编排：以 message_type 选择构建/查询 profile。"""
 
+    @property
+    def audio_ingest(self):
+        return self._audio_ingest
+
+
     supports_default_memory_consolidation = True
 
     @property
@@ -285,10 +290,19 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         retrieval_pipelines: dict[str, Retriever | RetrievalPipelineBinding] | None = None,
         mode_evolvers: dict[EvolveMode, Evolver | ModeEvolverBinding] | None = None,
         privacy: PrivacyProtection | None = None,
+        audio_ingest=None,
         executor=None,
     ) -> None:
+        self._audio_ingest = audio_ingest
         self._ingestor = ingestor
         self._index = index_builder
+        image_port_method = getattr(type(index_builder), "image_revision_port", None)
+        image_port = image_port_method(index_builder) if image_port_method else None
+        from jiuwen_memory.construction.image_revision import require_image_port
+
+        require_image_port(image_port)
+        if image_port is not None:
+            self._ingestor.configure_image_snapshot(image_port.prepare_image_snapshot)
         self._retriever = retriever
         self._retrieval_pipelines = RetrievalPipelines(retriever, retrieval_pipelines)
         self._mode_evolvers = dict(mode_evolvers or {})
@@ -383,6 +397,12 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
                 == "true"
             ),
         )
+        if item.source == Modality.IMAGE:
+            raw_meta.update(pipeline="image", infer=False, procedural=False, middle=False)
+        if item.source == Modality.VIDEO:
+            raw_meta.setdefault("infer", True)
+            raw_meta.setdefault("pipeline", "video")
+
         procedural = _truthy(raw_meta, "procedural")
         infer = _truthy(raw_meta, "infer")
         middle = _truthy(raw_meta, "middle")  # 二级开关（仅在 infer=true 下生效）
@@ -404,21 +424,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         raw_meta.pop("middle", None)
 
         meta = self._normalized_metadata(raw_meta)
-        is_video = item.source == Modality.VIDEO
-        payload_id = str(meta.get("payload_id", "")).strip() if is_video else ""
-        payload = RawPayload(
-            id=payload_id or str(uuid.uuid4()),
-            scope=item.scope,
-            modality=item.source,
-            data=b"" if is_video else item.content.encode("utf-8"),
-            uri=item.content if is_video else "",
-            assets=list(item.assets or []),
-            system_metadata=meta,
-            user_metadata=dict(item.user_metadata or {}),
-            occurred_at=item.occurred_at,
-            event_time=item.event_time,
-            source_ref=item.source_ref,
-        )
+        payload, audio_binding, infer = self._ingest_payload(item, meta, infer)
         check_ingest_cancelled()
         trace_event(type(self).__name__, "write_input", lambda: {
             "content": item.content, "modality": item.source.value,
@@ -448,7 +454,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             {"units": len(units), "modality": item.source.value, "path": legacy_path_name(path)},
         )
 
-        binding = self._write_binding(units)
+        binding = audio_binding or self._write_binding(units)
         pipeline_name = binding.name if binding is not None else self._default_pipeline_name
         self._stamp_pipeline(units, pipeline_name)
 
@@ -459,7 +465,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             evolver=binding.evolver if binding is not None else self._evolver,
             index_builder=binding.index_builder if binding is not None else self._index,
             classifier=(
-                None if meta.get("collective_destination")
+                None if item.source == Modality.IMAGE or meta.get("collective_destination")
                 else binding.classifier if binding is not None else self._classifier
             ),
             binding=binding,
@@ -627,7 +633,7 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
                 route_value_from_query(routed_query, self._message_type_key)
             )
             binding = self._recall_binding(routed_query)
-        return self._retrieval_pipelines.retrieve(scope, routed_query, binding)
+        return await self._recall_channels(scope, routed_query, binding)
 
     async def list(
         self,
@@ -771,6 +777,10 @@ class CloudEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             if plan is not None:
                 return await self.commit_update(plan)
         new = _apply_patch(old, patch)
+        if old.source == Modality.IMAGE and old.system_metadata.get("media_asset_id"):
+            new.id = old.id
+            self._index.update([new])
+            return new
         self._normalize_unit_metadata(new)
         new_binding = self._write_binding([new])
         new_pipeline = new_binding.name if new_binding is not None else self._default_pipeline_name
@@ -1351,5 +1361,6 @@ def _build(config):
         default_pipeline_name=str(config.get("default_pipeline_name", "default")),
         job_factory=_optional_job_factory(config),
         policy=PolicyProducer.build_named("default", config.ctx),
+        audio_ingest=build_audio_ingest(config),
         executor=executor_from_config(config),
     )

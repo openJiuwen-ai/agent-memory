@@ -66,6 +66,7 @@ from .local_support import (
     _resolve_space_owner,
 )
 from .md_ops import MdOpsMixin
+from .media_resources import LocalMediaResources
 from .pep_ops import PepOpsMixin
 from .profile_ops import ProfileOpsMixin
 from .query_ops import QueryOpsMixin
@@ -150,7 +151,6 @@ class LocalMemoryAPI(
         self._continuity_connectors = (
             continuity_connectors if continuity_connectors is not None else {}
         )
-        self._video_resources = None
         self._engine = engine
         self._privacy = privacy
         self._agent_view_ports = agent_view_ports
@@ -209,6 +209,7 @@ class LocalMemoryAPI(
             else MemoryCommandService(engine, orchestrator)
         )
         self._queries = queries if queries is not None else MemoryQueryService(engine)
+        self._media_resources = LocalMediaResources(self, engine, self._queries, privacy)
         self._space_lifecycle = (
             space_lifecycle if space_lifecycle is not None else SpaceLifecycleService(engine, space)
         )
@@ -292,8 +293,8 @@ class LocalMemoryAPI(
         self._require_grant_management = management_required
 
     @property
-    def video_resources(self):
-        return self._video_resources
+    def media_resources(self) -> LocalMediaResources:
+        return self._media_resources
 
     def close(self) -> None:
         """增量 CloseableSecurityCapability：纯 API 句柄也委托其装配根释放资源。"""

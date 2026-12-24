@@ -312,6 +312,9 @@ class QueryOpsMixin:
         # 写入 RetrievalQuery，coords（归属坐标）折算成第二族收窄谓词，spaces（候选空间）
         # 决定走单空间还是跨空间编排，query_context 转为 typed tuple 供改写 parser 消费。
         extensions = dict(context.extensions)
+        removed_image_options = {"image_groups", "image_group_by_asset", "image_details"}
+        if removed_image_options.intersection(extensions):
+            raise ValidationError("removed image grouping/detail option requires migration")
         max_tokens = _parse_max_tokens(extensions.pop(EXT_MAX_TOKENS, None))
         query_context = _pop_query_context(extensions)
         content_pack_keep_count = _pop_content_pack_keep_count(extensions)
@@ -357,6 +360,15 @@ class QueryOpsMixin:
         # 配置中的类型范围在鉴权及视图组装前与调用方过滤一起生效。
         rq = self._queries.prepare_retrieval_query(rq)
         view_requested = bool(options.task_id or options.anchor is not None or options.duty)
+        invalid_request = (
+            (extensions.get("image_recall", "native") != "native"
+            or extensions.get("image_query_uri")) and (
+            collective_request or view_requested or spaces is not None
+            or pipeline is not None
+            )
+        )
+        if invalid_request:
+            raise ValidationError("image recall requires an ordinary single-scope search")
         if collective_request:
             if view_requested:
                 raise ValidationError("collective recall cannot be combined with continuity views")
@@ -416,6 +428,9 @@ class QueryOpsMixin:
         if system_clauses:
             rq.filters = and_merge(rq.filters, system_clauses)
         result = run_coro_sync(self._queries.recall(context.scope, rq))
+        for hit in result.items:
+            if hit.system_metadata.get("media_asset_id"):
+                self.get(hit.unit_id, context.scope, security=security)
         self._log(identity, "search", target_scope=context.scope, detail=auth)
         return self._guard_continuity_search(result, scope=context.scope)
 

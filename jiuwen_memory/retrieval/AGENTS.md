@@ -277,3 +277,7 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 `PipelineRetriever` 通过可选的 `runtime_params` 回调获取类型化参数。未注入时沿用原生配置。
 召回倍率、上下限、精排预算和最低分读取请求绑定的配置。类型白名单与原过滤取交集，召回与真源复核使用同一约束。
 见[Pod 级配置下发](../../docs/features/config/F03-pod-level-config-delivery.md)。
+
+## 图片流水线约束
+
+`image_results.py` 使用普通结果做图像/文字融合，不创建 image_groups/image_details。图片候选只来自生效 revision；文字、整图向量和原件必须与正文版本一致。

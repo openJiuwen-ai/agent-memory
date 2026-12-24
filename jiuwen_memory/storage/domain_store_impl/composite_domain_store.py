@@ -508,6 +508,13 @@ class CompositeDomainStore(DomainStore):
         if mode is IndexWriteMode.RETRIEVAL_ONLY:
             return
         self._validate_units(scope, units)
+        if self.should_write_document() and self._has_image_kv():
+            images = [unit for unit in units if unit.system_metadata.get("pipeline") == "image"]
+            for unit in images:
+                self._kv().update(scope, memory_key(unit.id), dumps(unit))
+            units = [unit for unit in units if unit.system_metadata.get("pipeline") != "image"]
+            if not units:
+                return
         if self.should_write_document():
             # 文档路径：影子索引 update_units 覆写 unit_json（content_hash 判定自动处理——
             # OVERWRITE content 变 → 重建 FTS5/vec0；SUPERSEDE 状态变 → 只覆写 unit_json），
@@ -900,6 +907,13 @@ class CompositeDomainStore(DomainStore):
                     if unit is not None and self._in_document_partition(unit):
                         partition_entries.append((key, raw))
                 entries = partition_entries
+            # Image revisions remain KV truth alongside Markdown text, never shadow copies.
+            if self._experience_partition != "experience" and self._has_image_kv():
+                images = self._kv().list(
+                    scope, limit=1_000_000,
+                    filters=FilterClause("system_metadata.pipeline", FilterOp.EQ, "image"),
+                )
+                entries.extend(images.entries)
             if self._experience_partition == "experience" and "skill" in (memory_types or ()):
                 skills = self._kv().list(scope, memory_types=["skill"], limit=1_000_000)
                 entries.extend(skills.entries)
@@ -2176,6 +2190,12 @@ class CompositeDomainStore(DomainStore):
     ) -> None:
         self._manager.security.authorize(access, scope, action, resource)
 
+    def _has_image_kv(self) -> bool:
+        try:
+            return self._kv().media_revision_view is True
+        except UnsupportedStorageCapabilityError:
+            return False
+
     def _kv(self) -> Any:
         # 与 control 面一致，经 manager 的具名 KV 端口取用（授权代理在内）：领域方法先按
         # memory_unit 授权、端口再按 kv 授权，两层 resource 不同，分层授权是预期语义。
@@ -2329,6 +2349,17 @@ class CompositeDomainStore(DomainStore):
                 by_id.update({
                     unit.id: unit for unit in self._get_kv_skills(scope, unit_ids, by_id)
                 })
+            elif self._has_image_kv():
+                for unit_id in dict.fromkeys(unit_ids):
+                    if unit_id in by_id:
+                        continue
+                    try:
+                        raw = self._kv().get(scope, memory_key(unit_id))
+                    except NotFoundError:
+                        continue
+                    unit = load_memory_unit(raw, scope=scope, key=memory_key(unit_id))
+                    if unit is not None and unit.system_metadata.get("pipeline") == "image":
+                        by_id[unit_id] = unit
             # shadow.get_units 按 IN 查询返回唯一行，对重复 id 复用同一份 unit 对象，
             # 与 KV 路径「重复 id 各自返回」行为一致（召回物化侧已 seen 去重，实际无重复）。
             return [by_id[uid] for uid in unit_ids if uid in by_id]

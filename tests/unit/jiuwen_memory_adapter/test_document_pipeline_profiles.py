@@ -11,6 +11,8 @@ from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
     configure_video_pipeline,
 )
 
+pytestmark = pytest.mark.unit
+
 
 def test_profiles_preserve_existing_routes_and_component_parameters():
     baseline = {"index_builder": "documents", "retriever": "search", "evolver": "facts",
@@ -114,3 +116,17 @@ def test_equivalent_passthrough_and_named_profiles(profiles, spec, reference):
     original = deepcopy(profiles)
     configure_video_pipeline(profiles, [], {"video_model": "different"})
     assert profiles == original
+
+
+def test_image_revision_route_survives_strict_local_document_composition():
+    config = {"constructor": {"default": {"target": "image_revision"}}}
+    result = configure_document_pipelines(config)
+    params = result["pipeline"]["default"]["params"]
+    assert params["strict_routes"] is True
+    assert params["routes"]["image"] == params["fallback"]
+    assert "pipeline" not in config
+    params["routes"]["image"] = "custom_image"
+    params["profiles"]["custom_image"] = dict(params["profiles"]["default"])
+    assert configure_document_pipelines(result)["pipeline"]["default"]["params"]["routes"][
+        "image"
+    ] == "custom_image"

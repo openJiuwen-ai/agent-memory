@@ -448,9 +448,9 @@ def test_update_rejects_blank_mode() -> None:
 def test_video_add_forwards_times_and_rejects_bad_assets() -> None:
     calls: list[dict] = []
 
-    def submit_ingest(*args, **kwargs):
+    def add(*args, **kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(job=SimpleNamespace(id="ing-1", status="pending"), reused=False)
+        return []
 
     config = {
         "memory_api": {
@@ -459,7 +459,7 @@ def test_video_add_forwards_times_and_rejects_bad_assets() -> None:
         }
     }
     srv = SimpleNamespace(
-        api=SimpleNamespace(submit_ingest=submit_ingest),
+        api=SimpleNamespace(add=add),
         config=SimpleNamespace(settings=config),
     )
     occurred_at = "2025-03-04T05:06:07+00:00"
