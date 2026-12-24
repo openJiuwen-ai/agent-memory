@@ -13,6 +13,8 @@ _HTTP_ERROR_POLICIES = {
     "ValidationError": (400, False, None),
     "PolicyError": (400, False, None),
     "AuthenticationError": (401, False, "authentication failed"),
+    "ModelDisabled": (403, False, "MODEL_DISABLED"),
+    "AutoExtractionDisabled": (403, False, "AUTO_EXTRACTION_DISABLED"),
     "PermissionDeniedError": (403, False, "permission denied"),
     "NotFound": (404, False, "resource not found"),
     "NotFoundError": (404, False, "resource not found"),
@@ -124,6 +126,8 @@ def error_response(error: object, detail: object = "") -> tuple[int, dict[str, o
         "message": message,
         "retryable": retryable,
     }
+    if name in ("ModelDisabled", "AutoExtractionDisabled"):
+        body["error"] = message
     if name == "PartialFailureError":
         for field in _PARTIAL_FAILURE_FIELDS:
             value = getattr(detail, field, _UNSET)

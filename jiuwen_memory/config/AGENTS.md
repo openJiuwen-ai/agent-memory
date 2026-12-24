@@ -20,6 +20,8 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
 | `config.py` | `Config`：YAML/字典入口 → `AssemblyContext`（`from_yaml` 读文件、`from_yaml_str` 读文本，均展开 `${VAR}` / `${VAR:-默认}`，优先级 显式传参（`None` 视同未传）> 环境变量 > 默认值 > 空串；只支持单层占位符，嵌套与含 `}` 的默认值抛 `ValidationError`；`from_dict` 不展开） |
 | `context.py` | `AssemblyContext` / `ComponentConfig` / `RawSpec`；保留 `params` 是否显式声明，合并只处理 globals 键和具名实例。`register_close` 由 Runtime 注入，不是配置项 |
 | `defaults.py` | 内置默认装配拓扑与 `ROOT_PARAMS` |
+| `host_schema.py` | 受管宿主 `HOST_CONFIG_SCHEMA`、字段双语说明和模板绑定到快照字段的映射，默认段来自与镜像共用的包内资源 `config.example.yml` |
+| `host_snapshot.py` | 受管宿主快照校验、准入与热更新，维护实际装配基线、Desired 和 LKG |
 | `encryption.py` | PR1-1 的 AtRestLocation / EncryptionPolicy / deployment_bindings / EncryptionBoundConfigSource：严格装配期开关、消费插件自注册的 at_rest_locations 核查部署声明及受保护位置变更拒绝 |
 | `config_source.py` | `ConfigSource` ABC + `ConfigSourceProducer` |
 | `auto_overlay.py` | `open_instance_overlay` 使用可信绝对路径与实例 ID 打开私有覆盖库。 `open_config_overlay` 是 HTTP 和 SDK 共用的定位规则，优先使用文档根，其次使用启动器实际加载的配置文件路径。无可用位置时返回不可用。`document_llm_instances` 列出配置声明的具名模型 |
@@ -166,3 +168,24 @@ ConfigSourceProducer.get_cached 必须走 Factory 绑定缓存上下文，确保
 
 trace 的 globals.trace_max_nodes / trace_max_value_chars / trace_max_depth 在装配期严格
 校验正整数或 null；trace_jobs 引用已声明的 trace 具名实例，完整保留插件参数。
+
+受管宿主字段契约只在 `HOST_CONFIG_SCHEMA` 定义。启动时检查热更新处理器覆盖全部热更字段。
+快照按 Schema 声明校验基础类型、数值范围、枚举与白名单条目，模型连接单独校验。
+待重启差异比较重排开关和向量模板，省略时沿用部署默认值。
+受管检索的部署默认值按 Schema 校验。通过 `AssemblyContext.retrieval_params` 注入读取回调，
+配置层负责按请求视图解码，检索插件不读取宿主协议字段。
+并发和限流以本 Pod 安全运行时的装配实例为基线。令牌桶保留部署的 `max_tracked`，
+撤销覆盖时恢复原策略。限流参数在持久化和切换前检查浮点范围，未声明能力的限流器拒绝覆盖。
+模板连接独立装配。向量模板的模型名、服务地址与凭据按启动版本整组发布，热更新保持该版本。
+`host_snapshot.py` 串行处理受管宿主完整快照与新请求准入，业务执行期间不持有发布锁。
+`ManagedConfigService.publish_host()` 与其他配置写入共用服务锁，读取基线、分配运行时版本和发布在同一临界区完成。
+首次装配解析部署默认值后，`_activate()` 统一合并默认值和显式快照，再发布抽取限制、
+检索白名单和准入参数。该合并只用于运行时，不改写 Desired 或 LKG。
+PVC 将 Desired、LKG 和 LKG 解析后的向量身份作为同一份加密文件原子替换。
+损坏快照只记录异常类型，保留控制面等待重新发布。单份旧快照只作 Desired，旧 LKG 缺少向量身份时
+仅可从其显式模板恢复。无 PVC 不留 LKG。在线和离线启动均先核对保存的向量身份，未知身份不能通过校验。待重启字段与实际装配值比较，只有完整装配
+成功的版本可作 LKG。离线恢复待重启版本时按 Schema 取 LKG 的启动字段和 Desired
+的热更字段。恢复失败时回退 LKG 并继承 Desired 中的模型禁用限制。
+`ModelRuntimeSource.pin()` 固定配置与模型租约，延迟创建的句柄也使用该次作用域的模型。
+在锁内释放租约。发布或恢复期间，宿主释放发布锁后统一关闭无租约的旧客户端和未启用的新客户端。
+后台任务完成清理后再退出停机计数。见[Pod 级配置下发](../../docs/features/config/F03-pod-level-config-delivery.md)。

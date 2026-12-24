@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -864,6 +865,12 @@ def _audit_verify_guard(ctx: AssemblyContext) -> WorkloadGuard:
     return WorkloadGuardProducer.dep(config, "audit_verify_guard", default="semaphore")
 
 
+def resolve_deployment_context(memory: dict) -> AssemblyContext:
+    """Resolve native defaults and named dependencies for pre-assembly inspection."""
+    _register_all()
+    return _merge_kernel_config(default_context(), Config.from_dict(memory).context())
+
+
 def _merge_kernel_config(defaults: AssemblyContext, overrides: AssemblyContext) -> AssemblyContext:
     """合并配置，并为默认 AgentEngine 保留未覆写的具名依赖。"""
     ctx = defaults.merged(overrides)
@@ -1077,10 +1084,17 @@ def _bind_collective_extractor(ctx: AssemblyContext):
     """Assemble a lazy extractor behind the collective write operation."""
     from functools import lru_cache
 
+    from jiuwen_memory.config.managed_fields import supports_host_feature
     from jiuwen_memory.construction.base import ExtractContext
     from jiuwen_memory.construction.extractor import ExtractorProducer
 
-    if "collective_turn" in ctx.namespaces.get("extractor", {}):
+    source = ConfigSourceProducer.get_cached(ctx=ctx)
+    named = "collective_turn" in ctx.namespaces.get("extractor", {})
+    needs_binding = (
+        not named and getattr(source, "host_managed", False)
+        and supports_host_feature(ctx, "llm", "requires_host_llm_binding")
+    )
+    if named:
         producer = ExtractorProducer.bind_named("collective_turn", ctx)
     else:
 
@@ -1089,6 +1103,8 @@ def _bind_collective_extractor(ctx: AssemblyContext):
             return ExtractorProducer.build("team_llm", {"llm": "default"}, ctx)
 
     def extract(segments, destinations):
+        if needs_binding and source.fetch("host.extractor.active") != "llm":
+            raise ValidationError("collective extraction requires an LLM binding")
         context = ExtractContext(collective_destinations=destinations)
         return producer().extract(segments, context=context)
 
@@ -1184,7 +1200,11 @@ def _assemble_kernel(
         config_source = EncryptionBoundConfigSource(config_source, protected_bindings)
     if managed_plan is not None:
         config_source = managed_plan.bind_source(config_source)
+        if managed_plan.host_managed:
+            ctx.retrieval_params = managed_plan.store.retrieval_params
     ConfigSourceProducer.put("default", config_source, ctx=ctx)
+    if managed_plan is not None:
+        managed_plan.bind_host_extractor(ctx)
 
     storage = StoreManagerProducer.resolve(root)
     if not isinstance(storage, StoreManager):
@@ -1271,8 +1291,6 @@ def _assemble_kernel(
     collective_dedup = None
     collective_extractor = None
     if document_mode:
-        from functools import partial
-
         from jiuwen_memory.construction.dedup_impl.project_team_dedup import ProjectTeamDedup
         from jiuwen_memory.storage.collective_members import KVBackedMemberStore
         from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
@@ -1517,6 +1535,9 @@ def _assemble_kernel(
         executor=executor,
     )
 
+    if managed_plan is not None and managed_plan.source.host_managed:
+        trace_runtime.job_scope = partial(managed_plan.source.pin, background=True)
+        managed_plan.store.bind(managed_plan.service, managed_plan.source)
     bind_trace(kernel.api, trace_runtime)
     bind_trace(kernel.scheduler, trace_runtime)
     bind_trace(kernel.ingest_jobs, trace_runtime)
@@ -1915,8 +1936,6 @@ def create_video_resources(
 
 def _document_index_probe(config):
     """Resolve the same fixed local paths as Portal; never guess a dynamic store's location."""
-    from functools import partial
-
     from jiuwen_memory.config.auto_overlay import _document_portal_paths, _local_document_context
     from jiuwen_memory.storage.shadow import ShadowIndexProducer
 

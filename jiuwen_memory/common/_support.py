@@ -38,6 +38,16 @@ OUTBOUND_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_OUTBOUND_MAX_RETRIES = 0
 
 
+def fits_finite_float(value: object) -> bool:
+    """Accept numeric configuration that can be used in floating-point calculations."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def as_bool(value: Any, *, default: bool) -> bool:
     """把配置值归一为布尔。
 

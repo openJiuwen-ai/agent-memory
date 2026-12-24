@@ -161,3 +161,29 @@ def test_optional_selector_remains_before_top_k_and_discloses_copied_units():
     assert stages.index("threshold") < stages.index("select") < stages.index("disclose")
     assert result.items[0].system_metadata["usage_ref"] == "0.e", "披露必须消费选取后的副本"
     assert "usage_ref" not in original.system_metadata, "不得改写原存储条目"
+
+
+def test_host_budget_and_calibrated_threshold():
+    harness = make_harness(RetrievalPipeline.RECALL_AND_GET_RANK)
+    harness.add([replace(tree_unit("parent"), system_metadata={"memory_type": "fact"})])
+    reranker = Mock()
+    reranker.rerank.return_value = [0.8]
+    reranker.resolve.return_value = RerankResolution.keep_all(1)
+    values = {"over_fetch_factor": 3, "over_fetch_floor": 1, "rerank_max": 5, "min_score": 0.9}
+    retriever = PipelineRetriever(
+        harness.parser, RRFFuser(), harness.discloser, None, reranker,
+        domain_store=harness.domain, runtime_params=lambda: values,
+    )
+    query = hierarchy_query(top_k=2, channels=[RecallChannel.KEYWORD])
+    state = RetrieveState.start(QUERY_SCOPE, query)
+    retriever.plan_budget(state)
+    assert (state.recall_k, state.budget_n) == (6, 5)
+    assert not retriever.retrieve(QUERY_SCOPE, query).items
+    values.update({"min_score": 0.5, "recall_max": 4})
+    retriever.plan_budget(state)
+    assert state.recall_k == 4
+    assert [item.unit_id for item in retriever.retrieve(QUERY_SCOPE, query).items] == ["parent"]
+    values["memory_types"] = ["experience"]
+    assert not retriever.retrieve(QUERY_SCOPE, query).items
+    values["memory_types"] = ["fact"]
+    assert retriever.retrieve(QUERY_SCOPE, query).items

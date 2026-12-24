@@ -16,6 +16,10 @@ from jiuwen_memory.common.security.protection.rate_limit import RateLimiter, Rat
 class NoRateLimit(RateLimiter):
     """恒放行。"""
 
+    @staticmethod
+    def allows_bucket_override() -> bool:
+        return True
+
     def allow(self, peer: str) -> bool:
         return True
 

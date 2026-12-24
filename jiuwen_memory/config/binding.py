@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from jiuwen_memory.config.active import resolve_bound_value
 from jiuwen_memory.config.keys import (
@@ -28,6 +29,19 @@ from jiuwen_memory.config.keys import (
 
 if TYPE_CHECKING:
     from jiuwen_memory.config.config_source import ConfigSource
+
+
+def valid_model_url(value: str) -> bool:
+    """Managed model connections accept an HTTP(S) base URL without credentials or query."""
+    try:
+        url = urlsplit(value)
+        _ = url.port  # Triggers validation of the port number and range.
+    except ValueError:
+        return False
+    return (
+        url.scheme in {"http", "https"} and bool(url.hostname)
+        and url.username is None and url.password is None and not url.query and not url.fragment
+    )
 
 
 @dataclass(frozen=True)

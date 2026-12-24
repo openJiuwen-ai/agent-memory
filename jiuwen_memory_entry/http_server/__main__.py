@@ -141,7 +141,7 @@ def _portal_write_scope(value, actor):
     return _api_module.Scope(org=actor.org, user=actor.user, **value)
 
 
-def _parse_content_length(headers, *, max_body_bytes: int = _MAX_BODY_BYTES) -> tuple[int, int]:
+def parse_content_length(headers, *, max_body_bytes: int = _MAX_BODY_BYTES) -> tuple[int, int]:
     """只校验 Content-Length；返回 ``(HTTP status, length)``。"""
     raw_length = headers.get("Content-Length", "0")
     try:
@@ -153,6 +153,9 @@ def _parse_content_length(headers, *, max_body_bytes: int = _MAX_BODY_BYTES) -> 
     if length > max_body_bytes:
         return 413, 0
     return 200, length
+
+
+_parse_content_length = parse_content_length  # Compatibility for the Local service.
 
 
 def _read_body(rfile, length: int) -> bytes:
@@ -369,6 +372,13 @@ class HttpServer(Server):
             self.restore_dreaming()
         except RuntimeError as exc:
             raise DreamingRestoreError(str(exc)) from exc
+
+    def request_protection(self):
+        runtime = self.security_runtime
+        return {
+            "limiter": getattr(runtime, "rate_limiter", None),
+            "workload_guard": getattr(runtime, "workload_guard", None),
+        }
 
     def request_authenticator(self, verb):
         """Select the configured authenticator before consuming any request body."""
@@ -689,7 +699,7 @@ class HttpServer(Server):
                     if self.headers.get_content_type() != "application/json":
                         self.send_api_error("BadRequest", "JSON required", request_id=request_id)
                         return
-                length_status, length = _parse_content_length(
+                length_status, length = parse_content_length(
                     self.headers, max_body_bytes=srv.max_body_bytes
                 )
                 if length_status == 400:
@@ -756,8 +766,7 @@ class HttpServer(Server):
                         authenticator,
                         credentials,
                         audit=getattr(runtime, "audit", None) or srv.audit,
-                        limiter=getattr(runtime, "rate_limiter", None),
-                        workload_guard=getattr(runtime, "workload_guard", None),
+                        **srv.request_protection(),
                         surface=Surface.HTTP,
                         request_id=request_id,
                     ) as security:
@@ -1125,7 +1134,17 @@ class HttpServer(Server):
 
 
 @contextmanager
-def _cli_termination():
+def bind_stop_check(check: Callable[[], bool]):
+    """Use a host-owned stop signal for the current HTTP listener."""
+    token = _cli_stop.set(check)
+    try:
+        yield
+    finally:
+        _cli_stop.reset(token)
+
+
+@contextmanager
+def cli_termination():
     stopping = False
     watchdog = threading.Timer(_SHUTDOWN_TIMEOUT, force_exit, args=(1,))
     watchdog.daemon = True
@@ -1139,10 +1158,9 @@ def _cli_termination():
     previous_term = signal.signal(signal.SIGTERM, request_stop)
     previous_int = signal.signal(signal.SIGINT, request_stop)
     try:
-        token = _cli_stop.set(lambda: stopping)
-        yield
+        with bind_stop_check(lambda: stopping):
+            yield
     finally:
-        _cli_stop.reset(token)
         watchdog.cancel()
         signal.signal(signal.SIGINT, previous_int)
         signal.signal(signal.SIGTERM, previous_term)
@@ -1185,7 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         srv = HttpServer.build(config)
         if threading.current_thread() is threading.main_thread():
-            with _cli_termination():
+            with cli_termination():
                 srv.serve(args.host, args.port)
         else:
             srv.serve(args.host, args.port)

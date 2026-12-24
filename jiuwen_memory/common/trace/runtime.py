@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,6 +36,7 @@ class TraceRuntime:
     named: dict[str, TraceCollector] = field(default_factory=dict)
     job_default: str | None = None
     job_types: dict[str, str] = field(default_factory=dict)
+    job_scope: Any = nullcontext
 
     def begin(
         self,
@@ -170,7 +171,7 @@ def background_trace(
         runtime = TraceRuntime(noop_collector())
     token = current_job_id.set(job_id)
     try:
-        with runtime.job(scope, job_id, job_type, parent_job_id):
+        with runtime.job_scope(), runtime.job(scope, job_id, job_type, parent_job_id):
             yield
     finally:
         current_job_id.reset(token)

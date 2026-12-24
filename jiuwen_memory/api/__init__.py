@@ -218,7 +218,7 @@ from .memory_api_impl.assembly import (
 from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
-from .memory_api_impl.assembly import create_video_resources
+from .memory_api_impl.assembly import create_video_resources, resolve_deployment_context
 from .memory_api_impl.personal_memory import (
     PERSONAL_OPERATOR_VIEW,
     PERSONAL_PROJECT_SPACE,
@@ -294,6 +294,7 @@ __all__ = [
     "ServerRuntime",
     "SpaceMaintenancePort",
     "assemble_server_runtime",
+    "resolve_deployment_context",
     "AUTO_SECURITY_RUNTIME",
     "build_dev_authenticator",
     "register_trusted_principal",

@@ -6,9 +6,130 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
+| Pod 级配置下发 | [受管宿主 / Pod 级配置下发](../features/config/F03-pod-level-config-delivery.md) |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
+
+## 受管宿主快照
+
+内核提供快照校验、发布与恢复、请求级模型租约、动态准入、日志级别和检索热配置。
+首个接入方为 JiuwenSwarm EE 独立 HTTP 镜像。下文的 HTTP 端口、令牌和 Runtime 对账流程
+由该镜像的 `docker/jiuwenswarm-ee/serve.py` 实现。
+
+Runtime 合并集群与单 Pod 声明。Memory 只接收最终完整快照，省略的字段恢复部署默认值。
+Push、冷启动和对账共用 `apply_host_snapshot(release_revision, snapshot_hash, desired_config)`。
+版本为正整数，摘要由 Runtime 提供。随快照传入的 `pod_uid` 必须与当前 Pod 一致。
+数据请求只读进程内已发布的视图，不向控制面发请求。
+
+### Schema 与装配
+
+受管 Pod 启动控制端口 8138 后即可用独立的 Bearer 控制令牌读取
+`GET /internal/v1/config/schema`，无需等待首次装配。响应为 Memory 唯一权威的
+`HOST_CONFIG_SCHEMA`，与部署覆盖、模型凭据、已下发快照无关。
+
+| 字段 | 契约 |
+|---|---|
+| `schema_version`、`schema_hash` | 版本为字符串 `"1"`。排除顶层 `schema_hash`，对象键递归排序，保留数组顺序和非 ASCII 字符，使用紧凑 JSON（分隔符 `,` 和 `:`）的 UTF-8 字节计算 SHA-256，返回小写十六进制 |
+| `groups` | 有序分组，每项含 `id` 和中英文 `label` |
+| `properties` | 声明字段到 JSON Schema 约束的映射。每项含 `native_path`、`group`、`display`（basic / advanced）、`apply`（hot / restart_required）、`pod_override`、`label`、`help` 和 `unit`。后三项均含 `zh`、`en`，其中 `help` 为管理员提供操作说明，每种语言 1～35 个字符 |
+| `deployment_paths` | 由部署管理的原生路径。存储拓扑、认证和监听地址等不随业务配置下发 |
+| `system_defaults` | 从包内 `config.example.yml` 派生的未托管路径到默认值或子树的映射。仅路径和值都匹配时可忽略，显式托管值即使等于默认值也保留 |
+
+模型声明 `llm_template_id`、`embedder_template_id` 分别通过 `binding=model_template`、
+`binding=embedding_template` 表明模板类型。宿主先解析引用，Memory 对收到的
+`llm`、`embedder` 连接整组校验。模型地址须为带主机名的 HTTP(S) 地址，显式指定的端口
+必须合法。地址不得包含用户凭据、查询参数或片段。向量模板仅支持集群级绑定。
+`native_path` 标识受管字段对应的原生配置位置。除向量模板外，只有 `rerank_enabled`
+需要重启。启动时仅将显式下发的开关写入 `memory_api.globals.rerank_enabled`。
+省略时保留部署值，待重启判断也使用同一部署默认值。
+按内核的 AgentEngine 依赖继承规则选择检索器和演进组件，保留显式空 `params` 的语义。
+对 `rerank_enabled`，检索器实例参数优先于全局部署值，显式下发值优先于两者。
+部署的 `auto_extract` 和 `rerank_enabled` 在环境变量展开后按布尔值解析。
+`resolve_deployment_context()` 复用内核的原生配置合并规则。装配前按同一 Schema 校验实际检索器的
+白名单、阈值和预算，类型或范围不合法时拒绝装配。检索器通过 `runtime_params()` 读取请求视图中的
+类型化参数，未注入回调时沿用原生参数。
+每个热更新字段必须有显式处理器，缺失时拒绝启动。
+
+升级须兼容已发布的历史声明。所有期望副本在线且 `schema_hash` 一致时才可手工发布。
+混跑或缺副本时仍可对账，数据面继续使用已生效快照。
+
+### 版本与生效状态
+
+| 操作 | 契约 |
+|---|---|
+| 首次装配 | 即使本地已保存同版 Desired，也必须完成全部组件装配和运行时启动，成功后才写入 LKG、开放数据端口 |
+| 版本仲裁 | 低于已接受版本、同版异摘要、同摘要异内容或 UID 不匹配返回 `409 STALE_REVISION`。已装配的同版同摘要重复请求返回当前状态。高版同摘要只推进版本，保留待重启或回退状态 |
+| 热更新 | 先准备客户端并持久化，再切换运行视图。构造或持久化失败时拒绝本次更新，保留此前的 Desired、LKG、客户端和生效状态。每个数据请求、后台任务分别用 ContextVar 固定一次配置视图和模型租约，结束时释放 |
+| 需重启 | 以实际装配值计算 `restart_required_fields`。热更新部分照常发布。Desired 推进，LKG 和已完整生效版本不变。撤销待重启字段后可恢复同步 |
+
+首期 `desired_config` 采用扁平字段。模型连接以对象整组替换。
+`number` 字段及参与浮点运算的 `capacity` 必须能表示为有限浮点数。越界值在模型准备及持久化前拒绝，
+不改变 Desired、LKG、运行视图或版本。
+
+- `llm` 含 `enabled`、`target`、`model`、`base_url`、`api_key`。部署默认 LLM 为 Anthropic
+  时也能热绑定 `openai`、`dashscope`、`anthropic`，解绑后恢复部署模型。禁用后新写入与演进请求返回
+  `403 MODEL_DISABLED`。内置配置下，普通自动抽取未绑定模型时使用 `keyword`，绑定后使用
+  LLM，解除绑定后恢复 `keyword`。切换与请求的模型租约同步。默认群体抽取需要结构化模型，
+  仅有 `echo` 且未绑定时返回 `400 ValidationError`，提示需要绑定 LLM。
+- `auto_extract=false` 时，任何需要自动抽取的单条或批量写入返回
+  `403 AUTO_EXTRACTION_DISABLED`。单条 `add` 提供 `system_metadata.sources` 时默认
+  `infer=true`，显式 `infer=false` 的群体日记仍可写入。批量写入继承顶层
+  `system_metadata.infer`，逐项显式值优先。`batch_add` 不接受 `defaults` 参数。
+  首次接管、撤销和离线恢复时，省略的 `auto_extract` 沿用部署的 `globals.auto_extract`，
+  省略的 `memory_types` 沿用当前检索器的 `params.memory_types`。显式空列表清除该白名单，
+  请求自身的过滤条件仍然生效。
+- `max_concurrent`、`capacity`、`refill_per_sec` 热生效。缩容保留在途请求，调参不重置已用令牌。
+  宿主复用已装配的并发护栏和限流器。并发上限省略时使用本 Pod 的部署值。限流策略按实际装配的驱动处理，具名引用和内联配置遵循相同规则。
+  `token_bucket` 逐项回退到部署值，`max_tracked` 始终沿用部署值。
+  `unlimited` 在显式提供任一限流字段时启用令牌桶，缺省项取 Schema 默认值，两项均省略时恢复不限流。
+  未声明令牌桶调整或临时替换能力的驱动保留原实例，收到任一限流字段时在发布和持久化前拒绝整份快照。
+  并发超限返回 `429 RateLimitedError` 和 `Retry-After: 1`，停机拒绝返回 `503 BackendError`。
+  错误体与 `X-Request-ID` 使用同一请求 ID，见 [S02](S02-memory-api.md)。
+  `memory_types` 与原检索过滤取交集。`over_fetch_factor`、`over_fetch_floor`、`min_score`、
+  `recall_max`、`rerank_max` 走请求内晚绑定。`log_level` 调整受管进程的 SDK 日志级别。
+  首期下发不接受 Prompt、存储拓扑和部署参数。
+- `rerank_enabled` 和同一 `embedder` 的地址、凭据变化须重启。仅首次装配且确认无索引的
+  全新实例可选择新向量空间。存量索引接管、已有 LKG 或已运行的实例固定
+  `provider + model + dimension`，即使当前索引为空也禁止切换。禁用或改变向量空间返回
+  `422 EMBEDDER_MODEL_CHANGE_REQUIRES_REINDEX`。索引存在性未知不能视为无索引。
+  SQLite 索引探测与实际写入共用路径解析，包含 ConfigSource 中的 `shadow_index.db_path`
+  和 `markdown_store.root` 覆盖。文档模式使用影子索引，非文档模式使用引擎的
+  `index_builder`（`constructor`）。未绑定时，按该索引实际使用的具名或内联 Embedder 解析部署身份，
+  包含生效的模型名覆盖。`http_json` 使用实例命名空间下的 `model`，显式 `config_namespace`
+  优先，未覆盖时回退到 `embedder_model`。受管模式无法解析非空模型名时拒绝装配，
+  两份未知身份不视为匹配。绑定向量模板要求写入和演进使用的索引、查询解析器和去重组件统一引用
+  `embedder.default`。任一组件引用其他实例、使用内联模型或缺省引用时，拒绝装配。
+  绑定模板后，模型名、维度、服务地址和凭据整组取自本次启动的模板，直至重新装配。
+  部署的 TLS 校验、CA 证书、超时和重试设置继续生效。
+  PVC 随 LKG 保存解析后的向量身份，包括使用部署默认值的情形。在线冷启与离线恢复均须
+  在装配前核对该身份，失败时数据端口保持未就绪。旧 LKG 缺少 `last_known_good_embedder` 时，
+  只能从其显式向量模板恢复身份。缺少模板则身份未知，禁止以当前部署默认值补齐。
+
+### JiuwenSwarm EE 镜像接入
+
+控制端口 8138 提供 `POST /internal/v1/config/apply` 和 `GET /internal/v1/config/status`。
+两者均返回本 Pod 名称、UID、`schema_hash`、`accepted_release_revision`、`applied_release_revision`、
+`apply_state`、待重启字段、`in_flight_requests`、`active_background_tasks`、Embedder 身份、
+`uses_deployment_embedder` 和 `has_existing_vector_index`（布尔或未知时 null）。
+只有状态为 `synced` 且两个版本均为目标版本才代表完整生效。端口隔离与令牌见
+[S10](S10-security.md#企业版-http-记忆)。
+
+数据入口先鉴权，再按公共请求契约解析 `add`、`batch_add`、`evolve`。参数类型、必填项或群体来源
+与原始输入互斥校验失败返回 400，再对合法参数执行模型和抽取策略。未开放的异步写入仍在鉴权时拒绝。
+直接调用受管模型和 HTTP 入口共用 `ModelDisabled`，自动抽取限制使用 `AutoExtractionDisabled`。
+
+冷启立即向 Runtime 的 `POST /api/v1/config-plane/reconcile` 上报上述状态，运行后每 30 秒对账。
+空响应对象保持当前视图。无可用快照时控制端口继续接收配置，8137 保持未就绪。
+本地快照读取、解密、JSON 或结构校验失败时仅记录异常类型，清空本次加载的 Desired 和 LKG，
+控制端口保持 `waiting`，后续成功下发可替换损坏快照。旧格式单份快照只能作为 Desired，
+须在线完成装配后才能成为 LKG。
+有 PVC 的 Pod 等待 15 秒后可从上次完整成功的 LKG 启动。存在待重启变更时，使用 LKG 的
+启动字段与 Desired 的全部热更字段，省略的热更字段恢复默认值。状态保持 `restart_required`，
+已生效版本仍指向 LKG。在线装配或离线恢复热更字段失败时回退 LKG，保留 Desired 的模型禁用
+限制并上报 `apply_failed`。无 PVC 不写本地快照，也不保留可供回滚或离线启动的 LKG。
+SIGTERM 后受管 Pod 状态为 `stopping`，停止准入和新任务执行，等待在途请求及后台任务结束后
+关闭内核。独立 EE 入口沿用 HTTP CLI 的 SIGTERM 和 SIGINT 优雅停机流程。
 
 ## Portal 视频与 Embedding 模型配置
 

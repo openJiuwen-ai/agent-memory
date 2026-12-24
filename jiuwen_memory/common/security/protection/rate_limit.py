@@ -52,6 +52,21 @@ class RateLimiter(ABC):
         没有远端就没有可收敛的攻击面，限流反而会把本地 CLI 卡住。
         """
 
+    _bucket_defaults: dict[str, int | float] | None = None
+
+    def bucket_defaults(self) -> dict[str, int | float] | None:
+        """Return the original settings of a reconfigurable bucket, if supported."""
+        return self._bucket_defaults.copy() if self._bucket_defaults is not None else None
+
+    @staticmethod
+    def allows_bucket_override() -> bool:
+        """Whether the host may temporarily replace this policy with a token bucket."""
+        return False
+
+    def reconfigure(self, capacity: int, refill_per_sec: float) -> None:
+        """Update an existing bucket without resetting consumed tokens."""
+        raise NotImplementedError
+
     def supports_distributed_quota(self) -> bool:
         """本实现是否提供**跨副本共享**的配额（安全能力 F04 §Protection §分布式部署）。
 

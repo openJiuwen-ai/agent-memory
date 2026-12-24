@@ -398,7 +398,20 @@ class HttpJsonEmbedder(Embedder):
                     return raw
 
 
-@EmbedderProducer.register("http_json")
+def _vector_identity(config):
+    from jiuwen_memory.config.active import resolve_bound_value
+    from jiuwen_memory.config.config_source import ConfigSourceProducer
+
+    model = resolve_bound_value(
+        ConfigSourceProducer.get_cached(ctx=config.ctx),
+        namespace=resolve_instance_namespace(NS_EMBEDDER, config.name, config.params),
+        field="model",
+        fallback=config.get("embedder_model") or "",
+    )
+    return model, config.get("embedder_dim", 64)
+
+
+@EmbedderProducer.register("http_json", config_inspectors={"vector_identity": _vector_identity})
 def _build(config: ComponentConfig) -> HttpJsonEmbedder:
     embedder = HttpJsonEmbedder(config)
     if config.ctx.register_close is not None:

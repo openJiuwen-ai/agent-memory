@@ -28,6 +28,7 @@ jiuwen-memory = "jiuwen_memory_entry.local.cli:main"
 anthropic = ["anthropic>=0.120.2,<3"]
 dev = [
     "anthropic>=0.120.2,<3",
+    "jsonschema>=4.20",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
     "markdown-it-py>=3,<5",
@@ -115,6 +116,7 @@ agent = [
 [dependency-groups]
 dev = [
     "anthropic>=0.120.2,<3",
+    "jsonschema>=4.20",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
     "markdown-it-py>=3,<5",
@@ -156,6 +158,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+"jiuwen_memory.config" = ["config.example.yml"]
 "jiuwen_memory.construction" = ["prompts.yaml"]
 "jiuwen_memory_adapter.continuity" = ["skills/*/SKILL.md"]
 "jiuwen_memory_entry.portal" = [
