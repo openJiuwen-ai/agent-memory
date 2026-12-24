@@ -953,6 +953,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         connection: str | None = None,
         install_id: str | None = None,
         local_scene: bool = False,
+        local_home: str | None = None,
         **_kwargs: Any,
     ) -> None:
         self._managed_http = managed_http
@@ -965,6 +966,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             if not install_id:
                 raise ValueError("local connection requires install_id")
         self._install_id = install_id
+        self._local_home = local_home
         self._local_scene = local_scene
         self._continuity_enabled = continuity_enabled or connection == "local"
         if continuity_mode not in {"continuity", "role"}:
@@ -1465,7 +1467,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     def _ensure_client(self) -> _AgentMemoryClient:
         if self._client is None and self._connection == "local":
-            self._client = _LocalClient(self._install_id or "")
+            self._client = _LocalClient(self._install_id or "", home=self._local_home)
             if self._local_scene and self._collective_coordinates.get("team"):
                 self._client.bind_collective_coordinates(self._collective_coordinates)
         if self._client is None:
@@ -4580,10 +4582,12 @@ class _LocalClient(_HttpClient):
     _ACTIVE_TURN_TTL_SECONDS = 30 * 60
     _ACTIVE_TURNS_PER_SESSION = 32
 
-    def __init__(self, install_id: str) -> None:
+    def __init__(self, install_id: str, *, home: str | None = None) -> None:
         base_url = "http://127.0.0.1:0"  # 占位：真实端口在 initialize() 里由发现文件解析
         super().__init__(base_url)
         self._install_id = install_id
+        self._home = home
+        self._closing = False
         self._lease_id = f"{install_id}:{uuid.uuid4().hex}"
         self._service = None
         self._turn_id = ""
@@ -4619,7 +4623,9 @@ class _LocalClient(_HttpClient):
         from jiuwen_memory_entry.local.home import resolve_home
 
         old_http = self._http
-        home = resolve_home()
+        if self._closing:
+            raise RuntimeError("local memory client is closing")
+        home = resolve_home({"JIUWEN_MEMORY_HOME": self._home}) if self._home else resolve_home()
         token_path = home.installs_dir / self._install_id / "token"
         token = (await asyncio.to_thread(token_path.read_text, encoding="utf-8")).strip()
         discovery = await asyncio.to_thread(ensure_service, home)
@@ -4932,9 +4938,11 @@ class _LocalClient(_HttpClient):
             self._service.release(self._lease_id)
 
     async def close(self) -> None:
-        self._service = None
-        self._active_turns.clear()
-        await super().close()
+        self._closing = True
+        async with self._connect_lock:
+            self._service = None
+            self._active_turns.clear()
+            await super().close()
 
     def _active_turns_for(self, session_id: str) -> dict[str, float]:
         active = self._active_turns.get(session_id)

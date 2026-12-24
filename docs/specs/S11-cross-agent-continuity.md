@@ -12,6 +12,23 @@
 
 ## 范围 / 边界
 
+### Swarm LocalService 生命周期
+
+Swarm Worker 可通过 `jiuwen_memory_entry.local.swarm.SwarmLocalService(home)` 启动并持有
+专属实例。`start(timeout=...)` 不接管已运行的服务；内部所有权栈只用于该 Worker。
+`request_stop()` 释放所有权锁，`closed_status()` 非阻塞核对，`close(timeout=...)` 有界等待。
+超时后通过原始进程句柄强杀仍存活的托管子进程并等待退出，返回 killed。进程已退出且无确认时返回 unconfirmed。
+清理成功要求原始子进程已退出、服务锁已释放，且 `swarm-result.json` 的 generation 和
+instance_nonce 与该句柄一致，state 为 closed、pending 为空；failed 或未完成项不报告成功。
+底层 `ensure_service(..., swarm_worker=stack, swarm_process=callback)` 可向宿主提供原始
+子进程句柄。启动期间即登记锁释放回调，失败与取消不会将服务转为无主的独立实例。
+
+Provider 的 Local 连接支持可选 `local_home`；缺省仍按既有环境解析服务目录。
+Provider.shutdown 只释放本客户端租约和连接，关闭期间不再自动重连。
+Swarm 没有启动并托管的实例由原宿主管理，Swarm 不停止它，也不据裸 PID 终止进程。
+
+### 数据接口边界
+
 规定三方接入需要提供的认证、事件、任务绑定、历史导入与回写语义，以及 agent-memory 负责的任务登记、职责关系扩展和结构化视图。本规约定义跨模块边界；接续能力以**可选参数**扩展 `add` / `batch_add`（`continuity`）与 `search`（`duty` / `task_id` / `anchor` / `view_budget`），参数缺省时两者行为与改动前完全一致；`get` 签名不变。专用入口只保留任务登记（`continuity_task`）、关系登记（`continuity_relation`）、核对恢复（`continuity_recover`）与治理（`quarantine_source` / `release_source`）。不规定产品内部任务系统，不提供通用工作流或自动执行锁，不提供跨空间发布与增量同步游标。
 
 首版从已保存记录恢复任务背景，前任可以离线；不要求交接单或接收确认。多个授权参与者可贡献记录，本规约不定义执行所有权或外部任务锁。

@@ -18,9 +18,12 @@ import sys
 import time
 from contextlib import ExitStack
 from dataclasses import replace
+from pathlib import Path
 
+from jiuwen_memory_entry.core.config_loader import load_layer
 from jiuwen_memory_entry.local import discovery
 from jiuwen_memory_entry.local.discovery import (
+    _SWARM_OWNER,
     _SWARM_SESSION,
     _WORKER_CLIENT,
     _start_locked,
@@ -157,10 +160,43 @@ def _reserve_launch(home: MemoryHome, generation: str) -> None:
         raise discovery.ServiceUnavailable("cannot adopt a running memory service") from exc
 
 
-def _bind_worker(home: MemoryHome, worker: ExitStack, *, timeout: float) -> discovery.Discovery:
+def _validate_storage(home: MemoryHome, settings: dict) -> None:
+    """Refuse managed configurations that redirect files outside the dedicated home."""
+    root = home.root.resolve()
+    for directory in (home.run_dir, home.data_dir, home.installs_dir, root / "documents"):
+        if directory.resolve() != root / directory.name:
+            raise discovery.ServiceUnavailable("Swarm storage cannot redirect to another directory")
+    api = settings["memory_api"]
+    if not api.get("markdown_store", {}).get("default", {}).get("params", {}).get("root"):
+        raise discovery.ServiceUnavailable("Swarm requires a dedicated Markdown directory")
+    for kind, group in api.items():
+        if not isinstance(group, dict):
+            continue
+        for spec in group.values():
+            params = spec.get("params") if isinstance(spec, dict) else None
+            if not isinstance(params, dict):
+                continue
+            if kind == "markdown_store":
+                documents = Path(params.get("root", ""))
+                if not documents.is_absolute() or documents.resolve() != root / "documents":
+                    raise discovery.ServiceUnavailable("unexpected Swarm Markdown directory")
+            if "db_path" in params:
+                database = Path(params["db_path"])
+                if not database.is_absolute() or root / "data" not in database.resolve().parents:
+                    raise discovery.ServiceUnavailable("Swarm databases must use <home>/data")
+
+
+def _bind_worker(
+    home: MemoryHome, worker: ExitStack, *, timeout: float, process_started=None,
+) -> discovery.Discovery:
     """Borrow a live standalone instance or start a new process bound to this Worker."""
     if not home.service_config.is_file():
         raise discovery.ServiceUnavailable("initialize the Local service first")
+    dedicated = (home.run_dir / _SWARM_OWNER).is_file()
+    if process_started is not None and not dedicated:
+        raise discovery.ServiceUnavailable("initialize a dedicated Swarm memory home first")
+    if dedicated and _read(home, _SWARM_OWNER).get("home") != home.canonical:
+        raise discovery.ServiceUnavailable("Swarm home identity does not match")
     deadline = time.monotonic() + timeout
     with file_lock(home.start_lock, timeout=timeout):
         existing = discovery.live_discovery(home)
@@ -175,15 +211,27 @@ def _bind_worker(home: MemoryHome, worker: ExitStack, *, timeout: float) -> disc
             home.run_dir / "swarm-worker.lock", timeout=0.1,
             conflict_message="a Swarm Worker already manages this home",
         )
+        ownership = ExitStack()
+        ownership.callback(release_file_lock, descriptor)
         generation = secrets.token_hex(16)
         try:
+            if dedicated:
+                _validate_storage(home, load_layer(str(home.service_config)))
             _reserve_launch(home, generation)
-            instance = _start_locked(home, deadline, timeout, swarm_generation=generation)
+            if process_started is not None:
+                worker.callback(ownership.close)
+                instance = _start_locked(
+                    home, deadline, timeout, swarm_generation=generation,
+                    process_started=process_started,
+                )
+            else:
+                instance = _start_locked(home, deadline, timeout, swarm_generation=generation)
             _await_ready(home, generation, instance, deadline)
-            worker.callback(release_file_lock, descriptor)
+            if process_started is None:
+                worker.callback(ownership.close)
             return replace(instance, started_by_worker=True)
         except BaseException:
-            release_file_lock(descriptor)
+            ownership.close()
             try:
                 if not _held(home, "local-server.lock") and _owner(home) == generation:
                     (home.run_dir / _SWARM_SESSION).unlink(missing_ok=True)

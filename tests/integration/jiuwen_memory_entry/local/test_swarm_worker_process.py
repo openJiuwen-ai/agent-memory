@@ -47,8 +47,10 @@ def home(tmp_path, monkeypatch):
     return home
 
 
-def _initialize(home):
-    init_home(home, document_root=home.root / "documents", model=MODEL)
+def _initialize(home, *, swarm_managed=False):
+    init_home(
+        home, document_root=home.root / "documents", model=MODEL, swarm_managed=swarm_managed,
+    )
     config = offline_local_config(home, Scope(org="local", agent="swarm"))
     config["memory_api"]["globals"]["continuity_connectors"] = {}
     home.service_config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -518,3 +520,17 @@ def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_c
         assert "mcp_servers" in codex_config.read_text(encoding="utf-8")
     assert not _wait_closed(home, restarted)
     assert codex_config.read_text(encoding="utf-8").strip() == 'model = "user-choice"'
+
+
+def test_swarm_timeout_kills_only_owned_server(home):
+    from jiuwen_memory_entry.local.swarm import SwarmLocalService
+
+    home = MemoryHome(home.root.with_name("managed-agent-memory"))
+    _initialize(home, swarm_managed=True)
+    owner = SwarmLocalService(home)
+    instance = owner.start()
+    child = owner._processes[-1]
+    assert child.pid == instance.pid and child.poll() is None
+    assert owner.close(timeout=0)["state"] == "killed"
+    assert child.poll() is not None
+    assert not _held(home, "local-server.lock")

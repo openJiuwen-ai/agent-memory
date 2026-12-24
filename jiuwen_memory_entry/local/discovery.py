@@ -17,12 +17,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
 from jiuwen_memory_entry.local.locks import file_lock
 
+_SWARM_OWNER = "swarm-owner.json"
 _SWARM_SESSION = "worker-session.json"
 _WORKER_CLIENT = "_JIUWEN_MEMORY_WORKER_CLIENT"
 _SWARM_GENERATION = "_JIUWEN_MEMORY_SWARM_GENERATION"
@@ -199,8 +201,10 @@ def _confirm_stopping(home, instance: Discovery) -> bool:
 
 
 def _swarm_managed(home) -> bool:
-    """Only an active startup or service can own a temporary launch ticket."""
+    """Recognize a dedicated home or one temporarily owned by a Worker."""
     worker = home.run_dir / "swarm-worker.lock"
+    if (home.run_dir / _SWARM_OWNER).is_file():
+        return True
     if not worker.is_file() and not (home.run_dir / _SWARM_SESSION).is_file():
         return False
     from jiuwen_memory_entry.local._swarm import _held
@@ -294,6 +298,17 @@ def _launch(
     env = service_env(home)
     if swarm_generation:
         env[_SWARM_GENERATION] = swarm_generation
+        if _windows():
+            executable = Path(command[0])
+            venv = executable.parent.parent / "pyvenv.cfg"
+            if venv.is_file():
+                home_line = next((line for line in venv.read_text(encoding="utf-8").splitlines()
+                                  if line.partition("=")[0].strip().lower() == "home"), "")
+                base = Path(home_line.partition("=")[2].strip()) / executable.name
+                if not base.is_absolute() or not base.is_file():
+                    raise ServiceUnavailable("Cannot locate the managed LocalServer base interpreter")
+                env["__PYVENV_LAUNCHER__"] = str(executable)
+                command[0] = str(base)
     env[_DETACHED_ENV] = detached
     log = _service_log(home)
     kwargs: dict = {
@@ -351,6 +366,7 @@ def _spawn(home, command, kwargs, detached, allow_systemd):
 def ensure_service(
     home, *, timeout: float = 120.0, allow_start: bool = False,
     swarm_worker: ExitStack | None = None,
+    swarm_process: Callable[[subprocess.Popen], None] | None = None,
 ) -> Discovery:
     """Return a live service or raise ServiceUnavailable by default (D6).
 
@@ -368,7 +384,11 @@ def ensure_service(
             raise TypeError("swarm_worker must be a contextlib.ExitStack")
         from jiuwen_memory_entry.local._swarm import _bind_worker
 
-        return _bind_worker(home, swarm_worker, timeout=timeout)
+        if swarm_process is None:
+            return _bind_worker(home, swarm_worker, timeout=timeout)
+        return _bind_worker(home, swarm_worker, timeout=timeout, process_started=swarm_process)
+    if swarm_process is not None:
+        raise TypeError("swarm_process requires a Swarm Worker ownership stack")
     discovery = live_discovery(home)
     if discovery is not None:
         return discovery
@@ -396,6 +416,7 @@ def ensure_service(
 
 def _start_locked(
     home, deadline: float, timeout: float, *, swarm_generation: str = "",
+    process_started: Callable[[subprocess.Popen], None] | None = None,
 ) -> Discovery:
     """Launch under the home start lock, after checking the caller's launch policy."""
     # A draining standalone service no longer probes as live, but still owns
@@ -411,6 +432,8 @@ def _start_locked(
         process, detached, unit = _launch(
             home, detached=detached, allow_systemd=allow_systemd, swarm_generation=swarm_generation
         )
+        if process is not None and process_started is not None:
+            process_started(process)
         discovery = _wait_ready(home, process, deadline)
         if discovery is not None:
             if detached == "degraded":
