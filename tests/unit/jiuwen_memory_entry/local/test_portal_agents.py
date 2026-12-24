@@ -1271,9 +1271,9 @@ def test_portal_disconnect_reports_cleanup_incomplete_separately_from_user_edits
     )
     assert all("cleanup_command" not in c for c in client_cards({}, [pending]))
     one = client_cards({}, [pending], local_home=home)
-    assert next(c for c in one if c["host"] == "dsh")["cleanup_command"].startswith(
-        f"jiuwen-memory disconnect {record.install_id}"
-    )
+    command = next(c for c in one if c.get("host") == "dsh").get("cleanup_command")
+    target = f"'{record.install_id}'" if os.name == "nt" else record.install_id
+    assert command.startswith(f"jiuwen-memory disconnect {target} --home ")
     other = replace(pending, install_id="dsh-2222222222222222")
     cards = client_cards({}, [pending, other], local_home=home)
     assert all("cleanup_command" not in c for c in cards)

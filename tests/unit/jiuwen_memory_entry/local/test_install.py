@@ -1623,6 +1623,39 @@ def _workbuddy_stale_env_fixture(home, tmp_path, monkeypatch):
     return root, old_ids, writer
 
 
+def test_workbuddy_disconnect_restores_only_the_selected_edition(home, tmp_path, monkeypatch):
+    community = tmp_path / "workbuddy"
+    enterprise = tmp_path / "codebuddy"
+    community.mkdir()
+    enterprise.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(community))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(enterprise))
+    (community / "USER.md").touch()
+    hidden_config = enterprise / ".mcp.json"
+    original = b'{"mcpServers": {"other": {"command": "keep"}}}'
+    hidden_config.write_bytes(original)
+    config = enterprise / "mcp.json"
+    before = b'{\n  "mcpServers": {"fallback": {"command": "keep"}}\n}\n'
+    config.write_bytes(before)
+
+    first = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+    second = connect(home, "workbuddy", edition="enterprise", confirm=lambda _: True)
+    assert first.state == second.state == "complete"
+    assert first.install_id != second.install_id
+    assert first.install_id in (community / "mcp.json").read_text(encoding="utf-8")
+    assert second.install_id in config.read_text(encoding="utf-8")
+    assert hidden_config.read_bytes() == original
+
+    assert not disconnect(home, first.install_id)
+    assert _load_install(home, first.install_id).state == "disconnected"
+    assert _load_install(home, second.install_id).state == "connected"
+    assert not (community / "mcp.json").exists()
+    assert second.install_id in config.read_text(encoding="utf-8")
+    assert not disconnect(home, second.install_id)
+    assert hidden_config.read_bytes() == original
+    assert config.read_bytes() == before
+
+
 def test_workbuddy_reconnect_cleans_multiple_removed_installs_and_transfers_skill(
     home, workbuddy_stale_env
 ):

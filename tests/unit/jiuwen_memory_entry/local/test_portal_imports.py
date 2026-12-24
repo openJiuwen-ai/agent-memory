@@ -2118,7 +2118,7 @@ def test_dsh_not_ready_profile_shares_a_unique_found_history_source(scenario):
     assert len(cards) == 2
     assert all(card["history_importable"] for card in cards)
     assert import_sources(key, report) == ImportSource(
-        key, "dsh", (root,), ("session_turn",),
+        key, "dsh", (os.path.normcase(root),), ("session_turn",),
     )
 
 

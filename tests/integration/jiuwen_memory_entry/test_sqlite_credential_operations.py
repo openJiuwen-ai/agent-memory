@@ -9,10 +9,11 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
+from threading import Timer
+from typing import NamedTuple
 
 import pytest
 
@@ -43,7 +44,7 @@ for line in commands:
     start = time.monotonic()
     print("started", flush=True)
     with redirect_stdout(out), redirect_stderr(err):
-        code = main(["--config", sys.argv[1], *args])
+        code = main(args)
     print(json.dumps([code, out.getvalue(), err.getvalue(), time.monotonic() - start]), flush=True)
 """
 
@@ -114,7 +115,8 @@ def server(path):
         finally:
             if proc.poll() is None:
                 proc.terminate()
-                assert proc.wait(timeout=38) == 0
+                returncode = proc.wait(timeout=38)
+                assert returncode == 0
 
 
 def call(port, method="POST", path="/v1/list", key=_TOKEN, payload=None):
@@ -131,6 +133,55 @@ def cli(path, *args, key=_TOKEN):
         [*_CLI, "--config", str(path), *args], cwd=_ROOT,
         input=key + "\n", capture_output=True, text=True, timeout=25,
     )
+
+
+class MaintenanceResult(NamedTuple):
+    """Captured output and elapsed time of one maintenance command."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    elapsed: float
+
+
+def _stop_operator(operator):
+    operator.stdin.close()
+    try:
+        returncode = operator.wait(timeout=10)
+        assert returncode == 0
+    except subprocess.TimeoutExpired:
+        operator.kill()
+        raise
+
+
+@contextmanager
+def operator_session(path):
+    """Reuse imports, never an open credential store, lease or audit logger."""
+    with subprocess.Popen(
+        [sys.executable, "-c", _OPERATOR], cwd=_ROOT, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    ) as operator:
+        def invoke(*args, key=_TOKEN, during=None, config_path=path):
+            # Bound both the startup handshake and a stalled maintenance command.
+            timer = Timer(25, operator.kill)
+            timer.start()
+            try:
+                command = ["--config", str(config_path), *args]
+                operator.stdin.write(json.dumps([command, key]) + "\n")
+                operator.stdin.flush()
+                signal = operator.stdout.readline().strip()
+                assert signal == "started"
+                if during is not None:
+                    during()
+                return MaintenanceResult(*json.loads(operator.stdout.readline()))
+            finally:
+                timer.cancel()
+
+        try:
+            yield invoke
+        finally:
+            _stop_operator(operator)
 
 
 def _events(db):
@@ -151,67 +202,59 @@ def _verify(memory, db):
 def test_live_credential_rounds(tmp_path, chain):
     path, memory = config(tmp_path, chain=chain)
     db = tmp_path / "audit.db"
-    assert cli(path, "list", *_SUBJECT).returncode == 1
-    assert not db.exists() and not (tmp_path / "keys.db").exists()
     samples = []
     expected_http = Counter()
     keys = []
     rounds = int(os.environ.get("AM_CREDENTIAL_TEST_ROUNDS", "3"))
     assert rounds > 0
-    with server(path) as port, ThreadPoolExecutor(max_workers=2) as workers, subprocess.Popen(
-        [sys.executable, "-c", _OPERATOR, str(path)], cwd=_ROOT, stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, text=True,
-    ) as operator:
-        def finish():
-            code, out, err, seconds = json.loads(operator.stdout.readline())
-            assert code == 0, err
-            samples.append(seconds)
-            return json.loads(out)
+    # Use a separate empty store so the server and operator can import in parallel.
+    empty = tmp_path / "empty"
+    empty.mkdir(mode=0o700)
+    missing_config, _ = config(empty, chain=chain)
+    with operator_session(path) as invoke, server(path) as port:
+        missing = invoke("list", *_SUBJECT, config_path=missing_config)
+        assert missing.returncode == 1
+        assert not (empty / "audit.db").exists() and not (empty / "keys.db").exists()
 
-        def concurrent_operation(*args):
-            operator.stdin.write(json.dumps([args, _TOKEN]) + "\n")
-            operator.stdin.flush()
-            assert operator.stdout.readline().strip() == "started"
-            job = workers.submit(finish)
-            completed = 0
-            while not job.done() or completed < 2:
+        def exercise_http():
+            # The operator runs in parallel after "started". Keep the same minimum load
+            # without growing the audit chain in proportion to the machine's latency.
+            for _ in range(2):
                 status, request_id, _ = call(port)
                 assert status == 200
                 expected_http[request_id, "authenticate"] += 1
                 expected_http[request_id, "list"] += 1
-                completed += 1
-                if not job.done():
-                    time.sleep(0.005)
-            return job.result(timeout=25)
 
-        try:
-            for _ in range(rounds):
-                issued = concurrent_operation(
-                    "issue", *_SUBJECT, "--role", "user",
-                )
-                keys.append(issued["key_fp"])
-                status, req, _ = call(port, key=issued["key"])
-                assert status == 200
-                expected_http[req, "authenticate"] += 1
-                expected_http[req, "list"] += 1
-                listing = concurrent_operation("list", *_SUBJECT)["keys"]
-                active = [item for item in listing if not item["revoked"]]
-                assert len(active) == 1 and active[0]["actor"]["user"] == "u"
-                assert active[0]["key_fp"] == issued["key_fp"]
-                assert concurrent_operation("revoke", active[0]["key_fp"])["revoked"]
-                status, req, _ = call(port, key=issued["key"])
-                assert status == 401
-                expected_http[req, "authenticate"] += 1
-            # A mutation through the serving runtime proves that it did not latch degraded.
-            status, req, _ = call(port, path="/v1/add", payload={
-                "scope": _SCOPE, "content": "sqlite credential verification",
-            })
+        def concurrent_operation(*args):
+            result = invoke(*args, during=exercise_http)
+            assert result.returncode == 0, result.stderr
+            samples.append(result.elapsed)
+            return json.loads(result.stdout)
+
+        for _ in range(rounds):
+            issued = concurrent_operation(
+                "issue", *_SUBJECT, "--role", "user",
+            )
+            keys.append(issued["key_fp"])
+            status, req, _ = call(port, key=issued["key"])
             assert status == 200
             expected_http[req, "authenticate"] += 1
-            expected_http[req, "add"] += 1
-        finally:
-            operator.stdin.close()
-            operator.wait(timeout=30)
+            expected_http[req, "list"] += 1
+            listing = concurrent_operation("list", *_SUBJECT)["keys"]
+            active = [item for item in listing if not item["revoked"]]
+            assert len(active) == 1 and active[0]["actor"]["user"] == "u"
+            assert active[0]["key_fp"] == issued["key_fp"]
+            assert concurrent_operation("revoke", active[0]["key_fp"])["revoked"]
+            status, req, _ = call(port, key=issued["key"])
+            assert status == 401
+            expected_http[req, "authenticate"] += 1
+        # A mutation through the serving runtime proves that it did not latch degraded.
+        status, req, _ = call(port, path="/v1/add", payload={
+            "scope": _SCOPE, "content": "sqlite credential verification",
+        })
+        assert status == 200
+        expected_http[req, "authenticate"] += 1
+        expected_http[req, "add"] += 1
     events = [(action, target, json.loads(detail)) for _, action, target, detail in _events(db)]
     counts = Counter((action, detail.get("phase")) for action, _, detail in events)
     for action in ("issue_key", "list_keys", "revoke_key"):
@@ -249,17 +292,17 @@ def test_live_credential_rounds(tmp_path, chain):
 def test_fail_closed_and_reconcile_committed_operation(tmp_path, chain):
     path, memory = config(tmp_path, chain=chain)
     db = tmp_path / "audit.db"
-    with server(path) as port:
-        denied = cli(path, "issue", *_SUBJECT, "--role", "root")
+    with operator_session(path) as invoke, server(path) as port:
+        denied = invoke("issue", *_SUBJECT, "--role", "root")
         assert denied.returncode == 1 and not denied.stdout
-        denied = cli(path, "list", *_SUBJECT, key="wrong")
+        denied = invoke("list", *_SUBJECT, key="wrong")
         assert denied.returncode == 1 and not denied.stdout
         with closing(sqlite3.connect(db)) as conn:
             conn.execute("""CREATE TRIGGER inject BEFORE INSERT ON audit_events
                 WHEN new.action = 'issue_key'
                   AND json_extract(new.detail_json, '$.phase') = 'outcome'
                 BEGIN SELECT RAISE(ABORT, 'test-only audit failure'); END""")
-        issued = cli(path, "issue", *_SUBJECT, "--role", "user")
+        issued = invoke("issue", *_SUBJECT, "--role", "user")
         assert issued.returncode == 1 and not issued.stdout
         issue_state = json.loads(issued.stderr)
         assert issue_state == {
@@ -272,13 +315,14 @@ def test_fail_closed_and_reconcile_committed_operation(tmp_path, chain):
                 WHEN new.action = 'revoke_key'
                   AND json_extract(new.detail_json, '$.phase') = 'outcome'
                 BEGIN SELECT RAISE(ABORT, 'test-only audit failure'); END""")
-        listing = json.loads(cli(path, "list", *_SUBJECT).stdout)["keys"]
+        listing = json.loads(invoke("list", *_SUBJECT).stdout)["keys"]
         assert len(listing) == 1 and listing[0]["key_fp"] == issue_state["key_fp"]
-        revoked = cli(path, "revoke", listing[0]["key_fp"])
+        revoked = invoke("revoke", listing[0]["key_fp"])
         assert revoked.returncode == 1 and not revoked.stdout
         assert json.loads(revoked.stderr)["status"] == "revoked_audit_outcome_failed"
         with closing(sqlite3.connect(db)) as conn:
             conn.execute("DROP TRIGGER inject")
+        # A fresh process must also be able to reconcile the committed revocation.
         retry = cli(path, "revoke", listing[0]["key_fp"])
         assert retry.returncode == 0 and json.loads(retry.stdout)["revoked"]
         assert call(port, path="/v1/add", payload={
@@ -292,16 +336,15 @@ def test_fail_closed_and_reconcile_committed_operation(tmp_path, chain):
 def test_other_writer_lock_timeout_is_process_local(tmp_path, chain):
     path, memory = config(tmp_path, chain=chain, retry_budget=1)
     db = tmp_path / "audit.db"
-    with server(path) as port:
+    with operator_session(path) as invoke, server(path) as port:
         with closing(sqlite3.connect(db)) as writer:
             writer.execute("BEGIN IMMEDIATE")
-            started = time.monotonic()
-            outcome = cli(path, "issue", *_SUBJECT, "--role", "user")
-            assert time.monotonic() - started >= 4.8
+            outcome = invoke("issue", *_SUBJECT, "--role", "user")
+            assert outcome.elapsed >= 4.8
             assert outcome.returncode == 1 and not outcome.stdout
             assert json.loads(outcome.stderr)["status"] == "authorization_audit_failed"
             writer.rollback()
-        assert json.loads(cli(path, "list", *_SUBJECT).stdout)["keys"] == []
+        assert json.loads(invoke("list", *_SUBJECT).stdout)["keys"] == []
         status, _, body = call(port, path="/v1/add", payload={
             "scope": _SCOPE, "content": "the service process was not degraded",
         })
@@ -333,31 +376,35 @@ def test_service_protected_audit_failure_latches_only_service(tmp_path):
 
 def test_rejects_corrupt_chain_missing_key_and_wrong_audit_mode(tmp_path):
     path, memory = config(tmp_path, chain=True)
-    db = tmp_path / "audit.db"
-    with server(path):
-        issued = cli(path, "issue", *_SUBJECT, "--role", "user")
-        assert issued.returncode == 0, issued.stderr
+    with operator_session(path) as invoke:
+        with server(path):
+            issued = invoke("issue", *_SUBJECT, "--role", "user")
+            assert issued.returncode == 0, issued.stderr
+        _check_rejected_operations(tmp_path, memory, invoke, json.loads(issued.stdout)["key_fp"])
+    with closing(sqlite3.connect(tmp_path / "keys.db")) as conn:
+        assert conn.execute("SELECT revoked FROM principal_keys").fetchall() == [(0,)]
+
+
+def _check_rejected_operations(tmp_path, memory, invoke, key_fp):
     alternate = tmp_path / "alternate.json"
     saved = memory["key_provider"]["audit"]["params"]
     memory["key_provider"]["audit"]["params"] = {
         "key_file": str(tmp_path / "missing"), "create_key_file": True,
     }
     alternate.write_text(json.dumps({"memory_api": memory}))
-    blocked = cli(alternate, "revoke", json.loads(issued.stdout)["key_fp"])
+    blocked = invoke("revoke", key_fp, config_path=alternate)
     assert blocked.returncode == 1 and not blocked.stdout and not (tmp_path / "missing").exists()
     memory["key_provider"]["audit"]["params"] = saved
     del memory["security"]["default"]["params"]["audit_integrity"]
     del memory["audit_integrity"]
     alternate.write_text(json.dumps({"memory_api": memory}))
-    blocked = cli(alternate, "list", *_SUBJECT)
+    blocked = invoke("list", *_SUBJECT, config_path=alternate)
     assert blocked.returncode == 1 and not blocked.stdout
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(sqlite3.connect(tmp_path / "audit.db")) as conn, conn:
         conn.execute("UPDATE audit_events SET detail_json = '{}' WHERE seq = 1")
-    blocked = cli(path, "revoke", json.loads(issued.stdout)["key_fp"])
+    blocked = invoke("revoke", key_fp)
     assert blocked.returncode == 1 and not blocked.stdout
     assert json.loads(blocked.stderr)["status"] == "audit_integrity_failed"
-    with closing(sqlite3.connect(tmp_path / "keys.db")) as conn:
-        assert conn.execute("SELECT revoked FROM principal_keys").fetchall() == [(0,)]
 
 
 def test_scoped_enumeration_lease_restart_and_wal_permissions(tmp_path):
@@ -365,24 +412,30 @@ def test_scoped_enumeration_lease_restart_and_wal_permissions(tmp_path):
 
     path, _ = config(tmp_path, chain=False)
     db = tmp_path / "audit.db"
-    with server(path) as port:
-        first = json.loads(cli(path, "issue", *_SUBJECT, "--role", "user").stdout)
-        next_ = cli(path, "issue", *_SUBJECT, "--role", "user", "--space", "s", "--session", "t")
-        assert next_.returncode == 0, next_.stderr
-        candidates = json.loads(cli(path, "list", *_SUBJECT).stdout)["keys"]
-        assert {item["actor"]["space"] for item in candidates} == {"", "s"}
-        assert {item["actor"]["session"] for item in candidates} == {"", "t"}
-        assert all("key" not in item and "key_hash" not in item for item in candidates)
-        with credential_lease(str(tmp_path / "keys.db"), initialize=False):
-            blocked = cli(path, "list", *_SUBJECT)
-            assert blocked.returncode == 1 and not blocked.stdout
-        assert cli(path, "revoke", first["key_fp"]).returncode == 0
-        assert call(port, key=first["key"])[0] == 401
-    with server(path) as port:
-        assert call(port, key=first["key"])[0] == 401
-    db.chmod(0o644)
-    with server(path):
-        assert db.stat().st_mode & 0o777 == 0o600
+    with operator_session(path) as invoke:
+        with server(path) as port:
+            first = json.loads(invoke("issue", *_SUBJECT, "--role", "user").stdout)
+            scoped = invoke("issue", *_SUBJECT, "--role", "user", "--space", "s", "--session", "t")
+            assert scoped.returncode == 0, scoped.stderr
+            candidates = json.loads(invoke("list", *_SUBJECT).stdout)["keys"]
+            assert {item["actor"]["space"] for item in candidates} == {"", "s"}
+            assert {item["actor"]["session"] for item in candidates} == {"", "t"}
+            assert all("key" not in item and "key_hash" not in item for item in candidates)
+            with credential_lease(str(tmp_path / "keys.db"), initialize=False):
+                blocked = invoke("list", *_SUBJECT)
+                assert blocked.returncode == 1 and not blocked.stdout
+            assert invoke("revoke", first["key_fp"]).returncode == 0
+            assert call(port, key=first["key"])[0] == 401
+
+        # One cold restart verifies both durable revocation and permission repair.
+        db.chmod(0o644)
+        with server(path) as port:
+            assert db.stat().st_mode & 0o777 == 0o600
+            assert call(port, key=first["key"])[0] == 401
+        _assert_wal_permissions(db, invoke)
+
+
+def _assert_wal_permissions(db, invoke):
     with closing(sqlite3.connect(db)) as connection:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("SELECT count(*) FROM audit_events").fetchall()
@@ -390,11 +443,11 @@ def test_scoped_enumeration_lease_restart_and_wal_permissions(tmp_path):
             suffix_path = Path(str(db) + suffix)
             assert suffix_path.stat().st_mode & 0o777 == 0o600
             assert suffix_path.stat().st_uid == os.geteuid()
-        assert cli(path, "list", *_SUBJECT).returncode == 0
+        assert invoke("list", *_SUBJECT).returncode == 0
         wal = Path(str(db) + "-wal")
         wal.chmod(0o644)
         try:
-            blocked = cli(path, "list", *_SUBJECT)
+            blocked = invoke("list", *_SUBJECT)
             assert blocked.returncode == 1 and not blocked.stdout
         finally:
             wal.chmod(0o600)
@@ -425,13 +478,13 @@ def test_encrypted_volume_configuration_and_delegation_ceiling(tmp_path):
     }
     del memory["security"]["default"]["params"]["cryptography"]
     path.write_text(json.dumps({"memory_api": memory}))
-    with server(path):
-        issued = cli(path, "issue", *_SUBJECT, "--role", "user")
+    with operator_session(path) as invoke, server(path):
+        issued = invoke("issue", *_SUBJECT, "--role", "user")
         assert issued.returncode == 0, issued.stderr
-        denied = cli(path, "list", *_SUBJECT, key=json.loads(issued.stdout)["key"])
+        denied = invoke("list", *_SUBJECT, key=json.loads(issued.stdout)["key"])
         assert denied.returncode == 1 and json.loads(denied.stderr)["status"] == "permission_denied"
         key_file.rename(tmp_path / "volume.key.held")
-        blocked = cli(path, "revoke", json.loads(issued.stdout)["key_fp"])
+        blocked = invoke("revoke", json.loads(issued.stdout)["key_fp"])
         assert blocked.returncode == 1 and not blocked.stdout
         (tmp_path / "volume.key.held").rename(key_file)
         alternate = tmp_path / "delegation.json"
@@ -439,9 +492,9 @@ def test_encrypted_volume_configuration_and_delegation_ceiling(tmp_path):
             fingerprint(_TOKEN): "bound-root",
         }
         alternate.write_text(json.dumps({"memory_api": memory}))
-        denied = cli(alternate, "revoke", json.loads(issued.stdout)["key_fp"])
+        denied = invoke("revoke", json.loads(issued.stdout)["key_fp"], config_path=alternate)
         assert denied.returncode == 1 and json.loads(denied.stderr)["status"] == "permission_denied"
-        assert not json.loads(cli(path, "list", *_SUBJECT).stdout)["keys"][0]["revoked"]
+        assert not json.loads(invoke("list", *_SUBJECT).stdout)["keys"][0]["revoked"]
         assert key_file.stat().st_mode & 0o777 == 0o600
     _verify(memory, tmp_path / "audit.db")
 
@@ -450,17 +503,17 @@ def test_encrypted_volume_configuration_and_delegation_ceiling(tmp_path):
 def test_credential_failure_outcomes(tmp_path, chain):
     path, memory = config(tmp_path, chain=chain)
     db = tmp_path / "audit.db"
-    with server(path):
-        issued = cli(path, "issue", *_SUBJECT, "--role", "user")
+    with operator_session(path) as invoke, server(path):
+        issued = invoke("issue", *_SUBJECT, "--role", "user")
         assert issued.returncode == 0
         for extra in [("--role", "admin"), ("--role", "user", "--space", " ")]:
-            failed = cli(path, "issue", *_SUBJECT, *extra)
+            failed = invoke("issue", *_SUBJECT, *extra)
             assert failed.returncode == 1 and not failed.stdout
             assert json.loads(failed.stderr)["status"] == "invalid_credential_operation"
         with closing(sqlite3.connect(tmp_path / "keys.db")) as conn:
             conn.execute("""CREATE TRIGGER fail_revoke BEFORE UPDATE ON principal_keys
                 BEGIN SELECT RAISE(ABORT, 'test-only storage failure'); END""")
-        failed = cli(path, "revoke", json.loads(issued.stdout)["key_fp"])
+        failed = invoke("revoke", json.loads(issued.stdout)["key_fp"])
         assert failed.returncode == 1 and not failed.stdout
         assert json.loads(failed.stderr)["status"] == "commit_status_unknown"
     events = [json.loads(detail) for _, _, _, detail in _events(db)]
@@ -514,10 +567,10 @@ def test_credential_backend_failure_is_retryable(tmp_path):
 ])
 def test_authorization_precedes_invalid_input(tmp_path, args, status):
     path, _ = config(tmp_path, chain=False)
-    with server(path):
-        denied = cli(path, *args, key="wrong")
+    with operator_session(path) as invoke, server(path):
+        denied = invoke(*args, key="wrong")
         assert not denied.stdout and json.loads(denied.stderr)["status"] == "permission_denied"
-        invalid = cli(path, *args)
+        invalid = invoke(*args)
         assert not invalid.stdout and json.loads(invalid.stderr)["status"] == status
     rows = _events(tmp_path / "audit.db")
     assert "not-a-fingerprint" not in str(rows)

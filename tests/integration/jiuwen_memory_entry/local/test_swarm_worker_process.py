@@ -29,6 +29,7 @@ from jiuwen_memory_entry.local.portal_catalog import save_snapshot
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES
 from jiuwen_memory_entry.local.sync.tasks import SyncTaskStore
 from tests.integration.jiuwen_memory_entry.local.fixtures import MODEL, offline_local_config
+from tests.integration.jiuwen_memory_entry.local.portal_server import check_launch
 from tests.integration.jiuwen_memory_entry.local.test_portal_connections import Browser
 
 pytestmark = pytest.mark.integration
@@ -277,6 +278,8 @@ raise SystemExit(service.serve())
 
 
 def test_standalone_keeps_its_service_and_codex_when_worker_exits(home, codex_config, monkeypatch):
+    # The two live bridges below exercise the launch command and the actual handshake.
+    monkeypatch.setattr(install, "check_bridge", check_launch)
     with _independent_service(home) as original:
         result = install.connect(home, "codex", hooks=False, confirm=lambda _: True)
         assert result.state == "complete", result
@@ -315,6 +318,18 @@ def test_standalone_keeps_its_service_and_codex_when_worker_exits(home, codex_co
         assert ServiceClient(manual, token).authenticates_installation(result.install_id)
 
 
+def _bridge_reply(process, request_id, deadline):
+    responses = queue.Queue()
+    threading.Thread(
+        target=lambda: responses.put(process.stdout.readline()), daemon=True,
+    ).start()
+    response = responses.get(timeout=max(0, deadline - time.monotonic()))
+    assert response, "MCP bridge closed before replying"
+    reply = json.loads(response)
+    assert reply.get("id") == request_id and "result" in reply
+    return reply.get("result")
+
+
 @contextmanager
 def _open_bridge(home, key, *, frozen=False):
     """Simulate a host that keeps stdin open even after its settings are restored."""
@@ -337,19 +352,21 @@ def _open_bridge(home, key, *, frozen=False):
                    "clientInfo": {"name": "test", "version": "1"}},
     }
     with (home.run_dir / f"bridge-{frozen}.log").open("wb") as log, subprocess.Popen(
-        [launch["command"], *args], env={**os.environ, **launch["env"]},
+        [launch["command"], *args], env={**os.environ, **launch["env"]}, cwd=home.run_dir,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     ) as process:
         try:
+            deadline = time.monotonic() + 60
             process.stdin.write((json.dumps(request) + "\n").encode())
             process.stdin.flush()
-            responses = queue.Queue()
-            threading.Thread(
-                target=lambda: responses.put(process.stdout.readline()), daemon=True,
-            ).start()
-            response = responses.get(timeout=60)
-            assert response and "result" in json.loads(response)
+            _bridge_reply(process, 1, deadline)
+            process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            process.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+            process.stdin.flush()
+            listed = _bridge_reply(process, 2, deadline)
+            tools = {tool.get("name") for tool in listed.get("tools", [])}
+            assert {"agent_memory_add", "agent_memory_search"} <= tools
             yield process
         finally:
             if process.poll() is None:
@@ -363,6 +380,8 @@ def _open_bridge(home, key, *, frozen=False):
 
 
 def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_config, monkeypatch):
+    # Check startup with the live bridge held open through shutdown, then verify real recovery.
+    monkeypatch.setattr(install, "check_bridge", check_launch)
     config = codex_config
     with ExitStack() as worker:
         service = discovery.ensure_service(home, swarm_worker=worker)
@@ -485,7 +504,7 @@ def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_c
         restarted = discovery.ensure_service(home, swarm_worker=next_worker)
         browser = Browser(f"http://127.0.0.1:{restarted.port}")
         browser.bootstrap(operator_url(home))
-        pending = browser.perform("scan")["codex", ""]
+        pending = browser.perform("status")["codex", ""]
         assert pending["status"] == "cleanup"
         assert not pending["target"] and "verify_target" not in pending
         assert browser.agents()["swarm_pending"] == [
