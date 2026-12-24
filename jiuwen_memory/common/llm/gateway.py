@@ -7,8 +7,8 @@ import json
 import os
 import re
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
+from jiuwen_memory.common._support import parse_model_url
 from jiuwen_memory.common.errors import ValidationError
 
 if TYPE_CHECKING:
@@ -34,20 +34,12 @@ _RESERVED = {
 
 
 def gateway_url(value: str | None) -> str | None:
-    """在加载 SDK 前校验地址。拒绝 urlsplit 会静默移除的空白和控制字符。"""
+    """在加载 SDK 前校验 HTTPS 网关地址。"""
     if value is None or value == "":
         return None
-    if not isinstance(value, str) or re.search(r"[\s\x00-\x1f\x7f\\?#]", value):
+    url = parse_model_url(value)
+    if url is None or url.scheme != "https":
         raise ValidationError("Invalid HTTPS llm_base_url")
-    try:
-        url = urlsplit(value)
-        port = url.port
-    except ValueError:
-        raise ValidationError("Invalid HTTPS llm_base_url") from None
-    if url.scheme != "https" or not url.hostname or url.username is not None:
-        raise ValidationError("llm_base_url requires HTTPS and a host without credentials")
-    if port == 0 or url.netloc.endswith(":"):
-        raise ValidationError("Invalid HTTPS llm_base_url port")
     return url.geturl().rstrip("/")
 
 

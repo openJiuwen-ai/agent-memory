@@ -194,14 +194,19 @@ class BGEM3Embedder(Embedder):
 # -- 注册到 EmbedderProducer（实现自注册，新增无需改 producer/build_kernel） -------- #
 
 
-@EmbedderProducer.register("bge_m3")
+def _vector_identity(config):
+    dim = config.get("embedder_dim", 64)
+    return config.get("embedder_bge_m3_model", "BAAI/bge-m3"), dim if dim != 64 else 1024
+
+
+@EmbedderProducer.register("bge_m3", config_inspectors={"vector_identity": _vector_identity})
 def _build(config):
     """Builder: 从配置树节点创建 BGEM3Embedder（参数沿父链回退）。"""
-    dim = config.get("embedder_dim", 64)
+    model, dim = _vector_identity(config)
     return BGEM3Embedder(
-        model_name_or_path=config.get("embedder_bge_m3_model", "BAAI/bge-m3"),
+        model_name_or_path=model,
         use_fp16=as_bool(config.get("embedder_bge_m3_fp16"), default=True),
-        dimension=dim if dim != 64 else 1024,
+        dimension=dim,
         max_batch_size=config.get("embedder_bge_m3_batch_size", 12),
         max_length=config.get("embedder_bge_m3_max_length", 8192),
         normalize_embeddings=config.get("embedder_bge_m3_normalize", True),

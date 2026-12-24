@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,6 +36,7 @@ class TraceRuntime:
     named: dict[str, TraceCollector] = field(default_factory=dict)
     job_default: str | None = None
     job_types: dict[str, str] = field(default_factory=dict)
+    job_scope: Callable[..., AbstractContextManager] | None = None
 
     def begin(
         self,
@@ -163,6 +164,8 @@ def background_trace(
     job_id: str,
     job_type: str,
     parent_job_id: str = "",
+    *,
+    inline: bool = False,
 ) -> Iterator[None]:
     runtime = _bound_runtime(owner)
     if runtime is None:
@@ -170,7 +173,8 @@ def background_trace(
         runtime = TraceRuntime(noop_collector())
     token = current_job_id.set(job_id)
     try:
-        with runtime.job(scope, job_id, job_type, parent_job_id):
+        execution = runtime.job_scope(inline=inline) if runtime.job_scope else nullcontext()
+        with execution, runtime.job(scope, job_id, job_type, parent_job_id):
             yield
     finally:
         current_job_id.reset(token)

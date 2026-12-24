@@ -89,7 +89,9 @@ class DashScopeLLM(OpenAILLM):
         return {"extra_body": {"enable_thinking": self._enable_thinking}}
 
 
-@LlmProducer.register("dashscope", config_inspectors={"portal_model_fields": lambda config: True})
+@LlmProducer.register("dashscope", config_inspectors={
+    "portal_model_fields": lambda _: True, "host_managed_model": lambda _: True,
+})
 def _build(config):
     """装配 DashScope LLM，并挂接内核共享 ConfigSource（若已装配）。"""
     from jiuwen_memory.config.config_source import ConfigSourceProducer

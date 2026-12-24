@@ -57,7 +57,7 @@ class InProcessScheduler(Scheduler):
         info.detail["started_at"] = self._now_iso()
         try:
             with background_trace(
-                self, job.scope, job_id, job.trace_type, job.parent_job_id,
+                self, job.scope, job_id, job.trace_type, job.parent_job_id, inline=True,
             ):
                 result = await job.run()
             for k, v in result.detail.items():

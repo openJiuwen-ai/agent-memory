@@ -29,4 +29,5 @@
 
 common 不依赖 retrieval DTO；轨迹投影由 retrieval/trace_projection.py 完成。
 API 装配根绑定默认实例与资源生命周期；Access 只从 jiuwen_memory.api 取公开入口。
-后台执行器在实际运行入口建立作用域，不能复用在线请求的容器或覆盖值。
+执行器在实际运行入口建立独立追踪作用域，不能复用在线请求的追踪容器或覆盖值。
+`background_trace(inline=True)` 仅提示宿主复用同步调用者的配置租约，不影响追踪隔离。

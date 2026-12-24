@@ -12,6 +12,23 @@ from jiuwen_memory.construction.prompt_registry import PromptRegistry
 pytestmark = pytest.mark.unit
 
 
+def test_host_extractor_reports_modalities_of_active_plugin():
+    from jiuwen_memory.api import Modality, resolve_deployment_context
+    from jiuwen_memory.api.memory_api_impl.managed_assembly import _HostExtractor
+    from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+    from jiuwen_memory.construction.extractor import ExtractorProducer
+
+    context = resolve_deployment_context({})
+    source = DictConfigSource()
+    deployment = Mock()
+    deployment.structured_modalities.return_value = frozenset({Modality.VIDEO})
+    ExtractorProducer.put("default", deployment, ctx=context)
+    extractor = _HostExtractor(context, source)
+    assert extractor.structured_modalities() == {Modality.VIDEO}
+    source.put("host.extractor.active", "llm")
+    assert not extractor.structured_modalities()
+
+
 def test_named_model_config_survives_restart_and_preserves_prompt(tmp_path, managed_models):
     store = SQLiteOverlayStore(tmp_path / "settings.db")
     model_key = "llm.alt.params.llm_model"

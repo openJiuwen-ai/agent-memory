@@ -23,7 +23,7 @@ import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, NamedTuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import SplitResult, parse_qs, urlparse, urlsplit
 
 from jiuwen_memory.common.errors import AgentMemoryError, BackendError, ValidationError
 from jiuwen_memory.common.factory.factory import Factory
@@ -36,6 +36,34 @@ logger = get_logger(__name__)
 DEFAULT_OUTBOUND_TIMEOUT_SECONDS = 300.0
 OUTBOUND_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_OUTBOUND_MAX_RETRIES = 0
+
+
+def parse_model_url(value: str) -> SplitResult | None:
+    """校验模型服务基址，先拒绝 urlsplit 会静默移除的空白和控制字符。"""
+    if not isinstance(value, str) or any(
+        ch.isspace() or not ch.isprintable() or ch in "\\?#" for ch in value
+    ):
+        return None
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        return None
+    if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None:
+        return None
+    if port == 0 or url.netloc.endswith(":"):
+        return None
+    return url
+
+
+def fits_finite_float(value: object) -> bool:
+    """Accept numeric configuration that can be used in floating-point calculations."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def as_bool(value: Any, *, default: bool) -> bool:
