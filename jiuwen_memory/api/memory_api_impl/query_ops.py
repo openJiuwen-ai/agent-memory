@@ -1935,7 +1935,7 @@ class QueryOpsMixin:
             raise ValidationError("dreaming 注册要求 interval > 0（秒）")
         if ready is not None:
             self._dreaming.set_experience_readiness(scope, interval, ready)
-            self.restore_dreaming()
+            self._dreaming.restore()
         return self._dreaming.register(
             scope=scope,
             mode=EvolveMode.EXPERIENCE_CONSOLIDATE,
@@ -1947,7 +1947,7 @@ class QueryOpsMixin:
             keep_matching_interval=ready is not None,
         )
 
-    def restore_dreaming(self) -> list[str]:
+    def restore_dreaming(self, *, stop_requested: Callable[[], bool] | None = None) -> list[str]:
         """重启恢复注册态 dreaming 任务（dreaming F13 D8 装配期钩子，非 HTTP verb）。
 
         启动路径专用（server 启动 / SDK 宿主拉起），不出现在 MemoryAPI 公共
@@ -1955,10 +1955,10 @@ class QueryOpsMixin:
         给调用方。恢复期复验与每 tick 复验同一套鉴权（DreamingCoordinator
         绑定本 API 的鉴权组件，入口判定与持续判定不漂移）。
 
-        单实例模式下锁竞争抛 :class:`RuntimeError`。主备模式下实例在锁竞争时
+        单实例模式下租约竞争有界重试，文件锁冲突或超时抛 RuntimeError。主备模式下实例在锁竞争时
         以待命身份启动，并定期重试接管。
         """
-        return self._dreaming.restore()
+        return self._dreaming.restore(startup=True, stop_requested=stop_requested)
 
     def stop_dreaming_election(self) -> bool:
         """Stop scheduling new election attempts and report whether to join the election."""

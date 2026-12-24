@@ -29,7 +29,7 @@ MemoryUnit——``loads`` 对非 MemoryUnit 记录返回 None，list_units/scope
 leader 部署模型（dreaming F13 D8）：周期实例启动和注册前须持实例锁，每个 tick 复核；
 注册表与内存态 Scheduler 无跨实例事务，失锁实例必须立即停止本地 Timer。
 
-锁有两条互斥路径，按构造注入选择：
+实例锁按下列优先级选择：
 
 - **LockProvider 注入（生产推荐）**：复用 common 层锁原语（Redis 实现跨
   实例互斥），租约 + **自动续租**——健康实例持锁超过初始 TTL 不会被
@@ -39,9 +39,11 @@ leader 部署模型（dreaming F13 D8）：周期实例启动和注册前须持�
   （网络分区 / Redis 切主）→ ERROR 日志 + 标记失锁 + 停止续租（租约
   自然过期后，另一实例可接管）。装配使用独立具名的 ``lock.dreaming``，
   使实例竞选的 Redis 配置和租约独立于实时写锁。
-- **未注入（默认，本地单进程）**：KV TTL 锁（``dreaming_instance_lock``
+- **固定本地注册表**：通过 KV 单写接口独占 dreaming 命名空间，进程退出时
+  操作系统回收文件锁。接管前检查旧版 KV 租约，竞争失败不得改走租约路径。
+- **其他 KV**：TTL 锁（``dreaming_instance_lock``
   记录，owner uuid + expires_at）也由看守线程续租，并在每 tick 前复核 owner。
-  KV 接口无 CAS，严格多实例竞选仍必须注入 LockProvider。
+  这条兜底路径不提供严格多实例竞选，需要时须注入分布式 LockProvider。
 """
 
 from __future__ import annotations
@@ -58,7 +60,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError
+from jiuwen_memory.common.errors import ConflictError, NotFoundError, UnsupportedCapabilityError
 from jiuwen_memory.common.lock import (
     DEFAULT_LEASE_MS,
     LockHandle,
@@ -73,7 +75,7 @@ from jiuwen_memory.common.type_def import Scope
 _DREAMING_SCOPE = Scope(org="__kernel__", space="dreaming")
 _KEY_PREFIX = "dreaming:"
 _KEY_VERSION = "v2:"
-# 实例锁（两条路径共用键名空间）——KV TTL 路径的记录键，不以 _KEY_PREFIX
+# KV TTL 路径的记录键，不以 _KEY_PREFIX
 # 开头，load_all 的 prefix 扫描天然不枚举它；LockProvider 路径的锁名
 # 见 _LOCK_NAME。
 _LOCK_KEY = "dreaming_instance_lock"
@@ -137,7 +139,7 @@ class DreamingRegistry:
     """注册表——KV 持久化的存取件，API 层 DreamingCoordinator 持有并驱动。
 
     实例锁状态挂在本实例上：恢复进程持锁期间 ``release_instance_lock``
-    幂等释放（LockProvider 路径 token CAS / KV 路径 owner 匹配——共享
+    幂等释放（LockProvider 的 token CAS / 本实例的单写声明 / KV 的 owner 匹配——共享
     KV 的其他进程调用 close 时不得把运行中实例的锁清掉）。
     """
 
@@ -164,6 +166,9 @@ class DreamingRegistry:
         self._lock_lost = False
         self._lock_expires_at = 0.0
         self._on_lock_lost = on_lock_lost
+        self._use_writer = lock is None and getattr(kv, "persistent_atomic_records", False) is True
+        self._writer_claimed = False
+        self._blocked_by_legacy_lease = False
         # ---- KV TTL 路径（未注入时的兜底） ---- #
         self._lock_owner: str | None = None
         self._kv_lock_stop: threading.Event | None = None
@@ -177,8 +182,18 @@ class DreamingRegistry:
         return self._lock is not None and self._lock.is_distributed
 
     @property
+    def instance_lease_seconds(self) -> float | None:
+        """Only lease contention can be resolved by waiting for an expiry."""
+        if self._use_writer and not self._blocked_by_legacy_lease:
+            return None
+        lease_ms = self._lock.default_lease_ms if self._lock is not None else DEFAULT_LEASE_MS
+        return lease_ms / 1000
+
+    @property
     def owns_instance_lock(self) -> bool:
-        """当前实例是否仍持有有效 leader 租约。"""
+        """当前实例是否仍持有 leader 锁。"""
+        if self._use_writer:
+            return self._writer_claimed
         if self._lock is not None:
             return (
                 self._lock_handle is not None
@@ -342,17 +357,35 @@ class DreamingRegistry:
     # ---- 单实例锁（dreaming F13 D8 部署模型） ------------------------------------- #
 
     def acquire_instance_lock(self, ttl_seconds: float | None = None) -> bool:
-        """取恢复实例锁（租约）：他实例持有且未过期 → False。
+        """取恢复实例锁：他实例持有 → False。
 
         写序约定（dreaming F13 D8）：**持锁 → restore → 持锁期间进程存活**。同一份注册表
         不允许两个实例并发恢复——内存态 Scheduler 与 KV 注册表之间没有跨实例
         一致性协议，双恢复 = 双跑。锁原语按构造注入选择（见模块 docstring）：
-        LockProvider 与 KV TTL 兜底都自动续租；崩溃实例的锁靠 TTL 自然过期。
+        文件锁随进程退出释放，LockProvider 与 KV 租约在崩溃后靠 TTL 自然过期。
         """
         if self.owns_instance_lock:
             return True
         if self._lock is not None:
             return self._acquire_via_provider(ttl_seconds)
+        if self._use_writer:
+            # A pre-upgrade process may still be renewing the old KV lease.
+            legacy_active = self._kv_lease_active(time.time())
+            if legacy_active and not self._blocked_by_legacy_lease:
+                logger.warning("Existing dreaming KV lease detected; stop the old instance first")
+            self._blocked_by_legacy_lease = legacy_active
+            if legacy_active:
+                return False
+            try:
+                self._kv.claim_single_writer("dreaming")
+            except ConflictError:
+                return False
+            except UnsupportedCapabilityError:
+                # Durable records alone do not guarantee a single-writer primitive.
+                self._use_writer = False
+            else:
+                self._writer_claimed = True
+                return True
         return self._acquire_via_kv(
             ttl_seconds if ttl_seconds is not None else DEFAULT_LEASE_MS / 1000
         )
@@ -365,6 +398,11 @@ class DreamingRegistry:
         """
         if self._lock is not None:
             self._release_via_provider()
+            return
+        if self._use_writer:
+            if self._writer_claimed:
+                self._kv.release_single_writer("dreaming")
+                self._writer_claimed = False
             return
         self._release_via_kv()
 
@@ -499,16 +537,19 @@ class DreamingRegistry:
 
     # ---- KV TTL 路径（未注入 LockProvider 时的兜底） ---------------------- #
 
-    def _acquire_via_kv(self, ttl_seconds: int) -> bool:
-        """KV TTL 锁：他实例持有且未过期 → False；无锁 / 过期 / 损坏 → 抢占。"""
-        now = time.time()
+    def _kv_lease_active(self, now: float) -> bool:
         try:
             raw = self._kv.get(_DREAMING_SCOPE, _LOCK_KEY)
             holder = json.loads(raw.decode("utf-8"))
-            if float(holder.get("expires_at", 0)) > now:
-                return False
+            return isinstance(holder, dict) and float(holder.get("expires_at", 0)) > now
         except (NotFoundError, ValueError, TypeError):
-            pass  # 无锁 / 锁损坏 / 已过期——允许抢占
+            return False
+
+    def _acquire_via_kv(self, ttl_seconds: float) -> bool:
+        """KV TTL 锁：他实例持有且未过期 → False；无锁 / 过期 / 损坏 → 抢占。"""
+        now = time.time()
+        if self._kv_lease_active(now):
+            return False
         owner = str(uuid.uuid4())
         payload = json.dumps(
             {"owner": owner, "expires_at": now + ttl_seconds}
@@ -520,7 +561,7 @@ class DreamingRegistry:
                 self._kv.insert(_DREAMING_SCOPE, _LOCK_KEY, payload)
         except ConflictError:
             return False
-        # KV 接口没有 CAS；写后至少复核 owner。若并发者已覆盖，本实例不得
+        # 兜底路径不要求后端支持 CAS，写后复核 owner。若并发者已覆盖，本实例不得
         # 启动任何 Timer。每 tick 仍会再次检查所有权作为运行期围栏。
         current = json.loads(self._kv.get(_DREAMING_SCOPE, _LOCK_KEY).decode("utf-8"))
         if current.get("owner") != owner:
@@ -529,7 +570,7 @@ class DreamingRegistry:
         self._start_kv_renewal(owner, ttl_seconds)
         return True
 
-    def _start_kv_renewal(self, owner: str, ttl_seconds: int) -> None:
+    def _start_kv_renewal(self, owner: str, ttl_seconds: float) -> None:
         """本地兜底锁也续租，并在失去 owner 时触发停摆回调。"""
         stop = threading.Event()
         self._kv_lock_stop = stop

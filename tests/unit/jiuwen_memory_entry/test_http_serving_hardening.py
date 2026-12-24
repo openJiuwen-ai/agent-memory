@@ -110,7 +110,7 @@ def test_cli_drains_accepted_rpc_and_exits(tmp_path, drain, stop_signal):
     # A marker after listener creation provides the ephemeral port and avoids free-port races.
     root = Path(__file__).resolve().parents[3]
     program = """
-import sys, time
+import signal, sys, time
 from pathlib import Path
 from jiuwen_memory_entry.http_server import __main__ as http
 
@@ -120,6 +120,18 @@ open_listener = http.HttpServer._open_listener
 
 def marked_listener(server, host, port):
     listener = open_listener(server, host, port)
+    if sys.platform == "win32":
+        # Windows Popen.send_signal(SIGTERM) hard-kills the process. Raise the
+        # requested signal on the child main thread to exercise the CLI handler.
+        handle_request = listener.handle_request
+
+        def handle_or_stop():
+            if (markers / "signal").exists():
+                signal.raise_signal(int(sys.argv[2]))
+                return
+            handle_request()
+
+        listener.handle_request = handle_or_stop
     (markers / "port").write_text(str(listener.server_port))
     return listener
 
@@ -134,7 +146,8 @@ def gated_call(*args, **kwargs):
 
 http.HttpServer._open_listener = marked_listener
 http.invoke_api = gated_call
-http._SHUTDOWN_TIMEOUT = 2
+# A refused loopback connection can take just over two seconds on Windows.
+http._SHUTDOWN_TIMEOUT = 4 if sys.platform == "win32" else 2
 sys.exit(http.main(["--auth-mode", "dev", "--port", "0"]))
 """
 
@@ -149,7 +162,8 @@ sys.exit(http.main(["--auth-mode", "dev", "--port", "0"]))
 
     pythonpath = os.pathsep.join([str(root), str(root / "jiuwen_memory_entry/core")])
     env = dict(os.environ, PYTHONPATH=pythonpath)
-    with subprocess.Popen([sys.executable, "-c", program, str(tmp_path)], env=env) as proc:
+    command = [sys.executable, "-c", program, str(tmp_path), str(int(stop_signal))]
+    with subprocess.Popen(command, env=env) as proc:
         try:
             wait_for(tmp_path / "port")
             port = int((tmp_path / "port").read_text())
@@ -162,7 +176,10 @@ sys.exit(http.main(["--auth-mode", "dev", "--port", "0"]))
                     json.dumps({"scope": {"org": "local", "user": "developer"}}),
                 )
                 wait_for(tmp_path / "accepted")
-                proc.send_signal(stop_signal)
+                if sys.platform == "win32":
+                    (tmp_path / "signal").touch()
+                else:
+                    proc.send_signal(stop_signal)
                 # The gate opens only after the accept loop has noticed the signal and closed.
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:

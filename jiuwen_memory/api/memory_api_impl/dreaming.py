@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
@@ -72,10 +73,15 @@ from .local_support import _evolve_space_action
 logger = get_logger(__name__)
 
 _ELECTION_RETRY_SECONDS = 2.0
+_STARTUP_RETRY_SECONDS = 1.0
+_LEASE_GRACE_SECONDS = 5.0
 
 
 class _DreamingLockHeld(RuntimeError):
     """The shared lock is held by another instance."""
+
+    def __init__(self) -> None:
+        super().__init__("dreaming 实例锁被其他实例持有：当前实例不是 leader，拒绝操作")
 
 
 def _parse_timestamp(value: str) -> datetime | None:
@@ -398,10 +404,8 @@ class DreamingCoordinator:
             yield
 
     def _ensure_leader(self) -> None:
-        if self._registry.owns_instance_lock:
-            return
         if not self._registry.acquire_instance_lock():
-            raise _DreamingLockHeld("dreaming 实例锁被其他实例持有：当前实例不是 leader，拒绝操作")
+            raise _DreamingLockHeld()
 
     def _require_leader_for_mutation(self) -> None:
         if not self._standby:
@@ -848,13 +852,15 @@ class DreamingCoordinator:
 
     # ---- 重启恢复（dreaming F13 D8 单实例部署模型） -------------------------------- #
 
-    def restore(self) -> list[str]:
+    def restore(
+        self, *, startup: bool = False, stop_requested: Callable[[], bool] | None = None,
+    ) -> list[str]:
         """串行化恢复与在线注册/注销，避免同一声明被交叉换绑。"""
         with self._operation_lock:
             if self._election_stop.is_set():
                 return []
             try:
-                restored = self._restore_locked()
+                restored = self._restore_locked(startup=startup, stop_requested=stop_requested)
             except _DreamingLockHeld:
                 if not self._standby:
                     raise
@@ -888,23 +894,49 @@ class DreamingCoordinator:
 
     def stop_election(self) -> bool:
         """Prevent further attempts without blocking the Runtime stop request."""
-        if self._standby:
-            self._election_stop.set()
+        self._election_stop.set()
         return self._standby
 
     def wait_for_election(self) -> None:
         """Wait for any startup restore or background election already in progress."""
-        if self._standby:
-            with self._operation_lock:
-                thread = self._election_thread
-            if thread is not None:
-                thread.join()
+        with self._operation_lock:
+            thread = self._election_thread
+        if thread is not None:
+            thread.join()
 
-    def _restore_locked(self) -> list[str]:
+    def _acquire_for_restore(
+        self, startup: bool, stop_requested: Callable[[], bool] | None,
+    ) -> bool:
+        """只在单实例启动时等候残留租约，不重扫注册表或重复提交任务。"""
+        if not startup or self._standby:
+            self._ensure_leader()
+            return True
+        deadline = None
+        while not self._election_stop.is_set():
+            if stop_requested is not None and stop_requested():
+                return False
+            if self._registry.acquire_instance_lock():
+                return True
+            lease = self._registry.instance_lease_seconds
+            if lease is None:
+                raise _DreamingLockHeld()
+            if deadline is None:
+                budget = lease + _LEASE_GRACE_SECONDS
+                deadline = time.monotonic() + budget
+                logger.info("Waiting up to %.1fs for the dreaming instance lease", budget)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _DreamingLockHeld()
+            self._election_stop.wait(min(_STARTUP_RETRY_SECONDS, remaining))
+        return False
+
+    def _restore_locked(
+        self, *, startup: bool = False, stop_requested: Callable[[], bool] | None = None,
+    ) -> list[str]:
         """重启恢复注册态任务：单实例锁 → 逐条复验 → 重新提交（换绑 job_id）。
 
-        锁被他人持有（未过期）抛 :class:`RuntimeError`——部署侧须感知"另一
-        实例在跑"。逐条处理：
+        单实例启动仅在租约竞争时有界等待，文件锁冲突或等待超时抛 RuntimeError。
+        主备模式由外层竞选循环重试。逐条处理：
 
         - ``created_by`` 缺失（旧版本 entry）→ 跳过（fail-closed，不允许无主
           定时任务复跑），记录保留；
@@ -933,7 +965,8 @@ class DreamingCoordinator:
             raise ValidationError(
                 "dreaming 恢复要求支持周期任务的调度器（如 async_timer）；当前装配的调度器不支持"
             )
-        self._ensure_leader()
+        if not self._acquire_for_restore(startup, stop_requested):
+            return []
         if self._election_stop.is_set():
             return []
         # 必须在持锁后重新读取，避免 load → acquire 窗口漏掉并发注册。
@@ -1081,8 +1114,9 @@ class DreamingCoordinator:
 
     def release_lock(self) -> None:
         """释放恢复实例锁（优雅关闭路径）。幂等——未持锁 / 锁已易主均无害。"""
-        self.stop_election()
-        self.wait_for_election()
+        if self._standby:
+            self.stop_election()
+            self.wait_for_election()
         with self._operation_lock:
             self._cancel_local_jobs(self._detach_local_jobs())
             self._registry.release_instance_lock()

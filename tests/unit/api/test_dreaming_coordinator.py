@@ -22,16 +22,19 @@ PEP 边界（S03）改造后的 dreaming 编排测试（dreaming F13）：
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from jiuwen_memory.api.memory_api_impl import dreaming
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.api.memory_api_impl.dreaming import (
     DreamingCoordinator,
@@ -65,6 +68,7 @@ from jiuwen_memory.control.scheduler_impl.async_timer_scheduler import AsyncTime
 from jiuwen_memory.control.scheduler_impl.in_process_scheduler import InProcessScheduler
 from jiuwen_memory.control.types import Channel, JobStatus
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
 pytestmark = pytest.mark.unit
@@ -232,6 +236,131 @@ class _SharedTestLock(InMemoryLockProvider):
         self.loop = None
 
 
+def test_fixed_registry_writer_conflict_cannot_fall_back_to_kv(tmp_path):
+    with closing(SQLiteKVStore(str(tmp_path / "registry.db"))) as store:
+        store.claim_single_writer("continuity")
+        first = DreamingRegistry(store)
+        second = DreamingRegistry(store)
+        assert first.acquire_instance_lock()
+        assert first.instance_lease_seconds is None
+        assert first.acquire_instance_lock(), "acquisition by the owner must be idempotent"
+        assert not second.acquire_instance_lock()
+        second.release_instance_lock()
+        assert not second.acquire_instance_lock(), "non-owner close must preserve the file lock"
+        first.release_instance_lock()
+        assert second.acquire_instance_lock()
+        first.release_instance_lock()
+        assert not first.acquire_instance_lock(), "late close must preserve the new owner"
+        second.release_instance_lock()
+
+
+def test_fixed_registry_waits_for_old_lease_without_rewriting_it(tmp_path, monkeypatch):
+    scope = Scope(org="__kernel__", space="dreaming")
+    key = "dreaming_instance_lock"
+    active = json.dumps({"owner": "old", "expires_at": time.time() + 30}).encode()
+    expired = b'{"owner":"old","expires_at":0}'
+    waits = []
+    with closing(SQLiteKVStore(str(tmp_path / "registry.db"))) as store:
+        store.insert(scope, key, active)
+        registry = DreamingRegistry(store)
+        coordinator = DreamingCoordinator(_FakeApi(_FakeScheduler(), store), registry=registry)
+
+        def expire_lease(seconds):
+            assert not waits, "an expired legacy lease must not cause another wait"
+            assert not registry.owns_instance_lock
+            assert store.get(scope, key) == active
+            waits.append(seconds)
+            store.update(scope, key, expired)
+
+        monkeypatch.setattr(coordinator._election_stop, "wait", expire_lease)
+        try:
+            assert coordinator.restore(startup=True) == []
+            assert waits == [1.0]
+            assert registry.owns_instance_lock
+            assert registry.instance_lease_seconds is None
+            assert store.get(scope, key) == expired
+        finally:
+            coordinator.release_lock()
+        assert store.get(scope, key) == expired
+
+
+def test_startup_retries_only_the_lease_and_rescans_after_takeover(monkeypatch):
+    kv = InMemoryKVStore()
+    scheduler = _FakeScheduler()
+    first = _coordinator(_FakeApi(scheduler, kv))
+    second = _coordinator(_FakeApi(_FakeScheduler(), kv))
+    waits = []
+
+    def release_during_wait(seconds):
+        waits.append(seconds)
+        _register(first, scheduler)
+        first.release_lock()
+
+    try:
+        first.restore()
+        monkeypatch.setattr(second._election_stop, "wait", release_during_wait)
+        restored = second.restore(startup=True)
+        assert len(restored) == 1
+        assert restored == [second._scheduler.submitted[0][0]]
+        assert waits == [1.0]
+        assert second.restore(startup=True) == restored
+        assert len(second._scheduler.submitted) == 1
+    finally:
+        second.release_lock()
+        first.release_lock()
+
+
+def test_startup_lease_deadline_respects_configured_provider_and_sqlite(tmp_path, monkeypatch):
+    lock = _SharedTestLock({}, threading.Lock())
+    lock.lose_lease = True
+    waits = []
+    with closing(SQLiteKVStore(str(tmp_path / "registry.db"))) as store:
+        registry = DreamingRegistry(store, lock=lock)
+        coordinator = DreamingCoordinator(_FakeApi(_FakeScheduler(), store), registry=registry)
+        monkeypatch.setattr(dreaming, "time", SimpleNamespace(monotonic=lambda: sum(waits)))
+        monkeypatch.setattr(coordinator._election_stop, "wait", waits.append)
+        try:
+            with pytest.raises(RuntimeError, match="实例锁"):
+                coordinator.restore(startup=True)
+            assert waits == pytest.approx([1.0] * 5 + [0.3])
+            assert not registry.owns_instance_lock
+        finally:
+            coordinator.release_lock()
+
+
+def test_stop_interrupts_startup_lease_wait(monkeypatch):
+    kv = InMemoryKVStore()
+    first = _coordinator(_FakeApi(_FakeScheduler(), kv))
+    second = _coordinator(_FakeApi(_FakeScheduler(), kv))
+    stop = threading.Event()
+    try:
+        first.restore()
+        monkeypatch.setattr(second._election_stop, "wait", lambda seconds: stop.set())
+        assert second.restore(startup=True, stop_requested=stop.is_set) == []
+        assert stop.is_set() and first._registry.owns_instance_lock
+        assert not second._registry.owns_instance_lock
+    finally:
+        second.release_lock()
+        first.release_lock()
+
+
+def test_startup_does_not_retry_backend_failure(monkeypatch):
+    kv = InMemoryKVStore()
+    lock = _SharedTestLock({}, threading.Lock())
+    lock.fail_acquire = True
+    coordinator = DreamingCoordinator(
+        _FakeApi(_FakeScheduler(), kv), registry=DreamingRegistry(kv, lock=lock),
+    )
+    monkeypatch.setattr(
+        coordinator._election_stop, "wait", lambda _: pytest.fail("retried a backend failure"),
+    )
+    try:
+        with pytest.raises(BackendError, match="backend unavailable"):
+            coordinator.restore(startup=True)
+    finally:
+        coordinator.release_lock()
+
+
 def test_blocked_renewal_stops_the_local_lease_at_expiry():
     class BlockingRenewal(_SharedTestLock):
         async def renew(self, handle, *, lease_ms=None):
@@ -275,7 +404,7 @@ def test_standby_takes_over_persisted_jobs(monkeypatch, lose_lease):
     try:
         assert first.restore() == []
         old_job = _register(first, first_api._scheduler)
-        assert second.restore() == [], "contention must allow standby startup"
+        assert second.restore(startup=True) == [], "contention must allow standby startup"
         assert not second_api._scheduler.submitted
         with pytest.raises(BackendError, match="leader is unavailable"):
             second.unregister(_SCOPE, EvolveMode.FORGET)

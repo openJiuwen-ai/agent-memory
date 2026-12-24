@@ -23,7 +23,6 @@ from pathlib import Path
 from jiuwen_memory_entry.local.locks import file_lock
 
 PROTOCOL_VERSION = 1
-RETRYABLE_EXIT = 3
 _HEALTH_PATH = "/local/health"
 _ENV_NAME = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-|\})")
 _ENV_ALLOWLIST = (
@@ -221,8 +220,8 @@ def _service_log(home) -> int:
 
 def _launch(
     home, *, detached: str, allow_systemd: bool = True
-) -> tuple[subprocess.Popen | None, str]:
-    """Start the service subprocess; returns ``(handle, detached_mode)``."""
+) -> tuple[subprocess.Popen | None, str, str | None]:
+    """Return the launcher, detachment mode and optional transient unit name."""
     command = [
         _service_interpreter(home),
         "-m",
@@ -251,10 +250,10 @@ def _spawn(home, command, kwargs, detached, allow_systemd):
         detached_flag = subprocess.DETACHED_PROCESS
         flags = detached_flag | subprocess.CREATE_BREAKAWAY_FROM_JOB
         try:
-            return subprocess.Popen(command, creationflags=flags, **kwargs), detached
+            return subprocess.Popen(command, creationflags=flags, **kwargs), detached, None
         except OSError:
             degraded = subprocess.Popen(command, creationflags=detached_flag, **kwargs)
-            return degraded, "degraded"
+            return degraded, "degraded", None
     systemd_run = (
         shutil.which("systemd-run")
         if allow_systemd and sys.platform.startswith("linux")
@@ -264,17 +263,22 @@ def _spawn(home, command, kwargs, detached, allow_systemd):
         # A transient user unit escapes the host's session/cgroup; ``--scope`` would
         # keep it inside the launcher's cgroup and defeat detachment.
         env[_DETACHED_ENV] = "systemd"
-        unit = f"jiuwen-memory-{home.root.name or 'local'}-{secrets.token_hex(4)}"
+        unit = f"jiuwen-memory-{home.root.name or 'local'}-{secrets.token_hex(4)}.service"
+        # systemd starts the service separately, without the launcher's stderr.
+        log_path = str(service_log_path(home).absolute()).replace("%", "%%")
         launched = subprocess.Popen(
-            [systemd_run, "--user", "--collect", "--quiet", "--unit", unit, "--", *command],
+            [
+                systemd_run, "--user", "--collect", "--quiet", "--unit", unit,
+                f"--property=StandardError=append:{log_path}", "--", *command,
+            ],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=kwargs["stderr"],
             close_fds=True,
         )
-        return launched, "systemd"
-    return subprocess.Popen(command, start_new_session=True, **kwargs), detached
+        return launched, "systemd", unit
+    return subprocess.Popen(command, start_new_session=True, **kwargs), detached, None
 
 
 def ensure_service(home, *, timeout: float = 120.0) -> Discovery:
@@ -299,7 +303,7 @@ def ensure_service(home, *, timeout: float = 120.0) -> Discovery:
         detached = "session"
         allow_systemd = True
         while time.monotonic() < deadline:
-            process, detached = _launch(
+            process, detached, unit = _launch(
                 home, detached=detached, allow_systemd=allow_systemd
             )
             discovery = _wait_ready(home, process, deadline)
@@ -315,35 +319,59 @@ def ensure_service(home, *, timeout: float = 120.0) -> Discovery:
                 return discovery
             if process is not None and process.poll() is not None:
                 code = process.returncode
-                if detached == "systemd" and code != 0:
+                if unit is not None and code == 0:
+                    # The launcher handed off to systemd. Wait for that unit, not a second launch.
+                    discovery = _wait_ready(home, None, deadline, unit=unit)
+                    if discovery is not None:
+                        return discovery
+                    break
+                if detached == "systemd":
                     # The image has systemd-run but no usable user bus; fall back to
                     # a normal detached process instead of failing the whole start.
                     allow_systemd = False
                     detached = "session"
-                    continue
-                if code == RETRYABLE_EXIT:
-                    # A crashed instance's KV TTL lease is still held; retry shortly.
-                    time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
-                    continue
-                if code == 0:
-                    # systemd-run style launcher exits after handing off; keep waiting.
-                    time.sleep(0.2)
                     continue
                 raise ServiceUnavailable(
                     f"memory service exited during startup (code {code}); "
                     f"see {service_log_path(home)}"
                 )
         raise ServiceUnavailable(
-            f"memory service did not become ready within {timeout:.0f}s: {home.discovery_file}"
+            f"memory service did not become ready within {timeout:.0f}s: {home.discovery_file}; "
+            f"see {service_log_path(home)}"
         )
 
 
-def _wait_ready(home, process, deadline: float) -> Discovery | None:
-    while time.monotonic() < deadline:
+def _unit_stopped(unit: str, remaining: float) -> bool:
+    """Only a confirmed terminal state ends the wait. The user bus may be unavailable."""
+    systemctl = shutil.which("systemctl")
+    if systemctl is None:
+        return False
+    try:
+        result = subprocess.run(
+            [systemctl, "--user", "is-active", unit],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, 1.0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.stdout.strip() in (b"failed", b"inactive")
+
+
+def _wait_ready(home, process, deadline: float, *, unit: str | None = None) -> Discovery | None:
+    next_check = 0.0
+    now = time.monotonic()
+    while now < deadline:
         discovery = live_discovery(home)
         if discovery is not None:
             return discovery
         if process is not None and process.poll() is not None:
             return None
+        if unit is not None and now >= next_check:
+            if _unit_stopped(unit, deadline - now):
+                raise ServiceUnavailable(
+                    f"systemd unit {unit} stopped during startup; see {service_log_path(home)}"
+                )
+            next_check = now + 1.0
         time.sleep(0.05)
+        now = time.monotonic()
     return None

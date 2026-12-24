@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from threading import Lock
 from typing import Any
@@ -73,6 +74,7 @@ class Server:
         self._profile_interval: int | None = None
         self._profile_owners: set[tuple[str, str, str]] = set()
         self._profile_lock = Lock()
+        self.startup_stop_requested: Callable[[], bool] | None = None
 
     @staticmethod
     def resident_config(config: Config) -> Config:
@@ -233,15 +235,19 @@ class Server:
         """重启恢复注册态 dreaming 任务（dreaming F13 D8）——**长命 surface** 启动时调用。
 
         短命进程（CLI 命令、一次性脚本）不得调用：恢复会取实例锁并把注册表
-        全部任务装配进本进程调度器，短命进程退出等于全部定时任务停摆（锁靠
-        owner 匹配释放，但任务已死）。锁被他人持有时，默认模式拒绝启动，
-        启用主备模式的实例则以待命身份启动。
+        全部任务装配进本进程调度器，短命进程退出会让全部定时任务停摆。
+        单实例仅对租约竞争有界重试。主备模式可以待命启动。
         ``restore_dreaming`` 不属于 MemoryAPI 公共契约（任意主体可触发的恢复
         会把部署模型决定权让渡给调用方），经 getattr 探测。
         """
         restore = getattr(self.api, "restore_dreaming", None)
         if callable(restore):
-            restore()
+            if self.startup_stop_requested is None:
+                restore()
+            else:
+                restore(stop_requested=self.startup_stop_requested)
+                if self.startup_stop_requested():
+                    return
         memory = self.config.settings.get("memory_api") or {}
         _, _, self._profile_interval = _prepare_document_dreaming(
             memory, allow_default_index=True,

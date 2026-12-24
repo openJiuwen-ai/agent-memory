@@ -67,7 +67,6 @@ from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
 from jiuwen_memory_entry.core.document_writes import bind_document_write  # noqa: E402
 from jiuwen_memory_entry.core.profiles import load_config  # noqa: E402
 from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
-    DreamingRestoreError,
     HttpServer,
     _BoundedThreadingHTTPServer,
     _parse_content_length,
@@ -2789,15 +2788,14 @@ class LocalService:
                 self._httpd = httpd
                 self._publish()
                 try:
+                    server.startup_stop_requested = self._stop.is_set
                     server.start()
-                except DreamingRestoreError:
-                    # A crashed instance's dream KV TTL lease may still hold the lock.
-                    logger.warning("dreaming lock is held by a previous instance; retrying")
-                    self._close_cycle(httpd, server)
-                    return discovery.RETRYABLE_EXIT
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise
+                if self._stop.is_set():
+                    self._close_cycle(httpd, server)
+                    break
                 self._sync_tasks.start()
                 # 新 runtime 已启动并可服务：把已完成代数推进到当前请求值，
                 # 覆盖窗口内合并的多次 reload 请求。
@@ -3077,4 +3075,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

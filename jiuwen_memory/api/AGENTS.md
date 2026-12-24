@@ -223,6 +223,7 @@ MemoryAPI.method(scope=target, security=RequestSecurityContext)
 
 - dreaming 驱动提交派生任务后须立即调用 `link_child`，两步之间不得让出调度循环，以便执行前绑定父任务取消生命周期。注销先持久化 `CANCEL_REQUESTED`，Driver 在 tick 开头和提交前复核 `state + generation + job_id`；阻塞式 Scheduler 调用不得发生在协调器短状态锁内。
 - 主备模式仅将分布式锁竞争视为正常待命。Coordinator 串行处理竞选、恢复和周期写请求，Runtime 在调度器收尾前停止并等待竞选。
+- 单实例仅在常驻启动恢复时有界等待残留租约，等待可由关闭请求中断。文件锁冲突、后端异常以及在线注册和注销不进入启动重试。获锁后重读注册表再换绑任务。
 - dreaming 的 `created_by` 保留五维 actor，并由 API 写入私有 `_request_context_v1` 字符串快照。
   恢复只从服务端注册表读快照，保留原角色、到期时间、凭据复核能力及委托 ID；每 tick
   生成新的受控请求上下文，再走唯一 PEP。只有 actor 的旧记录跳过恢复，不能补猜身份。

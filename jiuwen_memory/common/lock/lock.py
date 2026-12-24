@@ -164,6 +164,11 @@ class LockProvider(ABC):
         self._held: dict[str, _Holding] = {}
 
     @property
+    def default_lease_ms(self) -> int:
+        """Lease used when acquire() has no explicit lease override."""
+        return self._lease_ms
+
+    @property
     def mutex_scope(self) -> MutexScope:
         """本实现的互斥范围；跨实例实现覆盖此属性。
 

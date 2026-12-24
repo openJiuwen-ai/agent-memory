@@ -244,7 +244,8 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
 - **文档记忆默认开启 watchdog，因此服务默认常驻**，不做空闲退出；关闭 watchdog 且无 dreaming 时，才在无租约、无在途请求、无 Portal 会话满 10 分钟后退出。
 - 退出顺序：停止准入 → 排空在途请求与后台任务 → 释放 Registry 与 dreaming 锁 → 关闭存储 → 删除发现文件；排空期间到达的连接收到"服务正在退出"，由客户端重新拉起。
 - 补 watchdog **启动对账**：服务启动时比对 md 文件与影子索引，补齐停机期间的手改；另提供 `service install` 注册 launchd / systemd user / Windows 计划任务实现开机自启，缩短空窗。
-- 崩溃时文件锁随进程释放，下次使用重新拉起。dreaming 若使用 KV TTL 锁，崩溃后需等租约（默认 30 秒）过期才能恢复，拉起逻辑须把这类启动失败当作可重试。卡死不会释放锁，需要 `service stop --force`。
+- 默认固定路径 SQLite 的 Dreaming 文件锁随进程退出释放。配置租约锁时，内核在同一个启动进程内有界重试。Local 透传退出码，启动失败或超时都指向 `run/service.log`。卡死不会释放文件锁，需要 `service stop --force`。
+- `systemd-run` 成功移交后只等待该服务就绪，服务标准错误追加到同一份日志。等待期间每秒最多查询一次该单元状态，确认失败或已停止就立即报告。无法确认状态时继续通过健康探测判断就绪，沿用原启动截止时间，不重复拉起。
 
 ### D8：宿主 hook——服务做接续判断，宿主只做事件转换
 
