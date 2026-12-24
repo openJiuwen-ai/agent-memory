@@ -49,15 +49,16 @@ SDK/httpx 默认的公共 CA 校验（实测 openai SDK 默认 `verify_mode=CERT
 `check_hostname=True`）。
 
 若把 `false` 定义为「跳过验证」，默认值就会把现在正常校验的公网连接悄悄改成不校验，
-是安全倒退。因此本特性**不提供**关闭校验的开关——拿不到证书时应改用 `http://`
-（开发）或补齐证书（生产）。
+是安全倒退。共享配置保持原语义。[http_json 向量化](F13-http-json-embedding.md)
+提供独立的实例测试开关 `params.skip_tls_verify`，默认为 false，始终要求 HTTPS。
+生产环境须配置受信任的证书链。
 
 ### 三、`ssl_verify=true` 时强制 https
 
 加密开关只存在于 `base_url` 的 scheme。若放行 `http://`，证书参数会被传入却不生效，
 请求以明文发出而调用方以为已加密。生产配置误写成 `http://` 是本校验的主要拦截目标。
 
-`base_url` 为空时放行——SDK 会回落到内置官方端点，均为 https。
+提供内置官方 HTTPS 端点的 SDK 允许省略 `base_url`。`http_json` 没有默认端点，必须显式配置完整的 HTTPS 地址。
 
 ### 四、缺证书时放行，回落系统 CA
 

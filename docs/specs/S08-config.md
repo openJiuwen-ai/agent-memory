@@ -6,8 +6,9 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
+| 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
 
 ## Portal 视频与 Embedding 模型配置
 
@@ -489,6 +490,12 @@ ConfigSource
   引用对应顶层命名空间的具名组件，或内联 `{target, params}`。支持相应存储能力时默认用
   `clustered` 和 `llm`。内置实现的 `params.llm` 引用具名 LLM，缺省为 `default`。
 - 文档画像通过 `globals.memory_consolidation.llm` 选择具名 LLM 或内联组件，缺省引用 `llm.default`。
+- 向量化实现 `http_json` 要求实例或全局配置显式声明完整 HTTPS 地址 `embedder_base_url`。装配时和每批调用前均拒绝 ConfigSource 覆盖为其他地址。允许按批解析凭据 `embedder_api_key` 和按需使用的 `embedder_model`。更换网关须更新声明地址及凭据并重新装配。用 `embedder_dim` 校验维度。自定义 CA 配置 `embedder_ssl_verify: true` 和 `embedder_ssl_ca_cert`，默认使用系统信任库。实例的 `params` 支持以下配置，示例见[可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md)。
+  - `skip_tls_verify` 仅接受实例布尔值，默认 false。true 仅供受控测试，跳过证书链和主机名校验并发出警告，禁止同时设置非空 `embedder_ssl_ca_cert`。
+  - `api_key_header` 默认 X-API-Key，直接发送密钥原值。`headers` 只配置非敏感的固定请求头，禁止与鉴权头及传输层保留头冲突。
+  - `request_template` 声明 JSON 请求体，默认 `{text: {$var: text}}`。对象使用字符串键，数组按顺序保留元素，常量支持字符串、有限数值、布尔值和 null。根节点深度为 0，最多向下 8 层，变量节点视为叶子。
+  - `$var` 必须单独构成一个对象。模板至少引用一次 `text`。`model` 引用本批绑定的非空模型名。`request_id` 仅在引用时逐条生成 UUID，同一请求内多处引用取相同值。装配时拒绝未知变量、无效结构及旧参数 `body`、`fields`。
+  - `success` 可选，按 path 定位业务状态，与 equals 作类型和值的严格比较。`response.path` 默认空列表，表示整个响应。路径列表由对象键名和非负数组下标组成。布尔选项 decode_json_string、unwrap_single_row 默认为 false，开启时依次解析字符串中的 JSON 并解开单行向量数组。
 - 对某实现无意义的 key（如 hashing 的 `api_key`）消费方必须忽略，不得当作错误。
 - **Anthropic 认证方式**　`llm.<实例>.params.llm_auth_mode` 可选 `sdk`（默认，沿用 SDK 认证头）或 `x_api_key`（仅发送 `X-Api-Key`）。仅从实例参数读取，与附加头独立，非法值在装配时报错。两种模式均保留 SDK 的协议版本。
 - **Anthropic 进程级请求头**　非空的 `ANTHROPIC_CUSTOM_HEADERS` 需要显式指定 HTTPS `llm_base_url`。装配后新增的头同样只能发送到装配时指定的网关。更换地址须重新装配。
