@@ -27,8 +27,7 @@ async function cancelWhilePreparing(stage) {
     close() { this.open = false; }
   }
   const byId = {};
-  for (const id of ['open-add', 'settings-list', 'tab-settings', 'tab-videos', 'browse-results', 'topic-video']) byId[id] = new Element('div');
-  byId['open-add'].parentElement = new Element('div');
+  for (const id of ['refresh', 'reload-settings', 'settings-list', 'tab-settings', 'tab-videos', 'browse-results', 'topic-video']) byId[id] = new Element('div');
   const main = new Element('main'), nav = new Element('nav'), body = new Element('body');
   const caps = {available: true, upload_enabled: true, parse_enabled: false, max_bytes: 1000};
   let failModelSave=false;
@@ -165,44 +164,53 @@ async function cancelWhilePreparing(stage) {
   if(stage.startsWith('models')){
     byId['tab-settings'].events.click();await flush();
     const toggle=elements.find(x=>x['aria-label']==='启用视频理解');
-    const dialog=elements.find(x=>x.className==='media-model-dialog');
+    const save = elements.find(x => x['aria-label'] === '保存视频理解');
+    const model = elements.find(x => x.id === 'media-vision-model');
+    const key = elements.find(x => x.id === 'media-vision-api_key');
+    const cards = elements.filter(x => x.className === 'settings-group');
+    assert.equal(cards.length, 3);
+    assert.ok(cards.every(x => x.children[1].className === 'settings-fields'));
     const before=calls.filter(([,method])=>method==='POST').length;
+    assert.equal(save.disabled,true);
     if(stage==='models-cold'){
       assert.equal(toggle.hidden,false);assert.equal(toggle.disabled,true);
       await toggle.onclick();assert.equal(calls.filter(([,method])=>method==='POST').length,before);
-      await elements.find(x=>x['aria-label']==='配置视频理解').onclick();
-      const save=elements.find(x=>x.textContent==='保存');
+      model.value='vision-cold';model.oninput();
       settings.video_requires_restart=true;await save.onclick();
-      assert.equal(dialog.open,false);assert.equal(toggle.disabled,true);
+      assert.equal(toggle.disabled,true);
       assert.ok(elements.some(x=>String(x.textContent||'').includes('重启记忆服务生效')));return;
     }
     if(stage==='models-empty'){
-      await toggle.onclick();assert.equal(dialog.open,true);
-      assert.equal(calls.filter(([,method])=>method==='POST').length,before,'unconfigured toggle opens config without enabling');
+      await toggle.onclick();
+      assert.equal(calls.filter(([,method])=>method==='POST').length,before,'unconfigured toggle must not enable');
       elements.find(x=>x.id==='media-vision-base_url').value='https://vision.test/v1';
     }else{
       await toggle.onclick();assert.equal(toggle['aria-checked'],'false');
       assert.equal(settings.models.vision.model,'vision','turning off must keep the model');
       await toggle.onclick();assert.equal(toggle['aria-checked'],'true');
-      await elements.find(x=>x['aria-label']==='配置视频理解').onclick();
     }
-    const model=elements.find(x=>x.id==='media-vision-model');model.value='new-vision';
-    const key=elements.find(x=>x.id==='media-vision-api_key');key.value='private-model-key';
-    const save=elements.find(x=>x.textContent==='保存');failModelSave=true;await save.onclick();
-    assert.equal(dialog.open,true);assert.equal(key.value,'private-model-key','failed saves retain the form');
-    failModelSave=false;await save.onclick();assert.equal(dialog.open,false);
+    const audio = elements.find(x=>x.id==='media-asr-model');
+    audio.value='pending-asr';audio.oninput();
+    model.value='new-vision';model.oninput();
+    elements.find(x=>x.id==='media-vision-no_auth').checked=false;
+    key.value='private-model-key';key.oninput();
+    failModelSave=true;await save.onclick();
+    assert.equal(key.value,'private-model-key','failed saves retain the form');
+    failModelSave=false;await save.onclick();
     assert.equal(key.value,'');assert.equal(settings.models.vision.model,'new-vision');
     assert.equal(settings.models.vision.enabled,true);assert.equal(settings.models.asr.model,'asr');
+    assert.equal(audio.value,'pending-asr','saving a different card preserves the draft');
+    const discard = elements.filter(x=>x.textContent==='放弃更改');
+    await discard[1].onclick();
     assert.equal(toggle['aria-checked'],'true');
-    await elements.find(x=>x['aria-label']==='配置视频理解').onclick();
-    model.value='my-conflicting-draft';failModelSave='conflict';await save.onclick();
-    assert.equal(dialog.open,true);assert.equal(save.disabled,true,'conflicts require reopening with a fresh baseline');
+    model.value='my-conflicting-draft';model.oninput();failModelSave='conflict';await save.onclick();
+    assert.equal(save.disabled,true,'conflicts require a fresh baseline');
     const writes=calls.filter(([,method])=>method==='POST').length;await save.onclick();
     assert.equal(calls.filter(([,method])=>method==='POST').length,writes,'stale form must not silently overwrite external fields');
-    elements.find(x=>x['aria-label']==='关闭模型配置').onclick();failModelSave=false;
-    await elements.find(x=>x['aria-label']==='配置视频理解').onclick();assert.equal(save.disabled,false);
+    failModelSave=false;await discard[0].onclick();
     assert.equal(model.value,'new-vision');return;
   }
+
   const file = elements.find(x => x.type === 'file');
   file.files = [{name: 'cat.mp4', size: 4}]; file.onchange();
   const submit = elements.find(x => x.textContent === '上传视频');

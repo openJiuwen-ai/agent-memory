@@ -110,6 +110,17 @@ class TokenPlanVideoAsr(OpenAITranscriptionVideoAsr):
                             "parameters": parameters,
                         },
                     )
+                    # DashScope reports an audio track without speech as a client error.
+                    # Skip only this chunk, keeping timestamps for later speech intact.
+                    if response.status_code == 400:
+                        error = response.json()
+                        if (
+                            isinstance(error, Mapping)
+                            and error.get("code") == "CLIENT_ERROR"
+                            and error.get("message") == "ASR_RESPONSE_HAVE_NO_WORDS"
+                        ):
+                            check_ingest_cancelled()
+                            continue
                     response.raise_for_status()
                     payload = response.json()
                 except (httpx.HTTPError, ValueError) as exc:

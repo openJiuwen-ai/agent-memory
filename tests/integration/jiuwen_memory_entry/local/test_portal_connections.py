@@ -663,7 +663,7 @@ def _task_scenario(home, discovery, *, team=False):
 
 
 @pytest.fixture
-def swarm_scenario(tmp_path, monkeypatch):
+def swarm_scenario(tmp_path, monkeypatch, request):
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
     from jiuwen_memory_entry.local.service import LocalService
 
@@ -698,6 +698,22 @@ def swarm_scenario(tmp_path, monkeypatch):
     _local_only(home.service_config)
     config = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
     del config["memory_api"]["extractor"]
+    if getattr(request, "param", None) == "video":
+        from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _configure_default_video
+
+        api = config["memory_api"]
+        api["globals"]["video_archive"] = False
+        api["normalizer"] = {}
+        api["extractor"] = {}
+        media = tmp_path / "media"
+        media.mkdir()
+        _configure_default_video(api, {
+            "local_media_roots": [{"root": str(media), "scope": {
+                "org": "local", "user": "alpha-member", "space": "alpha", "agent": "main_agent",
+            }}],
+            "video_base_url": "https://example.invalid/v1", "video_model": "vision",
+            "asr_base_url": "https://example.invalid/v1", "asr_model": "asr",
+        })
     home.service_config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     service = LocalService(home)
     thread = Thread(target=service.serve, daemon=True)
@@ -713,6 +729,62 @@ def swarm_scenario(tmp_path, monkeypatch):
         service.request_stop()
         thread.join(60)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("swarm_scenario", ["video"], indirect=True)
+def test_swarm_local_video_jobs_use_install_scope(swarm_scenario, tmp_path, monkeypatch):
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
+    from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryMemoryProvider
+
+    def process(_normalizer, path, run_root):
+        assert path.is_relative_to(run_root) and path.read_bytes() == b"fixture"
+        return (
+            [{"id": "clip", "time_range": [0, 1], "visual_summary": "purple cloud"}],
+            [{"task_id": "event", "time_span": [0, 1], "child_clip_ids": ["clip"],
+              "narrative_summary": "purple sunset"}],
+        )
+
+    monkeypatch.setattr(VideoNormalizer, "_run_pipeline", process)
+    video = tmp_path / "media" / "sample.mp4"
+    video.write_bytes(b"fixture")
+    providers = [
+        AgentMemoryMemoryProvider(connection="local", install_id=project.install.install_id,
+                                  local_scene=True)
+        for project in (swarm_scenario.alpha, swarm_scenario.bravo)
+    ]
+
+    async def run():
+        alpha, bravo = providers
+        try:
+            for provider in providers:
+                await provider.initialize(agent_id="main_agent", session_id="")
+            names = {schema["name"] for schema in alpha.get_tool_schemas()}
+            assert {"agent_memory_video_submit", "agent_memory_video_status"} <= names
+            args = {"uri": video.as_uri(), "project": "repo-a"}
+            submitted = json.loads(await alpha.handle_tool_call("agent_memory_video_submit", args))
+            assert "job_id" in submitted, submitted
+            alias = {**args, "uri": video.as_uri().replace("sample.mp4", "%73ample.mp4")}
+            repeated = json.loads(await alpha.handle_tool_call("agent_memory_video_submit", alias))
+            assert repeated["reused"] and repeated["job_id"] == submitted["job_id"], repeated
+            query = {"job_id": submitted["job_id"]}
+            async with asyncio.timeout(10):
+                while True:
+                    result = json.loads(
+                        await alpha.handle_tool_call("agent_memory_video_status", query)
+                    )
+                    if result.get("status") not in {"pending", "running"}:
+                        break
+                    await asyncio.sleep(0.02)
+            assert result.get("status") == "succeeded" and len(result["unit_ids"]) == 2, result
+            denied = json.loads(await bravo.handle_tool_call("agent_memory_video_status", query))
+            assert denied["success"] is False and "unit_ids" not in denied
+            denied = json.loads(await bravo.handle_tool_call("agent_memory_video_submit", args))
+            assert denied["success"] is False and "job_id" not in denied
+        finally:
+            for provider in providers:
+                await provider.shutdown()
+
+    asyncio.run(run())
 
 
 def test_swarm_hook_business_project_does_not_select_install_space(swarm_scenario):

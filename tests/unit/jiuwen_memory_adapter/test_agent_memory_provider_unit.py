@@ -998,6 +998,57 @@ def test_video_tools_require_sdk_callable_capability(monkeypatch, capabilities, 
     }
 
 
+@pytest.mark.parametrize("advertised", [None, "true", False, True])
+def test_work_http_video_capability_and_job_details(monkeypatch, advertised):
+    import httpx
+
+    calls = []
+
+    def respond(request):
+        if request.url.path == "/healthz":
+            return httpx.Response(200, json={"video_ingest": advertised})
+        calls.append(request.url.path)
+        assert request.headers["Authorization"] == "Bearer test-only"
+        body = json.loads(request.content)
+        assert body["scope"]["user"] == "owner"
+        assert body["scope"]["session"] == "caller"
+        return httpx.Response(200, json={
+            "id": body["job_id"], "mode": "ingest" if body["job_id"] == "job" else "extract",
+            "status": "failed", "detail": {
+                "unit_ids": "a,b", "partial_write": "true", "retry_requires_reconciliation": "true",
+                "error": "private backend diagnostic",
+            },
+        })
+
+    async def run():
+        client = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx, "AsyncClient",
+            lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+        )
+        provider = AgentMemoryMemoryProvider(
+            base_url="https://memory.test", api_key="test-only", identity_user="owner",
+        )
+        tool = "agent_memory_video_status"
+        assert tool not in provider.system_prompt_block()
+        try:
+            await provider.initialize(user_id="caller")
+            assert (tool in provider.system_prompt_block()) is (advertised is True)
+            result = json.loads(await provider.handle_tool_call(tool, {"job_id": "job"}))
+            if advertised is not True:
+                assert result["success"] is False and not calls
+                return
+            assert result["unit_ids"] == ["a", "b"]
+            assert result["partial_write"] and result["retry_requires_reconciliation"]
+            assert "private" not in result["error"]
+            denied = json.loads(await provider.handle_tool_call(tool, {"job_id": "other"}))
+            assert denied["success"] is False and "unit_ids" not in denied
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(run())
+
+
 class TestSdkMode:
     @pytest.mark.parametrize("settings, warning", [
         ({"local_media_roots": [], "asr_model": None, "video_model": " "}, None),
