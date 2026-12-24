@@ -212,6 +212,18 @@ def test_init_keeps_the_data_directory_private(tmp_path):
         assert mode == 0o700, f"{directory} is not owner-only: {oct(mode)}"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows data directory initialization")
+def test_windows_init_rejects_existing_file_as_data_directory(tmp_path):
+    home = MemoryHome(tmp_path / "home")
+    home.root.mkdir(parents=True)
+    home.data_dir.write_text("not a directory", encoding="ascii")
+
+    with pytest.raises(FileExistsError):
+        init_home(home, document_root=tmp_path / "docs", model=MODEL)
+
+    assert not home.service_config.exists()
+
+
 def test_template_marks_remote_components_in_the_egress_report(tmp_path):
     from jiuwen_memory.api import EgressInventory
     from jiuwen_memory.common.embedder.embedder_impl import openai_embedder  # noqa: F401

@@ -6,14 +6,14 @@
 |---|---|
 | home.py | 数据目录解析（`JIUWEN_MEMORY_HOME` / `~/.jiuwen-memory`）、`MemoryHome` 路径、`init_home` 模板渲染（0600 原子写） |
 | service_template.yaml | 服务配置模板：文档模式 + SQLite 固定路径 + `local_token` + 接续策略开启 |
-| locks.py | 私有目录与跨进程文件锁；Portal 与本机服务共用 |
+| locks.py | 私有目录创建与只读核验、跨进程文件锁；Portal 与本机服务共用，Windows Local 导入的目录创建与 SQLite 文件核验在 POSIX 上显式拒绝 |
 | discovery.py | 发现文件 `run/service.json`、无认证据活、`ensure_service` 拉起（POSIX/Windows/Linux） |
 | service.py | 常驻进程：`/local/*` 路由、租约、上次监听端口复用、reload 保端口与 nonce、空闲退出、hook recall/capture/retry、后台恢复和同步任务生命周期；Portal 模型设置写入 service.yaml 旁的版本化私有覆盖库 |
 | client.py | `ServiceClient`（status/health/lease/release/reload/post）；同步恢复长请求共用 `SYNC_REQUEST_TIMEOUT`，调用时传入 `post(timeout=...)`，不改变默认查询等待时间 |
 | cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `hook` / `hooks` / `sync`（提交后台任务并轮询结果）/ `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
 | portal_catalog.py | 从宿主注册表、扫描快照和安装记录生成客户端卡片，按实例关联接入目标 |
 | portal_agents.py | 本机管理链接、浏览器操作、HTTP 定期扫描及独立安装进程 |
-| portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权、读者快照和共享引用 |
+| portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权、读者快照和共享引用；Windows Local 导入核验实际访问的存储 |
 | swarm_model.py | 按本机服务配置锁保存 Swarm 全局默认模型，service.yaml 保存受保护的凭据引用 |
 | http_agents.py | HTTP 实例的 Agent 安装记录、令牌与宿主 MCP 配置 |
 | mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并检查记忆工具列表 |
@@ -51,6 +51,7 @@
 - HTTP Agent 历史导入与 MCP 写入共用宿主装配的写入范围。本机 Operator 绑定目标安装时，历史导入使用该安装的有效令牌、主体与项目范围；未绑定目标安装的普通 Operator 不开放导入。历史来源使用服务端探测生成的不透明键，不依赖来源安装或令牌。预览和确认按源目录复核，导入授权与 CLI 同步授权分开保存。批次和账本按来源、目标安装和完整 Scope 分区，保存在专用私有目录；源端消失的条目默认保留。同摘要的已导入条目仅在账本引用的输出全部确认不存在时可补导，仍存的遗忘或历史版本保留原状态。状态查询读批次及账本，不读取宿主文件。
 - 默认 Local 文档 / SQLite 装配中，绑定目标安装的本机 Operator Portal 将历史导入写入目标项目共享 `Scope(org, space)`，文档 `project` 为空，来源应用由历史来源键记录。未绑定目标的普通 Operator 不开放导入；来源探测不依赖第三方 Agent 接入状态。
 - 共享导入确认前展示目标空间、当前可读成员和数据去向；`profile` 单独提示，成员快照保存在导入授权中，预览后目标或可读成员变化须重新确认。Portal 授权、任务与 CLI 定时同步授权分开保存；共享输出来自一份 `data/local_sync.db`，Portal 来源使用稳定的 `portal` 账本命名空间并与 CLI 共用空间锁及引用表。旧私有导入不迁移；状态查询读批次及账本，不读取宿主文件。
+- Windows 首次初始化为缺失的 `root` 和 `data` 创建当前用户私有目录；已有目录不自动修复。Windows Local 历史导入分别核验实际访问的任务库或账本及其父目录、存在的 SQLite 附属文件，正常缺失不报错，拒绝重解析点。目录归当前用户，数据库及附属文件 Owner 允许当前用户或内置 Administrators，DACL 只授予当前用户。查询不建库或表；确认完成数据库初始化与复核后再创建任务。列表和选项在存储不可用时保留来源，显式操作返回 `AgentImportStorageError`（403）。后台失败时任务库可写则记录中断；不能完成收尾时须修正存储问题并重启服务，由初始化恢复，不自动重跑。
 - Portal 批次重试沿用当前安装的原授权，在账本中筛选该批次仍处于 `retryable` 且摘要未变的来源。重试继续通过冻结计划校验，不扩大来源范围。批次单独记录新建记忆输出数，来源条目数用于详情。
 - 同一服务用共享活动锁串行执行 Portal 导入，确认后的批次先持久化为 `queued` 再进入 FIFO；其他来源和目标值可继续预览并排队，同一来源键与目标范围已有待办时拒绝重复确认。执行时才更新批次开始时间并统计本批账本进度；轮到任务前复核来源、授权、目标范围和去向，变化置为 `changed` 或 `interrupted`。重启无法恢复等待计划，未执行批次标为中断，不自动重放。Portal 断开会设置待执行热重载，服务等待共享 FIFO 队列清空后才关闭旧运行时；进程退出仍沿用关闭规则。
 - Portal 正常关闭中断运行中批次时复用 `interrupted` 状态，最终计数取账本进度。关闭控制信号不得计入条目失败或来源截断；预览与执行确认的来源截断按来源标识合并去重，内部标识不进入任务响应。未开始条目保持未处理，只有账本确认的 `retryable` 来源可进入批次重试。
@@ -69,7 +70,7 @@
 - 一个数据目录只跑一个服务进程：启动锁 + 发现文件 + nonce 探活；服务在启动成功后把实际端口记录在 `run/preferred-port`，重启优先复用，端口被占用时回退到系统分配端口。发现文件始终是客户端解析实际地址的唯一入口；reload 保持端口、nonce 和 Portal 浏览器会话注册表，空闲退出还需确认没有活动租约、在途请求、Portal 操作、导入队列或待执行重载，也没有后台扫描进程。重载期间继续跟踪原扫描进程。
 - Portal 模型配置只允许本机 operator 或已连接的 JiuwenSwarm 安装；模型配置覆盖写入 service.yaml 旁的私有版本化数据库，并由当前 Runtime 热应用。Swarm 全局默认模型写入 service.yaml，凭据经私有数据库加密保存；会话模型只用于当前 capture。
 - 本地连接遇到连接建立失败时重新发现服务并重试一次；已发出的请求超时不重试，避免写入结果未知时重复提交。
-- 数据目录只对本人可见：`init_home` 新建的 root/run/installs/data 为 0700；服务启动时 `harden_private_paths` 再把这四个目录收紧为 0700、`data/` 下已有文件收紧为 0600（兼容旧版本创建的目录），并把进程 umask 设为 077，之后服务写出的所有文件（含 SQLite journal/WAL 与 Markdown 文档目录中的文件）都只对本人可读；`TurnStore` 打开时把数据库文件设为 0600。宿主配置文件（如 Codex `hooks.json`、WorkBuddy `mcp.json`、Hermes `config.yaml`）解析失败时一律报错，不得当作空配置覆盖；WorkBuddy JSONC 使用对应解析器，不能按严格 JSON 误判。`maintenance/*.secret` 是同一系统账号信任边界内的一次性空间维护授权：只接受普通 0600 文件，变更前原子领取，不能当成跨用户凭据。
+- POSIX 上数据目录只对本人可见：`init_home` 新建的 root/run/installs/data 为 0700；服务启动时 `harden_private_paths` 再把这四个目录收紧为 0700、`data/` 下已有文件收紧为 0600（兼容旧版本创建的目录），并把进程 umask 设为 077，之后服务写出的所有文件（含 SQLite journal/WAL 与 Markdown 文档目录中的文件）都只对本人可读；`TurnStore` 打开时把数据库文件设为 0600。Windows 不设进程 umask，`harden_private_paths` 的 `chmod` 也不修改 NTFS ACL；Local 数据目录的初始化与前述 Windows Local 导入规则分别只创建缺失目录或只读核验导入路径，服务启动本身不为既有 Local 目录修复 ACL。Windows Local 导入新增的目录创建和 SQLite 文件核验接口只接受 Windows 调用，其他平台直接调用须在转发前明确拒绝，现有 POSIX 存储路径不变。宿主配置文件（如 Codex `hooks.json`、WorkBuddy `mcp.json`、Hermes `config.yaml`）解析失败时一律报错，不得当作空配置覆盖；WorkBuddy JSONC 使用对应解析器，不能按严格 JSON 误判。`maintenance/*.secret` 是同一系统账号信任边界内的一次性空间维护授权：只接受普通 0600 文件，变更前原子领取，不能当成跨用户凭据。
 - 令牌摘要为准、令牌文件为准：`installs/<id>/token` 是唯一凭据来源；安装记录只是进度缓存，任何一步可安全重跑。
 - `connect` 的 capture/project 与 connector 写入是确认后的候选策略：确认前只生成临时安装/令牌，不更新安装记录或 connector；已连接安装取消重连时保持原连接、原令牌与原策略不变。确认前任何异常也不得把已连接安装改成 `installing`，否则下次取消会误删原连接。
 - 安装令牌主体只带身份（org + user/agent），space/session 必须为空；项目是每次调用的 target 维度。唯一例外是 `migrate` 用 `allow_scope=True` 登记已核实的完整旧主体，否则 owner 指纹与原绑定无法匹配。

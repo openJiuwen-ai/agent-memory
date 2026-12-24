@@ -5,9 +5,26 @@ import pytest
 
 from jiuwen_memory.api import LLMServiceError, LLMTimeoutError, LockTimeoutError, RateLimitedError
 from jiuwen_memory_entry.core.error_response import error_response
+from jiuwen_memory_entry.local.http_agents import AgentImportStorageError
 from tests.unit.jiuwen_memory_entry.fixtures import upstream_api_error
 
 pytestmark = pytest.mark.unit
+
+
+def test_agent_import_storage_error_explains_retry_and_restart() -> None:
+    status, body, retry_after = error_response(AgentImportStorageError())
+
+    assert status == 403
+    assert retry_after is None
+    assert body["error"] == "AgentImportStorageError"
+    assert "Local import storage cannot be verified" in body["message"]
+    assert (
+        "local import directories and the SQLite database and its sidecar files"
+        in body["message"]
+    )
+    assert "regular directories or files without links" in body["message"]
+    assert "then try again" in body["message"]
+    assert "restart the Local service and try again" in body["message"]
 
 
 @pytest.mark.parametrize("kind", ["sdk", "domain"])

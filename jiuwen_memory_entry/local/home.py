@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from jiuwen_memory.api import ConflictError, ValidationError
+from jiuwen_memory_entry.local.locks import initialize_private_directory
 
 _TEMPLATE = Path(__file__).with_name("service_template.yaml")
 _SERVICE_FILE_MODE = 0o600
@@ -220,6 +221,7 @@ def init_home(
 ) -> None:
     """Create the data directories and render ``service.yaml`` from the template.
 
+    Windows creates missing root and data directories with a private ACL.
     Existing configuration is never overwritten silently: re-running ``init`` after a
     user has edited the file raises :class:`ConflictError` unless ``force`` is set.
     """
@@ -227,9 +229,13 @@ def init_home(
         raise ConflictError(
             message=f"service configuration already exists: {home.service_config}"
         )
+    home.root.parent.mkdir(parents=True, exist_ok=True)
     for directory in (home.root, home.run_dir, home.installs_dir, home.data_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chmod(directory, _PRIVATE_DIR_MODE)
+        if sys.platform == "win32" and directory in (home.root, home.data_dir):
+            initialize_private_directory(directory)
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, _PRIVATE_DIR_MODE)
     document_root = Path(document_root).expanduser().resolve()
     document_root.mkdir(parents=True, exist_ok=True)
 

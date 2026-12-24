@@ -150,11 +150,14 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
   ```
   service.yaml   服务独占配置：模型端点与密钥引用、文档目录、全部持久存储
   run/           start.lock、service.json（pid、端口、协议版本、启动时间）、
-                 preferred-port（上次成功监听的端口），目录权限 0700
+                 preferred-port（上次成功监听的端口）；POSIX 新建目录权限 0700
   installs/      每个宿主安装一份：令牌文件、安装记录（写了哪些宿主配置）
   data/          SQLite（KV、Registry、权限、审计、证据图）与影子索引
   ```
 
+- POSIX 上 `init_home` 新建的 `root`、`run`、`installs`、`data` 使用 0700。Windows 首次
+  初始化为缺失的 `root` 和 `data` 设置当前服务用户 Owner、可继承的私有 DACL；既有目录
+  不检查 ACL，也不修复。`harden_private_paths` 不修改 NTFS ACL。
 - `jiuwen-memory init` 首次生成 `service.yaml`：KV、审计、权限、Registry 一律 SQLite（`fixed_path: true`），不得使用 `memory` / `:memory:`；`continuity.default` 为 `mode: continuity`（需要关系时改 `role`）、`single_writer: true`。
 - 模型密钥写在 `service.yaml` 引用的密钥来源中，**不从拉起方继承环境变量**，否则谁先拉起服务，模型和行为就由谁决定。
 
@@ -1095,6 +1098,7 @@ D15 当前实现与设计核对结果：
 - `tests/integration/jiuwen_memory_entry/local/test_sync_endpoints.py` 用真实本机服务验证镜像同步忽略注入上下文、冻结计划拒绝已变化的来源。#468 增加临时 Hermes 文件和 DSH 压缩会话，通过 CLI 验证同空间跨安装同步、同安装逐条隔离、读回与恢复。预览后其他安装出现未确认操作时，验证正常写入可读回、旧输出仍在，解除暂缓后可重新预览删除。
 - 同一安装预览两条事实后，其中一条变为未确认，执行原计划仅写入并读回另一条，保留未确认记录。同步引擎测试覆盖完整计划和仅含待写条目的计划，验证受阻条目或其他条目正文变化、来源消失及新增操作仍会阻止执行。
 - 默认本地文档 / SQLite 装配中的目标绑定 Operator Portal 将历史导入写入项目共享 `Scope(org, space)`：确认前返回目标空间与当前可读成员，`profile` 单独提示；成员变化使确认失效。Portal 任务与授权独立保存，输出引用与 CLI 共用 `local_sync.db`、引用表和实际空间锁，Portal 来源以稳定命名空间独立登记。`test_portal_connections.py` 验证跨目标共享进度、共享详情与 Hook 双 Scope 召回，`test_ledger.py` 验证共享引用和未确认操作隔离，`test_portal_imports.py` 验证读者变化使确认失效。
+- Windows Local 历史导入按实际访问核验任务库或账本及其目录和存在的 SQLite 附属文件，正常缺失的附属文件不视为异常；查询不创建库或表，确认先完成初始化与复核再创建任务。目录 Owner 只能是当前用户；数据库及附属文件 Owner 可为当前用户或内置 Administrators，DACL 只向当前用户授予访问权。无法写回任务状态时，修正存储问题后重启服务恢复，不自动重跑；Windows 实际桌面包及 NTFS 行为仍须在 Windows 验收。
 - `test_portal_imports.py` 还验证执行期间来源项目变化会停止后续提交，读成员变化会把任务置为 `changed` 且不提供原计划重试；`test_swarm_hook_scene.py` 验证 Hook 共享召回门禁及混合权限、运行异常的传播顺序。
 - 显式搜索的双 Scope 读取由独立执行器成对调度。`test_shared_project_search.py` 以同步屏障证明两路并行进入，并覆盖合并顺序、错误优先级、单侧故障、容量不足时整体拒绝和关闭等待；`test_portal_connections.py` 用真实 SQLite / Local 服务验证共享检索标记同时返回私人记录与导入的共享记录，未启用时保持只读私人 Scope。
 - `sync/test_space_recovery.py` 另外覆盖回执丢失恢复、部分写入置未确认、替换收尾待清理、索引不可见、删除失败、共享输出去重引用和账本重开后的待清理恢复。

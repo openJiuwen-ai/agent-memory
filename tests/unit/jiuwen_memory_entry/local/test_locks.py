@@ -11,14 +11,34 @@ from unittest.mock import Mock
 import pytest
 
 from jiuwen_memory.common.errors import ConflictError, PermissionDeniedError
+from jiuwen_memory_entry.local import locks
 from jiuwen_memory_entry.local.locks import (
     acquire_file_lock,
     file_lock,
+    initialize_private_directory,
     private_directory,
     release_file_lock,
+    verify_private_directory,
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("function_name", [
+    "initialize_private_directory",
+    "verify_private_directory",
+    "verify_private_file",
+])
+def test_windows_private_storage_helpers_reject_posix_explicitly(
+    tmp_path, monkeypatch, function_name,
+):
+    monkeypatch.setattr(locks.sys, "platform", "darwin")
+
+    with pytest.raises(
+        NotImplementedError,
+        match="Windows Local import storage helpers are only supported on Windows",
+    ):
+        getattr(locks, function_name)(tmp_path / "private")
 
 
 def _windows_process_sid():
@@ -89,6 +109,26 @@ def test_lock_is_exclusive_and_reusable(tmp_path) -> None:
         pass
 
 
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junction verification")
+def test_windows_private_directory_rejects_directory_junction(tmp_path):
+    import _winapi
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    junction = tmp_path / "locks"
+    try:
+        _winapi.CreateJunction(str(outside), str(junction))
+    except OSError as exc:
+        pytest.skip(f"cannot create Windows directory junction: {exc}")
+    try:
+        with pytest.raises(PermissionDeniedError):
+            verify_private_directory(junction)
+    finally:
+        os.rmdir(junction)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX flock holder used by the fixture")
 def test_lock_conflict_with_holding_process(tmp_path) -> None:
     path = tmp_path / "start.lock"
@@ -116,6 +156,8 @@ def test_lock_conflict_with_holding_process(tmp_path) -> None:
         holder.wait(timeout=5)
     descriptor = acquire_file_lock(path, timeout=2.0, conflict_message="busy")
     release_file_lock(descriptor)
+
+
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are the assertion")
@@ -231,6 +273,169 @@ def test_private_directory_rejects_other_owner_before_dacl_write(tmp_path, monke
 
     assert reads == 1
     assert writes == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import permissions")
+def test_initialize_private_directory_creates_owner_only_inheritable_acl(tmp_path):
+    import win32security
+
+    directory = initialize_private_directory(tmp_path / "data")
+    descriptor = win32security.GetNamedSecurityInfo(
+        str(directory),
+        win32security.SE_FILE_OBJECT,
+        win32security.OWNER_SECURITY_INFORMATION | win32security.DACL_SECURITY_INFORMATION,
+    )
+    owner = _windows_process_sid()
+    assert descriptor.GetSecurityDescriptorOwner() == owner
+    assert verify_private_directory(directory) == directory
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import permissions")
+def test_import_storage_creation_does_not_repair_existing_directory(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    directory = tmp_path / "data"
+    directory.mkdir()
+    write_security = Mock()
+    monkeypatch.setattr(_windows_ipc.win32security, "SetSecurityInfo", write_security)
+    assert initialize_private_directory(directory) == directory
+    with pytest.raises(PermissionDeniedError):
+        verify_private_directory(directory)
+    write_security.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import directory permissions")
+def test_import_storage_check_does_not_repair_existing_directory(tmp_path, monkeypatch):
+    import win32con
+    import win32security
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    directory = tmp_path / "data"
+    directory.mkdir()
+    foreign_ace = (
+        (win32security.ACCESS_ALLOWED_ACE_TYPE, win32security.INHERITED_ACE),
+        win32con.GENERIC_ALL,
+        win32security.ConvertStringSidToSid("S-1-5-32-545"),
+    )
+    descriptor = _fake_windows_descriptor(_windows_process_sid(), foreign_ace)
+    write_security = Mock()
+    monkeypatch.setattr(_windows_ipc.win32security, "GetSecurityInfo", lambda *_: descriptor)
+    monkeypatch.setattr(_windows_ipc.win32security, "SetSecurityInfo", write_security)
+
+    with pytest.raises(PermissionDeniedError):
+        _windows_ipc.verify_private_directory(directory)
+    write_security.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
+def test_private_database_accepts_sqlite_owner_and_inherited_acl(tmp_path):
+    import sqlite3
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    directory = initialize_private_directory(tmp_path / "data")
+    database = directory / "local_sync.db"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("CREATE TABLE sample (id INTEGER)")
+        connection.commit()
+        assert _windows_ipc.verify_private_file(database) == database
+        assert _windows_ipc.verify_private_file(f"{database}-wal") == f"{database}-wal"
+        assert _windows_ipc.verify_private_file(f"{database}-shm") == f"{database}-shm"
+    finally:
+        connection.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
+@pytest.mark.parametrize("administrator_owner", [False, True])
+def test_private_database_accepts_only_allowed_owner_with_current_user_acl(
+    tmp_path, monkeypatch, administrator_owner,
+):
+    import ntsecuritycon
+    import win32security
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    path = tmp_path / "local_sync.db"
+    path.write_bytes(b"ledger")
+    owner = _windows_process_sid()
+    file_owner = (
+        win32security.ConvertStringSidToSid("S-1-5-32-544")
+        if administrator_owner else owner
+    )
+    inherited_ace = (
+        (win32security.ACCESS_ALLOWED_ACE_TYPE, win32security.INHERITED_ACE),
+        ntsecuritycon.FILE_ALL_ACCESS,
+        owner,
+    )
+    monkeypatch.setattr(
+        _windows_ipc.win32security,
+        "GetSecurityInfo",
+        lambda *_: _fake_windows_descriptor(file_owner, inherited_ace),
+    )
+
+    assert _windows_ipc.verify_private_file(path) == path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
+def test_private_database_rejects_other_owner_and_foreign_ace(tmp_path, monkeypatch):
+    import ntsecuritycon
+    import win32security
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    path = tmp_path / "local_sync.db"
+    path.write_bytes(b"ledger")
+    owner = _windows_process_sid()
+    other = win32security.ConvertStringSidToSid("S-1-1-0")
+    foreign_ace = (
+        (win32security.ACCESS_ALLOWED_ACE_TYPE, win32security.INHERITED_ACE),
+        ntsecuritycon.FILE_ALL_ACCESS,
+        other,
+    )
+    inherit_only_ace = (
+        (
+            win32security.ACCESS_ALLOWED_ACE_TYPE,
+            win32security.INHERITED_ACE | win32security.INHERIT_ONLY_ACE,
+        ),
+        ntsecuritycon.FILE_ALL_ACCESS,
+        owner,
+    )
+    for descriptor in (
+        _fake_windows_descriptor(other, foreign_ace),
+        _fake_windows_descriptor(owner, foreign_ace),
+        _fake_windows_descriptor(owner, inherit_only_ace),
+    ):
+        monkeypatch.setattr(
+            _windows_ipc.win32security, "GetSecurityInfo", lambda *_, item=descriptor: item,
+        )
+        with pytest.raises(PermissionDeniedError):
+            _windows_ipc.verify_private_file(path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
+def test_private_file_accepts_normal_disappearance_only_when_optional(tmp_path):
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    missing = tmp_path / "local_sync.db-journal"
+    assert _windows_ipc.verify_private_file(missing, optional=True) is None
+    with pytest.raises(PermissionDeniedError):
+        _windows_ipc.verify_private_file(missing)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
+def test_private_file_rejects_dangling_link_even_when_optional(tmp_path):
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    link = tmp_path / "local_sync.db-journal"
+    try:
+        link.symlink_to(tmp_path / "missing-target")
+    except OSError as exc:
+        pytest.skip(f"cannot create Windows symlink: {exc}")
+    with pytest.raises(PermissionDeniedError):
+        _windows_ipc.verify_private_file(link, optional=True)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows private ACE validation")

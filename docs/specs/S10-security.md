@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-18 |
+| 最近一次修订日期 | 2026-12-23 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -316,8 +316,15 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   不作为写入授权身份，也不由聊天或浏览器提交。每次写入前重新校验目标连接、凭据主体、
   目标项目、来源根、可读成员和持久化授权；撤权、断开或范围变化后停止后续提交。来源键互斥
   同一来源的导入和同步写入，目标安装同步锁覆盖断开及安装边界，共享空间写锁串行实际写入。
-  Portal 任务、预览和授权保存在独立私有目录；确认后的来源行写入 `data/local_sync.db`，按
+  Portal 任务和授权保存在独立私有目录；确认后的来源行写入 `data/local_sync.db`，按
   Portal 命名空间与 CLI 来源隔离，输出引用和未确认操作仍跨入口共享以防误删。
+  Windows 上 `init_home` 为缺失的 `root` 和 `data` 创建当前用户私有目录，不修复已有目录。
+  Windows Local 导入按实际访问核验任务库或共享账本及其父目录和存在的 SQLite 附属文件，
+  正常缺失的附属文件不视为异常；拒绝重解析点。目录须归当前用户；数据库及附属文件
+  Owner 可为当前用户或内置 Administrators，DACL 仅授予当前用户。查询不建库或表；
+  确认完成数据库初始化和核验后才保存任务和授权。
+  列表和选项保留来源；显式导入操作在存储异常时返回 `AgentImportStorageError`（403）。
+  后台任务不能完成收尾时，修正存储问题并重启 Local 服务，由初始化恢复，不自动重跑。
 - `${data_dir}/maintenance/*.secret` 与令牌文件受同一系统账号文件权限保护，同样不防同账号
   冒充。它是一次性本地管理授权，不是跨用户认证因子。服务只接受普通 0600 文件并在变更前
   原子领取；`ensure-membership` 的已有空间路径不授予 manager，缺失空间可登记首个 owner；

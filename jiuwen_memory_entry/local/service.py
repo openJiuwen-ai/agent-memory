@@ -1884,6 +1884,10 @@ class _LocalAgentImportTarget:
     def memory_scope(self) -> Scope:
         return self.scope
 
+    @property
+    def requires_private_import_storage(self) -> bool:
+        return True
+
     @staticmethod
     def prepare_home(_home: MemoryHome) -> None:
         return None

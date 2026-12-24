@@ -20,6 +20,14 @@ _HTTP_ERROR_POLICIES = {
     "MethodNotAllowed": (405, False, "method not allowed"),
     "ConflictError": (409, False, "resource conflict"),
     "AgentImportBusyError": (409, False, "another Agent import is running"),
+    "AgentImportStorageError": (
+        403,
+        False,
+        "Local import storage cannot be verified. Check the permissions of the Windows local "
+        "import directories and the SQLite database and its sidecar files, and make sure "
+        "those paths are regular directories or files without links, then try again. If "
+        "the error persists, restart the Local service and try again.",
+    ),
     "LockTimeoutError": (400, True, "Timed out waiting for the memory write lock."),
     "RelocationInProgressError": (409, True, "memory relocation in progress"),
     "PartialFailureError": (409, False, None),

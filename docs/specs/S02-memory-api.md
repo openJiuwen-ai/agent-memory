@@ -354,6 +354,16 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
+Windows Local 导入目标的存储权限与路径类型检查属于接口可用性条件。存储不可用时，
+`agent_connections` 仍返回接入状态和来源，`import_jobs` 返回空对象 `{}`，
+`import_tasks` 返回空数组 `[]`；
+`options` 仍可返回来源，`job` 为 `null`。显式 `status`、`preview` 和 `apply` 返回
+403 `AgentImportStorageError`，不把权限失败当作任务不存在。核验失败不得使用原路径访问
+SQLite；确认时存储准备或创建后复核失败，不创建任务或授权。无法完成任务收尾时，修复权限
+并重启服务，由管理器初始化按原规则恢复遗留批次，不自动重跑。
+该条件只约束 Local 导入目标，不改变固定个人 HTTP Portal、`history_import` 能力声明、
+来源探测或其他导入校验错误。
+
 WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
 
 WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。

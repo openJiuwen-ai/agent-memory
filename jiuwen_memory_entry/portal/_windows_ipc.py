@@ -45,6 +45,9 @@ _DIRECTORY_OPEN_FLAGS = (
     win32con.FILE_FLAG_BACKUP_SEMANTICS | win32file.FILE_FLAG_OPEN_REPARSE_POINT
 )
 _DIRECTORY_SHARE = win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE
+_FILE_SHARE = _DIRECTORY_SHARE | win32con.FILE_SHARE_DELETE
+_FILE_OPEN_FLAGS = win32file.FILE_FLAG_OPEN_REPARSE_POINT
+_NOT_FOUND = (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND)
 _DIRECTORY_INHERIT_FLAGS = (
     win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
 )
@@ -79,11 +82,109 @@ def _private_attributes(*, directory=False):
     return attributes
 
 
+@cache
+def _administrators_sid():
+    return win32security.ConvertStringSidToSid("S-1-5-32-544")
+
+
 def state_root():
     folder = os.environ.get("LOCALAPPDATA", "")
     if not folder or not Path(folder).is_absolute():
         raise OSError("Windows LocalAppData directory is unavailable")
     return Path(folder).resolve(strict=True) / "jiuwen-memory-portal"
+
+
+def _require_plain_directory(handle):
+    attributes = win32file.GetFileInformationByHandle(handle)[0]
+    if (
+        not attributes & win32con.FILE_ATTRIBUTE_DIRECTORY
+        or attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise PermissionDeniedError(message="shared Portal directory must be private")
+
+
+def initialize_private_directory(path):
+    """Create a private directory without changing an existing directory's ACL."""
+    try:
+        win32file.CreateDirectory(str(path), _private_attributes(directory=True))
+    except pywintypes.error as exc:
+        if exc.winerror != winerror.ERROR_ALREADY_EXISTS:
+            raise OSError(exc.winerror, exc.strerror) from exc
+        try:
+            with closing(win32file.CreateFile(
+                str(path), ntsecuritycon.FILE_READ_ATTRIBUTES, _DIRECTORY_SHARE, None,
+                win32con.OPEN_EXISTING, _DIRECTORY_OPEN_FLAGS, None,
+            )) as handle:
+                attributes = win32file.GetFileInformationByHandle(handle)[0]
+        except pywintypes.error as open_exc:
+            raise OSError(open_exc.winerror, open_exc.strerror) from open_exc
+        if not attributes & win32con.FILE_ATTRIBUTE_DIRECTORY:
+            raise FileExistsError(
+                errno.EEXIST, "path exists and is not a directory", str(path),
+            ) from exc
+        if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PermissionDeniedError(message="directory path is a reparse point") from exc
+    return path
+
+
+def verify_private_directory(path, *, optional=False):
+    """Verify a private directory without changing it."""
+    try:
+        with closing(win32file.CreateFile(
+            str(path), win32con.READ_CONTROL, _DIRECTORY_SHARE, None,
+            win32con.OPEN_EXISTING, _DIRECTORY_OPEN_FLAGS, None,
+        )) as handle:
+            attributes = win32file.GetFileInformationByHandle(handle)[0]
+            if not attributes & win32con.FILE_ATTRIBUTE_DIRECTORY:
+                raise PermissionDeniedError(message="Local import path is not a directory")
+            if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PermissionDeniedError(message="Local import directory is a reparse point")
+            descriptor = win32security.GetSecurityInfo(
+                handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
+            )
+            owner = _current_user_sid()
+            if descriptor.GetSecurityDescriptorOwner() != owner:
+                raise PermissionDeniedError(
+                    message="Local import directory owner is not current user"
+                )
+            if not _is_private_descriptor(descriptor, owner):
+                raise PermissionDeniedError(message="Local import directory ACL is not private")
+    except pywintypes.error as exc:
+        if optional and exc.winerror in _NOT_FOUND:
+            return None
+        raise PermissionDeniedError(message="Local import directory cannot be accessed") from exc
+    return path
+
+
+def verify_private_file(path, *, optional=False):
+    """Verify a Local import data file has an allowed owner and private DACL."""
+    try:
+        with closing(win32file.CreateFile(
+            str(path), win32con.READ_CONTROL, _FILE_SHARE, None,
+            win32con.OPEN_EXISTING, _FILE_OPEN_FLAGS, None,
+        )) as handle:
+            attributes = win32file.GetFileInformationByHandle(handle)[0]
+            if attributes & win32con.FILE_ATTRIBUTE_DIRECTORY:
+                raise PermissionDeniedError(message="Local import file is a directory")
+            if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PermissionDeniedError(message="Local import file is a reparse point")
+            descriptor = win32security.GetSecurityInfo(
+                handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
+            )
+            owner = _current_user_sid()
+            if descriptor.GetSecurityDescriptorOwner() not in (owner, _administrators_sid()):
+                raise PermissionDeniedError(
+                    message="Local import file owner is not allowed"
+                )
+            if not _is_private_inherited_descriptor(descriptor, owner):
+                raise PermissionDeniedError(message="Local import file ACL is not private")
+    except pywintypes.error as exc:
+        if optional and exc.winerror in _NOT_FOUND:
+            # SQLite may remove journal files at any time. OPEN_REPARSE_POINT above
+            # ensures a dangling link is opened itself rather than mistaken for absence.
+            return None
+        raise PermissionDeniedError(message="Local import file cannot be accessed") from exc
+    return path
 
 
 def private_directory(path):
@@ -108,15 +209,7 @@ def private_directory(path):
         ) from exc
     with closing(handle):
         try:
-            info = win32file.GetFileInformationByHandle(handle)
-            attributes = info[0]
-            if (
-                not attributes & win32con.FILE_ATTRIBUTE_DIRECTORY
-                or attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT
-            ):
-                raise PermissionDeniedError(
-                    message="shared Portal directory must be private"
-                )
+            _require_plain_directory(handle)
             owner = _current_user_sid()
             descriptor = win32security.GetSecurityInfo(
                 handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
@@ -187,7 +280,20 @@ def _is_private_descriptor(descriptor, owner):
     )
 
 
-def _private_ace(ace, owner):
+def _is_private_inherited_descriptor(descriptor, owner):
+    acl = descriptor.GetSecurityDescriptorDacl()
+    if acl is None or not acl.GetAceCount():
+        return False
+    rights = 0
+    for index in range(acl.GetAceCount()):
+        parsed = _private_ace(acl.GetAce(index), owner, allow_inherited=True)
+        if parsed is None or parsed[1] & win32security.INHERIT_ONLY_ACE:
+            return False
+        rights |= parsed[0]
+    return rights & ntsecuritycon.FILE_ALL_ACCESS == ntsecuritycon.FILE_ALL_ACCESS
+
+
+def _private_ace(ace, owner, *, allow_inherited=False):
     try:
         # Standard pywin32 ACE shape: ((ace_type, flags), access_mask, trustee).
         if len(ace) != 3:
@@ -202,6 +308,8 @@ def _private_ace(ace, owner):
     except (IndexError, TypeError, ValueError, OverflowError):
         return None
     allowed_flags = _DIRECTORY_INHERIT_FLAGS | win32security.INHERIT_ONLY_ACE
+    if allow_inherited:
+        allowed_flags |= win32security.INHERITED_ACE
     if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
         return None
     if trustee != owner:

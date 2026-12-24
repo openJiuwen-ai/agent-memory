@@ -1055,6 +1055,10 @@ const messages = {
   agentImportReviewPending: ["部分条目的写入结果无法确认。为避免重复写入，重新导入时会跳过这些条目。", "Some write results could not be confirmed. Re-import skips these entries to avoid duplicate writes."],
   agentImportChanged: ["来源、授权或数据去向已变化，请重新预览。", "The source, permission, or data destinations changed. Preview again."],
   agentImportFailed: ["暂时无法完成导入，请重新预览后重试。", "Could not finish the import. Preview again to retry."],
+  agentImportStorage: [
+    "请检查 Windows 本地导入目录、SQLite 数据库及其附属文件的权限，并确认这些路径是普通目录或文件且不是链接；修正后重试，若仍提示存储异常，请重启 Local 服务后再试。",
+    "Check the permissions of the Windows local import directories and the SQLite database and its sidecar files, and make sure those paths are regular directories or files without links. Then try again; if the storage error persists, restart the Local service and try again.",
+  ],
   agentImportOptionsFailed: ["暂时无法读取导入选项。", "Import options are temporarily unavailable."],
   agentImportReloadOptions: ["重新加载选项", "Reload import options"],
   agentImportRunning: ["正在导入", "Importing"],
@@ -3575,6 +3579,8 @@ async function runAgentImport(reextract = null) {
       clearAgentImportPreview(selection);
       setText($('agent-import-error'), msg('agentImportChanged'));
       await loadAgentImportOptions(selection, new Set(selected));
+    } else if (error.code === 'AgentImportStorageError') {
+      setText($('agent-import-error'), msg('agentImportStorage'));
     } else {
       setText($('agent-import-error'), msg('agentImportFailed'));
     }
