@@ -63,7 +63,7 @@
 | `F02` | [F02-dynamic-extraction-consolidation](construction/F02-dynamic-extraction-consolidation.md) | 动态抽取与三步编排巩固 |
 | `F03` | [F03-extraction-layer-integrity](construction/F03-extraction-layer-integrity.md) | 抽取与分层完整性最小修复 |
 | `F04` | [F04-cc-memory-compat](construction/F04-cc-memory-compat.md) | cc_memory 系统架构、接口与评测报告 |
-| `F05` | [F05-construction-spec-multimodal-design](construction/F05-construction-spec-multimodal-design.md) | 多模态记忆接入设计 |
+| `F05` | [F05-construction-spec-multimodal-design](construction/F05-construction-spec-multimodal-design.md) | 多模态记忆接入设计（图片单图版本发布、视频 CLM/ELM 与直接 add） |
 | `F06` | [F06-unified-index-builder](construction/F06-unified-index-builder.md) | 统一存储直写 IndexBuilder（含向量化下传与 _index_ops 抽取） |
 | `F07` | [F07-memory-write-entry](construction/F07-memory-write-entry.md) | 记忆写入入口收敛到 IndexBuilder |
 | `F08` | [F08-entity-schema-extension](construction/F08-entity-schema-extension.md) | 可选的实体 Schema 属性抽取 |

@@ -23,10 +23,10 @@
 {"scope":{"org":"demo","space":"chat","user":"u1","session":"s1"},"items":[{"content":"周五提交可以吗？","system_metadata":{"message_role":"assistant"}},{"content":"我再想想","system_metadata":{"message_role":"user"}}],"system_metadata":{"infer":"true","middle":"true"}}
 ```
 
-## Portal 视频资源（HTTP 宿主）
+## Portal 视频资源（HTTP / SDK 宿主）
 
 资源路由 `/v1/portal-videos` 与通用 MemoryAPI 分流，不增加 MemoryAPI 方法。
-已装配媒体库的 HTTP 宿主开放以下操作；SDK/shared 支持资源列表、详情、分类保存和已归档图片交付，不开放浏览器上传与模型设置。
+已装配媒体库的 HTTP 与 SDK/shared 宿主均支持资源上传、原生解析、列表、详情、分类保存和已归档图片交付。SDK/shared 的模型设置仍由宿主管理。
 
 | 方法与路径（相对此前缀） | 契约 |
 |---|---|
@@ -34,9 +34,9 @@
 | GET / POST `/settings` | 读取脱敏模型设置及应用状态；带 version 保存 vision/asr 并按宿主能力热应用，宿主启用时可独立保存重启生效的 embedding，见 S08 |
 | POST `/resources` | name、size、project、tags 创建服务端生成 ID 的上传预约，201 |
 | PUT `/resources/{id}/content` | 单一 Content-Length 原始字节流；拒绝 Transfer-Encoding，200 |
-| POST `/resources/{id}/ingest` | 空 JSON；预检并提交原生摄入，稳定幂等键，202 |
+| POST `/resources/{id}/ingest` | 空 JSON；预检并等待原生 add 完成，200；返回最终 parse_state、written 与 unit_ids |
 | GET `/resources` | offset/limit 独立资源分页，items/count；limit 为 1～50；可选 text/project/source/agent/category |
-| GET `/resources/{id}` | 资源、任务状态及回读到的有效 CLM/ELM 文段与 tags |
+| GET `/resources/{id}` | 资源、解析状态及回读到的有效 CLM/ELM 文段与 tags |
 | POST `/resources/{id}/category` | `{"category":"life"}`；单个固定分类，成功返回更新后的详情；复用当前用户 Scope 与写权限 |
 | GET `/resources/{id}/media/original`、`/media/poster` | 受授权媒体流；单 Range 200/206，非法或多段范围 416 |
 | GET `/resources/{id}/media/sprite/{generation}` | 已授权同版本雪碧图，JPEG；过期版本 404 |
@@ -44,7 +44,7 @@
 | POST `/resources/{id}/preview` | 空 JSON；只重建静态封面，不重复摄入，202 |
 | POST `/resources/{id}/forget` | 空 JSON；遗忘关联记忆并隐藏卡片，不物理删除文件 |
 
-上传默认 512 MiB、1800 秒，仅 H.264 MP4、VP8/VP9 WebM；真实容器校验后才完成。
+HTTP 上传默认 512 MiB、1800 秒；SDK/shared 上传上限为宿主限制与 32 MiB 的较小值，以满足 64 MiB IPC 消息预算。两者仅接受 H.264 MP4、VP8/VP9 WebM；真实容器校验后才完成。SDK/shared 原始上传在认证、同源 Origin 与单一 Content-Length 校验后有界读取，经内部 Base64 信封转发给打开页面的 Provider，不接收客户端本机路径、身份或远端 URI。
 上传预约和总传输预算 900 秒，读空闲预算 60 秒，同一完整 Scope 同时一个上传。
 视频资源 text 最长 512 字符，按文件名及有效记忆标签做 Unicode casefold 子串匹配；project
 精确匹配，source 精确匹配资源来源（缺失时为 portal_video），agent 必须匹配宿主绑定 Scope 的 agent。各筛选在
@@ -55,11 +55,11 @@ category 仅接受 knowledge（知识与教程）、life（生活与见闻）、
 媒体 URL 不含凭据，GET 不触发摄入；写请求要求同源 Origin。媒体访问及关联记忆
 权限约束见 S10。资源 count 不替代或改变 MemoryAPI 记忆列表 count。
 
-解析使用 prepare_video_ingest / submit_ingest / job_status，显式 VIDEO、infer=true、
-pipeline=video。持久化任务关联及原生 partial_write/retry_requires_reconciliation，
-风险未核对时不允许盲目重试。原生任务重启后不自动续跑。上传、封面与解析状态独立，
+解析使用 `media_resources.video.prepare_ingest` / `add`，显式 VIDEO、infer=true、
+pipeline=video。解析主链路不创建模态任务，不返回 job_status 回执。持久化原生 partial_write/retry_requires_reconciliation，
+长视频解析耗时由当前请求承担（Swarm 托管 HTTP 写入和 SDK/shared IPC 当前等待预算均为 300 秒，不改变模型算子自身超时）；超时、取消和部分成功明确传播，结果未确认时不允许盲目重试。重启后不自动重放解析。上传、封面与解析状态独立，
 缺少运行时 Embedding 配置时，capabilities.missing 包含 embedding，禁用上传与解析；
-新资源预约、上传、prepare_video_ingest 与原生视频规约均拒绝，已有资源仍可查看与管理。
+新资源预约、上传、`media_resources.video.prepare_ingest` 与原生视频规约均拒绝，已有资源仍可查看与管理。
 仅缺少视频理解/ASR 模型时可暂存上传和预览，但明确禁止提交解析。
 
 资源摘要另含 sprite_state（pending/not_requested/running/ready/failed）与可空 sprite。
@@ -471,7 +471,7 @@ Portal 的「更新摘要」复用 `/v1/evolve` 和 `/v1/job_status`。浏览器
 
 HTTP Provider 通过只读的 `POST /v1/profile-summary-prefetch` 预取摘要。它使用普通 HTTP 认证，接收空 JSON 对象，按认证主体的组织、空间和用户读取本人正文，返回 `{"body": "..."}` 并禁用响应缓存。该请求不启动画像生成或登记；缺少摘要时正文为空。页面编辑仍走原有 Portal 入口。
 
-隐私保护文档模式下，个人和团队的文本 `add`、`batch_add`、文本 `submit_ingest`
+隐私保护文档模式下，个人和团队的文本 `add`、`batch_add`
 以及 `edit_md_file` 沿用既有认证及授权。受控编辑定位后检查完整受影响块；受保护
 正文的 `update`、`batch_update` 和 `evolve` 修改同步提交文件、索引和保护修订。
 `delete` 和 `delete_space` 在删除确认后撤销私有引用。普通 `read_md_file` 只返回
@@ -731,8 +731,9 @@ dict 分别做 merge-update。用户过滤的规范路径为 `user_metadata.<key
 
 ## HTTP / CLI 与协议适配契约
 
-HTTP 是 `MemoryAPI` 的远程传输封装，不定义第二套业务接口。当前
-`MemoryAPI.__abstractmethods__` 的 48 个公开方法全部按以下规则暴露：
+HTTP 由 `MemoryAPI.__abstractmethods__` 派生核心动词。额外显式注册 `audio_evidence`，
+其签名来自 `AudioResourceService.evidence`。HTTP、CLI、MCP 使用同一契约解析参数并注入
+认证上下文。其他媒体方法不参与 JSON 反射。核心方法按以下规则暴露：
 
 ```text
 POST /v1/<MemoryAPI 方法名>
@@ -767,8 +768,7 @@ dev 只能绑定 loopback，没有环境变量旁路，不得成为默认值或�
 同步与异步只保留 Python 调用方式的差异。普通 `def` 方法直接调用；`add_async`、
 `batch_add_async` 按原生协程语义执行 `await`，完成后直接序列化各自的
 `list[MemoryUnit]` 与 `BatchWriteResult`。HTTP 不因 `async def` 自动返回 202、创建
-另一套 job ID 或增加轮询协议。`evolve` 返回任务 ID、`submit_ingest` 返回
-`IngestSubmission`，是这两个 API 方法本身的返回契约，与 HTTP 或协程无关。
+另一套 job ID 或增加轮询协议。`evolve` 返回任务 ID，是该 API 方法本身的返回契约，与 HTTP 或协程无关。多模态摄入统一经 `add` 返回原生记忆列表，公开 `submit_ingest` 已删除。
 
 成功响应统一使用 HTTP 200，`None` 序列化为 JSON `null`，不增加 `{ok, op, result}`
 包装，也不向数据类对象插入 `request_id`；错误响应按 HTTP 状态码返回
@@ -947,8 +947,7 @@ SDK/shared Portal 的搜索限流同样保留错误类别，返回固定 `messag
 | 数据面 | `batch_add` | 已实现 | [batch_add / batch_add_async](#batch_add--batch_add_async) | F03、F04 |
 | 数据面 | `batch_add_async` | 已实现 | [batch_add / batch_add_async](#batch_add--batch_add_async) | F03、F04 |
 | 数据面 | `check_write` | 已实现 | [check_write](#check_write) | 无独立 F；实现见 F01 PEP |
-| SDK 数据面 | `supports_video_ingest` / `prepare_video_ingest` | 已实现 | [本地视频准入](#本地视频准入) | F09 文档模式 |
-| 数据面 | `submit_ingest` | 已实现 | [submit_ingest](#submit_ingest) | 无独立 F；实现见 F01 PEP / F05；`occurred_at` 见 F06 |
+| SDK 数据面 | `media_resources.capabilities().video` / `media_resources.video.prepare_ingest` | 已实现 | [本地视频准入](#本地视频准入) | F09 文档模式 |
 | 数据面 | `search` | 已实现；平铺参数包含可选层级查询与 query rewrite | [search](#search) | F01、F04、retrieval/F09；层级见 common/F08 |
 | 数据面 | `list` | 已实现 | [list](#list) | F01、F04 |
 | 数据面 | `get` | 已实现 | [get](#get) | 无独立 F；实现见 F01 |
@@ -1176,13 +1175,13 @@ Pre-flight WRITE 鉴权，不落盘。用于长耗时摄入任务入队前拒绝
 
 #### 本地视频准入
 
-`supports_video_ingest() -> bool` 查询已装配的本地视频能力。可用时，显式
+`media_resources.capabilities().video` 查询已装配的本地视频能力。可用时，显式
 `pipeline=video` 必须路由到支持结构化视频输入的抽取链。
 
-`prepare_video_ingest(uri, scope, *, security, project) -> str` 先按视频写入的 Scope
+`media_resources.video.prepare_ingest(uri, scope, *, security, project) -> str` 先按视频写入的 Scope
 和项目鉴权，再使用已装配的本地导入策略检查 URI，返回规范化 URI。能力缺失时抛
 `UnsupportedCapabilityError`。这一步只做准入，不提交任务、不写入记忆。
-调用方可用规范化 URI 计算幂等键，再调用 `submit_ingest`。后台写入仍独立鉴权并验证文件。
+调用方随后调用 `add` 等待实际结果。Ingest 在规约前验证媒体准入；不创建模态任务。
 
 可信宿主通过 `open_instance_overlay(path, *, instance_id)` 打开私有配置覆盖库，使用版本化读写和加密凭据能力。路径和实例身份仅由宿主提供。打开失败显式报错，不回退到临时存储。
 
@@ -1190,42 +1189,11 @@ Local 的视频插件或模型初始化失败时，仅 `VideoAssemblyError` 触�
 
 Local Portal 视频请求与普通记忆写入使用相同的安装身份解析。绑定安装的 Operator 会话必须在每次请求时校验目标安装、凭据及项目，撤权后原会话不得继续访问目标视频。
 
-HTTP 和 Local 的 `GET /healthz` 仅在视频摄入可用时返回 `video_ingest: true`。
-Work 客户端在初始化后发现视频工具，旧服务省略该字段时保持关闭。
-`POST /v1/submit_ingest` 的 `source=video`、`content=file:///…` 指向服务端文件。
-Work 视频工具请求使用 `pipeline=video`，且 payload_id、source_ref 和元数据中的 payload_id
-均为项目与请求 URI 的视频标识。服务按请求身份、Scope 和项目执行准入，再按项目与规范化
-URI 重算这三个字段后入队。等价 URI 在同一 Scope 和项目内复用任务，查询使用相同 Scope
-调用 `/v1/job_status`。通用后台摄入保留调用方标识与后台文件校验。
-此路径不上传文件，也不授予额外目录权限。
+HTTP 和 Local 的 `GET /healthz` 中 `video_ingest` 仅提示服务是否装配视频能力。工具以经认证的 `/v1/media/capabilities` 及实际写入鉴权为准。托管 HTTP 读取视频的 `direct_available`，请求仍经过服务端目录准入。远程 HTTP 和 Local 只读 `available`，还需具备上传和归档能力。
 
-#### submit_ingest
+#### 已删除的 submit_ingest
 
-**状态：已实现**
-
-```python
-def submit_ingest(
-    content: str,
-    scope: Scope,
-    source: Modality,
-    *,
-    security: RequestSecurityContext,
-    payload_id: str,
-    source_ref: str,
-    assets: list[str] | None = None,
-    tags: list[str] | None = None,
-    system_metadata: dict[str, MetadataValueType] | None = None,
-    user_metadata: dict[str, MetadataValueType] | None = None,
-    occurred_at: datetime | None = None,
-    event_time: datetime | None = None,
-) -> IngestSubmission: ...
-```
-
-受鉴权的长耗时摄入入队。本层先做 WRITE 鉴权，再委托 Control 任务控制器；Access / `assemble_runtime()` 不得持有 `IngestJobController`。后台实际 `add` 仍再鉴权一次。
-
-`occurred_at` 为消息发生时间，随任务原样交给后台 `add`，语义与 `add` 的同名参数一致（见 [F06](../features/api/F06-access-parameter-forwarding.md)）；该字段属于消息时间轴，不借 `metadata` 旁路传递。
-
-`event_time` 为含时区的事件时间，在入队前校验（不含时区直接拒绝，不进队列），随任务原样交给后台 `add` 写入 `t_event`；不得将时间藏进 metadata，或把消息时间 `occurred_at` 当作 `t_event`。
+公开 SDK 方法及传输入口均已删除。多模态使用 add 返回真实写入结果，调用方不再取得摄入任务 ID。
 
 #### search
 
@@ -2514,7 +2482,7 @@ HTTP `/v1/<verb>` 与 CLI 由 MemoryAPI 契约反射；MCP 由 `memory_add` / `m
 
 ### 显式事件时间与接续字段保留
 
-`add` / `add_async` 新增可选 `event_time: datetime | None`，必须含有效时区，否则抛 ValidationError；映射 temporal.t_event，独立于 occurred_at（t_message）。显式时间是调用方提供的业务声明，不证明来源或事件真实性。`batch_add` / `batch_add_async` 接收批级 `event_time`，`BatchWriteItem.event_time` 逐项覆盖；`submit_ingest` 接收 `event_time` 并在入队前校验。三者的 `occurred_at` 仍只写消息时间，不能替代事件时间。派生输出不继承来源事件时间（见 construction/F11 §4.2）。MCP 的 add、add_async、batch_add、batch_add_async、submit_ingest 都透传该字段；legacy 文本 add、视频异步提交和 batch_add（`defaults.event_time` 与单项 `event_time`）同样支持。
+`add` / `add_async` 新增可选 `event_time: datetime | None`，必须含有效时区，否则抛 ValidationError；映射 temporal.t_event，独立于 occurred_at（t_message）。显式时间是调用方提供的业务声明，不证明来源或事件真实性。`batch_add` / `batch_add_async` 接收批级 `event_time`，`BatchWriteItem.event_time` 逐项覆盖。三者的 `occurred_at` 仍只写消息时间，不能替代事件时间。派生输出不继承来源事件时间（见 construction/F11 §4.2）。MCP 的 add、add_async、batch_add、batch_add_async 都透传该字段；legacy 文本/视频 add 和 batch_add（`defaults.event_time` 与单项 `event_time`）同样支持。
 
 公开 add/add_async、batch_add/batch_add_async（公共参数与每项合并后）、update 的 system_metadata 拒绝整个 continuity_* 前缀（含未来扩展键），统一返回 ValidationError；批量逐项失败沿用 BatchWriteOutcome.error_type。user_metadata 同名键只是用户数据，不具有接续语义。仅通过 `continuity` 参数经已鉴权的内部写路径生成系统接续字段，内部路径仍执行信任上下文校验、WRITE、空间可写、作者归属与审计，不向外暴露绕过标志。
 
@@ -2613,20 +2581,113 @@ slides 每项包含 memory_id、start/end、采样 time、index、受控 url，�
 清理前重读任务和权限并核对完整 CLM/图片/封面/雪碧图；原生成功归档失败不能走 TTL 删除。
 未提交或原生失败且无在途任务的源副本可按期限释放。源释放后记忆、图片、标签及语义检索保留。
 
+## 可选媒体资源服务
+
+`MemoryAPI.media_resources: MediaResourceService | None` 默认返回 `None`，第三方实现无需
+实现模态方法。LocalMemoryAPI 提供与本次装配同生命周期的服务，`capabilities()` 分别报告
+`image`、`audio`、`video` 的写入能力。未启用的模态不影响文本记忆。能力探测不授予读写权限。
+
+- `image.upload`、`audio.upload` 绑定可信字节后调用原生 `add`。`image.original`、`image.preview`
+  及 `audio.original` 使用独立二进制传输。`audio.evidence` 供 SDK 和显式证据查询协议使用。
+- `video.prepare_ingest` 独立执行写入鉴权和本地视频预检。`video.archive` 借用本次装配的
+  归档实例，未启用归档时为 `None`，不影响本地视频准入。`capabilities().video_embedding_configured`
+  只报告 Embedding 配置状态，不能代替完整的视频写入能力判断。
+- 宿主仅经 `jiuwen_memory.api` 使用以上协议。API 执行鉴权和响应脱敏，Control 查询已发布的
+  附件、校验一致性并组织时间证据。传输层保留 `POST /v1/audio_evidence`、CLI `audio_evidence`
+  及 MCP `memory_audio_evidence`。无服务时返回不支持能力的错误。
+
+原有四个 `MemoryAPI` 成员已移除。SDK 调用方先检查 `api.media_resources` 是否可用，再按下表迁移。
+
+| 原成员 | 新访问路径 |
+|---|---|
+| `api.video_resources` | `api.media_resources.video.archive` |
+| `api.video_embedding_configured` | `api.media_resources.capabilities().video_embedding_configured` |
+| `api.supports_video_ingest()` | `api.media_resources.capabilities().video` |
+| `api.prepare_video_ingest(...)` | `api.media_resources.video.prepare_ingest(...)` |
+
 ## 原生视频归档宿主能力
 
-已配置本地视频准入的 LocalMemoryAPI 在 VIDEO 写入后接续资源归档，覆盖 add/add_async、batch_add 及复用 add 的 submit_ingest；无需调用方额外登记 Portal 资源。核心写入回执与归档状态独立，归档异常不将已提交记忆报告为未写入。
+已配置本地视频准入的 LocalMemoryAPI 在 VIDEO 写入后接续资源归档，覆盖 add/add_async、batch_add ；无需调用方额外登记 Portal 资源。核心写入回执与归档状态独立，归档异常不将已提交记忆报告为未写入。
 
-可选只读属性 `MemoryAPI.video_resources` 未装配时返回 None，装配时供受信宿主执行带显式 Scope、当前 security 与同一 API 的资源列表、详情、媒体读取和归档重试。该能力不是新增反射 HTTP 动词，浏览器不能自报身份、调用实现私有成员或提交任意本机路径。现有 Portal 资源传输路由继续兼容。直接调用内部 Engine 不属于公开接入契约。
+可选只读属性 `api.media_resources.video.archive` 未装配时返回 None，装配时供受信宿主执行带显式 Scope、当前 security 与同一 API 的资源列表、详情、媒体读取和归档重试。该能力不是新增反射 HTTP 动词，浏览器不能自报身份、调用实现私有成员或提交任意本机路径。现有 Portal 资源传输路由继续兼容。直接调用内部 Engine 不属于公开接入契约。
 
 该属性类型为 `VideoResourceService | None`。受信宿主可调用 `create_video_resources(settings, config=None)` 建立独立资源服务，并负责关闭；settings 只接受宿主配置。公共 API 导出服务协议、`VideoResourceError` 和稳定路由前缀，不导出归档、预览或数据库实现模块。
 
 写入中断且提交结果未知时，资源必须保留已知记忆 ID 和需对账标记；禁止未经对账重新提交同资源，也不得自动清理其副本。原生图片不会自动为历史上没有资源登记的旧任务回填。
 
 视频理解或 ASR 被宿主运行时停用时，视频能力查询的 missing 含 vision_disabled 或 asr_disabled，parse_enabled=false。
-supports_video_ingest、prepare_video_ingest、原生受管准备和规约共同复核运行时开关；禁用不限制已有资源读取。
+`media_resources.capabilities().video`、`media_resources.video.prepare_ingest`、原生受管准备和规约共同复核运行时开关；禁用不限制已有资源读取。
 模型开关及弹窗保存协议见 S08，不增加 MemoryAPI 业务方法或改变既有摄入参数。
 
 视频资源文字或分类筛选最多复核1000个候选资源，项目/来源过滤先于此上限；超过返回413并要求缩小范围，不返回截断计数。普通无文字/分类列表仍仅物化当前页。列表/详情遇到关联记忆缺失时忽略该项，卡片保留且可遗忘；媒体访问仍要求全部关联记忆存在且有效，不因缺失放行；权限拒绝和后端故障不按缺失吞掉。媒体流开始后异常关闭连接，不再追加错误响应。
 
 `delete_md_file` 的跨行 old_text 选择器先按授权路径中实际 Markdown 块的完整正文子串匹配，再判断可见路径是否唯一；不同块中零散出现各行不算命中。存储写窗口再次按完整物理块校验；共享画像逐行索引不限制选择器必须在单个索引单元中。正文唯一时不因手工修改标题而拒绝，标题只用于重复正文消歧；工具仅传 item_id 同样有效。
+
+## 图片单条写入与原件读取
+
+IMAGE 直接 add 返回一条 EPISODIC MemoryUnit。source_ref 为规范来源标识；ID 是完整
+Scope/image/source_ref 的稳定 SHA256。system_metadata.pipeline=image，媒体字段统一为
+media_asset_id、media_revision、media_sha256；segments[].assets 只指向当前 revision 的
+KV 原件清单，provenance 回指保存的源 unit。不返回 items/0 指针或项级提交状态。
+
+`media_resources.image.original(source_ref, scope, *, media_revision, security) -> bytes` 为 SDK 原件读取。
+先以来源身份定位 unit 并完成可信上下文、完整 Scope 与 READ 检查，再核对正文 revision
+与生效 revision，才读取媒体；旧正文版本不得取得新原件。bytes 不默认编码进普通 JSON。
+
+同摘要 add 幂等且不再调模型；同源换图先准备完整新 revision，再 CAS 生效；
+`system_metadata.expected_revision` 可声明预期前版。并发写入或人工编辑显式冲突；
+自动替换保留 user_metadata 和生命周期，不复活删除或遗忘记忆。图片人工 update 保持 ID，
+使用媒体 revision 发布，区别于普通文本 SUPERSEDE 的新 ID 机制。
+旧 image_item_id/image_evidence_ref、image_groups/image_group_by_asset/image_details
+属于旧结构，不作兼容猜测；迁移见[多模态记忆接入设计](../features/construction/F05-construction-spec-multimodal-design.md#图片方案取舍与旧结构迁移)。
+
+媒体身份字段 media_asset_id/media_revision/media_sha256 为内核只读字段，不接受外部 add/update 伪造；expected_revision 是图片写入可用的前提字段。media_resources.image.original 属于可选 SDK bytes 能力，不是自动暴露的 HTTP/CLI JSON verb。
+
+### 浏览器图片上传与预览
+
+可选 SDK 能力 `media_resources.image.upload(data, scope, *, upload_id, security, tags=None, project="")` 绑定私有请求上下文后调用普通 add；upload_id 须为 UUID，同标识同内容重试幂等，URI 为 image-upload:// 标识。任意 metadata 或模态标签不能创建可信输入。project 非空时写入 system_metadata.project。
+`media_resources.capabilities().image` 探测完整装配；`media_resources.image.preview` 与 media_resources.image.original 使用相同完整 Scope、READ、生命周期和 media_revision 校验。
+
+HTTP/SDK/shared Portal 共用 `/v1/portal-images/`：GET capabilities、GET memories、PUT uploads/{uuid}、GET preview/{id}/{revision}。浏览器上传为 application/octet-stream，唯一 Content-Length，至多 20 MB，禁止 Transfer-Encoding；鉴权与写 Origin 校验先于读取正文。共享传输内部可用有界 Base64，浏览器接收二进制预览，不能提交本机路径或身份。
+列表只返回有效 pipeline=image 记忆。文字匹配完整正文和标签，在计数、分页前执行；候选超过 1000 明确拒绝。上传等待原生记忆结果，失败或结果未知提示先对账，不返回模态任务回执。
+
+图片列表卡片仅展示缩略图、两行摘要及最多三个标签，剩余数量以＋N省略；点击或键盘打开详情后展示完整正文和标签。视频新生成的描述文字与正文栏目使用简体中文，保留 ASR/OCR 原始证据和 JSON 协议字段；既存正文不会在读取时调用模型自动翻译。
+
+图片详情复用视频标签编辑器，支持新增、单项修改/删除、全部删除、保存和放弃修改；保存经已授权 get 和 tags-only batch_update，按最新标签计算差量，失败保留草稿，成功同步列表标签。
+
+
+## 音频直接写入与 KV 证据
+
+`api.media_resources.audio.evidence(unit_id, scope, security=security)` 返回当前有效音频事项的时间证据与覆盖状态。media_resources.audio.original 为可选 bytes SDK 能力及专门认证 HTTP Range 路由，不能作为普通 JSON verb。音频 add 使用 source=audio 与 system_metadata.payload_id，返回原生列表；无 submit_ingest/job_status 外壳。
+
+
+## 音频上传与 Portal 播放
+
+可选 SDK media_resources.audio.upload(bytes, scope, *, upload_id, security, project="") 绑定私有可信 bytes 能力后复用原生 add；UUID 为稳定重试身份（dashed canonical 形式），audio-upload:// 来源不授予文件读取能力。project 非空时并入 payload_id 同项 metadata。HTTP/MCP 不把此 bytes 方法暴露为 JSON verb；远端 Provider 经 /v1/media 专有路由交付字节（见 [F05-http-api 对齐](../features/api/F05-http-memory-api-alignment.md#provider-媒体上传协议2026-12-21)）。浏览器上传至多 32 MiB，限 WAV/MP3/M4A，实际编码仍由 Ingest 验证。Portal 与 Swarm 音频场景显式保留原件以支持持久播放；普通音频入口 retain_original 仍默认 false。
+
+HTTP、SDK 与 shared Portal 共用 /v1/portal-audios/ 的 capabilities、memories、uploads/{UUID}、original/{unit_id} 和 evidence/{unit_id}。上传先复核认证、完整 Scope 与 Origin，再读唯一 Content-Length 的有界二进制正文，拒绝 Transfer-Encoding。原件交付继续按有效 MemoryUnit 的 READ 与已发布分析鉴权；内部共享 IPC 使用有界信封，浏览器接收二进制并创建临时 blob，不提交本机路径。
+
+
+## Provider HTTP / Local 媒体交付
+
+可选媒体装配失败不改变普通文本记忆接口及其鉴权、配置和存储。托管宿主可在
+启动阶段退回原始文本装配，此时媒体能力报告不可用；修复配置并重新启动前不注册
+对应媒体工具。回退不得用成功空结果隐藏媒体错误，也不得忽略文本配置自身的错误。
+
+异步宿主可能在初始化前固定工具清单。HTTP 和 Local 在能力未知时允许声明三种媒体工具，
+声明本身不授予写入权限。初始化后按认证结果更新能力，发现失败时清空旧能力。
+能力发现与提交使用同一目标 Scope，切换目标须重新发现。
+
+Provider 使用认证的 `POST /v1/media/capabilities` 发现实际装配能力，使用 `POST /v1/media/uploads` 预约、`PUT /v1/media/uploads/{upload_id}` 交付有界 bytes、`POST /v1/media/add` 等待原生写入结果。上传引用不是凭据；完整 Scope、project 和认证主体在预约时固定，后续提交及已完成回执重放不得更改。同一引用同时提交不得执行第二次流水线。引用和完成回执仅在服务进程的有效期内保存；过期或重启失效时须先核对已写结果，不能当成跨重启幂等凭证。
+
+Local 在校验固定项目后，将服务端安装记录中的项目绑定到当前请求主体的 `space`，
+保留原主体、角色、会话约束和请求 ID。后续写入仍须通过核心 WRITE 鉴权，客户端无法指定其他项目。
+
+Local 连接使用已登记安装令牌，在上述每个阶段复核 JiuwenSwarm 安装仍 connected、宿主未变且固定项目一致。org/user 和安装已固定的 agent/session 必须匹配安装主体；其余场景 agent/session 由宿主绑定，不接受文件路径决定权限。能力发现早于 Provider 初始化时仍须以安装身份进行；服务端视频库继续要求完整 Scope 命中绑定，发现阶段与提交阶段使用同一场景范围。模型未配置或该范围未授权时只关闭对应模态。
+
+Swarm external HTTP 保留原文本 Provider 的工具、infer_turns、save_assistant_turns 与超时配置；媒体工具通过可选 Adapter 扩展，不替换已有文本读写语义。
+
+
+## 媒体检视整改边界
+
+PURGE/HARD 删除图片时移除正文快照、所有历史及未发布 revision 的原件、预览、分析附件、块清单、分析缓存和对应来源消息副本；只保留不含正文/源路径的最小防复活标记。音频 HARD 删除同时清理其 asset 的转录、语义、可选原件、分析记录、请求账本及仍指向该 asset 的来源映射。共享音频附件按 asset 清理，其他事项正文不因共享附件而被越权删除，但其播放和证据访问会明确不可用。FORGET/ARCHIVE 等软生命周期操作不执行物理清理。存储错误或在途写入未核对完毕必须抛错，不得报告已完成 PURGE。

@@ -22,6 +22,7 @@ from jiuwen_memory.api import (
     Scope,
     Surface,
     ValidationError,
+    VideoResourceError,
     new_request_context,
 )
 from jiuwen_memory_entry.core.api_contract import CONFIG_VERBS
@@ -81,6 +82,13 @@ def runtime_request(
     task_space=None,
 ):
     security = new_request_context(auth, surface=Surface.HTTP, peer=peer)
+    if verb == "audio_resources":
+        from .media_transport import dispatch_audios
+        return dispatch_audios(runtime.api, payload, write_scope or auth.actor, security)
+    if verb == "image_resources":
+        from .media_transport import dispatch_images
+
+        return dispatch_images(runtime.api, payload, write_scope or auth.actor, security)
     if verb == "video_resources":
         from .video_impl.video_sdk import dispatch_video
 
@@ -95,6 +103,12 @@ def runtime_request(
 
 
 def request_error(error):
+    if isinstance(error, VideoResourceError):
+        return error.status, {"error": "VideoResourceError", "message": str(error)}
+    if (isinstance(error, TimeoutError) or hasattr(error, "partial_write")
+            or type(error).__name__ in {"LLMServiceError", "LLMTimeoutError", "IngestCancelled"}):
+        status, body, _retry_after = error_response(error, error)
+        return status, body
     if isinstance(error, (RateLimitError, RateLimitedError)):
         status, body, _retry_after = error_response(error, error)
         return status, body
@@ -158,10 +172,13 @@ class _PortalServer:
                 self.wfile.write(data)
 
             def handle_video(self):
-                if not self.path.startswith("/v1/portal-videos/"):
+                audio_request = self.path.startswith("/v1/portal-audios/")
+                image_request = self.path.startswith("/v1/portal-images/")
+                if (not audio_request and not image_request
+                        and not self.path.startswith("/v1/portal-videos/")):
                     return False
                 try:
-                    writing = self.command == "POST"
+                    writing = self.command in {"POST", "PUT"}
                     if not self.allowed(origin=writing):
                         self.respond(404, {"error": "NotFound"})
                         return True
@@ -173,7 +190,37 @@ class _PortalServer:
                         self.respond(401, {"error": "AuthenticationError"})
                         return True
                     body = None
-                    if writing:
+                    media = {}
+                    if self.command == "PUT" and (image_request or audio_request):
+                        from .media_transport import read_upload
+
+                        media = read_upload(self, "audio" if audio_request else "image")
+                    elif self.command == "PUT":
+                        import base64
+
+                        from .video_impl.video_sdk import MAX_SDK_UPLOAD_BYTES
+
+                        path = urlsplit(self.path)
+                        route = path.path.removeprefix("/v1/portal-videos/").split("/")
+                        lengths = self.headers.get_all("Content-Length", [])
+                        invalid_request = (
+                            path.query or len(route) != 3 or route[0] != "resources"
+                            or route[2] != "content" or self.headers.get("Transfer-Encoding")
+                            or self.headers.get_content_type() != "application/octet-stream"
+                            or len(lengths) != 1 or not lengths[0].isascii()
+                            or not lengths[0].isdecimal()
+                        )
+                        if invalid_request:
+                            raise ValidationError("invalid video content request")
+                        length = int(lengths[0])
+                        if not 0 < length <= MAX_SDK_UPLOAD_BYTES:
+                            raise VideoResourceError(413, "video exceeds SDK Portal upload limit")
+                        data = self.rfile.read(length)
+                        if len(data) != length:
+                            raise ValidationError("incomplete video upload")
+                        media = {"content_base64": base64.b64encode(data).decode("ascii"),
+                                 "content_length": length}
+                    elif writing:
                         if (
                             self.headers.get("Transfer-Encoding")
                             or self.headers.get_content_type() != "application/json"
@@ -184,11 +231,13 @@ class _PortalServer:
                             raise ValidationError("invalid video request length")
                         body = json.loads(self.rfile.read(int(length)))
                     status, result = dispatch(
-                        "video_resources",
+                        ("audio_resources" if audio_request else
+                         "image_resources" if image_request else "video_resources"),
                         {
                             "path": self.path,
                             "method": self.command,
                             "body": body,
+                            **media,
                         },
                         binding,
                         self.client_address[0],
@@ -205,6 +254,9 @@ class _PortalServer:
                         self.end_headers()
                         self.wfile.write(data)
                     else:
+                        if (status == 200 and self.command == "POST"
+                                and self.path == "/v1/portal-videos/resources"):
+                            status = 201
                         self.respond(status, result)
                 except Exception as error:
                     self.respond(*request_error(error))
@@ -259,11 +311,16 @@ class _PortalServer:
                 except Exception as error:
                     self.respond(*request_error(error))
 
+            def handle_put(self):
+                if not self.handle_video():
+                    self.respond(404, {"error": "NotFound"})
+
             def log_message(self, *_args):
                 pass
 
         setattr(Handler, "do_GET", Handler.handle_get)
         setattr(Handler, "do_POST", Handler.handle_post)
+        setattr(Handler, "do_PUT", Handler.handle_put)
         self.server = _BoundedServer(("127.0.0.1", port), Handler)
         self.address = f"http://127.0.0.1:{self.server.server_port}/portal/"
         self.thread = Thread(target=self.server.serve_forever, daemon=True, name="memory-portal")

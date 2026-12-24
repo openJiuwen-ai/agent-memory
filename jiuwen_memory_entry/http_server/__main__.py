@@ -54,8 +54,14 @@ from jiuwen_memory_entry.core.api_contract import (
 from jiuwen_memory_entry.core.dev_security import with_local_dev_security
 from jiuwen_memory_entry.core.error_response import error_response
 from jiuwen_memory_entry.core.import_support import import_required, import_required_attr
+from jiuwen_memory_entry.http_server.audio_http import handle_audio_request
 from jiuwen_memory_entry.http_server.human_view import handle_human_request
+from jiuwen_memory_entry.http_server.media_ingest import (
+    MediaUploads,
+    handle_media_request,
+)
 from jiuwen_memory_entry.local.http_agents import MCP_ROUTE
+from jiuwen_memory_entry.portal.media_transport import handle_portal_media_request
 from jiuwen_memory_entry.portal.requests import (
     AGENT_IMPORT_VERB,
     BROWSER_VERBS,
@@ -262,9 +268,12 @@ class HttpServer(Server):
         self._http_agent_write_scope = None
         self._portal_task_space = portal_task_space(http_settings.get("portal_task_space"))
         self._agent_lock = threading.Lock()
+        self.media_uploads = MediaUploads()
         video_settings = http_settings.get("portal_video")
-        self.video_library = self.api.video_resources
-        if self.video_library is None and video_settings:
+        media = self.api.media_resources
+        self.video_library = media.video.archive if media is not None else None
+        self._owns_video_library = self.video_library is None and bool(video_settings)
+        if self._owns_video_library:
             self.video_library = create_video_resources(video_settings)
 
     def agent_portal_write_scope(self, owner):
@@ -388,7 +397,7 @@ class HttpServer(Server):
             self.agent_connections.stop_scan_schedule()
         if self._owns_portal_sessions:
             self.portal_sessions.close()
-        if self.video_library is not None and self.video_library is not self.api.video_resources:
+        if self._owns_video_library and self.video_library is not None:
             self.video_library.close()
         super().close(wait=wait)
 
@@ -592,7 +601,15 @@ class HttpServer(Server):
                     yield security
 
             def handle_get(self) -> None:
-                if handle_video_request(self, srv):
+                invalid_request = (
+                    handle_audio_request(self, srv)
+                    or handle_portal_media_request(self, srv)
+                    or handle_video_request(self, srv)
+                    or handle_media_request(self, srv)
+                )
+                if (
+                    invalid_request
+                ):
                     return
                 if self.path.startswith("/security/privacy") and handle_human_request(
                     self, srv.human_view, post=False
@@ -604,7 +621,7 @@ class HttpServer(Server):
                     static_path.rstrip("/") == "/portal"
                     or static_path.startswith("/portal/assets/")
                     or static_path in {
-                        "/portal/video.js",
+                        "/portal/video.js", "/portal/media-cards.js",
                         "/portal/video.css",
                         "/portal/video-preview.js",
                         "/portal/task_memory.js",
@@ -619,7 +636,8 @@ class HttpServer(Server):
                         self.send_api_error("NotFound", request_id=request_id)
                 elif self.path.rstrip("/") == "/healthz":
                     body = {"status": "ok", "profile": srv.config.profile}
-                    if srv.api.supports_video_ingest():
+                    media = srv.api.media_resources
+                    if media is not None and media.capabilities().video:
                         body["video_ingest"] = True
                     authenticator = srv.authenticator
                     if (
@@ -633,7 +651,15 @@ class HttpServer(Server):
                     self.send_api_error("NotFound", self.path, request_id=request_id)
 
             def handle_post(self) -> None:
-                if handle_video_request(self, srv):
+                invalid_request = (
+                    handle_audio_request(self, srv)
+                    or handle_portal_media_request(self, srv)
+                    or handle_video_request(self, srv)
+                    or handle_media_request(self, srv)
+                )
+                if (
+                    invalid_request
+                ):
                     return
                 if self.path.startswith("/security/privacy") and handle_human_request(
                     self, srv.human_view, post=True, primary_auth=self.human_primary_auth
@@ -642,7 +668,7 @@ class HttpServer(Server):
                 request_id = uuid.uuid4().hex
                 is_portal = self.path.startswith("/portal/api/")
                 agent_mcp = self.path.startswith(MCP_ROUTE)
-                browser_request = self._uses_portal_session()
+                browser_request = self.uses_portal_session()
                 manager = None
                 peer = self.client_address[0] if self.client_address else ""
                 if agent_mcp:
@@ -938,7 +964,7 @@ class HttpServer(Server):
                     )
                     self.send_api_error("InternalError", request_id=context_request_id)
 
-            def _uses_portal_session(self) -> bool:
+            def uses_portal_session(self) -> bool:
                 return (
                     self.headers.get(BROWSER_HEADER) is not None
                     or self.headers.get(SESSION_HEADER) is not None
@@ -967,7 +993,15 @@ class HttpServer(Server):
                     return False
 
             def handle_unsupported(self) -> None:
-                if handle_video_request(self, srv):
+                invalid_request = (
+                    handle_audio_request(self, srv)
+                    or handle_portal_media_request(self, srv)
+                    or handle_video_request(self, srv)
+                    or handle_media_request(self, srv)
+                )
+                if (
+                    invalid_request
+                ):
                     return
                 request_id = uuid.uuid4().hex
                 self.send_api_error("MethodNotAllowed", self.command, request_id=request_id)
@@ -1021,7 +1055,7 @@ class HttpServer(Server):
                     "edit_md_file",
                     "delete_md_file",
                 }
-                if portal_route or self._uses_portal_session() or private_route:
+                if portal_route or self.uses_portal_session() or private_route:
                     self.send_header("Cache-Control", "no-store")
                 if cookie is not None:
                     self.send_header("Set-Cookie", cookie)

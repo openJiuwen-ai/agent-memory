@@ -128,6 +128,14 @@ class OpenAIEmbedder(Embedder):
             all_vectors.extend(self._embed_batch(batch))
         return all_vectors
 
+    def space(self) -> str:
+        import hashlib
+        import json
+
+        endpoint = self._endpoint()
+        identity = [endpoint.base_url, endpoint.model, self.dimension()]
+        return "openai-v1:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
     def _endpoint(self):
         """解析当前应生效的 model / api_key / base_url（ConfigSource 优先）。"""
         return resolve_endpoint(

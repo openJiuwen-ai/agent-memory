@@ -11,6 +11,42 @@ from jiuwen_memory.common.normalizer.normalizer_impl import token_plan_asr as mo
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status,code,message,empty", [
+    (400, "CLIENT_ERROR", "ASR_RESPONSE_HAVE_NO_WORDS", True),
+    (400, "CLIENT_ERROR", "invalid model", False),
+    (401, "CLIENT_ERROR", "ASR_RESPONSE_HAVE_NO_WORDS", False),
+    (500, "CLIENT_ERROR", "ASR_RESPONSE_HAVE_NO_WORDS", False),
+])
+def test_no_speech_is_empty_but_other_failures_propagate(
+    tmp_path, monkeypatch, status, code, message, empty, streaming,
+):
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"synthetic")
+    monkeypatch.setattr(module, "_split_audio_to_chunks", lambda *a, **k: [(audio, 0)])
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(status, json={"code": code, "message": message}),
+    ))
+    monkeypatch.setattr(module.httpx, "Client", lambda **kwargs: client)
+    asr = module.TokenPlanVideoAsr(
+        model_name="test", base_url="https://example.test/api/v1", api_key="test",
+    )
+    policy = {"duration_ms": 1000, "max_bytes": 4096, "allow_partial": False,
+              "processed_ranges": [], "failed_ranges": []}
+    token = module.AUDIO_ASR.set(policy if streaming else None)
+    try:
+        if empty:
+            assert asr.transcribe(audio, language="", chunk_seconds=60) == []
+            if streaming:
+                assert policy["processed_ranges"] == [[0, 1000]]
+                assert policy["failed_ranges"] == []
+        else:
+            with pytest.raises(BackendError):
+                asr.transcribe(audio, language="", chunk_seconds=60)
+    finally:
+        module.AUDIO_ASR.reset(token)
+
+
 def test_token_plan_chunks_request_and_restore_global_timestamps(tmp_path, monkeypatch):
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"synthetic")

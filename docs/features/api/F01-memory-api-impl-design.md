@@ -199,8 +199,7 @@ HTTP、CLI、MCP 均绕过 legacy handler，稳定边界为 `MemoryAPI` 本身�
 `{ok, op, ...}`，而是按数据类字段、枚举值和 ISO 8601 时间递归序列化。
 
 同步 API 直接调用；`add_async` / `batch_add_async` 按协程契约等待完成并序列化原返回值，
-不转成新的任务模型。`evolve` / `submit_ingest` 保留任务语义，是因为 API 本身就返回任务
-标识或提交结果，而不是 HTTP 根据同步/异步重新解释。
+媒体写入同样直接返回结果。`evolve` 按自身契约返回任务标识。
 
 CLI 命令和 `--参数名` 直接从 API 签名生成，所有对象使用与 HTTP 相同的 JSON 结构，
 不再转换旧参数或还原旧返回 envelope。本地 CLI 经受控认证入口直接调用 API，

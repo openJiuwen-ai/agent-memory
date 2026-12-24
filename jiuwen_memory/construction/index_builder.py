@@ -22,6 +22,7 @@ from jiuwen_memory.common.errors import UnsupportedCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import MemoryUnit, Scope
+from jiuwen_memory.construction.image_revision import ImageRevisionPort
 from jiuwen_memory.storage.types import IndexRemoveMode, IndexWriteMode
 
 from .base import ConstructionOperator, OperatorType
@@ -244,6 +245,24 @@ class IndexBuilder(ConstructionOperator):
     能否拆分由该 Storage 实现按自身能力决定。
     """
 
+    def supports_audio_items(self) -> bool:
+        """Whether stable audio reservations and per-item outcomes are enforced."""
+        return False
+
+    def audio_projection(self):
+        return None
+
+
+    def image_revision_port(self) -> ImageRevisionPort | None:
+        """Optional whole-image preparation, revision and recall port."""
+        return None
+
+    def owns_commit_boundary(self, units: list[MemoryUnit]) -> bool:
+        """Whether the builder marks uncertainty immediately before atomic publication."""
+        return False
+
+
+
     def read_domain_store(self) -> DomainStore | None:
         """Return the write-bound truth reader, if this builder delegates to a DomainStore.
 
@@ -316,6 +335,10 @@ class IndexBuilder(ConstructionOperator):
         _ = self
         return None
 
+    def supported_write_modes_for(self, operation: str, modality) -> set[IndexWriteMode]:
+        """Operation/modality-specific capability; default delegates the legacy contract."""
+        return self.supported_write_modes()
+
     def supported_write_modes(self) -> set[IndexWriteMode]:
         """公开能力：声明本构建器实现的写入模式（S05）。
 
@@ -352,6 +375,19 @@ def require_full_write_chain(builder: IndexBuilder) -> IndexBuilder:
 
 class SchemaPropertyIndexingBuilder(IndexBuilder):
     """Target-neutral decorator for the Schema Property reverse index."""
+
+    def supports_audio_items(self) -> bool:
+        return self._delegate.supports_audio_items()
+
+    def audio_projection(self):
+        return self._delegate.audio_projection()
+
+    def image_revision_port(self) -> ImageRevisionPort | None:
+        return self._delegate.image_revision_port()
+
+    def owns_commit_boundary(self, units):
+        return self._delegate.owns_commit_boundary(units)
+
 
     def __init__(
         self,

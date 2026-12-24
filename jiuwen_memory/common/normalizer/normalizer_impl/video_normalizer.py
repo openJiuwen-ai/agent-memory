@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from jiuwen_memory.common.base import PluginType
-from jiuwen_memory.common.errors import BackendError, HealthCheckError, ValidationError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    HealthCheckError,
+    LLMTimeoutError,
+    ValidationError,
+)
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import get_logger, redact_for_log
@@ -297,7 +302,7 @@ class VideoNormalizer(Normalizer):
                 _object_list(outputs.get("short_term"), "short_term"),
                 _object_list(outputs.get("medium_term"), "medium_term"),
             )
-        except IngestCancelled:
+        except (IngestCancelled, TimeoutError, LLMTimeoutError):
             raise
         except Exception as exc:
             logger.exception(

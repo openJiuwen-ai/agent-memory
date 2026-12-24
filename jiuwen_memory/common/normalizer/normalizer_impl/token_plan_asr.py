@@ -3,6 +3,7 @@
 import base64
 import math
 from collections.abc import Mapping
+from contextlib import nullcontext
 
 import httpx
 
@@ -10,6 +11,13 @@ from jiuwen_memory.common._support import outbound_verify
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.ingest_cancellation import check_ingest_cancelled
+from jiuwen_memory.common.normalizer.audio_asr import (
+    AUDIO_ASR,
+    append_segment,
+    audio_chunk,
+    audio_segments,
+    read_json_response,
+)
 
 from .video_asr import (
     OpenAITranscriptionVideoAsr,
@@ -58,7 +66,7 @@ def parse_segments(payload, offset):
                 raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
             raise BackendError("Token Plan ASR returned invalid sentence timestamps") from exc
-        result.append({"start": start + offset, "end": end + offset, "text": text})
+        append_segment(result, {"start": start + offset, "end": end + offset, "text": text})
     if not result and output.get("text", "").strip():
         raise BackendError("Token Plan ASR returned text without sentence timestamps")
     return result
@@ -81,57 +89,71 @@ class TokenPlanVideoAsr(OpenAITranscriptionVideoAsr):
         if self._ssl_verify:
             client_options["verify"] = outbound_verify(self._ssl_ca_cert)
         with httpx.Client(**client_options) as client:
-            for path, offset in chunks:
-                check_ingest_cancelled()
-                if path.stat().st_size > 10 * 1024**2:
-                    raise BackendError("Token Plan ASR audio chunk exceeds 10 MiB")
-                data = "data:audio/wav;base64," + base64.b64encode(path.read_bytes()).decode(
-                    "ascii"
-                )
-                parameters = {"format": "wav"}
-                if language:
-                    parameters["language_hints"] = [language]
-                try:
-                    response = client.post(
-                        url,
-                        headers={"Authorization": f"Bearer {endpoint.api_key}"},
-                        json={
-                            "model": endpoint.model,
-                            "input": {
-                                "messages": [
-                                    {
-                                        "role": "user",
-                                        "content": [
-                                            {"type": "input_audio", "input_audio": {"data": data}}
-                                        ],
-                                    }
-                                ]
-                            },
-                            "parameters": parameters,
-                        },
+            for chunk_index, (path, offset) in enumerate(chunks):
+                end_offset = (chunks[chunk_index + 1][1] if chunk_index + 1 < len(chunks)
+                              else (AUDIO_ASR.get()['duration_ms'] / 1000 if AUDIO_ASR.get()
+                                    else offset + chunk_seconds))
+                with audio_chunk(segments, offset, end_offset):
+                    check_ingest_cancelled()
+                    if path.stat().st_size > 10 * 1024**2:
+                        raise BackendError("Token Plan ASR audio chunk exceeds 10 MiB")
+                    data = "data:audio/wav;base64," + base64.b64encode(path.read_bytes()).decode(
+                        "ascii"
                     )
-                    # DashScope reports an audio track without speech as a client error.
-                    # Skip only this chunk, keeping timestamps for later speech intact.
-                    if response.status_code == 400:
-                        error = response.json()
-                        if (
-                            isinstance(error, Mapping)
-                            and error.get("code") == "CLIENT_ERROR"
-                            and error.get("message") == "ASR_RESPONSE_HAVE_NO_WORDS"
-                        ):
-                            check_ingest_cancelled()
-                            continue
-                    response.raise_for_status()
-                    payload = response.json()
-                except (httpx.HTTPError, ValueError) as exc:
-                    # Do not include remote bodies, keys or Base64 audio in diagnostics.
-                    raise BackendError(
-                        "Token Plan ASR request failed: " + type(exc).__name__
-                    ) from None
-                check_ingest_cancelled()
-                if not isinstance(payload, Mapping) or payload.get("code"):
-                    raise BackendError("Token Plan ASR returned an error response")
-                segments.extend(parse_segments(payload, offset))
+                    parameters = {"format": "wav"}
+                    if language:
+                        parameters["language_hints"] = [language]
+                    try:
+                        request_options = dict(
+                            headers={"Authorization": f"Bearer {endpoint.api_key}"},
+                            json={
+                                "model": endpoint.model,
+                                "input": {
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": [
+                                                {
+                                                    "type": "input_audio",
+                                                    "input_audio": {"data": data},
+                                                }
+                                            ],
+                                        }
+                                    ]
+                                },
+                                "parameters": parameters,
+                            },
+                        )
+                        request = (
+                            nullcontext(client.post(url, **request_options))
+                            if AUDIO_ASR.get() is None
+                            else client.stream("POST", url, **request_options)
+                        )
+                        with request as response:
+                            # DashScope reports an audio track without speech as a client error.
+                            # Skip only this chunk, keeping timestamps for later speech intact.
+                            if response.status_code == 400:
+                                error = read_json_response(response)
+                                if (
+                                    isinstance(error, Mapping)
+                                    and error.get("code") == "CLIENT_ERROR"
+                                    and error.get("message") == "ASR_RESPONSE_HAVE_NO_WORDS"
+                                ):
+                                    check_ingest_cancelled()
+                                    continue
+                            response.raise_for_status()
+                            payload = read_json_response(response)
+                    except (httpx.HTTPError, ValueError) as exc:
+                        # Do not include remote bodies, keys or Base64 audio in diagnostics.
+                        raise BackendError(
+                            "Token Plan ASR request failed: " + type(exc).__name__
+                        ) from None
+                    check_ingest_cancelled()
+                    if not isinstance(payload, Mapping) or payload.get("code"):
+                        raise BackendError("Token Plan ASR returned an error response")
+                    segments.extend(parse_segments(payload, offset))
+        if AUDIO_ASR.get() is not None:
+            return audio_segments(segments, precision_ms=1)
         return [
             {
                 "start": _seconds_to_hhmmss(s["start"]),

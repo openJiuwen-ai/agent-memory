@@ -277,7 +277,7 @@ def test_borrowed_portal_sessions_survive_http_runtime_close():
     from jiuwen_memory_entry.portal.sessions import BrowserSessions
 
     runtime = SimpleNamespace(
-        api=SimpleNamespace(video_resources=None),
+        api=SimpleNamespace(media_resources=None),
         authenticator=_Authenticator(),
         rate_limiter=None,
         workload_guard=None,

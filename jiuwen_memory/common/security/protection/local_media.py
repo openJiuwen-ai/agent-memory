@@ -32,6 +32,16 @@ class _ImportRoot:
 class LocalMediaImports:
     """Immutable server configuration; omitted Scope dimensions mean empty, not wildcard."""
 
+    def preflight_audio(self, uri: str, scope: Scope) -> str:
+        """Admit a canonical standalone audio URI; callers verify the real encoding."""
+        if not isinstance(uri, str) or not uri.startswith("file:"):
+            raise ValidationError("audio imports require a canonical file URI")
+        with self._open_admitted(uri, scope, reject_links=True) as (path, _):
+            if path.suffix.lower() not in {".wav", ".mp3", ".m4a", ".mp4"}:
+                raise ValidationError("unsupported local audio file extension")
+            return path.as_uri()
+
+
     def __init__(self, bindings: object = None) -> None:
         self._roots: dict[tuple[str, ...], tuple[_ImportRoot, ...]] = {}
         if bindings is None:
@@ -106,6 +116,14 @@ class LocalMediaImports:
             if path.suffix.lower() not in _VIDEO_SUFFIXES:
                 raise ValidationError("unsupported local video file extension")
             return path.as_uri()
+
+    @contextmanager
+    def open_image(self, uri: str, scope: Scope):
+        """Lend an admitted handle to Ingest without reopening an untrusted path."""
+        with self._open_admitted(uri, scope, reject_links=True) as (path, stream):
+            if path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+                raise ValidationError("unsupported image extension; spreadsheets use DOCUMENT")
+            yield path.as_uri(), stream
 
     @contextmanager
     def _open_admitted(

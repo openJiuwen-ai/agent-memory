@@ -580,3 +580,20 @@ Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主
 `video_impl/video_resources.py` 是私有实现，提供本机资源 SQLite 事务和资源级非阻塞 OS 租约。清单记录视频资源与记忆 ID、图片版本和生命周期；记忆正文、标签仍以既有 MemoryUnit 真源为准。该本机媒体台账不是新增 StoreManager 端口，不代替 KV/Markdown 或检索索引。
 
 本机视频台账连接启用 WAL 与15000毫秒 busy_timeout；写事务仍由 SQLite 串行化。WAL 不提供无限并发或消除所有写锁等待，不改变跨进程资源租约。
+
+## 图片流水线约束
+
+`media_revisions.py` 准备有界原件/附件分块并核验，by-source 单值 CAS 同时发布 active_revision 与正文。`kv_impl/media_revision_kv.py` 在普通读写中解析稳定 /memory 别名，删除保留墓碑以防复活。物理 KV 必须具备原子 CAS 与明确持久性，FS 契约保持原状。
+
+- 普通 Markdown 与图片 KV 真源可共用 CompositeDomainStore；图片只由 KV 提供 get/list/生命周期更新，先合并再筛选计数分页，不复制正文到 Markdown。媒体视图装配保留原普通持久 KV。
+
+
+## 音频流水线
+
+audio_evidence.py 使用 scoped KV 保存转录、语义及可选原件，核验后条件发布分析清单和源映射；scoped_evidence_ledger.py 以原始值 CAS 维护音频事项账本。
+
+媒体跨组件调用使用 `AudioEvidenceStore.read_attachment` 与 `MediaRevisionStore.put_immutable`；前者保留附件摘要和预算校验，后者保留不可变写入与回读核验。
+
+MediaRevisionStore.delete 校验来源、预期 revision 并 CAS 墓碑，重复删除幂等；active_records 在容量计数前排除墓碑和非 active/archived 记录。正文与分析附件同时持久化文字和视觉编码空间标识。
+
+media_purge.py 统一按 scoped KV 清理媒体资产，CAS 在途登记阻止硬删误报成功。图片最小墓碑不保留 unit；历史/未发布块、缓存与来源消息一并删除。音频 purge 清理共享 asset 证据及账本，来源映射条件删除。后端失败和未核对的在途写入必须报错。

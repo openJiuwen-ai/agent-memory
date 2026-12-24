@@ -489,3 +489,20 @@ EXPERIENCE_CONSOLIDATE 的新增门控在 Evolver 内，不能只在 API/宿主�
 
 video_memory 合并来源手动标签与视频包络的模型标签，去重且手动优先，复制给 CLM/ELM；不修改输入来源对象。
 视频包络的初始 category 经共享固定枚举校验后写入 CLM/ELM 的 system_metadata.video_category，缺失或无效归为 other。
+
+## 图片流水线约束
+
+ImageMemoryExtractor 一图一条；ImageIndexBuilder 维护完整原件/正文/文字与整图向量 revision。准备完成才 CAS 发布，成功前不覆盖旧版本；图片人工修正也使用稳定 ID 的完整媒体 revision。不引入图片项级账本、区域、实体图或关系分组。
+
+- 图片构建同时准备有界预览、原图、正文及文字/整图向量，再发布同一 revision；卡片标签由正文关键词与已有标签去重合并。普通文档仍交给原构建器，图片不写 Markdown 副本。
+
+
+## 音频流水线
+
+audio_memory_extractor、audio_index_builder 和 evidence_item_index 为音频事项保留稳定 ID、时间证据和索引修复，不套用图片 revision 替换粒度。
+
+Media commit receipts carry the complete unit Scope together with IDs; image revision and audio evidence builders must use the same scoped receipt boundary as ordinary writes.
+
+图片 revision 通过 ExtractorProducer 的具名 extractor 依赖构建，装配时必须声明 structured IMAGE。ImageRevisionPort 封装准备、召回与原件读取；Control 不依赖投影器或解析器属性。supported_write_modes_for 按操作和模态声明图片原子写入限制，rebuild 按生效原件重新生成向量并 CAS 发布。
+
+音频 HARD remove 经注入证据服务 purge 后委托移除事项真源与索引；SOFT 不删除附件。图片精确召回先复核 Scope、层级区间和过滤条件，再计容量。

@@ -5,7 +5,7 @@
 调用所需的全部类型，调用方无需 import 内核其他包。
 """
 
-# Trusted host compatibility adapters; normal clients use MemoryAPI.video_resources.
+# Trusted host compatibility adapters; normal clients use MemoryAPI.media_resources.
 from jiuwen_memory.api.human_view import HumanView, HumanViewRuntime
 from jiuwen_memory.common.egress import EgressInventory, EgressRow
 from jiuwen_memory.common.errors import (
@@ -194,6 +194,13 @@ from .collective import (
     dimensions_of,
 )
 from .managed_configuration import ManagedConfiguration
+from .media_resources import (
+    AudioResourceService,
+    ImageResourceService,
+    MediaCapabilities,
+    MediaResourceService,
+    VideoMediaService,
+)
 from .memory_api import MemoryAPI
 from .memory_api_impl import (
     AUTO_SECURITY_RUNTIME,
@@ -284,6 +291,11 @@ __all__ = [
     "HierarchyKind",
     "HierarchyRole",
     "MemoryAPI",
+    "AudioResourceService",
+    "ImageResourceService",
+    "MediaCapabilities",
+    "MediaResourceService",
+    "VideoMediaService",
     "assemble",
     "MaintenancePorts",
     "assemble_maintenance_ports",

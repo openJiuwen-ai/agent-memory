@@ -10,16 +10,16 @@
   const ui = (zh, en) => language === 'en' ? en : zh;
   const categories = {knowledge:'知识与教程',life:'生活与见闻',entertainment:'影视与娱乐',other:'其他'};
   let categoryFilter = '';
-  let capabilities = null, offset = 0, count = 0, poll = null, selectedFile = null, xhr = null;
-  let modelVersion = 0, uploadGeneration = 0, viewMode = 'hidden', resourceFilters = {}, filterKey = '', loadSequence = 0, contextSequence = 0;
+  let capabilities = null, offset = 0, count = 0, poll = null, selectedFile = null;
+  let modelVersion = 0, viewMode = 'hidden', resourceFilters = {}, filterKey = '', loadSequence = 0, contextSequence = 0;
   const previews = new PortalVideoPreview.Scrubber(() => !sessionExpired);
   const section = el('section'); section.id = 'videos'; section.hidden = true;
   const heading = el('div', undefined, 'video-heading');
-  heading.append(el('h2', '视频记忆'));
+  heading.append(el('h2', ui('视频记忆', 'Video memories')));
   const resourceCount = el('span', '', 'video-resource-count'); heading.append(resourceCount);
   const actions = el('div', undefined, 'row');
   const add = el('button', '＋ 添加视频', 'primary');
-  const refresh = el('button', '刷新'); actions.append(refresh, add); heading.append(actions);
+  const refresh = el('button', '刷新'); actions.append(refresh); heading.append(actions);
   const hint = el('p', '', 'video-hint');
   const error = el('p', '', 'video-error'); error.setAttribute('role', 'status');
   const grid = el('div', undefined, 'video-grid');
@@ -33,14 +33,26 @@
     categoryTabs.append(button);return [code,button];
   });
   const prev = el('button', '上一页'), next = el('button', '下一页'), pageLabel = el('span');
-  pager.append(prev, pageLabel, next); section.append(heading, categoryTabs, hint, error, grid, pager);
-  const allVideos = el('div'); allVideos.id = 'all-video-resources'; allVideos.hidden = true;
+  const videoPending = el('div', undefined, 'media-pending');
+  pager.append(prev, pageLabel, next); section.append(heading, categoryTabs, hint, error, videoPending, grid, pager);
+  const allVideos = el('div'); allVideos.id = 'multimodal-memories'; allVideos.hidden = true;
   allVideos.append(section);
   $('browse-results').insertAdjacentElement('afterend', allVideos);
-  const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = '.mp4,.webm';
+  const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = '.mp4,.webm,.jpg,.jpeg,.png,.webp,.wav,.mp3,.m4a';
   fileInput.hidden = true; document.body.append(fileInput);
-  const textAdd = el('button', '＋ 添加视频');
-  textAdd.hidden = true;
+  const textAdd = el('button', ui('＋ 添加文件', '＋ Add file')); textAdd.disabled = true;
+  const mediaUploaders = new Map();
+  window.portalMediaUploads = {register(name, adapter) {
+    mediaUploaders.set(name, adapter);
+    textAdd.disabled = ![...mediaUploaders.values()].some(item => item.available);
+  }};
+  function fileModality(file) {
+    const extension = file.name.split('.').pop().toLowerCase();
+    if (['mp4','webm'].includes(extension)) return 'video';
+    if (['jpg','jpeg','png','webp'].includes(extension)) return 'image';
+    if (['wav','mp3','m4a'].includes(extension)) return 'audio';
+    return null;
+  }
   $('refresh').insertAdjacentElement('afterend', textAdd);
 
   async function call(path, method = 'GET', body) {
@@ -70,9 +82,10 @@
     running:'正在解析', succeeded:'解析完成', cancelled:'已取消', not_submitted:'尚未解析'})[value] || value;
   const seconds = value => `${Math.floor((value || 0)/60)}:${String(Math.floor((value || 0)%60)).padStart(2,'0')}`;
   function syncMemoryContext(context) {
+    textAdd.hidden = false;
     const filters = context.filters || {};
-    const eligible = context.view === 'video' && context.mode === 'text';
-    if (!eligible || capabilities?.available === false) {
+    const eligible = context.view === 'multimodal' && context.mode === 'text';
+    if (!eligible) {
       viewMode = 'hidden'; ++loadSequence; ++contextSequence; section.hidden = true; allVideos.hidden = true;
       clearTimeout(poll); previews.clear();
       for (const record of renderedCards.values()) record.active = false;
@@ -83,7 +96,7 @@
     const nextKey = JSON.stringify(nextFilters);
     if (viewMode !== 'video' || nextKey !== filterKey) { offset = 0; previews.clear(); }
     viewMode = 'video'; resourceFilters = nextFilters; filterKey = nextKey;
-    allVideos.append(section); section.classList.add('video-embedded'); section.hidden = false;
+    section.classList.add('video-embedded'); section.hidden = false;
     allVideos.hidden = false;
     const sequence = ++contextSequence;
     Promise.resolve().then(() => { if (sequence === contextSequence && viewMode === 'video') void load(); });
@@ -111,10 +124,10 @@
   const tagDrafts = new Map();
   function tagEditor(item, onSave) {
     const box = el('div', undefined, 'video-tag-editor');
-    const label = el('strong', '视频标签');
+    const label = el('strong', item.modality === 'image' ? '图片标签' : item.modality === 'audio' ? '音频标签' : '视频标签');
     const chips = el('div', undefined, 'video-tags');
     const input = el('input'); input.placeholder = '添加标签，逗号分隔多个';
-    input.setAttribute('aria-label', '新增视频标签');
+    input.setAttribute('aria-label', item.modality === 'image' ? '新增图片标签' : item.modality === 'audio' ? '新增音频标签' : '新增视频标签');
     const addTag = el('button', '添加'), clear = el('button', '全部删除');
     const save = el('button', '保存标签', 'primary');
     const discard = el('button', '放弃修改');
@@ -203,12 +216,13 @@
         draft.tags = [...updated.tags]; draft.clearAll = false;
         draft.original = JSON.stringify(draft.tags); tagDrafts.delete(item.id);
         message.textContent = '标签已保存。';
-        setTimeout(() => void refreshCurrent(), 0);
+        setTimeout(() => void (item.onTagsSaved ? item.onTagsSaved() : refreshCurrent()), 0);
       } catch (e) { message.textContent = '保存失败，草稿已保留：' + e.message; }
       finally { busy = false; render(); }
     };
     render(); return box;
   }
+  window.portalMediaTagEditor = tagEditor;
   async function saveVideoTags(item, desired, edit) {
     const fresh = await call('/resources/' + item.id);
     if (!fresh.tags_editable) throw new Error('当前视频尚未解析完成或记忆状态已变化，请刷新核对。');
@@ -405,17 +419,19 @@
       capabilities = await getCapabilities();
       if (sequence !== loadSequence) return;
       const enabled = capabilities.available && capabilities.upload_enabled;
-      add.disabled = textAdd.disabled = !enabled;
-      if (!capabilities.available) { hint.textContent = '当前宿主尚未启用视频资源。'; return; }
+      add.disabled = !enabled;
+      window.portalMediaUploads.register('video', {available:enabled});
+      if (!capabilities.available) { prev.disabled = next.disabled = true; pageLabel.textContent = ''; hint.textContent = '当前宿主尚未启用视频资源。'; return; }
       hint.textContent = capabilities.parse_enabled
         ? '解析后保留片段图片与记忆，完整原视频在归档验证后释放。'
         : '可以上传并生成封面。生成片段图片前，请在「模型设置」配置视频理解模型及 ASR。';
       if (!enabled) hint.textContent = capabilities.missing?.includes('embedding')?'请先配置 Embedding 模型并重启服务，再添加视频记忆。':'视频上传需要服务端安装 FFmpeg 和 ffprobe。';
-      add.title=textAdd.title=capabilities.missing?.includes('embedding')?'请先配置 Embedding 模型':'';
+      add.title=capabilities.missing?.includes('embedding')?'请先配置 Embedding 模型':'';
       const query = new URLSearchParams({offset:String(offset),limit:String(resourcePageSize()),...resourceFilters,...(categoryFilter?{category:categoryFilter}:{})});
       const data = await call('/resources?' + query);
       if (sequence !== loadSequence) return;
       allVideos.hidden = viewMode !== 'video';
+      data.items = data.items.filter(item => !transferring.has(item.id));
       resourceCount.textContent = `${data.count} 个视频`;
       if (viewMode === 'video' && enabled && capabilities.parse_enabled) hint.textContent = resourceFilters.text ? '按视频文件名和标签匹配，可悬停预览或打开图文。' : '悬停预览画面，点击浏览片段图片与记忆。';
       count = data.count; previews.detach(); tagObservers.forEach(observer=>observer.disconnect());tagObservers=[];
@@ -424,7 +440,7 @@
         record.active=false; record.card.remove(); renderedCards.delete(id);
       }
       if (!renderedCards.size) grid.replaceChildren();
-      if (!data.items.length) grid.append(el('p',categoryFilter?'当前分类下没有匹配的视频记忆。':'还没有视频记忆。点击「＋ 添加视频」从电脑选择文件。','video-hint'));
+      if (!data.items.length && !videoPending.children.length) grid.append(el('p',categoryFilter?'当前分类下没有匹配的视频记忆。':'还没有视频记忆。点击右上角「＋ 添加文件」选择视频。','video-hint'));
       for (const [index,item] of data.items.entries()) {
         let record = renderedCards.get(item.id);
         if (!record) {
@@ -480,53 +496,251 @@
   }
 
   const uploadDialog=el('dialog');const uploadBody=el('div',undefined,'dialog-body video-upload-fields');
-  const fileLabel=el('p');const project=el('input');project.placeholder='项目（选填）';project.maxLength=128;
-  const tags=el('input');tags.placeholder='标签（选填，逗号分隔）';
-  const progress=el('progress',undefined,'video-progress');progress.max=100;progress.value=0;
+  const uploadTitle=el('h2',ui('添加文件','Add file'));uploadTitle.id='media-upload-title';
+  uploadDialog.setAttribute('aria-labelledby',uploadTitle.id);
+  const formats=el('p',ui('支持格式：视频 MP4、WebM；图片 JPG、JPEG、PNG、WebP（≤20 MB）；音频 WAV、MP3、M4A（≤32 MiB）。视频大小限制由服务端配置。','Supported formats: video MP4, WebM; images JPG, JPEG, PNG, WebP (≤20 MB); audio WAV, MP3, M4A (≤32 MiB). Video size limits are configured by the server.'),'video-hint');
+  const choose=el('button',ui('选择文件','Choose file'));choose.type='button';choose.onclick=()=>fileInput.click();
+  fileInput.setAttribute('aria-label',ui('选择多模态文件','Select a media file'));
+  const fileLabel=el('p');const project=el('input');project.placeholder=ui('视频项目（选填）','Video project (optional)');project.maxLength=128;
+  const tags=el('input');tags.placeholder=ui('视频标签（选填，逗号分隔）','Video tags (optional, comma separated)');
   const uploadStatus=el('p','', 'video-hint');uploadStatus.setAttribute('role','status');
-  uploadBody.append(el('h2','添加视频'),fileLabel,project,tags,progress,uploadStatus);
-  const uploadFooter=el('div',undefined,'dialog-footer');const cancel=el('button','取消'),submit=el('button','上传视频','primary');uploadFooter.append(cancel,submit);uploadDialog.append(uploadBody,uploadFooter);document.body.append(uploadDialog);
-  add.onclick=textAdd.onclick=()=>fileInput.click();
-  fileInput.onchange=()=>{
-    uploadGeneration++;
-    selectedFile=fileInput.files[0];fileInput.value='';if(!selectedFile)return;
-    fileLabel.textContent=`${selectedFile.name} · ${(selectedFile.size/1024/1024).toFixed(1)} MB`;
-    progress.value=0;uploadStatus.textContent='';submit.disabled=false;cancel.disabled=false;
+  uploadBody.append(uploadTitle,formats,choose,fileLabel,project,tags,uploadStatus);
+  const uploadFooter=el('div',undefined,'dialog-footer');const cancel=el('button',ui('取消','Cancel')),submit=el('button',ui('上传并处理','Upload and process'),'primary');uploadFooter.append(cancel,submit);uploadDialog.append(uploadBody,uploadFooter);document.body.append(uploadDialog);
+  function showUpload() {
+    selectedFile=null;fileLabel.textContent='';project.hidden=tags.hidden=true;
+    project.value = tags.value = '';
+    uploadStatus.textContent='';submit.disabled=true;cancel.disabled=false;choose.disabled=false;
     uploadDialog.showModal();
+  }
+  textAdd.onclick=showUpload;
+  fileInput.onchange=()=>{
+    if (!fileInput.files.length) return;
+    selectedFile = fileInput.files[0];
+    fileInput.value = '';
+    const modality=fileModality(selectedFile);
+    const names={video:ui('视频','Video'),image:ui('图片','Image'),audio:ui('音频','Audio')};
+    fileLabel.textContent=`${selectedFile.name} · ${(selectedFile.size/1024/1024).toFixed(1)} MB${modality?' · '+names[modality]:''}`;
+    project.hidden=tags.hidden=modality!=='video';
+    submit.disabled=!modality||!mediaUploaders.get(modality)?.available;
+    uploadStatus.textContent=!modality?ui('不支持此文件格式，请选择上方列出的格式。','Unsupported format. Choose one of the listed formats.'):submit.disabled?ui('此模态的流水线尚未启用，请先完成对应模型和服务配置。','This pipeline is unavailable. Configure its models and service first.'):'';
   };
-  function cancelUpload(){uploadGeneration++;if(xhr)xhr.abort();}
-  cancel.onclick=()=>{if(cancel.disabled)return;cancelUpload();uploadDialog.close();};
-  uploadDialog.addEventListener('cancel',event=>{if(cancel.disabled){event.preventDefault();return;}cancelUpload();});
-  submit.onclick=async()=>{
-    if(!selectedFile)return;submit.disabled=true;
-    const generation=uploadGeneration;let resource=null;
-    const checkActive=()=>{if(generation!==uploadGeneration)throw new Error('上传已取消。');};
-    try{
-      capabilities=await call('/capabilities');checkActive();
-      if(!capabilities.upload_enabled)throw new Error('服务端尚未启用视频上传。');
-      if(selectedFile.size>capabilities.max_bytes)throw new Error(`视频超过大小限制（${Math.floor(capabilities.max_bytes/1024/1024)} MB）。`);
-      resource=await call('/resources','POST',{name:selectedFile.name,size:selectedFile.size,project:project.value.trim(),tags:tags.value.split(/[,，]/).map(x=>x.trim()).filter(Boolean)});
-      checkActive();uploadStatus.textContent='正在上传…';
-      await new Promise((resolve,reject)=>{
-        xhr=new XMLHttpRequest();xhr.open('PUT',base+`/resources/${resource.id}/content`);xhr.withCredentials=true;
-        xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.setRequestHeader('X-Memory-Portal-Browser','1');xhr.timeout=15*60*1000;
-        if(typeof portalSession!=='undefined'&&portalSession)xhr.setRequestHeader('X-Memory-Portal-Session',portalSession);
-        xhr.upload.onprogress=event=>{if(event.lengthComputable){progress.value=event.loaded/event.total*100;uploadStatus.textContent=progress.value>=100?'上传完成，正在校验视频…':`正在上传 ${Math.floor(progress.value)}%`;}};
-        xhr.onload=()=>{if(xhr.status===401)expireSession();if(xhr.status>=200&&xhr.status<300)resolve();else{let message=`HTTP ${xhr.status}`;try{message=JSON.parse(xhr.responseText).message||message;}catch{}reject(new Error(message));}};
-        xhr.onerror=()=>reject(new Error('上传连接中断，请刷新列表核对。'));xhr.onabort=()=>reject(new Error('上传已取消。'));xhr.ontimeout=()=>reject(new Error('上传超时，请刷新列表核对。'));xhr.send(selectedFile);
-      });
-      xhr=null;checkActive();cancel.disabled=true;
-      if(capabilities.parse_enabled){uploadStatus.textContent='正在提交原生解析任务…';await call(`/resources/${resource.id}/ingest`,'POST',{});}
-      uploadDialog.close();offset=0;categoryFilter='';categoryButtons.forEach(([key,tab])=>tab.setAttribute('aria-pressed',String(key==='')));if($('memory-filter'))$('memory-filter').value='';setSearchMode('text',false);await switchTab('video',false);
-    }catch(e){
-      if(generation!==uploadGeneration){if(resource){try{await call('/resources/'+resource.id+'/forget','POST',{});}catch{}}return;}
-      uploadStatus.textContent=e.message;submit.disabled=false;
-    }finally{if(generation===uploadGeneration){xhr=null;cancel.disabled=false;}}
+  cancel.onclick = () => uploadDialog.close();
+  uploadDialog.addEventListener('close', () => { if (!uploadDialog.open) selectedFile = null; });
+  const maxPendingUploads = 12;
+  const uploads = new Set();
+  // Serialize each modality independently. A late response never owns the input dialog.
+  const queues = new Map();
+  const transferring = new Set();
+
+  function removeUpload(item) {
+    uploads.delete(item);
+    item.file = null;
+    item.card.remove();
+    if (item.url) URL.revokeObjectURL(item.url);
+    item.url = null;
+  }
+  window.addEventListener('portal-session-expired', () => {
+    uploadDialog.close();
+    selectedFile = null;
+    for (const item of uploads) {
+      item.xhr?.abort();
+      removeUpload(item);
+    }
+  });
+
+  function makeUpload(file, kind, adapter) {
+    const card = el('article', undefined, 'video-card media-transfer');
+    const status = el('span');
+    status.setAttribute('role', 'status');
+    const actions = el('div', undefined, 'row');
+    const title = el('strong', file.name);
+    const info = el('div');
+    info.append(title, status, actions);
+    const item = {file, kind, adapter, card, status, actions};
+    if (kind === 'image') {
+      const preview = el('img');
+      preview.alt = '';
+      item.url = URL.createObjectURL(file);
+      preview.src = item.url;
+      card.append(preview);
+    } else {
+      card.append(el('span', kind === 'audio' ? '♫' : '▶', 'media-transfer-icon'));
+    }
+    card.append(info);
+    uploads.add(item);
+    const lane = kind === 'video' ? videoPending : adapter.pending;
+    lane.append(card);
+    return item;
+  }
+
+  function queueUpload(item) {
+    const {kind, actions, status, card} = item;
+    card.setAttribute('aria-busy', 'true');
+    status.textContent = ui('等待处理…', 'Waiting…');
+    const stop = el('button', ui('取消上传', 'Cancel upload'));
+    stop.onclick = () => {
+      item.xhr?.abort();
+      removeUpload(item);
+    };
+    actions.replaceChildren(stop);
+    const result = (queues.get(kind) || Promise.resolve()).then(() => runUpload(item));
+    queues.set(kind, result);
+    return result.finally(() => {
+      if (queues.get(kind) === result) queues.delete(kind);
+    });
+  }
+
+  function uploadFailure(item, problem) {
+    const {card, status, actions, kind} = item;
+    card.setAttribute('aria-busy', 'false');
+    const dismiss = el('button', ui('移除提示', 'Dismiss'));
+    dismiss.onclick = () => removeUpload(item);
+    actions.replaceChildren();
+    status.textContent = problem.message || ui('文件处理未完成。', 'Processing incomplete.');
+    if (problem.retryable) {
+      const retry = el('button', ui('重试', 'Retry'));
+      retry.onclick = () => queueUpload(item);
+      actions.append(retry);
+    } else if (!problem.empty) {
+      status.textContent += kind === 'video' && item.resource
+        ? ui(' 请在视频卡片核对结果或重试解析。', 'Check the video card before retrying.')
+        : ui(' 请先刷新对应列表核对结果，避免重复添加。', 'Refresh the list before resubmitting.');
+    }
+    actions.append(dismiss);
+    if (!problem.retryable) item.file = null;
+    if (viewMode === 'hidden' && typeof notice === 'function') {
+      notice(ui('文件处理未完成，请到多模态记忆查看。', 'Check multimodal memories for upload details.'), true);
+    }
+  }
+
+  async function runUpload(item) {
+    if (!uploads.has(item) || sessionExpired) return;
+    const {kind, adapter, actions, status} = item;
+    try {
+      if (kind === 'video') {
+        await uploadVideo(item);
+      } else {
+        actions.replaceChildren();
+        status.textContent = ui('正在上传并解析…', 'Uploading and processing…');
+        const result = await adapter.upload(item.file, item.id);
+        if (result.items?.length === 0) {
+          throw Object.assign(new Error(ui('未提取到记忆，请检查文件内容。', 'No memories extracted.')), {empty:true});
+        }
+        if (!result.items?.length) throw new Error(ui('未确认保存结果。', 'Save unconfirmed.'));
+      }
+      removeUpload(item);
+    } catch (problem) {
+      if (uploads.has(item) && !sessionExpired) uploadFailure(item, problem);
+    } finally {
+      if (item.resource) {
+        transferring.delete(item.resource.id);
+        if (!sessionExpired) await load();
+      }
+    }
+  }
+
+  function transferVideo(item) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      item.xhr = xhr;
+      xhr.open('PUT', base + '/resources/' + item.resource.id + '/content');
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Memory-Portal-Browser', '1');
+      if (portalSession) xhr.setRequestHeader('X-Memory-Portal-Session', portalSession);
+      xhr.timeout = 15 * 60 * 1000;
+      xhr.upload.onprogress = event => {
+        if (!event.lengthComputable) return;
+        const percent = Math.floor(event.loaded / event.total * 100);
+        item.status.textContent = percent >= 100 ? ui('正在校验视频…', 'Checking video…')
+          : ui('正在上传 ', 'Uploading ') + percent + '%';
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) expireSession();
+        if (xhr.status >= 200 && xhr.status < 300) return resolve();
+        let message = 'HTTP ' + xhr.status;
+        try { message = JSON.parse(xhr.responseText).message || message; } catch {}
+        reject(new Error(message));
+      };
+      xhr.onerror = () => reject(new Error(ui('上传连接中断。', 'Connection lost.')));
+      xhr.onabort = () => reject(new Error(ui('上传已取消。', 'Upload cancelled.')));
+      xhr.ontimeout = () => reject(new Error(ui('上传超时。', 'Upload timed out.')));
+      xhr.send(item.file);
+    });
+  }
+
+  async function uploadVideo(item) {
+    item.status.textContent = ui('正在准备上传…', 'Preparing upload…');
+    const caps = await call('/capabilities');
+    if (!uploads.has(item)) return;
+    capabilities = caps;
+    if (!caps.upload_enabled) throw new Error(ui('服务端尚未启用视频上传。', 'Video upload disabled.'));
+    if (item.file.size > caps.max_bytes) {
+      throw new Error(ui('视频超过大小限制。', 'Video exceeds the upload size limit.'));
+    }
+    item.resource = await call('/resources', 'POST', item.metadata);
+    const path = '/resources/' + item.resource.id;
+    transferring.add(item.resource.id);
+    try {
+      if (!uploads.has(item)) return;
+      await transferVideo(item);
+    } finally {
+      item.xhr = null;
+      if (!uploads.has(item) && !sessionExpired) await call(path + '/forget', 'POST', {});
+    }
+    if (!uploads.has(item) || !caps.parse_enabled) return;
+    item.file = null;
+    item.actions.replaceChildren();
+    item.status.textContent = ui('正在解析视频…', 'Processing video…');
+    const result = await call(path + '/ingest', 'POST', {});
+    if (result.parse_state !== 'succeeded') {
+      throw new Error(result.parse_state === 'failed' ? ui('视频解析失败。', 'Video processing failed.')
+        : ui('解析结果未确认。', 'Processing unconfirmed.'));
+    }
+  }
+
+  submit.onclick = () => {
+    if (!selectedFile || submit.disabled || sessionExpired) return;
+    const file = selectedFile;
+    const kind = fileModality(file);
+    const adapter = mediaUploaders.get(kind);
+    if (!adapter?.available) return;
+    const validation = kind === 'video' && file.size > capabilities?.max_bytes
+      ? ui('视频超过大小限制。', 'Video exceeds the upload size limit.') : adapter.validate?.(file);
+    if (validation) {
+      uploadStatus.textContent = validation;
+      submit.disabled = true;
+      return;
+    }
+    if (uploads.size >= maxPendingUploads) {
+      uploadStatus.textContent = ui('请先等待处理完成或移除失败提示。', 'Wait for pending uploads or dismiss failed ones.');
+      return;
+    }
+    const item = makeUpload(file, kind, adapter);
+    if (kind === 'video') {
+      item.metadata = {name:file.name, size:file.size, project:project.value.trim(),
+        tags:tags.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)};
+      resetCategoryFilter();
+    } else {
+      item.id = crypto.randomUUID();
+    }
+    submit.disabled = true;
+    selectedFile = null;
+    uploadDialog.close();
+    const current = memoryViewContext();
+    if (current.view !== 'multimodal' || current.mode !== 'text' || current.filters.text) {
+      if ($('memory-filter')) $('memory-filter').value = '';
+      if (current.mode !== 'text') setSearchMode('text', false);
+      void switchTab('multimodal', false);
+    }
+    item.card.scrollIntoView?.({block:'nearest'});
+    return queueUpload(item);
   };
 
   const modelTitles = {
     vision: ui('视频理解', 'Video understanding'),
     asr: ui('音频处理', 'Audio transcription'),
+    image: ui('图片理解', 'Image understanding'),
     embedding: ui('Embedding 向量模型', 'Embedding model'),
   };
   const modelProviders = {
@@ -534,6 +748,7 @@
     asr: [['openai_transcription', ui('OpenAI 兼容转写接口', 'OpenAI compatible transcription')], ['token_plan', 'DashScope Token Plan']],
     embedding: [['openai', ui('OpenAI 兼容接口', 'OpenAI compatible')], ['bge_m3', ui('本地 BGE-M3（Docker 模型目录）', 'Local BGE-M3 (Docker)')]],
   };
+  modelProviders.image = modelProviders.vision;
   const modelPanel = el('div', undefined, 'media-model-panel');
   modelPanel.hidden = true;
   $('settings-list').insertAdjacentElement('afterend', modelPanel);
@@ -549,7 +764,7 @@
     const fields = el('div', undefined, 'settings-fields');
     const inputs = {};
     let toggle;
-    if (name !== 'embedding') {
+    if (name === 'vision' || name === 'asr') {
       toggle = el('button', undefined, 'media-model-switch');
       toggle.setAttribute('role', 'switch');
       toggle.setAttribute('aria-label', ui('启用', 'Enable ') + title);
@@ -662,7 +877,8 @@
       const complete = item.provider === 'hashing' ||
         !!(item.model && (item.provider === 'bge_m3' ? item.local_path : item.base_url));
       const enabled = complete && item.enabled !== false;
-      const restart = name === 'embedding' ? modelData.embedding_requires_restart : modelData.video_requires_restart;
+      const restart = name === 'embedding' ? modelData.embedding_requires_restart :
+        name === 'image' ? modelData.image_requires_restart : modelData.video_requires_restart;
       badge.textContent = !complete ? ui('未配置', 'Not configured') :
         !enabled ? ui('已停用', 'Disabled') : restart ? ui('重启后生效', 'Restart required') :
         toggle ? ui('已启用', 'Enabled') : ui('已配置', 'Configured');
@@ -721,7 +937,8 @@
       acceptModels(data, saving ? name : null);
       capabilities = null;
       try { await getCapabilities(); } catch { capabilities = null; }
-      const restart = name === 'embedding' ? data.embedding_requires_restart : data.video_requires_restart;
+      const restart = name === 'embedding' ? data.embedding_requires_restart :
+        name === 'image' ? data.image_requires_restart : data.video_requires_restart;
       status.textContent = restart ? ui('已保存，重启记忆服务生效。', 'Saved. Restart Memory to apply.') : ui('已保存', 'Saved');
     } catch (error) {
       modelConflict = error.status === 409;
@@ -756,6 +973,9 @@
   $('tab-settings').addEventListener('click', loadModels);
   $('reload-settings').addEventListener('click', loadModels);
 
-  const videoTopic=$('topic-video');
-  void (async()=>{try{capabilities=await getCapabilities();if(videoTopic)videoTopic.hidden=!capabilities.available;textAdd.hidden=!capabilities.available;textAdd.disabled=!capabilities.upload_enabled;if(!capabilities.available&&typeof activeTab!=='undefined'&&activeTab==='video')await switchTab('memories');else syncMemoryContext(memoryViewContext());}catch{if(videoTopic)videoTopic.hidden=true;textAdd.hidden=true;}})();
+  void (async()=>{try{
+    capabilities=await getCapabilities();
+    window.portalMediaUploads.register('video',{available:capabilities.available&&capabilities.upload_enabled});
+    syncMemoryContext(memoryViewContext());
+  }catch{window.portalMediaUploads.register('video',{available:false});}})();
 })();

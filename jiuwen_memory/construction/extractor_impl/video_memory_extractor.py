@@ -131,10 +131,10 @@ def _build_clips(
             segments=[
                 Segment(
                     content=_memory_content(
-                        ("Visual summary", clip.get("visual_summary")),
-                        ("Detailed caption", clip.get("detailed_caption")),
-                        ("Speech transcript", clip.get("asr")),
-                        ("Environment", clip.get("environment")),
+                        ("画面摘要", clip.get("visual_summary")),
+                        ("详细描述", clip.get("detailed_caption")),
+                        ("语音转写", clip.get("asr")),
+                        ("环境", clip.get("environment")),
                     ),
                     assets=list(source.assets),
                     source=source.source,
@@ -185,9 +185,9 @@ def _build_events(
                 segments=[
                     Segment(
                         content=_memory_content(
-                            ("Topic", event.get("topic")),
-                            ("Event summary", event.get("summary")),
-                            ("Semantic inference", event.get("semantic_inference")),
+                            ("主题", event.get("topic")),
+                            ("事件摘要", event.get("summary")),
+                            ("语义推断", event.get("semantic_inference")),
                         ),
                         assets=list(source.assets),
                         source=source.source,

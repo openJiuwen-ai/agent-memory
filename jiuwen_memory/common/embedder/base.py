@@ -34,6 +34,12 @@ class Embedder(Plugin):
     def dimension(self) -> int:
         """返回输出向量维度（须与目标向量索引一致）。"""
 
+    def space(self) -> str:
+        """Stable encoding-space identity; implementations must opt in for image revisions."""
+        from jiuwen_memory.common.errors import UnsupportedCapabilityError
+
+        raise UnsupportedCapabilityError("embedding_space", type(self).__name__, "image_revision")
+
     def embed_query(self, text: str) -> list[float]:
         """单条便捷方法；默认包装 :meth:`embed`。"""
         return self.embed([text])[0]

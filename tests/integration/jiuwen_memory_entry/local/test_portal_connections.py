@@ -704,7 +704,6 @@ def swarm_scenario(tmp_path, monkeypatch, request):
         from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _configure_default_video
 
         api = config["memory_api"]
-        api["globals"]["video_archive"] = False
         api["normalizer"] = {}
         api["extractor"] = {}
         media = tmp_path / "media"
@@ -734,7 +733,7 @@ def swarm_scenario(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.parametrize("swarm_scenario", ["video"], indirect=True)
-def test_swarm_local_video_jobs_use_install_scope(swarm_scenario, tmp_path, monkeypatch):
+def test_swarm_local_video_add_uses_install_scope(swarm_scenario, tmp_path, monkeypatch):
     from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
     from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryMemoryProvider
 
@@ -747,11 +746,22 @@ def test_swarm_local_video_jobs_use_install_scope(swarm_scenario, tmp_path, monk
         )
 
     monkeypatch.setattr(VideoNormalizer, "_run_pipeline", process)
+    from tests.unit.jiuwen_memory_entry.test_portal_videos import probe_result
+
+    monkeypatch.setattr(
+        "jiuwen_memory.control.video_archive_impl.library.subprocess.run",
+        lambda *a, **k: probe_result(),
+    )
+    monkeypatch.setattr(
+        "jiuwen_memory.control.video_archive_impl.library.shutil.which", lambda _: "binary",
+    )
     video = tmp_path / "media" / "sample.mp4"
     video.write_bytes(b"fixture")
     providers = [
         AgentMemoryMemoryProvider(connection="local", install_id=project.install.install_id,
-                                  local_scene=True)
+                                  local_scene=True, media_roots=[{
+                                      "scope": project.scope, "root": str(video.parent),
+                                  }])
         for project in (swarm_scenario.alpha, swarm_scenario.bravo)
     ]
 
@@ -761,27 +771,17 @@ def test_swarm_local_video_jobs_use_install_scope(swarm_scenario, tmp_path, monk
             for provider in providers:
                 await provider.initialize(agent_id="main_agent", session_id="")
             names = {schema["name"] for schema in alpha.get_tool_schemas()}
-            assert {"agent_memory_video_submit", "agent_memory_video_status"} <= names
-            args = {"uri": video.as_uri(), "project": "repo-a"}
+            assert "agent_memory_video_submit" in names
+            assert "agent_memory_video_status" not in names
+            args = {"uri": video.as_uri(), "project": "alpha"}
             submitted = json.loads(await alpha.handle_tool_call("agent_memory_video_submit", args))
-            assert "job_id" in submitted, submitted
-            alias = {**args, "uri": video.as_uri().replace("sample.mp4", "%73ample.mp4")}
-            repeated = json.loads(await alpha.handle_tool_call("agent_memory_video_submit", alias))
-            assert repeated["reused"] and repeated["job_id"] == submitted["job_id"], repeated
-            query = {"job_id": submitted["job_id"]}
-            async with asyncio.timeout(10):
-                while True:
-                    result = json.loads(
-                        await alpha.handle_tool_call("agent_memory_video_status", query)
-                    )
-                    if result.get("status") not in {"pending", "running"}:
-                        break
-                    await asyncio.sleep(0.02)
-            assert result.get("status") == "succeeded" and len(result["unit_ids"]) == 2, result
-            denied = json.loads(await bravo.handle_tool_call("agent_memory_video_status", query))
-            assert denied["success"] is False and "unit_ids" not in denied
+            assert submitted["success"] and len(submitted["unit_ids"]) == 2, submitted
+            assert "job_id" not in submitted
             denied = json.loads(await bravo.handle_tool_call("agent_memory_video_submit", args))
-            assert denied["success"] is False and "job_id" not in denied
+            assert denied["success"] is False and "unit_ids" not in denied
+            assert "agent_memory_video_submit" not in {
+                schema["name"] for schema in bravo.get_tool_schemas()
+            }
         finally:
             for provider in providers:
                 await provider.shutdown()

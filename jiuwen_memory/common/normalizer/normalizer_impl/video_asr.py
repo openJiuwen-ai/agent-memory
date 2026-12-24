@@ -31,6 +31,13 @@ from jiuwen_memory.common.errors import BackendError, HealthCheckError
 from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.ingest_cancellation import check_ingest_cancelled, wait_ingest_cancelled
 from jiuwen_memory.common.log import get_logger, redact_for_log
+from jiuwen_memory.common.normalizer.audio_asr import (
+    AUDIO_ASR,
+    append_segment,
+    audio_chunk,
+    audio_segments,
+    read_json_response,
+)
 
 logger = get_logger(__name__)
 
@@ -349,35 +356,51 @@ class OpenAITranscriptionVideoAsr(VideoAsrService):
             audio_path.parent / "asr_chunks",
             chunk_seconds=chunk_seconds,
         )
-        for chunk_path, offset in chunks:
-            check_ingest_cancelled()
-            request: dict[str, Any] = {
-                "model": model,
-                "response_format": "verbose_json",
-                "timestamp_granularities": ["segment"],
-            }
-            if language:
-                request["language"] = language
-            with chunk_path.open("rb") as audio_file:
-                response = self.client.audio.transcriptions.create(file=audio_file, **request)
-            check_ingest_cancelled()
-            segments = _transcription_payload(response).get("segments")
-            if not isinstance(segments, list):
-                raise BackendError(
-                    "remote ASR response has no timestamped segments; "
-                    "vLLM must support verbose_json segment timestamps"
-                )
-            for segment in segments:
-                if not isinstance(segment, Mapping):
-                    continue
-                text = str(segment.get("text", "")).strip()
-                try:
-                    start = float(segment["start"]) + offset
-                    end = float(segment["end"]) + offset
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise BackendError("remote ASR returned an invalid segment timestamp") from exc
-                if text and end >= start:
-                    raw_segments.append({"start": start, "end": end, "text": text})
+        for chunk_index, (chunk_path, offset) in enumerate(chunks):
+            end_offset = (chunks[chunk_index + 1][1] if chunk_index + 1 < len(chunks)
+                          else (AUDIO_ASR.get()['duration_ms'] / 1000 if AUDIO_ASR.get()
+                                else offset + chunk_seconds))
+            with audio_chunk(raw_segments, offset, end_offset):
+                check_ingest_cancelled()
+                request: dict[str, Any] = {
+                    "model": model,
+                    "response_format": "verbose_json",
+                    "timestamp_granularities": ["segment"],
+                }
+                if language:
+                    request["language"] = language
+                with chunk_path.open("rb") as audio_file:
+                    if AUDIO_ASR.get() is None:
+                        response = self.client.audio.transcriptions.create(
+                            file=audio_file, **request
+                        )
+                    else:
+                        with self.client.audio.transcriptions.with_streaming_response.create(
+                            file=audio_file, **request
+                        ) as incoming:
+                            response = read_json_response(incoming)
+                check_ingest_cancelled()
+                segments = _transcription_payload(response).get("segments")
+                if not isinstance(segments, list):
+                    raise BackendError(
+                        "remote ASR response has no timestamped segments; "
+                        "vLLM must support verbose_json segment timestamps"
+                    )
+                for segment in segments:
+                    if not isinstance(segment, Mapping):
+                        continue
+                    text = str(segment.get("text", "")).strip()
+                    try:
+                        start = float(segment["start"]) + offset
+                        end = float(segment["end"]) + offset
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise BackendError(
+                            "remote ASR returned an invalid segment timestamp"
+                        ) from exc
+                    if text and end >= start:
+                        append_segment(raw_segments, {"start": start, "end": end, "text": text})
+        if AUDIO_ASR.get() is not None:
+            return audio_segments(raw_segments)
         fixed = _fix_monotonic_timestamps(
             sorted(raw_segments, key=lambda segment: float(segment["start"]))
         )
@@ -512,7 +535,7 @@ class DashScopeFileTranscriptionVideoAsr(VideoAsrService):
                 message = output.get("message", task.get("message", "unknown error"))
                 raise BackendError(f"DashScope ASR task {status}: {code}: {message}")
             if time.monotonic() >= deadline:
-                raise BackendError(
+                raise TimeoutError(
                     f"DashScope ASR task timed out after {self._task_timeout_seconds:g}s"
                 )
             wait_ingest_cancelled(self._poll_interval_seconds)
@@ -528,6 +551,8 @@ class DashScopeFileTranscriptionVideoAsr(VideoAsrService):
         for attempt in range(3):
             check_ingest_cancelled()
             try:
+                if AUDIO_ASR.get() is not None:
+                    kwargs['stream'] = True
                 response = requests.request(method, url, **kwargs)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 if not retry_ambiguous_failure or attempt == 2:
@@ -568,7 +593,11 @@ class DashScopeFileTranscriptionVideoAsr(VideoAsrService):
                 ) from exc
             check_ingest_cancelled()
             try:
-                payload = response.json()
+                try:
+                    payload = read_json_response(response)
+                finally:
+                    if AUDIO_ASR.get() is not None:
+                        response.close()
             except ValueError as exc:
                 raise BackendError(
                     f"DashScope ASR returned invalid JSON: {method} {url}: {exc}"
@@ -662,8 +691,10 @@ def _dashscope_segments(payload: Mapping[str, Any]) -> list[dict[str, str]]:
             except (KeyError, TypeError, ValueError) as exc:
                 raise BackendError("DashScope ASR returned an invalid sentence timestamp") from exc
             if text and end >= start:
-                raw_segments.append({"start": start, "end": end, "text": text})
+                append_segment(raw_segments, {"start": start, "end": end, "text": text})
 
+    if AUDIO_ASR.get() is not None:
+        return audio_segments(raw_segments, precision_ms=1)
     fixed = _fix_monotonic_timestamps(
         sorted(raw_segments, key=lambda segment: float(segment["start"]))
     )

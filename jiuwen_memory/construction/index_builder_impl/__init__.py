@@ -19,3 +19,7 @@ import_optional(".document_index_builder", __name__)
 import_optional(".evidence_graph", __name__)
 
 __all__ = ["IndexBuilderProducer"]
+
+import_optional(".image_index_builder", __name__)
+
+import_optional(".audio_index_builder", __name__)

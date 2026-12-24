@@ -18,7 +18,7 @@ JSON 规则，领域错误共用 `core/error_response.py` 的状态映射和脱�
 
 ## 命令与参数
 
-命令集合直接来自 `MemoryAPI.__abstractmethods__`，当前 38 个公开方法均有同名命令。
+命令集合来自 `api_method_names()`，覆盖核心抽象方法和显式注册的音频证据查询 `audio_evidence`。
 参数由方法签名生成，只排除 `self` 和由认证边界注入的 `security`。
 
 - 原样保留参数名，例如 `--unit_id`、`--top_k`、`--continue_on_error`；
@@ -37,7 +37,7 @@ JSON 规则，领域错误共用 `core/error_response.py` 的状态映射和脱�
 批量逐项携带该键仍拒绝，不扩展 `user_metadata`、patch 或 `check_write`，见
 [写入归属坐标](../../docs/zh/安装指导/SDK部署.md#写入归属坐标-coords)。
 `add_async` / `batch_add_async` 等待原协程完成，分别返回原记忆列表和批量结果，
-不转换为 job。原本返回任务标识的 `evolve` / `submit_ingest` 保留自身 API 语义。
+不转换为 job。`evolve` 保留任务语义；废弃 SDK submit_ingest 不进入 CLI 契约。
 
 ## 认证与运行
 

@@ -27,7 +27,7 @@ pytestmark = pytest.mark.unit
 
 
 class ProfileApi:
-    video_resources = None
+    media_resources = None
 
     def __init__(self):
         self.jobs = []

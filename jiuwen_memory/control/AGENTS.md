@@ -24,6 +24,11 @@ AgentEngine / CloudEngine 共用 `doc_mode_support.edit_document`：普通编辑
 
 ## 模块地图
 
+`application/audio_query.py` 接收已授权的有效音频事项，核对发布状态和附件身份，提取
+该事项的时间证据或保留的原件。`media_write.finish_video_archive` 协调完成记录、归档和
+失败恢复，接收已绑定的回调，归档异常不撤销记忆写入回执。
+
+
 InMemoryEngine 限定个人对话入口。GroupedWriteMixin 消费原有分类或抽取请求返回的动作，
 跳过识别失败的来源并返回逐项错误。用户与助手共用原有批次，分段提交只消费已生成的候选。
 在遗忘指令处先提交前段，通过 `ingest_forget` 获取本次请求授权的 `ForgetAccess`。
@@ -66,7 +71,7 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
 | `membership.py` | `MembershipResolver` 接口——读空间授权事实（成员表与归属登记）供鉴权点判定，带短 TTL 缓存；正查与反查都只依赖 `SpaceManager` 一个契约 |
 | `__init__.py` | 公开导出全部接口类与数据类型 |
 | `engine_impl/` | MemoryEngine 实现目录（三引擎均混入 `GroupedWriteMixin`，构造时接受可选 `executor`）：`in_memory_engine.py`（本地最小实现）/ `cloud_engine.py`（云侧 message_type/profile 编排）/ `evolve_dispatch.py`（evolve 纯执行共用件：candidate→resolver 装配 + 一次性 EvolveJob 提交；三态分发 / 持续授权在 API 层 DreamingCoordinator）/ `dreaming_registry.py`（定时任务 KV 注册表：`created_by` 持续授权档案、`state + generation` 注销/旧代隔离状态、单实例锁 acquire/release；由 API 层 DreamingCoordinator 持有驱动，锁看守线程负责同一事件循环上的连接复用与关闭） |
-| `engine_impl/grouped_write.py` | 三 Engine 共用的写入编排 mixin：`write` 拆成 `_prepare`（构造 payload/ingest/选组件）+ `_execute_group`（分组执行），并提供 `write_group` 原语与 `supports_grouped_*` 查询助手。分组键 `(载体 scope, stream_id)`；infer 段合并抽取、直写段批量建索引；prepare、逐项 build、middle 子路径各自按条隔离失败；`UNKNOWN`/缺失回执映射为领域异常 `WriteIncompleteError`（单条与批量入口同类型） |
+| `engine_impl/grouped_write.py` | 三 Engine 共用的写入编排 mixin，统一构造 RawPayload，文件准入留在 Ingest。`write` 拆成 `_prepare`（构造 payload/ingest/选组件）+ `_execute_group`（分组执行），并提供 `write_group` 原语与 `supports_grouped_*` 查询助手。分组键 `(载体 scope, stream_id)`；infer 段合并抽取、直写段批量建索引；prepare、逐项 build、middle 子路径各自按条隔离失败；`UNKNOWN`/缺失回执映射为领域异常 `WriteIncompleteError`（单条与批量入口同类型） |
 | `write_orchestrator_impl/` | 编排实现目录：`signals.py`（降级事件枚举 + `WriteSignals` 装配实例级线程安全计数 + trace；引擎与编排器经装配共享同一实例）、`segments.py`（分组/锁段/切批纯函数）、`grouped.py`（缺省实现：组间有界并发、段内合并）、`sequential.py`（兼容实现：逐条保序、fail-fast 时逐项提交，仍加锁）。注册名即配置 `write.orchestrator` 的取值；`segments.py` 还负责装配期锁范围校验（按实际使用的锁）。`grouped.py` 的 `health()` 只反映锁路径的最近故障：取锁成功即清除，引擎/存储异常不污染；非领域异常写 ERROR 日志并在回执里屏蔽原文 |
 | `engine_impl/schema_update_support.py` | 两 Engine 共用的无 I/O 候选判断、Schema 能力/路由校验及更新委托；通过 Engine 注入的 Evolver/IndexBuilder 解析回调取得组件，不直接访问 Engine 受保护成员；普通更新跳过准备阶段，算法在构建层，计划授权在 API，异步入口将同步构建工作放入工作线程 |
 | `engine_impl/temporal_support.py` | 三 Engine 共用的时间比较真源：`valid_at`（as_of 与 t_valid/t_invalid 的有效期判定，含「非正有效期窗口」引擎特例）、`valid_sort_key`（历史版本按 UTC 生效时间排序，缺值为最早时间哨兵）、`matches_delete_selector`（delete 选择器逐条命中判定）与 `matches_update_selector`（batch_update 候选逐条命中判定，与 delete 同构；三引擎共用唯一实现）。跨「入参时间」与「记忆时间」的比较一律双侧过 `common/time_utils.as_utc` 后再比——契约层与 SDK 直调都接受带/不带时区后缀两种合法 ISO 形态，落盘也原样保留形态，naive 与 aware 裸比较恒抛 `TypeError`；naive 按 UTC 解释，与 `common/type_def/retrieval_filter.valid_at` 同约定，且不改写落盘值 |
@@ -343,17 +348,39 @@ AgentEngine 的批量更新候选解析逐条验证 DomainStore 返回记录的�
 新资源创建、上传及原生受管副本准备均复核运行时 Embedding 配置，缺失时拒绝；不限制已有资源读取。
 资源服务关闭先等待归档/预览工作，再关闭视频模型更新器，更新器等待在途配置提交并释放其拥有的客户端。
 
-`video_archive_impl/library.py` 管理视频资源、任务关联及图片交付数据；`native.py` 将已鉴权的视频写入接到受管副本与归档调度；`storyboards.py` 的 `process_archive` 统一推进单资源状态，负责归档发布、哈希复核及副本释放；HTTP 与 SDK 共用资源初始化。FFmpeg 实现在 common/media/media_impl，SQLite 事务在 storage/video_impl/video_resources.py。写入 PEP 在授权后准备受管副本，在核心提交后通知归档；批量路径保留相邻非视频项的合并抽取语义。归档失败不改变核心写入回执。资源 OS 租约跨 SDK 进程覆盖准备、解析与归档，活动资源不被另一实例初始化重置。中断且无法确认提交结果时保留副本和已知 ID，标记需对账，不自动重放、到期删除或再次解析。关闭等待归档线程并释放租约。
+`video_archive_impl/library.py` 管理视频资源、直接 add 结果及图片交付数据（旧任务关联仅用于迁移读取）；`native.py` 将已鉴权的视频写入接到受管副本与归档调度；`storyboards.py` 的 `process_archive` 统一推进单资源状态，负责归档发布、哈希复核及副本释放；HTTP 与 SDK 共用资源初始化。FFmpeg 实现在 common/media/media_impl，SQLite 事务在 storage/video_impl/video_resources.py。写入 PEP 在授权后准备受管副本，在核心提交后通知归档；批量路径保留相邻非视频项的合并抽取语义。归档失败不改变核心写入回执。资源 OS 租约跨 SDK 进程覆盖准备、解析与归档，活动资源不被另一实例初始化重置。中断且无法确认提交结果时保留副本和已知 ID，标记需对账，不自动重放、到期删除或再次解析。关闭等待归档线程并释放租约。
 
 自动归档初始化先验证导入绑定；可选配置无效或推导目录不可写时不阻断文本，显式配置仍严格报错。
 内核关闭视频资源失败后仍执行其他独立资源清理，保留原异常并在多个失败时聚合上报。
 
 视频能力查询报告运行时 vision/ASR 停用项，原生准备在复制源文件前复核启停；资源读取不依赖启停状态。
 
-视频资源服务契约位于 `video_resources.py`，只定义协议、错误和稳定路由前缀；资源登记、归档编排及恢复均在 `video_archive_impl/`。公共契约不导入具体实现。
+宿主通过 `api.media_resources.video.archive` 访问可选归档，提交前通过 `api.media_resources.video.prepare_ingest` 完成预检。视频资源服务契约位于 `video_resources.py`，只定义协议、错误和稳定路由前缀；资源登记、归档编排及恢复均在 `video_archive_impl/`。公共契约不导入具体实现。
 
 `VideoResourceProducer` 在 `video_resources` 配置段注册资源实现，内置 `local` 由 `video_archive_impl/__init__.py` 注册；配置通过 `globals.video_resources` 选择具名或内联服务，装配负责注入受管配置及共享依赖。模型设置、热更新和发布句柄分别使用协议，不暴露具体实现。
 
 资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。
 
 原生视频准备在资源租约和同实例准备标记下执行；复制、探测和摘要不持全局锁，发布仅在短临界区重新校验服务状态和路径。关闭等待在途准备退出。已物理删除的关联记忆仅跳过 NotFoundError，不吞权限或后端故障；文字/分类筛选至多复核1000个候选，超过时明确拒绝并要求缩小项目或来源。
+
+## 媒体直接写入约束
+
+图片/音频/视频统一直接 add；HTTP/MCP 不创建摄入任务。公开 submit_ingest 已删除；内部控制器仅保留恢复和排空用途。
+`media_write.py` 管理请求局部取消与提交信息，无任务 ID；资源库 submit 等待 add，
+等待期间释放资源锁，失败保存部分写入信息再原样上抛。
+
+## 图片流水线约束
+
+`image_ingest.py` 为 add 流程的受信图片快照绑定；`image_search.py` 只编排整图召回，不调用公开 add、不提交任务。图片 update 保持 ID，交构建器发布媒体版本；来源读取回指完整 Scope。
+
+
+## 音频流水线
+
+audio_ingest.py 在已鉴权 add 的 Ingest 回调中准入，audio profile 由同一引擎写流程调用；部分覆盖、超时和取消显式传播。
+
+
+audio_ingest.py 同时准入已授权文件和私有上传 bytes，完整 Scope/URI 必须匹配。上传显式保留原件；audio_ingest.kv_store 选择证据 KV，与构建算子的具名后端保持一致。
+
+图片 visual 模式在执行前跳过普通 Retriever；hybrid 在可信图片准入后执行普通与图片通道，共享披露预算。图片准备、召回和原件访问仅消费 ImageRevisionPort，不读取默认构建器的内部成员。
+
+默认附加图片召回失败保留原生结果并填充 ChannelError；显式图片查询失败不降级。

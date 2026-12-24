@@ -92,6 +92,7 @@
 - 符合条件的 SDK 文档实例按固定 Markdown 目录和 SQLite 索引共享本地 Portal。配置覆盖和实例 ID 归 Runtime 所有，每个 Provider 分别注册浏览器授权来源。ID 或配置库冲突只影响 Portal 接入。退出时先注销来源并排空其请求，Runtime 确认关闭后才释放实例 ID。
 - Portal 为兼容旧宿主继续接受并忽略 `portal.allowed_frame_origins`，收到非空值时记录弃用警告。嵌入无需来源配置。
 - 其他 SDK 接续实例的 Portal 由 pool entry 持有。Provider 只借用 handle，退出时注销自己的来源。最后 runtime lease 释放并排空在途操作后，先关闭 Portal、等待浏览器请求结束，再关闭内核；Portal 关闭失败时不关闭仍可能被使用的内核，并禁止复用。
+- 视频工具注册统一走经认证能力发现（POST /v1/media/capabilities，TTL 缓存；404/401/403/网络失败按模态 fail-closed，不影响文本记忆）。托管 HTTP 读取 direct_available，经单次 /v1/add 直传 URI 等待实际结果并透传部分写入与对账字段；普通远端 HTTP 走 /v1/media 预约→传输→add 上传真实字节，服务端 VideoLibrary 落盘并回真实记忆 ID。远端只在 media_roots 绑定的本机目录内读文件上传，不获得任意本机路径权限。视频 PUT 用有界异步分块流（AsyncClient 拒绝同步文件流）且必须带显式 Content-Length 头：httpx 对生成器 content 默认改用 Transfer-Encoding: chunked，服务端传输契约（唯一 Content-Length、禁 chunked）会拒绝。
 - HTTP 工具与角色模式沿用既有入口；SDK continuity 暴露任务/恢复工具，日常读写由 prefetch/sync_turn 或 continuity_request 执行。
 - 进程内 Portal 启动授权在签发时固定 Provider key；省略时只允许唯一已注册来源，多来源必须显式选择。请求拒绝空 key，来源注销后不能转用其他 Provider；未知或已注销 key 不得签发新链接。
 - SDK 的 `portal.task_space` 绑定只读任务页，独立于个人写入范围；HTTP 的任务空间由服务端配置。
@@ -102,7 +103,11 @@
 
 ## 与其他子目录的边界
 
-本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 只发现已运行的本机服务，首次连接和重试都不能启动服务，读取 `installs/<install_id>/token`。场景客户端按服务登记的安装主体和项目构造数据请求。本机客户端的 `prefetch` 调 `/local/hook/recall`，`sync_turn` 调 `/local/hook/capture`；轮次标识优先使用 `event_id`，否则由 `prefetch` 生成并在 `sync_turn` 复用，两者皆无时跳过写入。租约随 Provider 生命周期获取和释放，Provider 关闭不触发停服。连接建立失败时客户端重新发现服务并重建 HTTP/Service 客户端后重试一次；已发出的请求超时不重试。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。Work 场景在 HTTP 和 Local 初始化时读取 `/healthz`，仅在 `video_ingest` 为布尔真时提供视频提交和查询工具。两个请求沿用同一鉴权和 Scope 映射。Local 使用安装主体和安装空间，工具参数 project 只用于业务归属。不要读取或上传客户端路径。
+紧凑配置生成视频、图片、音频流程时各自使用配置副本，成功才合入；失败不得留下
+半套 Normalizer、Constructor 或 Pipeline。宿主明确按纯文本降级装配时，禁止再从
+环境变量回填媒体流程。媒体能力按实际装配结果发现，不能因保留模型配置就注册工具。
+
+本机连接模式（F17）：`connection="local"` 的 `_LocalClient` 经 `ensure_service` 只发现已运行的本机服务，首次连接和重试都不能启动服务，读取 `installs/<install_id>/token`。场景客户端按服务登记的安装主体和项目构造数据请求。本机客户端的 `prefetch` 调 `/local/hook/recall`，`sync_turn` 调 `/local/hook/capture`；轮次标识优先使用 `event_id`，否则由 `prefetch` 生成并在 `sync_turn` 复用，两者皆无时跳过写入。租约随 Provider 生命周期获取和释放，Provider 关闭不触发停服。连接建立失败时客户端重新发现服务并重建 HTTP/Service 客户端后重试一次；已发出的请求超时不重试。`export_actor()` 返回 `bound_scope()` 五维，供 `migrate jiuwenswarm --actor-from-host` 使用。本机模式按已认证的媒体能力注册视频、图片和音频工具，共用 `/v1/media` 的上传协议；宿主传入的上传目录绑定到当前安装身份，不能用 HTTP 默认用户替代安装主体。
 
 Work／Code 安全接线复用已安装的 memoryVault，身份和轮次绑定、MCP 连接及扩展生命周期由 Swarm 宿主负责。
 安全 Rail 必须挂载到 Swarm 管理的会话 DeepAgent 上，缺少原生实例时拒绝装配。
@@ -122,6 +127,22 @@ Work 给定项目时，自动召回与搜索工具使用 project 等值过滤；
 普通文档自动同步（`sync_turn` 对 `user` 剥壳并校验双方非空白后按 `message_role="user"`/`"assistant"` 走 `batch_add`）和显式写入工具统一调用场景 write_route；pipeline/infer 不暴露为工具参数。
 SDK 与 Swarm 托管的 Local 服务复用 configure_video_pipeline，调用方提供已解析的模型和目录。Local 不从 SDK 的环境变量补充凭据或目录。同名视频组件、路由、profile 或自定义规约器存在时保留宿主拓扑。
 SDK 加载配置并应用场景覆盖后，仅当 write_document 归一为 true 时，通过
-configure_document_pipelines 装配文档场景流程，保留具名覆盖及 default/video；
+configure_document_pipelines 装配文档场景流程，保留具名覆盖及 default/video/audio；图片 revision 的 image 标记显式映射到默认直构建流程，避免严格路由拒绝；
 非文档 Work 保留原 Pipeline，不注入 Shadow 去重依赖。共享 Runtime 不保存当前场景。
 HTTP 服务端需装配同名流程，客户端不创建本地 Runtime。查询、读改文档和后台 evolve 保持既有入口。
+
+视频工具保留 agent_memory_video_submit 名称，直接等待 add_async 的实际写入结果，
+返回 success/status/written/unit_ids，不创建摄入任务。新会话不注册 video_status；
+底层 video_status 仅供旧 SDK 作业迁移。超时、部分写入和需核对标记返回调用方；取消原样传播。
+
+- 图片模型从宿主 image_* 配置独立装配；本地 CLIP 未配置时只关闭图片能力。普通持久 KV 复用原后端，托管 HTTP 使用原 content.sqlite3，图片 revision 不替换或复制普通文档真源。
+- agent_memory_image_submit 等待原生 add 的实际 ID，失败保留部分成功/对账信息。工具注册以经认证能力发现为准（托管监听、独立远端 HTTP 与 SDK 同一判定）；独立远端 HTTP 只能上传 media_roots 绑定（scope 非空轴必须相等、空轴通配）内的 file:/// 常规文件，拒绝符号链接与任意路径，不获得本机文件读取权限。
+
+
+_configure_default_audio 追加独立音频 profile 与持久 audio_media KV，复用 ASR 和默认文本模型，不覆盖其他 profile。agent_memory_audio_submit 在已确认能力不可用时不注册，等待原生记忆 ID，并保留失败及对账信息。远端上传的 add 以协议 hex 引用转换为音频 API 要求的 dashed canonical UUID；同步读取 get_tool_schemas 时可以先装配 HTTP 客户端完成首次能力发现，初始化时再刷新。
+
+Local 媒体能力发现可早于 initialize：先发现服务并以安装令牌读取 status，再用实际安装主体、固定项目和当前场景 agent/session 查询能力。HTTP 和 Local 的能力发现与提交共用目标 Scope，场景范围变化或认证发现失败时清除旧能力。三种媒体均传输文件 bytes，不把 Swarm 本机路径交给服务读取；目录准入与真实路径检查仍在 Provider 内执行。Local 的媒体模型和持久后端由 service.yaml 显式配置，不继承拉起服务的宿主环境，也不因客户端支持而宣称服务已具备模型能力。
+
+HTTP/Local 的异步模态提交和工具执行通过 asyncio.to_thread 调用同步能力探测；异步初始化不在事件循环线程等待 capability_lock。异步宿主的同步工具 schema 读取只用缓存，先 await initialize 完成首次能力发现。
+
+异步宿主可能在 initialize 之前冻结工具目录：冷缓存尚未发现时先声明视频、图片、音频三种工具，实际执行仍 await 认证能力探测和准入，不授予上传权限；已知不支持的能力不注册。避免同步网络发现阻塞事件循环，同时不丢失首次工具注册。

@@ -73,7 +73,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `collective.py` | SDK 和受信 HTTP 宿主的群体坐标绑定与子集验证 |
 | `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP；record_kind=daily + infer=False 的单源日记复用授权与写入流程，不调用抽取模型；读取成员事实后由 PDP 生成群体召回计划 |
 | `_credential_maintenance.py` / `_credential_config.py` | 私有 Compose 运维入口，选择实际共享的 SQLite 认证配置，仅装配认证、审计及密码学。授权事件先写，结果事件落盘后才输出。 |
-| `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`）和项目共享记忆装配能力（`supports_project_shared_memory`），均为非抽象默认成员、不进传输契约 |
+| `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/media_resources/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`）和项目共享记忆装配能力（`supports_project_shared_memory`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |
 | `memory_api_impl/local_memory_api.py` | LocalMemoryAPI facade：构造、属性，公开方法由 mixin 提供 |
@@ -86,7 +86,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `memory_api_impl/profile_ops.py` | ProfileOpsMixin：Dreaming 用户画像、个人及共享目录摘要的鉴权、整文档读写和生成回调；读写经 MdOpsMixin 的公开 Markdown 入口。条目进度确认后才并发生成目录摘要和画像。个人画像逐条校验来源，复用本人项目和团队非日记条目的巩固授权。 |
 | `memory_api_impl/md_ops.py` | MdOpsMixin（F08）：`read_md_file` / `edit_md_file`，经 Engine 窄端口委托（非经 `_commands.write`/`_queries.get`）。鉴权对齐 `get`（READ 单段）/ `add`（WRITE 单段，edit 走继承式 SUPERSEDE 本质是写新记忆，D5）；`read_md_file` 的鉴权与审计 target 是折算后的空间级反查 scope（与写入侧对落点判权对称，空 space 不绕过空间轴判权），折算不出退回 raw scope 时判权/审计/反查三轴同轴；project 解析在 Engine 层 `project_from_context`，本层不拆 Context。返回前剥瞬态键（coords 等是路径解析依据，不是条目属性）。`edit_md_file` 经 `_ensure_space_writable`（与 `add` 同，装配空间级判定时由 `ENTRY_RULES` 登记 `edit_md_file` 触发状态校验） |
 | `memory_api_impl/dreaming.py` | DreamingCoordinator + DreamingDriverJob：dreaming 编排（PEP 边界）——leader-only 注册、`CANCEL_REQUESTED` 持久化幂等注销、generation 隔离旧代 Driver、生命周期操作串行与短状态锁分离、按 leader 任期缓存恢复结果、每 tick 持续授权（`created_by` 复验）、fan-out 逐桶裁决；Coordinator 只持鉴权、提交、调度、注册表、Engine 候选 scope 枚举窄端口，不反向持有完整 API；驱动 Job 每 tick 经 `commands.evolve` 提交一次性 EvolveJob |
-| `memory_api_impl/admin_ops.py` | AdminOpsMixin：`submit_ingest`、任务、admin、治理、verify_audit、grant/revoke |
+| `memory_api_impl/admin_ops.py` | AdminOpsMixin：任务、admin、治理、verify_audit、grant/revoke |
 | `memory_api_impl/dreaming_security.py` | 私有注册身份快照编码；只消费受控上下文和服务端注册表，不接业务 payload、不保存原始凭据、不续期认证 |
 | `memory_api_impl/space_ops.py` | SpaceOpsMixin：Space CRUD；`delete_space` 经 SpaceLifecycleService |
 
@@ -371,7 +371,7 @@ query_ops 消费 retrieval_pipeline 扩展键并写入 RetrievalQuery.pipeline�
 
 带 `continuity` 参数的 `add` 返回类型仍为 `list[MemoryUnit]`，unknown/partial 抛 `WriteIncompleteError`（`PartialFailureError` 子类，HTTP 409）；`search` 的 duty/task_id/anchor 全空时行为不变，与 `extensions.spaces` 同传拒绝；视图路径沿用调用方的 `filters`/`as_of`（锚点、任务背景、关系端点与语义候选逐条判过）；接续模式保留任务背景与 anchor、只跳过关系展开：背景按存储顺序先合并去重（含已被语义召回的条目），再追加语义结果，`required` 取 `task_background` 返回的真实标记；`list` 把不可用接续来源作为系统过滤谓词在分页前下推，并逐条复核依赖证据后剔除，不整页抛 PermissionDeniedError。
 
-公开写入/更新拒绝整个 continuity_* 系统元数据前缀；`_role_writer` 通过私有 `_add_impl` 注入接续字段，仍复用原有鉴权、作者归属与审计。`_continuity_add` 服务 `add(continuity=)`；`batch_add` 的接续项经 `_continuity_batch` 按项目分组后调用 `Continuity.record_batch`，正文经 `_add_many_impl` 一次批量写入并复用作者标记、`source_ref` 与审计；事件幂等键统一由 `Continuity.event_key`（连接, binding, event）计算；回执摘要另含完整请求指纹（正文/来源/资产/标签/metadata/时间），改内容后重试必须冲突。`batch_add` 混合批次按输入顺序推进（普通项成批、接续项冲刷前后批）。接续写入透传 `source`/`assets`/`system_metadata`/`user_metadata`/`occurred_at`，并拒绝 `infer`/`procedural`/`middle` 这类与「原文直落」冲突的系统键。add/add_async、batch_add/batch_add_async（批级与 BatchWriteItem 逐项）、submit_ingest 的 event_time 必须含时区，经 `_reject_invalid_event_time` 统一校验，与消息 occurred_at 分离；submit_ingest 在入队前校验。
+公开写入/更新拒绝整个 continuity_* 系统元数据前缀；`_role_writer` 通过私有 `_add_impl` 注入接续字段，仍复用原有鉴权、作者归属与审计。`_continuity_add` 服务 `add(continuity=)`；`batch_add` 的接续项经 `_continuity_batch` 按项目分组后调用 `Continuity.record_batch`，正文经 `_add_many_impl` 一次批量写入并复用作者标记、`source_ref` 与审计；事件幂等键统一由 `Continuity.event_key`（连接, binding, event）计算；回执摘要另含完整请求指纹（正文/来源/资产/标签/metadata/时间），改内容后重试必须冲突。`batch_add` 混合批次按输入顺序推进（普通项成批、接续项冲刷前后批）。接续写入透传 `source`/`assets`/`system_metadata`/`user_metadata`/`occurred_at`，并拒绝 `infer`/`procedural`/`middle` 这类与「原文直落」冲突的系统键。add/add_async、batch_add/batch_add_async（批级与 BatchWriteItem 逐项） 的 event_time 必须含时区，经 `_reject_invalid_event_time` 统一校验，与消息 occurred_at 分离。
 
 接续服务和可信连接映射由装配根通过 LocalMemoryAPI 构造参数注入，不在构造后改写其私有成员。一次性维护工具（如关系迁移脚本）走公开的 `assemble_maintenance_ports`，不 import 内核私有装配函数。
 
@@ -387,14 +387,39 @@ trace 文件插件与其他 runtime 资源共同在后台屏障后释放，装�
 
 ### 原生视频归档接线
 
-装配计算只读 `video_embedding_configured` 能力；未配置时视频预检与受管摄入拒绝，不更改普通文本能力。
-资源服务的模型更新器只绑定本次装配中已缓存的共享视频目标；接入层通过公开 video_resources 能力使用它，
+装配计算只读 `media_resources.capabilities().video_embedding_configured` 能力；未配置时视频预检与受管摄入拒绝，不更改普通文本能力。
+资源服务的模型更新器只绑定本次装配中已缓存的共享视频目标；接入层通过 `media_resources.video.archive`使用它，
 不读取 Engine 或模型插件私有属性。Embedding 保存不更新该运行时能力，必须重启重新装配。
 
-LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资源服务准备副本；submit_ingest 沿原有 add 任务体复用同一接线。写入成功回执先独立保存，再通知归档；失败或未知提交状态保留对账标记。MemoryAPI.video_resources 是受信宿主使用的可选能力，未装配返回 None。资源契约位于 control/video_resources.py；api 仅导出 VideoResourceService、VideoResourceError、VIDEO_RESOURCE_PREFIX 与可信宿主工厂 create_video_resources，不导出实现模块。入口不得导入 control/common 实现路径。
+LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资源服务准备副本。写入成功回执先独立保存，再通知归档；失败或未知提交状态保留对账标记。`api.media_resources.video.archive` 是受信宿主使用的可选能力，未装配返回 None。资源契约位于 control/video_resources.py；api 仅导出 VideoResourceService、VideoResourceError、VIDEO_RESOURCE_PREFIX 与可信宿主工厂 create_video_resources，不导出实现模块。入口不得导入 control/common 实现路径。
 
 视频支持查询和导入预检同时复核已装配视频资源服务的运行时启停状态；不从浏览器字段自述推断实际状态。
 
 视频资源宿主工厂与原生 Runtime 均经 VideoResourceProducer 配置装配；API 不直接构造 VideoLibrary。
 
 可信宿主使用 open_instance_overlay 打开独立模型覆盖库，借用 _document_index_probe 检查固定文档索引是否已有记忆。接入层不直接构造存储后端。
+
+
+## 媒体直接写入约束
+
+`media_resources.py` 定义公开媒体协议，`memory_api_impl/media_resources.py` 持有同次装配的
+图片、音频服务和可选视频归档。`MemoryAPI.media_resources` 为非抽象可选属性。上传绑定后
+复用 `add`，资源读取通过 `get` 鉴权。视频预检走 `media_resources.video.prepare_ingest`，即使未启用归档也能独立使用。三种模态的写入能力统一从 `media_resources.capabilities()` 获取。
+
+
+图片/音频/视频统一直接 add；HTTP/MCP 不创建摄入任务。公开 submit_ingest 已删除；内部控制器仅保留恢复和排空用途。
+
+## 图片流水线约束
+
+IMAGE 使用原生 add；media_resources.image.original 先执行公共 get 的完整 READ，再读取匹配 media_revision 的 bytes，不提供 Base64 JSON 原件。图片字段为 media_asset_id/media_revision/media_sha256，旧项级结构须显式迁移。
+
+图片单条及批量 add 对既有来源复用旧快照的 READ 校验；替换额外要求 UPDATE。请求级授权绑定必须传递到 Ingest，缺失时拒绝复用，换图保留原作者归属。
+
+- media_resources.image.upload 是可选 SDK bytes 入口，绑定可信上传请求后复用 add 编排；media_resources.capabilities().image 报告完整装配。media_resources.image.preview 与原件读取共用 READ、完整 Scope、生命周期和 revision 校验，不自动暴露为 JSON verb。
+
+
+## 音频流水线
+
+`media_resources.audio.upload` 绑定可信字节，`media_resources.capabilities().audio` 表示写入能力。
+`audio.evidence` 和 `audio.original` 读前读后均鉴权，账本、版本和双附件读取委托
+Control 的 `AudioQueryService`。原件读取继续以有效事项 READ 为锚点。

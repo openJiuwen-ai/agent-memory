@@ -12,24 +12,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from jiuwen_memory.api import Scope
+from jiuwen_memory.api import MediaCapabilities, Scope
 from jiuwen_memory.common.media.media_impl import previews as video_previews
 from jiuwen_memory.common.media.media_impl.previews import build_sprite, frame_times, generation
 from jiuwen_memory.control.video_archive_impl.library import VideoError, VideoLibrary
 
-
-@pytest.fixture(autouse=True)
-def mock_media_executables(monkeypatch):
-    """Media processes are simulated in this module, including binary discovery."""
-    for module in ("jiuwen_memory.control.video_archive_impl.library",
-                   "jiuwen_memory.common.media.media_impl.previews"):
-        monkeypatch.setattr(
-            f"{module}.resolve_executable",
-            lambda name: f"/mock-tools/{name}",
-        )
-
-
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("mock_media_executables")]
 SCOPE = Scope(org="local", user="developer")
 
 
@@ -100,7 +88,13 @@ def uploaded(tmp_path, monkeypatch):
             b'"streams":[{"codec_type":"video","codec_name":"h264","width":320,"height":180}]}'
         ),
     )
-    api = SimpleNamespace(check_write=Mock(), submit_ingest=Mock())
+    api = SimpleNamespace(
+        media_resources=SimpleNamespace(
+            capabilities=lambda: MediaCapabilities(video=True, video_embedding_configured=True),
+        ),
+        check_write=Mock(),
+        add=Mock(),
+    )
     record = library.create({"name": "cat.mp4", "size": 4}, SCOPE, api, None)
     library.upload(record["id"], SCOPE, api, None, io.BytesIO(b"data"), 4, lambda _: None)
     try:
@@ -109,7 +103,7 @@ def uploaded(tmp_path, monkeypatch):
         library.close()
 
 
-def test_preview_failure_keeps_poster_and_does_not_resubmit_ingest(uploaded, monkeypatch):
+def test_preview_failure_keeps_poster_and_does_not_repeat_add(uploaded, monkeypatch):
     library, resource_id, api = uploaded
     item = library._owned(resource_id, SCOPE)
     item["preview_state"] = "ready"
@@ -128,7 +122,7 @@ def test_preview_failure_keeps_poster_and_does_not_resubmit_ingest(uploaded, mon
     assert library._owned(resource_id, SCOPE)["sprite_state"] == "running", (
         "explicit retry queues preview"
     )
-    api.submit_ingest.assert_not_called()
+    api.add.assert_not_called()
 
 
 def test_generation_finishing_after_forget_cannot_restore_resource(uploaded, monkeypatch):

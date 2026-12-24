@@ -24,6 +24,7 @@ from jiuwen_memory.common.errors import (
     WriteIncompleteError,
     is_item_level_error,
 )
+from jiuwen_memory.common.image_input import image_snapshot_authorizer
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.loop_runner import run_coro_sync
 from jiuwen_memory.common.security import principal
@@ -52,7 +53,11 @@ from jiuwen_memory.construction.router import (
 )
 from jiuwen_memory.control import collective
 from jiuwen_memory.control.executor import ExecutorLane
-from jiuwen_memory.control.ingest_job import ForgetAccess, ingest_forget
+from jiuwen_memory.control.ingest_job import (
+    ForgetAccess,
+    ingest_forget,
+)
+from jiuwen_memory.control.media_write import finish_video_archive, media_write
 from jiuwen_memory.control.pipeline import NO_FALLBACK_MEMORY_TYPES
 from jiuwen_memory.control.types import (
     AddReceipt,
@@ -76,6 +81,7 @@ from .local_support import (
     _take_merge_extract,
     _TrustedRequestTarget,
     _truthy_metadata,
+    _unit_snapshot_permission_context,
     _validate_message_role,
     _with_author_marks,
     _write_permission_context,
@@ -244,38 +250,32 @@ def _with_producer_marks(
 class WriteOpsMixin:
     """Data-plane write: add/batch and write-target resolution."""
 
+    @contextmanager
+    def _bind_image_access(self, security):
+        def authorize(previous, reuse_active):
+            context = _unit_snapshot_permission_context(previous)
+            self._authorize(security, previous.scope, Action.READ, "get", previous.id,
+                            context=context)
+            if not reuse_active:
+                self._authorize(security, previous.scope, Action.UPDATE, "update", previous.id,
+                                context=context)
+
+        token = image_snapshot_authorizer.set(authorize)
+        try:
+            yield
+        finally:
+            image_snapshot_authorizer.reset(token)
+
     async def _finish_video_archive(
         self, archive, resource_id, scope, security, units=None, failed=False
     ):
-        # Core memory has its own commit receipt; archive scheduling cannot roll it back.
-        try:
-            await self._run_blocking(
-                _io_lane(),
-                archive.record_completion,
-                resource_id,
-                scope,
-                units,
-                failed,
-            )
-            await self._run_blocking(
-                _io_lane(),
-                archive.complete_native,
-                resource_id,
-                scope,
-                self,
-                security,
-                units,
-                failed,
-            )
-        except Exception as exc:
-            logger.warning("Video archive completion deferred error_type=%s", type(exc).__name__)
-            try:
-                await self._run_blocking(_io_lane(), archive.kick_native, scope, self, security)
-            except Exception as recovery_error:
-                logger.warning(
-                    "Video archive recovery deferred error_type=%s",
-                    type(recovery_error).__name__,
-                )
+        await self._run_blocking(
+            _io_lane(),
+            finish_video_archive,
+            partial(archive.record_completion, resource_id, scope, units, failed),
+            partial(archive.complete_native, resource_id, scope, self, security, units, failed),
+            partial(archive.kick_native, scope, self, security),
+        )
 
     def add(
         self,
@@ -373,7 +373,7 @@ class WriteOpsMixin:
                 user_metadata=user_metadata,
                 occurred_at=occurred_at,
             )
-        return await self._add_impl(
+        write = self._add_impl(
             content,
             scope,
             source,
@@ -386,6 +386,10 @@ class WriteOpsMixin:
             event_time=event_time,
             operation_id=operation_id,
         )
+
+        if source in {Modality.VIDEO, Modality.AUDIO, Modality.IMAGE}:
+            return await media_write(write)
+        return await write
 
     @contextmanager
     def _bind_forget(self, security: RequestSecurityContext):
@@ -440,6 +444,7 @@ class WriteOpsMixin:
         with (
             self._receipt_claim(security.auth.actor, operation_id),
             self._bind_forget(security),
+            self._bind_image_access(security),
         ):
             return await self._add_impl_body(
                 content,
@@ -553,7 +558,7 @@ class WriteOpsMixin:
         )
         if direct_text and self._document_mode and not self._routing_enabled():
             system_metadata = {**(system_metadata or {}), DIRECT_KIND_KEY: kind}
-        archive = self.video_resources if source == Modality.VIDEO else None
+        archive = self.media_resources.video.archive if source == Modality.VIDEO else None
         archive_id = None
         if archive is not None:
             content, archive_id = await self._run_blocking(
@@ -1237,6 +1242,7 @@ class WriteOpsMixin:
         with (
             self._receipt_claim(security.auth.actor, operation_id),
             self._bind_forget(security),
+            self._bind_image_access(security),
         ):
             return await self._batch_add_impl(
                 items,
@@ -1483,7 +1489,7 @@ class WriteOpsMixin:
                 if not run:
                     return
                 if (
-                    self.video_resources is not None
+                    self.media_resources.video.archive is not None
                     and any(item.source == Modality.VIDEO for _, item, _ in run)
                     and len(run) > 1
                 ):
@@ -1501,7 +1507,10 @@ class WriteOpsMixin:
                     if stopped_index is None:
                         await flush(ordinary)
                     return
-                archive = self.video_resources if run[0][1].source == Modality.VIDEO else None
+                archive = (
+                    self.media_resources.video.archive
+                    if run[0][1].source == Modality.VIDEO else None
+                )
                 archive_id = None
                 if archive is not None:
                     index, item, auth = run[0]

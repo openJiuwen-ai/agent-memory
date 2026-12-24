@@ -113,7 +113,7 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 视频 ASR 另支持 `asr.token_plan` 同步 DashScope 协议，复用本地音轨分段，段长最多 290 秒；
 JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统一返回视频相对时间。
-仅将 HTTP 400 的 CLIENT_ERROR 且消息为 ASR_RESPONSE_HAVE_NO_WORDS 的分段视为无语音，其余请求错误继续报错。有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，
+仅将 HTTP 400 的 CLIENT_ERROR 且消息为 ASR_RESPONSE_HAVE_NO_WORDS 的分段视为无语音，音频计入成功覆盖，其余请求错误继续报错。有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，
 具体远程服务可能有额外时长/文件大小限制。Token Plan 注册与协议实现在 `token_plan_asr.py`。
 
 - **委托真源单点选择**：委托存储由 Authorizer 选择。启用凭据委托绑定时，Security
@@ -392,3 +392,23 @@ RawPayload.event_time 是可选的 keyword-only 显式事件时间（含时区�
 媒体抽帧、FFmpeg 工具定位和图片发布位于 `media/media_impl/`；`media/categories.py` 仅定义共享分类。视频模型生命周期及热更新装配位于 `normalizer/normalizer_impl/video_model_runtime.py`，不作为公共模型契约导出。
 
 首次配置尚无视频实例时，设置保存可显式延后到重启生效；不创建脱离实际摄入的规约实例。关闭、瞬时实例或多个视频目标仍拒绝热更新。
+
+视频规约保留 TimeoutError / LLMTimeoutError 与取消异常，不包装为 BackendError；
+ASR 厂商轮询到截止时间抛 TimeoutError，轮询仍归算子内部行为。
+
+## 图片流水线约束
+
+`image_input.py` 与 `type_def/image_evidence*.py` 维护可信输入、规范来源和单正文包络；ImageNormalizer 不开文件，按次 NormalizationResult 整段交付，超预算明确失败。VisionEmbedder 只生成整图/查询向量，无区域或实体图；CLIP 查询不静默截断。
+
+- image_preview.py 生成有界 JPEG 展示副本，保留原件证据；透明背景合成白色。vision_embedder.py 同时接受 CLIP 张量和投影后的 pooler_output，配对文本/图像共用模型空间并严格校验维度。
+
+
+## 音频流水线
+
+AudioInput、audio_evidence/codec 与 audio_asr 定义可信输入、双附件、统一毫秒时间轴和部分覆盖；AudioNormalizer 声明结构化输出。ingest_cancellation 的调用级 deadline 与取消信号传播至工作线程，音频准入和构建共用同一总预算。
+
+
+audio_input.py 的 audio_upload 是调用级可信 bytes 能力，不由 metadata 构造；稳定 audio-upload URI 只提供身份，不授予文件访问。
+
+
+图片 revision 可选依赖 Embedder.space()；内置 hashing、OpenAI 与 BGE-M3 提供稳定配置身份，不记录密钥。不支持该能力的第三方 Embedder 仅在装配图片 revision 时明确失败。

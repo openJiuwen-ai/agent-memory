@@ -12,7 +12,6 @@ from jiuwen_memory.api import (
     BatchWriteItem,
     Context,
     MemoryPatch,
-    Modality,
     Scope,
     UpdateMode,
     assemble_runtime,
@@ -149,34 +148,6 @@ def test_engine_batch_write_forwards_event_time(engine):
     item = BatchWriteItem(content="x", scope=Scope(org="o"), event_time=EVENT_TIME)
     asyncio.run(engine.batch_write(stub, [item]))
     assert stub.write.await_args.kwargs["event_time"] == EVENT_TIME
-
-
-def test_submit_ingest_rejects_naive_event_time_before_enqueue(env, monkeypatch):
-    api, project, security = env
-    submit = Mock()
-    # White-box fixture/fault injection; do not expose a production test API.
-    # pylint: disable-next=protected-access
-    monkeypatch.setattr(api._ingest_jobs, "submit", submit)
-    with pytest.raises(ValidationError, match="event_time"):
-        api.submit_ingest(
-            "x", project, Modality.TEXT, security=security,
-            payload_id="p", source_ref="file:///x", event_time=NAIVE_TIME,
-        )
-    submit.assert_not_called()
-
-
-def test_submit_ingest_passes_event_time_to_background_add(env, monkeypatch):
-    api, project, security = env
-    submit = Mock()
-    # White-box fixture/fault injection; do not expose a production test API.
-    # pylint: disable-next=protected-access
-    monkeypatch.setattr(api._ingest_jobs, "submit", submit)
-    api.submit_ingest(
-        "x", project, Modality.TEXT, security=security,
-        payload_id="p", source_ref="file:///x", event_time=EVENT_TIME,
-    )
-    units = submit.call_args.kwargs["task"]()
-    assert units[0].temporal.t_event == EVENT_TIME
 
 
 @pytest.mark.parametrize("text", ["去年（8月）杭州团建", "去年：8月杭州团建"])

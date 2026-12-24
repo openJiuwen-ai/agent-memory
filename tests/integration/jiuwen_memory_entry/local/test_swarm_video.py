@@ -95,13 +95,13 @@ def test_local_swarm_models_survive_reload_and_use_installed_scope(swarm_home):
     with closing(LocalTokenStore(str(swarm_home.data_dir / "tokens.db"))) as store:
         security = new_request_context(store.resolve(token), surface=Surface.HTTP)
     with serving(swarm_home) as server:
-        assert not server.api.supports_video_ingest()
+        assert not server.api.media_resources.capabilities().video
         models = server.video_library.models
         with pytest.raises(PermissionDeniedError):
             models.read(security)
         _write_record(swarm_home, replace(install, state="connected"))
         initial = models.read(security)
-        assert set(initial["models"]) == {"vision", "asr", "embedding"}
+        assert set(initial["models"]) == {"vision", "asr", "image", "embedding"}
         dimension = initial["models"]["embedding"]["dimension"]
         base = {
             "base_url": "https://example.invalid/v1", "api_key": "test-video-secret-key",
@@ -116,7 +116,7 @@ def test_local_swarm_models_survive_reload_and_use_installed_scope(swarm_home):
         }}, security)
         assert models.read(security)["requires_restart"]
     with serving(swarm_home) as server:
-        assert server.api.supports_video_ingest()
+        assert server.api.media_resources.capabilities().video
         config = server.config.settings["memory_api"]
         assert config["embedder"]["default"]["params"]["embedder_model"] == "vectors"
         assert config["asr"]["video"]["target"] == "token_plan"
@@ -158,7 +158,7 @@ def test_local_swarm_video_failure_keeps_text_service(swarm_home, monkeypatch, c
     with serving(swarm_home) as server:
         assert server.configuration is not None
         assert server.video_library is None
-        assert not server.api.supports_video_ingest()
+        assert not server.api.media_resources.capabilities().video
         client = ServiceClient(live_discovery(swarm_home), token)
         code, units = client.post("/v1/add", {
             "scope": {"org": "local", "user": "text-owner"}, "content": "text fallback works",
@@ -322,15 +322,11 @@ def _submit_video(browser, data):
     code, receipt = _video_request(browser, f"{path}/content", data)
     assert code == 200, receipt
     code, receipt = browser.call(f"portal-videos/{path}/ingest", {})
-    assert code == 202, receipt
-    deadline = time.monotonic() + 25
-    while True:
-        code, detail = _video_request(browser, path)
-        assert code == 200, detail
-        if detail["parse_state"] not in {"pending", "running"}:
-            break
-        assert time.monotonic() < deadline, detail
-        time.sleep(0.05)
+    assert code == 200, receipt
+    assert receipt["parse_state"] == "succeeded", receipt
+    assert receipt["job_id"] is None
+    code, detail = _video_request(browser, path)
+    assert code == 200, detail
     assert detail["parse_state"] == "succeeded", detail
     return path, detail
 
@@ -353,7 +349,7 @@ def test_swarm_local_portal_video_round_trip(swarm_home, tmp_path, monkeypatch):
         assert initial["models"]["embedding"]["provider"] == "hashing"
         assert _save_video(browser)["requires_restart"]
     with serving(home) as server:
-        assert server.api.supports_video_ingest()
+        assert server.api.media_resources.capabilities().video
         browser = _browser(home, project.install.install_id)
         path, detail = _submit_video(browser, data)
         assert detail["scope"]["space"] == "alpha"
@@ -474,7 +470,7 @@ def test_repair_video_without_changing_embedding(swarm_home, monkeypatch, stage,
 
             patch.setattr(HttpServer, "configure_video_models", reject_live)
         with serving(swarm_home) as server:
-            assert not server.api.supports_video_ingest()
+            assert not server.api.media_resources.capabilities().video
             browser = _browser(swarm_home, install_id)
             assert _video_request(browser, "capabilities")[1]["available"] is False
             config = server.config.settings["memory_api"]["embedder"]["default"]["params"]
@@ -484,7 +480,7 @@ def test_repair_video_without_changing_embedding(swarm_home, monkeypatch, stage,
             assert _video_request(browser, "settings")[1]["recovery"]
             assert _save_video(browser, "repaired")["requires_restart"]
     with serving(swarm_home) as server:
-        assert server.api.supports_video_ingest()
+        assert server.api.media_resources.capabilities().video
         result = server.video_library.models.read(security)
         assert not result["recovery"]
         assert result["models"]["vision"]["model"] == "repaired"

@@ -51,6 +51,8 @@ import json
 import logging
 import os
 import re
+import stat
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -61,6 +63,8 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 try:
     # openjiuwen 是可选依赖（见 pyproject ``[project.optional-dependencies].agent``）：
@@ -180,6 +184,56 @@ _WRITE_LOCK_TIMEOUT_MESSAGE = "Timed out waiting for the memory write lock."
 _BREAKER_THRESHOLD = 5
 _BREAKER_COOLDOWN = 120.0
 
+# 认证能力发现（/v1/media/capabilities）：缓存 TTL 与单次探测超时。
+_CAPABILITY_TTL = 300.0
+_CAPABILITY_TIMEOUT = 10.0
+
+# 各模态客户端单文件字节上限（与服务端 /v1/media 协议一致）。
+_MEDIA_BYTE_LIMITS = {
+    "image": 20000000,
+    "audio": 33554432,
+    "video": 512 * 1024 * 1024,
+}
+
+
+def _path_within(candidate: Path, root: Path) -> bool:
+    try:
+        resolved_root = root.expanduser().resolve(strict=True)
+        return candidate == resolved_root or resolved_root in candidate.parents
+    except OSError:
+        return False
+
+
+def _safe_json(response: Any) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _media_http_error(response: Any, data: Any, stage: str) -> dict[str, Any]:
+    detail = data if isinstance(data, dict) else {}
+    result = {
+        "success": False,
+        "error_type": detail.get("error", "HTTPError"),
+        "error": safe_error_message(Exception(
+            detail.get("message") or f"{stage} failed: HTTP {response.status_code}"
+        )),
+    }
+    for field in ("unit_ids", "partial_write", "retry_requires_reconciliation"):
+        if field in detail:
+            result[field] = detail[field]
+    return result
+
+
+def _media_protocol_error(stage: str) -> dict[str, Any]:
+    return {
+        "success": False,
+        "error": f"Invalid {stage}; reconcile before retrying",
+        "error_type": "ProtocolError",
+        "retry_requires_reconciliation": True,
+    }
+
 # 经验类别目录（mem2.0 §2.3 分类表，沿用 agent-core TTSE 的 categories.py，
 # 首版固定不演进）：工具 schema 的 category 枚举与检索过滤共用一份。
 _EXPERIENCE_CATEGORIES = (
@@ -267,6 +321,123 @@ def _configure_default_video(config: dict[str, Any], settings: dict[str, Any]) -
         config["ingest_job"] = {"default": {"target": "in_process", "params": {
             "kv_store": "video_jobs",
         }}}
+
+
+def _configure_default_audio(config: dict[str, Any], settings: dict[str, Any]) -> None:
+    """Add standalone audio without replacing text, image or video profiles."""
+    model = settings.get("asr_model") or os.getenv("ASR_MODEL_NAME", "")
+    if not model:
+        return
+    asr_url = settings.get("asr_base_url") or os.getenv("ASR_API_BASE", "")
+    if not isinstance(asr_url, str) or not asr_url.strip():
+        return
+    roots = settings.get("local_media_roots", [])
+    try:
+        if isinstance(roots, str):
+            roots = json.loads(roots)
+        LocalMediaImports(roots)
+    except (ValidationError, ValueError):
+        logger.warning("Audio ingestion skipped: invalid local media roots")
+        return
+
+    root_spec = config.get("markdown_store", {}).get("default", {})
+    root = root_spec.get("params", {}).get("root", ".") if isinstance(root_spec, dict) else "."
+    config.setdefault("kv_store", {})["audio_media"] = {"target": "sqlite", "params": {
+        "db_path": str(Path(root) / ".agent-memory-audio.sqlite3"), "fixed_path": True,
+    }}
+    asr_url = settings.get("asr_base_url") or os.getenv("ASR_API_BASE", "")
+    provider = settings.get("asr_provider") or ("token_plan" if asr_url.rstrip("/").endswith(
+        ("/api/v1", "/multimodal-generation/generation")) else "openai_transcription")
+    config.setdefault("asr", {})["audio"] = {"target": provider, "params": {
+        "asr_model": model, "asr_base_url": asr_url,
+        "asr_api_key": settings.get("asr_api_key") or os.getenv("ASR_API_KEY", ""),
+    }}
+    normalizer = config.setdefault("normalizer", {}).get("default")
+    if not isinstance(normalizer, dict) or normalizer.get("target") != "routing":
+        normalizer = {"target": "routing", "params": {"routes": {}}}
+        config["normalizer"]["default"] = normalizer
+    normalizer.setdefault("params", {}).setdefault("routes", {})["audio"] = {
+        "target": "audio", "params": {"asr_port": "audio"},
+    }
+    config.setdefault("extractor", {})["audio"] = {"target": "audio_memory", "params": {
+        "llm_port": "default", "kv_store": "audio_media",
+    }}
+    config.setdefault("constructor", {})["audio"] = {"target": "audio_evidence", "params": {
+        "delegate": "default", "kv_store": "audio_media",
+    }}
+    config.setdefault("evolver", {})["audio"] = {"target": "orchestrating", "params": {
+        "extractor": "audio", "index_builder": "audio", "dedup_extract": False,
+        "layer_annotator": None,
+    }}
+    pipeline = config.setdefault("pipeline", {}).setdefault("default", {
+        "target": "metadata", "params": {"route_key": "pipeline", "fallback": "default"},
+    })["params"]
+    pipeline.setdefault("routes", {})["audio"] = "audio"
+    pipeline.setdefault("profiles", {}).setdefault("default", {
+        "index_builder": "default", "evolver": "default", "retriever": "default",
+    })
+    pipeline["profiles"]["audio"] = {
+        "index_builder": "audio", "evolver": "audio", "retriever": "default",
+    }
+    params = config.setdefault("engine", {}).setdefault(
+        "default", {"target": "agent"}
+    ).setdefault("params", {})
+    params["pipeline"] = "default"
+    params["audio_ingest"] = {"kv_store": "audio_media", "retain_original": True,
+                              "local_media_roots": roots}
+
+
+def _configure_default_image(config: dict[str, Any], settings: dict[str, Any]) -> None:
+    """Compose image KV revisions alongside the host's existing text/document pipeline."""
+    model = settings.get("image_model")
+    if not model:
+        return
+    clip = settings.get("image_clip_path") or os.getenv("IMAGE_CLIP_PATH", "")
+    if not clip:
+        logger.warning("Image ingestion skipped: configure image_clip_path or IMAGE_CLIP_PATH")
+        return
+
+    root_spec = config.get("markdown_store", {}).get("default", {})
+    root = root_spec.get("params", {}).get("root", ".") if isinstance(root_spec, dict) else "."
+    database = settings.get("image_media_db") or str(Path(root) / ".agent-memory-images.sqlite3")
+    config.setdefault("globals", {})["image_ingest"] = {
+        "local_media_roots": settings.get("local_media_roots", []),
+    }
+    config.setdefault("llm", {})["image_vision"] = {"target": "openai", "params": {
+        "llm_model": model, "llm_base_url": settings.get("image_base_url", ""),
+        "llm_api_key": settings.get("image_api_key", ""),
+        "config_namespace": "llm.image_vision", "llm_temperature": 0.0,
+    }}
+    config.setdefault("normalizer", {})["default"] = config.get("normalizer", {}).get("default", {})
+    normalizer = config["normalizer"]["default"]
+    if not isinstance(normalizer, dict) or normalizer.get("target") != "routing":
+        normalizer = {"target": "routing", "params": {"routes": {}}}
+        config["normalizer"]["default"] = normalizer
+    normalizer.setdefault("params", {}).setdefault("routes", {})["image"] = {
+        "target": "image", "params": {"vlm_port": "image_vision"},
+    }
+    constructors = config.setdefault("constructor", {})
+    constructors["image_text"] = deepcopy(constructors.get("default", {"target": "document"}))
+    constructors["default"] = {"target": "image_revision", "params": {
+        "delegate": "image_text", "embedder": "default", "vision_embedder": "image",
+    }}
+    config.setdefault("engine", {}).setdefault("default", {"target": "agent"}).setdefault(
+        "params", {}
+    )["index_builder"] = "default"
+    config.setdefault("vision_embedder", {})["image"] = {"target": "clip", "params": {
+        "model_path": str(clip), "revision": settings.get("image_clip_revision", "local-v1"),
+        "dimension": int(settings.get("image_clip_dimension", 512)),
+    }}
+    kvs = config.setdefault("kv_store", {})
+    existing = kvs.get("default", "memory")
+    if isinstance(existing, dict) and existing.get("target") == "media_revision":
+        return
+    # Preserve the host's persisted ordinary records when adding the revision view.
+    if existing == "memory" or (isinstance(existing, dict) and existing.get("target") == "memory"):
+        kvs["media"] = {"target": "sqlite", "params": {"db_path": database, "fixed_path": True}}
+    else:
+        kvs["media"] = deepcopy(existing)
+    kvs["default"] = {"target": "media_revision", "params": {"delegate": "media"}}
 
 
 def _experience_filters() -> dict[str, Any]:
@@ -779,11 +950,31 @@ def _merge_config(base: Any, override: Any) -> Any:
     return override
 
 
+def _configure_optional_media(config, settings, modality):
+    """Commit a generated profile only after its configuration is complete."""
+    candidate = deepcopy(config)
+    configure = {
+        "video": _configure_default_video,
+        "image": _configure_default_image,
+        "audio": _configure_default_audio,
+    }[modality]
+    try:
+        configure(candidate, settings)
+    except Exception as exc:
+        logger.warning(
+            "Built-in SDK %s profile skipped (%s): %s",
+            modality, type(exc).__name__, safe_error_message(exc),
+        )
+        return config
+    return candidate
+
+
 def _merge_config_over_default(
     config_dict: dict[str, Any],
     experience_space: str = "",
     *,
     standalone: bool = False,
+    media_enabled: bool = True,
     skills_dir: str = "",
     skill_capabilities: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -811,25 +1002,33 @@ def _merge_config_over_default(
 
     settings = _sdk_globals(config_dict)
     requested = _default_video_requested(settings)
-    if standalone and not requested:
+    invalid_request = (
+        standalone and not requested and not settings.get("image_model")
+        and not settings.get("asr_model")
+    )
+    if invalid_request:
         return config_dict
     config = (
         _agent_default_config(experience_space=experience_space)
         if experience_space else _agent_default_config()
     )
-    if requested:
-        try:
-            _configure_default_video(config, settings)
-        except ValidationError as exc:
-            logger.warning("Built-in SDK video profile skipped: %s", str(exc))
+    if requested and media_enabled:
+        config = _configure_optional_media(config, settings, "video")
     if experience_space:
         # Merge first to honor user settings, while retaining the caller's explicit flags.
         config = _merge_config(config, deepcopy(config_dict))
         _configure_experience_document(
             config, config_dict, skills_dir=skills_dir, skill_capabilities=skill_capabilities,
         )
+        if media_enabled:
+            config = _configure_optional_media(config, settings, "image")
+            config = _configure_optional_media(config, settings, "audio")
         return config
-    return _merge_config(config, config_dict)
+    config = _merge_config(config, config_dict)
+    if media_enabled:
+        config = _configure_optional_media(config, settings, "image")
+        config = _configure_optional_media(config, settings, "audio")
+    return config
 
 
 def _tool_error_json(message: str) -> str:
@@ -931,9 +1130,13 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         install_id: str | None = None,
         local_scene: bool = False,
         local_home: str | None = None,
+        media_roots: Sequence[Mapping[str, Any]] | None = None,
         **_kwargs: Any,
     ) -> None:
         self._managed_http = managed_http
+        self._media_roots = [
+            dict(binding) for binding in (media_roots or ()) if isinstance(binding, Mapping)
+        ]
         self._connection = connection or ("http" if base_url else "sdk")
         if self._connection not in {"sdk", "http", "local"}:
             raise ValueError("connection must be 'sdk', 'http' or 'local'")
@@ -1444,7 +1647,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     def _ensure_client(self) -> _AgentMemoryClient:
         if self._client is None and self._connection == "local":
-            self._client = _LocalClient(self._install_id or "", home=self._local_home)
+            self._client = _LocalClient(
+                self._install_id or "", home=self._local_home, media_roots=self._media_roots,
+            )
             if self._local_scene and self._collective_coordinates.get("team"):
                 self._client.bind_collective_coordinates(self._collective_coordinates)
         if self._client is None:
@@ -1465,30 +1670,36 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 portal_instance_id=self._portal_settings.get("instance_id"),
                 config_overrides=self._scene.sdk_config_overrides(),
                 document_runtime_holder=self._document_runtime_holder,
+                media_roots=self._media_roots,
             )
             # Project-only bindings are sent only for the supplemental search.
             if self._collective_coordinates.get("team"):
                 self._client.bind_collective_coordinates(self._collective_coordinates)
+        if isinstance(self._client, _HttpClient):
+            self._client.bind_media_scope(self.bound_scope())
         return self._client
 
     def _video_tools_enabled(self) -> bool:
         if not self.is_available():
             return False
-        if self._connection == "local" or self._base_url:
-            # Remote capability arrives with the asynchronous health check.
-            return isinstance(self._client, _HttpClient) and self._client.supports_video_ingest()
         # Rail asks for schemas before initialize; assemble once, then reuse that client.
         has_config = (
-            self._config_dict is not None or self._config_path or os.getenv(_VIDEO_ROOTS_ENV)
+            self._connection == "local" or self._config_dict is not None
+            or self._config_path or os.getenv(_VIDEO_ROOTS_ENV)
         )
-        if self._client is None and not has_config:
+        if self._client is None and not has_config and not self._base_url:
             return False
         try:
             client = self._ensure_client()
         except Exception as exc:
             logger.warning("Video tool capability discovery failed: %s", type(exc).__name__)
             return False
-        # SDK leases forward capabilities without inheriting the concrete client type.
+        # HTTP（含远端独立服务）经认证能力发现判断；SDK 进程内与共享租约
+        # 客户端转发 supports_video_ingest，不再按 base_url 粗粒度拒绝。
+        if isinstance(client, _HttpClient):
+            # A cold async schema must not block on discovery. The actual write
+            # still awaits authenticated discovery in _submit_media.
+            return client.media_tool_schema_available("video")
         supports_video = getattr(client, "supports_video_ingest", None)
         return callable(supports_video) and bool(supports_video())
 
@@ -1519,18 +1730,55 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         }
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        if self._connection == "local":
-            return [
-                *self._scene.get_tool_schemas(self._scene_context()),
-                _LOCAL_TASK_TOOL,
-            ]
-        if self._continuity_enabled and not self._base_url:
+        if self._continuity_enabled and not self._base_url and self._connection != "local":
             from jiuwen_memory_adapter.continuity import tool_schemas
 
             return tool_schemas(mode="continuity")
         schemas = self._scene.get_tool_schemas(self._scene_context())
+        if self._connection == "local":
+            schemas.append(_LOCAL_TASK_TOOL)
         if self._experience_enabled:
             schemas.append(EXPERIENCE_SCHEMA)
+        if (self._client is None and self._base_url) or self._connection == "local":
+            # Schema 读取常早于 initialize：先装配 HTTP 客户端，让认证能力
+            # 发现支撑图片/音频工具的首次注册（视频走 _video_tools_enabled）。
+            try:
+                self._ensure_client()
+            except Exception as exc:
+                logger.warning(
+                    "Media tool capability discovery failed: %s", type(exc).__name__
+                )
+        capability = getattr(self._client, "supports_image_ingest", None)
+        schema_capability = getattr(self._client, "media_tool_schema_available", None)
+        if (schema_capability("image") if callable(schema_capability)
+                else callable(capability) and capability()):
+            schemas.append(
+                {
+                    "name": "agent_memory_image_submit",
+                    "description": (
+                        "Only when the user explicitly asks to remember an uploaded image, "
+                        "submit its trusted local URI. Wait for actual memory IDs. "
+                        "Do not blindly retry a timeout."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "uri": {"type": "string", "description": "Trusted file:/// image URI"},
+                            "project": {"type": "string"},
+                        },
+                        "required": ["uri"],
+                    },
+                }
+            )
+        capability = getattr(self._client, "supports_audio_ingest", None)
+        if (schema_capability("audio") if callable(schema_capability)
+                else callable(capability) and capability()):
+            schemas.append({"name": "agent_memory_audio_submit", "description":
+                ("Only when explicitly asked to remember attached audio, submit its trusted URI "
+                 "and wait for memory IDs. Reconcile timeouts before retrying."),
+                "parameters": {"type": "object", "properties": {
+                    "uri": {"type": "string"}, "project": {"type": "string"}},
+                    "required": ["uri"]}})
         return schemas
 
     async def handle_tool_call(
@@ -1545,6 +1793,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
         if not self._initialized or self._client is None:
             return _tool_error_json("provider not initialized")
+        if isinstance(self._client, _HttpClient):
+            self._client.bind_media_scope(self.bound_scope())
         if self._connection == "local" and tool_name.startswith("agent_memory_continuity_"):
             if tool_name != _LOCAL_TASK_TOOL["name"]:
                 return _tool_error_json("unknown continuity tool")
@@ -1578,6 +1828,32 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 "AgentMemory temporarily unavailable (repeated failures); will retry.",
             )
         try:
+            if tool_name == "agent_memory_audio_submit":
+                uri = args.get("uri")
+                capability = getattr(self._client, "supports_audio_ingest", None)
+                invalid_request = (
+                    not callable(capability) or not await asyncio.to_thread(capability)
+                    or not isinstance(uri, str) or not uri.startswith("file:///")
+                )
+                if invalid_request:
+                    return _tool_error_json(
+                        "Audio memory requires an available pipeline and trusted local URI"
+                    )
+                result = await self._client.submit_audio(
+                    uri, self.bound_scope(), project=str(args.get("project") or ""),
+                )
+                return json.dumps(result, ensure_ascii=False)
+            if tool_name == "agent_memory_image_submit":
+                uri = args.get("uri")
+                capability = getattr(self._client, "supports_image_ingest", None)
+                if not callable(capability) or not await asyncio.to_thread(capability):
+                    return _tool_error_json("Image memory is unavailable")
+                if not isinstance(uri, str) or not uri.startswith("file:///"):
+                    return _tool_error_json("A trusted local image URI is required")
+                result = await self._client.submit_image(
+                    uri, self.bound_scope(), project=str(args.get("project") or ""),
+                )
+                return json.dumps(result, ensure_ascii=False)
             if tool_name == "agent_memory_experience":
                 # mem2.0 §2.4 查经验工具：模型填 query + category；space/capabilities/
                 # top_k 由接入适配补（构造参数 + 固定值），模型看不到也不能改。
@@ -2622,6 +2898,7 @@ def _build_client(
     skill_capabilities: list[str] | None = None,
     config_overrides: dict[str, Any] | None = None,
     document_runtime_holder: Any = None,
+    media_roots: Sequence[Mapping[str, Any]] | None = None,
 ) -> _AgentMemoryClient:
     """按优先级构建客户端：HTTP > 直传 config_dict > 外部配置文件 > 内置 agent 默认装配。
 
@@ -2647,6 +2924,7 @@ def _build_client(
             identity_org=identity_org,
             identity_user=identity_user,
             managed_http=managed_http,
+            media_roots=media_roots,
         )
     if continuity_enabled:
         config = config_dict
@@ -2748,6 +3026,7 @@ class _HttpClient(_AgentMemoryClient):
         managed_http: bool = False,
         read_timeout: float = _READ_TIMEOUT,
         write_timeout: float = _WRITE_TIMEOUT,
+        media_roots: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/") if base_url else ""
         self.portal_available = False
@@ -2758,16 +3037,48 @@ class _HttpClient(_AgentMemoryClient):
         self._identity_org = identity_org or "local"
         self._identity_user = identity_user or "developer"
         self._managed_http = managed_http
-        self._video_ingest = False
         self.collective_document = False
         self._read_timeout = read_timeout
         self._write_timeout = max(write_timeout, _WRITE_TIMEOUT)
         self._http: Any | None = None
         self._is_initialized = False
+        # Trusted host bindings ({scope, root}) that gate which local files this
+        # client may read and upload to a remote memory service.
+        self._media_roots = [
+            dict(binding) for binding in (media_roots or ()) if isinstance(binding, Mapping)
+        ]
+        self._resolve_media_roots()
+
+        # 认证能力发现（/v1/media/capabilities）：缓存 + TTL + 失败原因。
+        self._capabilities: dict[str, bool] = {"image": False, "audio": False, "video": False}
+        self._capabilities_error = ""
+        self._capabilities_at = 0.0
+        self._media_scope = _Scope()
+        self._capability_lock = threading.Lock()
 
         # 熔断器状态（读/写路径共享，服务端不可用时两边一起短路）
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
+
+    def _resolve_media_roots(self) -> None:
+        """Normalize trusted media roots once; invalid entries fail closed."""
+        resolved: list[tuple[dict[str, str], Path]] = []
+        for binding in self._media_roots:
+            scope = binding.get("scope") if isinstance(binding, Mapping) else None
+            root = binding.get("root") if isinstance(binding, Mapping) else None
+            if not isinstance(scope, Mapping) or not isinstance(root, str) or not root:
+                raise ValueError("media roots require scope and root fields")
+            axes = {}
+            for axis in ("org", "space", "user", "agent", "session"):
+                value = scope.get(axis)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError("media root scope axes must be strings")
+                axes[axis] = str(value or "")
+            path = Path(root).expanduser()
+            if not path.is_absolute():
+                raise ValueError("media root must be an absolute local directory")
+            resolved.append((axes, path))
+        self._media_root_bindings = resolved
 
     # -- 熔断器 ------------------------------------------------------------- #
 
@@ -2823,13 +3134,11 @@ class _HttpClient(_AgentMemoryClient):
             timeout=self._read_timeout,
         )
 
-        self._video_ingest = False
         # 可选探活——绝不致命（服务端可能晚于宿主起来），只留日志线索（§6.2-G）。
         try:
             resp = await self._http.get("/healthz")
             if resp.status_code == 200:
                 health = resp.json()
-                self._video_ingest = isinstance(health, dict) and health.get("video_ingest") is True
                 self.collective_document = (
                     isinstance(health, dict) and health.get("collective_document") is True
                 )
@@ -2847,42 +3156,371 @@ class _HttpClient(_AgentMemoryClient):
                 exc,
             )
         self._is_initialized = True
+        # 初始化后刷新一次认证能力发现：首次注册（schema 常早于 initialize 读取）
+        # 与初始化之后各自都能拿到最新服务端装配情况。
+        try:
+            await self._refresh_capabilities_async()
+        except Exception as exc:
+            await asyncio.to_thread(self._record_capability_failure, type(exc).__name__)
+            logger.warning(
+                "[AgentMemoryMemoryProvider/http] media capability refresh failed: %s",
+                type(exc).__name__,
+            )
 
-    # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
+    # -- 认证能力发现（多模态统一协议 /v1/media/capabilities） ---------------- #
+
+    def _parse_capability_response(self, response: Any) -> bool:
+        self._capabilities = {name: False for name in ("image", "audio", "video")}
+        if response.status_code != 200:
+            if response.status_code == 404:
+                self._capabilities_error = (
+                    "memory server predates the media upload protocol"
+                )
+            elif response.status_code in (401, 403):
+                self._capabilities_error = (
+                    f"media capability discovery denied: HTTP {response.status_code}"
+                )
+            else:
+                self._capabilities_error = (
+                    f"media capability discovery failed: HTTP {response.status_code}"
+                )
+            return False
+        try:
+            data = response.json()
+        except ValueError:
+            self._capabilities_error = "invalid media capability response"
+            return False
+        media = data.get("media") if isinstance(data, dict) else None
+        if (
+            not isinstance(media, dict)
+            or type(data.get("protocol")) is not int
+            or data["protocol"] != 1
+        ):
+            self._capabilities_error = "invalid media capability response"
+            return False
+        for name in ("image", "audio", "video"):
+            entry = media.get(name)
+            direct = (name == "video" and self._managed_http
+                      and isinstance(entry, dict) and "direct_available" in entry)
+            self._capabilities[name] = bool(
+                isinstance(entry, dict)
+                and entry.get("direct_available" if direct else "available") is True
+            )
+        self._capabilities_error = ""
+        return True
+
+    def _capability_payload(self):
+        return {"scope": self._scope_payload(self._media_scope)}
+
+    def bind_media_scope(self, scope) -> None:
+        if scope != self._media_scope:
+            self._media_scope = scope
+            self._capabilities = dict.fromkeys(self._capabilities, False)
+            self._capabilities_error = ""
+            self._capabilities_at = 0.0
+
+    def _ensure_capabilities(self) -> dict[str, bool]:
+        """Sync discovery for schema reads that happen before initialize()."""
+        now = time.monotonic()
+        with self._capability_lock:
+            if self._capabilities_at and now - self._capabilities_at < _CAPABILITY_TTL:
+                return dict(self._capabilities)
+            try:
+                import httpx
+
+                with httpx.Client(
+                    base_url=self._base_url, headers=self._headers(),
+                    timeout=_CAPABILITY_TIMEOUT,
+                ) as client:
+                    response = client.post(
+                        "/v1/media/capabilities", json=self._capability_payload(),
+                    )
+                    if not self._parse_capability_response(response):
+                        self._capabilities = {
+                            name: False for name in self._capabilities
+                        }
+            except Exception as exc:
+                self._capabilities = {name: False for name in self._capabilities}
+                self._capabilities_error = (
+                    f"media capability discovery unavailable: {type(exc).__name__}"
+                )
+            if self._capabilities_error:
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/http] %s", self._capabilities_error,
+                )
+            self._capabilities_at = now
+            return dict(self._capabilities)
+
+    async def _refresh_capabilities_async(self) -> None:
+        response = await self._http.post(
+            "/v1/media/capabilities", json=self._capability_payload(), timeout=self._read_timeout,
+        )
+        await asyncio.to_thread(self._record_capability_response, response)
+
+    def _record_capability_failure(self, error_type: str) -> None:
+        with self._capability_lock:
+            self._capabilities = dict.fromkeys(self._capabilities, False)
+            self._capabilities_error = f"media capability discovery unavailable: {error_type}"
+            self._capabilities_at = time.monotonic()
+
+    def _record_capability_response(self, response):
+        with self._capability_lock:
+            self._parse_capability_response(response)
+            self._capabilities_at = time.monotonic()
+            if self._capabilities_error:
+                logger.warning(
+                    "[AgentMemoryMemoryProvider/http] %s", self._capabilities_error,
+                )
+
+    def media_tool_schema_available(self, modality: str) -> bool:
+        """Cold async schema reads register a discoverable tool, not upload permission.
+
+        Hosts may freeze schemas before awaiting initialize. Register provisionally
+        only while discovery is unknown; actual submission always awaits discovery
+        and authorization. Known unsupported services still omit the schema.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return self._media_capability(modality)
+        if not self._capabilities_at and not self._capabilities_error:
+            return True
+        return bool(self._capabilities.get(modality))
+
+    def _media_capability(self, modality: str) -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            # Async hosts read cached schema capabilities; initialize refreshes them.
+            # Actual submissions await discovery on a worker, including local startup.
+            return bool(self._capabilities.get(modality))
+        report = self._ensure_capabilities()
+        return bool(report.get(modality))
+
+    def supports_audio_ingest(self) -> bool:
+        return self._media_capability("audio")
+
+    async def submit_audio(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
+        return await self._submit_media(uri, scope, project=project, modality="audio")
+
+    def supports_image_ingest(self) -> bool:
+        return self._media_capability("image")
+
+    async def submit_image(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
+        return await self._submit_media(uri, scope, project=project, modality="image")
 
     def supports_video_ingest(self) -> bool:
-        return self._is_initialized and self._video_ingest
+        return self._media_capability("video")
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
-        # The service replaces this wire identity after authorizing the server-local URI.
-        payload_id = video_payload_id(project, uri)
-        submission = await self._post_verb(
-            "submit_ingest",
-            {
-                "content": uri, "source": "video", "scope": self._request_scope(scope),
-                "payload_id": payload_id, "source_ref": payload_id,
-                "system_metadata": {
-                    "infer": True,
-                    "pipeline": "video",
-                    "project": project,
-                    "payload_id": payload_id,
-                },
-            },
-            write=True, raise_on_error=True, request_headers=self._request_headers(),
-        )
-        job = submission.get("job") if isinstance(submission, dict) else None
-        if not isinstance(job, dict) or not job.get("id") or not job.get("status"):
-            raise AgentMemoryClientError("Invalid video submission response.")
-        return {"job_id": job["id"], "status": job["status"], "reused": submission["reused"]}
+        """Await one authenticated add; never retry an uncertain media write."""
+        return await self._submit_media(uri, scope, project=project, modality="video")
 
-    async def video_status(self, job_id: str, scope: _Scope) -> dict[str, Any]:
-        job = await self._post_verb(
-            "job_status", {"job_id": job_id, "scope": self._request_scope(scope)},
-            raise_on_error=True, request_headers=self._request_headers(),
+    async def _submit_media(self, uri, scope, *, project, modality):
+        enabled = await asyncio.to_thread(self._media_capability, modality)
+        if not enabled:
+            return {
+                "success": False,
+                "error": "Media ingestion is unavailable on this memory service",
+                "error_type": "UnsupportedCapabilityError",
+            }
+        if self._managed_http:
+            # The host started this listener and configured its trusted local
+            # media roots; the server reads the file itself through the normal
+            # add admission, so no bytes travel over the wire.
+            return await self._submit_media_direct(uri, scope, project=project, modality=modality)
+        return await self._submit_media_upload(uri, scope, project=project, modality=modality)
+
+    async def _submit_media_direct(self, uri, scope, *, project, modality):
+        if modality == "video":
+            payload_id = video_payload_id(project, uri)
+        else:
+            identity = json.dumps([modality, project, uri], ensure_ascii=False)
+            payload_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        body = {
+            "content": uri, "scope": self._scope_payload(scope), "source": modality,
+            "system_metadata": {
+                "infer": modality != "image", "pipeline": modality, "project": project,
+                "payload_id": payload_id,
+            },
+        }
+        try:
+            response = await self._post("/v1/add", json=body, timeout=self._write_timeout)
+            data = response.json()
+            if response.is_error:
+                detail = data if isinstance(data, dict) else {}
+                result = {
+                    "success": False, "error_type": detail.get("error", "HTTPError"),
+                    "error": safe_error_message(Exception(
+                        detail.get("message") or
+                        f"Memory write failed: HTTP {response.status_code}",
+                    )),
+                }
+                for field in ("unit_ids", "partial_write", "retry_requires_reconciliation"):
+                    if field in detail:
+                        result[field] = detail[field]
+                return result
+            if not isinstance(data, list) or any(
+                not isinstance(unit, dict) or not isinstance(unit.get("id"), str) for unit in data
+            ):
+                raise ValueError("Invalid media add response; reconcile before retrying")
+            return {
+                "success": True, "status": "succeeded", "written": len(data),
+                "unit_ids": [unit["id"] for unit in data],
+            }
+        except Exception as exc:
+            return {
+                "success": False, "error": safe_error_message(exc),
+                "error_type": type(exc).__name__, "retry_requires_reconciliation": True,
+            }
+
+    def _local_media_path(self, uri: str, scope_payload: dict[str, Any], modality: str) -> Path:
+        """Validate a trusted file:/// URI against the host's media root bindings."""
+        if not isinstance(uri, str) or not uri.startswith("file:///"):
+            raise ValidationError("A trusted local file:/// media URI is required")
+        parts = urlsplit(uri)
+        if parts.scheme != "file" or parts.netloc not in ("", "localhost") or parts.query:
+            raise ValidationError("Only plain local file URIs are accepted")
+        raw_path = url2pathname(unquote(parts.path))
+        path = Path(raw_path)
+        if path.drive == "" and not raw_path.startswith("/"):
+            raise ValidationError("Invalid local media URI")
+        if path.is_symlink():
+            raise ValidationError("Local media must not be a symbolic link")
+        try:
+            resolved = path.resolve(strict=True)
+            info = resolved.stat()
+        except OSError:
+            raise ValidationError("Local media file is not readable") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValidationError("Local media must be a regular file")
+        for root in self._authorized_media_roots(scope_payload):
+            if _path_within(resolved, root):
+                return resolved
+        raise PermissionDeniedError(
+            "No authorized media root covers this file for the bound scope"
         )
-        if not isinstance(job, dict) or job.get("mode") != "ingest" or job.get("id") != job_id:
-            raise ValidationError("An ingest job ID is required")
-        return _video_status_result(job_id, job["status"], job["detail"])
+
+    def _authorized_media_roots(self, scope_payload):
+        for axes, root in self._media_root_bindings:
+            # 空轴作通配：宿主绑定时 org/user 为固定身份轴，space/agent/session
+            # 可留空以覆盖同一身份下的全部场景负载。
+            if all(
+                not value or scope_payload.get(axis) == value
+                for axis, value in axes.items()
+            ):
+                yield root
+
+    async def _submit_media_upload(self, uri, scope, *, project, modality):
+        """Transfer real bytes to a remote service through the upload protocol."""
+        payload_scope = self._scope_payload(scope)
+        filename = ""
+        try:
+            path = self._local_media_path(uri, payload_scope, modality)
+            filename = path.name
+            size = path.stat().st_size
+        except (ValidationError, PermissionDeniedError) as exc:
+            return {"success": False, "error": str(exc), "error_type": type(exc).__name__}
+        except OSError:
+            return {
+                "success": False, "error": "Local media file is not readable",
+                "error_type": "OSError",
+            }
+        limit = _MEDIA_BYTE_LIMITS[modality]
+        if not 0 < size <= limit:
+            return {
+                "success": False, "error": f"{modality} upload exceeds the byte budget",
+                "error_type": "PayloadTooLarge",
+            }
+        digest = ""
+        if modality != "video":
+            try:
+                hasher = hashlib.sha256()
+                with path.open("rb") as source:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                digest = hasher.hexdigest()
+            except OSError:
+                return {
+                    "success": False, "error": "Local media file is not readable",
+                    "error_type": "OSError",
+                }
+        try:
+            reserve = await self._http.post(
+                "/v1/media/uploads",
+                json={
+                    "modality": modality, "filename": filename, "size": size,
+                    "scope": payload_scope, "project": project,
+                },
+                timeout=self._read_timeout,
+            )
+            reserve_data = _safe_json(reserve)
+            if reserve.is_error or not isinstance(reserve_data, dict):
+                return _media_http_error(reserve, reserve_data, "media upload reservation")
+            upload_id = reserve_data.get("upload_id")
+            if not isinstance(upload_id, str) or not upload_id:
+                return _media_protocol_error("media upload reservation response")
+            headers = {"Content-Type": "application/octet-stream"}
+            if digest:
+                headers["X-Upload-Sha256"] = digest
+            if modality == "video":
+                # AsyncClient rejects sync file streams as content; stream the
+                # bytes through a bounded async generator instead. httpx would
+                # switch to Transfer-Encoding: chunked for generator content,
+                # but the media protocol requires a single Content-Length
+                # header — an explicit Content-Length is honoured by httpx and
+                # suppresses chunked framing (verified against http.server).
+                headers["Content-Length"] = str(size)
+
+                async def _video_chunks():
+                    with path.open("rb") as stream:
+                        while True:
+                            chunk = await asyncio.to_thread(stream.read, 1024 * 1024)
+                            if not chunk:
+                                break
+                            yield chunk
+
+                transfer = await self._http.put(
+                    f"/v1/media/uploads/{upload_id}",
+                    content=_video_chunks(), headers=headers, timeout=self._write_timeout,
+                )
+            else:
+                with path.open("rb") as stream:
+                    transfer = await self._http.put(
+                        f"/v1/media/uploads/{upload_id}",
+                        content=stream.read(), headers=headers,
+                        timeout=self._write_timeout,
+                    )
+            transfer_data = _safe_json(transfer)
+            if transfer.is_error or not isinstance(transfer_data, dict):
+                return _media_http_error(transfer, transfer_data, "media upload transfer")
+            add = await self._http.post(
+                "/v1/media/add",
+                json={"upload_id": upload_id, "scope": payload_scope, "project": project},
+                timeout=self._write_timeout,
+            )
+            add_data = _safe_json(add)
+            if add.is_error:
+                return _media_http_error(add, add_data, "media add")
+            if not isinstance(add_data, dict) or add_data.get("success") is not True:
+                return _media_protocol_error("media add response")
+            return {
+                "success": True, "status": "succeeded",
+                "written": int(add_data.get("written", 0)),
+                "unit_ids": [str(item) for item in add_data.get("unit_ids", [])],
+            }
+        except Exception as exc:
+            return {
+                "success": False, "error": safe_error_message(exc),
+                "error_type": type(exc).__name__, "retry_requires_reconciliation": True,
+            }
+
+    # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
 
     def _scope_payload(self, scope) -> dict[str, Any]:
         """Use the authenticated org/user and the caller's space and agent.
@@ -3751,7 +4389,6 @@ class _SharedSDKClient(_AgentMemoryClient):
         return handle
 
     async def initialize(self) -> None:
-        import threading
 
         from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import _SDK_RUNTIME_POOL, principal_key
 
@@ -4042,45 +4679,66 @@ class _InProcessClient(_AgentMemoryClient):
         """本次调用的可信上下文：由注入的 provider 产出，业务 scope 只作 target。"""
         return self._security_provider()
 
+    def supports_audio_ingest(self) -> bool:
+        resources = self._api.media_resources
+        return resources is not None and resources.capabilities().audio
+
+    async def submit_audio(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
+        return await self._add_media(uri, scope, project, Modality.AUDIO)
+
+    def supports_image_ingest(self) -> bool:
+        resources = self._api.media_resources
+        return resources is not None and resources.capabilities().image
+
+    async def submit_image(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
+        return await self._add_media(uri, scope, project, Modality.IMAGE)
+
     def supports_video_ingest(self) -> bool:
-        return self._api.supports_video_ingest()
+        resources = self._api.media_resources
+        return resources is not None and resources.capabilities().video
 
+    @track_memory_operation
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
-        return await asyncio.to_thread(self._submit_video, uri, self._to_api_scope(scope), project)
+        return await self._add_media(uri, scope, project, Modality.VIDEO)
 
-    def _submit_video(self, uri: str, scope: ApiScope, project: str) -> dict[str, Any]:
-        security = self._security()
-        metadata = {"infer": True, "pipeline": "video", "project": project}
-        uri = self._api.prepare_video_ingest(uri, scope, security=security, project=project)
-        payload_id = video_payload_id(project, uri)
+    async def _add_media(self, uri, scope, project, modality):
+        """Keep per-modality admission and identity; await one native SDK write."""
         try:
-            submission = self._api.submit_ingest(
-                uri,
-                scope,
-                Modality.VIDEO,
-                security=security,
-                payload_id=payload_id,
-                source_ref=payload_id,
-                system_metadata={**metadata, "payload_id": payload_id},
+            security = self._security()
+            api_scope = self._to_api_scope(scope)
+            metadata = {"project": project}
+            if modality == Modality.VIDEO:
+                resources = self._api.media_resources
+                if resources is None:
+                    raise UnsupportedCapabilityError("local_ingest", "video", "MemoryAPI")
+                uri = await asyncio.to_thread(
+                    resources.video.prepare_ingest, uri, api_scope,
+                    security=security, project=project,
+                )
+                metadata.update(
+                    infer=True, pipeline="video", payload_id=video_payload_id(project, uri),
+                )
+            elif modality == Modality.AUDIO:
+                identity = json.dumps(["audio", project, uri], ensure_ascii=False)
+                metadata["payload_id"] = hashlib.sha256(identity.encode()).hexdigest()
+            units = await self._api.add_async(
+                uri, api_scope, modality, security=security, system_metadata=metadata,
             )
-        except ConflictError as exc:
-            if exc.entity != "ingest_payload":
-                raise
-            return {
-                "success": False,
-                "error": (
-                    f"{exc}. Use agent_memory_video_status to check the previous job and "
-                    "reconcile any written units before submitting the video under a new file URI."
-                ),
-                "code": "video_ingest_conflict",
-            }
-        return {
-            "job_id": submission.job.id,
-            "status": submission.job.status,
-            "reused": submission.reused,
-        }
+        except Exception as exc:
+            failure = {"success": False, "error": safe_error_message(exc),
+                       "error_type": type(exc).__name__}
+            for field in ("unit_ids", "partial_write", "retry_requires_reconciliation"):
+                value = getattr(exc, field, None)
+                if value is not None:
+                    failure[field] = value
+            return failure
+        result = {"success": True, "written": len(units), "unit_ids": [unit.id for unit in units]}
+        if modality != Modality.IMAGE:
+            result["status"] = "succeeded"
+        return result
 
     async def video_status(self, job_id: str, scope: _Scope) -> dict[str, Any]:
+        """SDK migration only: query an old job; not exposed to new agent sessions."""
         job = await asyncio.to_thread(
             self._api.job_status,
             job_id,
@@ -4635,9 +5293,9 @@ class _LocalClient(_HttpClient):
     _ACTIVE_TURN_TTL_SECONDS = 30 * 60
     _ACTIVE_TURNS_PER_SESSION = 32
 
-    def __init__(self, install_id: str, *, home: str | None = None) -> None:
+    def __init__(self, install_id: str, *, home: str | None = None, media_roots=None) -> None:
         base_url = "http://127.0.0.1:0"  # 占位：真实端口在 initialize() 里由发现文件解析
-        super().__init__(base_url)
+        super().__init__(base_url, media_roots=media_roots)
         self._install_id = install_id
         self._home = home
         self._closing = False
@@ -4653,6 +5311,59 @@ class _LocalClient(_HttpClient):
         # 由 base 建立；在 __init__ 里重申初值，避免 initialize/close 之外首次赋值
         self._base_url = base_url
         self._is_initialized = False
+
+    def _authorized_media_roots(self, scope_payload):
+        # Host roots grant file access to this installation, whose actual actor
+        # is issued by Local rather than the HTTP host's default identity.
+        if not self._actor or not self._project:
+            return
+        expected = self._scope_payload(_Scope())
+        if any(scope_payload.get(axis) != expected[axis] for axis in ("org", "space", "user")):
+            return
+        for axis in ("agent", "session"):
+            if self._actor[axis] and scope_payload.get(axis) != self._actor[axis]:
+                return
+        for _axes, root in self._media_root_bindings:
+            yield root
+
+    def _discover_media_connection(self) -> None:
+        """Resolve install credentials before the Rail's first schema request."""
+        from jiuwen_memory_entry.local.client import ServiceClient
+        from jiuwen_memory_entry.local.discovery import ensure_service
+        from jiuwen_memory_entry.local.home import resolve_home
+
+        home = resolve_home({"JIUWEN_MEMORY_HOME": self._home}) if self._home else resolve_home()
+        token = (home.installs_dir / self._install_id / "token").read_text(
+            encoding="utf-8",
+        ).strip()
+        discovery = ensure_service(home)
+        status = ServiceClient(discovery, token).status()
+        url = f"http://127.0.0.1:{discovery.port}"
+        if (url, token) != (self._base_url, self._api_key):
+            self._capabilities_at = 0.0
+        self._base_url = url
+        self._api_key = token
+        self._actor = status["actor"]
+        self._project = status["project"]
+
+    def _ensure_capabilities(self) -> dict[str, bool]:
+        if self._actor and self._capabilities_at and (
+            time.monotonic() - self._capabilities_at < _CAPABILITY_TTL
+        ):
+            return super()._ensure_capabilities()
+        try:
+            self._discover_media_connection()
+        except Exception as exc:
+            logger.warning("Local media discovery failed: %s", type(exc).__name__)
+            return {"image": False, "audio": False, "video": False}
+        return super()._ensure_capabilities()
+
+    async def _submit_media(self, uri, scope, *, project, modality):
+        if project not in ("", self._project):
+            return {"success": False, "error": "media project differs from installed project"}
+        return await super()._submit_media(
+            uri, scope, project=self._project, modality=modality,
+        )
 
     def resolve_document_tool_args(self, tool_name: str, args: dict) -> dict:
         if tool_name not in {"agent_memory_read_md_file", "agent_memory_edit_md_file"}:

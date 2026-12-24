@@ -26,7 +26,6 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import (
     MAX_TOP_K,
     READ_MD_SCHEMA,
     SEARCH_SCHEMA,
-    VIDEO_STATUS_SCHEMA,
     VIDEO_SUBMIT_SCHEMA,
     delete_document,
     edit_document,
@@ -182,7 +181,7 @@ class WorkMemoryScene:
             SEARCH_SCHEMA, CONCLUDE_SCHEMA, READ_MD_SCHEMA, EDIT_MD_SCHEMA, DELETE_MD_SCHEMA,
         ]
         if context.video_enabled():
-            schemas.extend((VIDEO_SUBMIT_SCHEMA, VIDEO_STATUS_SCHEMA))
+            schemas.append(VIDEO_SUBMIT_SCHEMA)
         if context.continuity_enabled:
             from jiuwen_memory_adapter.continuity import tool_schemas
 
@@ -208,34 +207,24 @@ class WorkMemoryScene:
             "agent_memory_edit_md_file": edit_document,
             "agent_memory_delete_md_file": delete_document,
             "agent_memory_video_submit": self._video_submit,
-            "agent_memory_video_status": self._video_status,
         }
         handler = handlers.get(tool_name)
         if handler is None:
             logger.info("[AgentMemoryMemoryProvider] handle_tool_call unknown tool=%s", tool_name)
             return json.dumps({"success": False, "error": f"Unknown tool: {tool_name}"})
-        if tool_name in {"agent_memory_video_submit", "agent_memory_video_status"}:
+        if tool_name == "agent_memory_video_submit":
             if not context.video_enabled():
                 return json.dumps({"success": False, "error": "Video memory tools are disabled"})
         return await handler(context, args)
 
     @staticmethod
     async def _video_submit(context: MemorySceneContext, args: dict[str, Any]) -> str:
-        """Validate a local video URI before submitting the existing ingest job."""
+        """Validate a local video URI and wait for the completed native write."""
         uri = args.get("uri")
         if not isinstance(uri, str) or not uri.startswith("file:///"):
             return json.dumps({"success": False, "error": "A local file:/// video URI is required"})
         project = str(args.get("project") or "").strip()
         result = await context.client.submit_video(uri, context.scope, project=project)
-        return json.dumps(result, ensure_ascii=False)
-
-    @staticmethod
-    async def _video_status(context: MemorySceneContext, args: dict[str, Any]) -> str:
-        """Look up the host-authorized video job."""
-        job_id = args.get("job_id")
-        if not isinstance(job_id, str) or not job_id.strip():
-            return json.dumps({"success": False, "error": "An ingest job ID is required"})
-        result = await context.client.video_status(job_id.strip(), context.scope)
         return json.dumps(result, ensure_ascii=False)
 
     @staticmethod
@@ -549,7 +538,8 @@ class WorkMemoryScene:
             prompt += (
                 "\nWhen the user asks to remember a video by local file URI, "
                 "use agent_memory_video_submit with that URI. "
-                "Use agent_memory_video_status to check the resulting job."
+                "Wait for the actual memory IDs and written count; no background job is created. "
+                "Do not claim storage completed before that result or blindly retry a timeout."
             )
         if context.continuity_enabled:
             prompt += (

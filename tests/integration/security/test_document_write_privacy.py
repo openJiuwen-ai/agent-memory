@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
@@ -452,18 +451,7 @@ def test_delete_space_removes_only_its_protected_blocks(protected_domain, tmp_pa
 def test_text_ingest_protects_the_generated_memory(protected_domain, tmp_path):
     api, _ = protected_domain
     ctx = security()
-    job = api.submit_ingest(
-        "background phone 13800138000", SCOPE, Modality.TEXT, security=ctx,
-        payload_id="test-job", source_ref="test",
-    )
-    deadline = time.monotonic() + 10
-    while True:
-        status = api.job_status(job.job.id, scope=SCOPE, security=ctx)
-        if status.status.value not in {"pending", "running"} or time.monotonic() >= deadline:
-            break
-        time.sleep(0.02)
-    assert status.status.value == "succeeded", status.detail
-    unit = api.get(status.detail["unit_ids"], SCOPE, security=ctx)
+    unit, = api.add("phone 13800138000", SCOPE, Modality.TEXT, security=ctx)
     assert "13800138000" not in _file(tmp_path, unit).read_text(encoding="utf-8")
 
 

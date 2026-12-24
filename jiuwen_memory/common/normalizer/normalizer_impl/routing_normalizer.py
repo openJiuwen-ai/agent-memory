@@ -79,6 +79,11 @@ class RoutingNormalizer(Normalizer):
         ensure_normalizer_supports(normalizer, payload.modality)
         return normalizer.normalize(payload)
 
+    def normalize_result(self, payload):
+        normalizer = self._routes.get(payload.modality, self._fallback)
+        ensure_normalizer_supports(normalizer, payload.modality)
+        return normalizer.normalize_result(payload)
+
 
 def _build_normalizer(config, value: object, *, field: str) -> Normalizer:
     if isinstance(value, str):

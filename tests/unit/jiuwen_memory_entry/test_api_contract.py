@@ -39,42 +39,51 @@ from jiuwen_memory_entry.core.api_contract import invoke_api
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("work_tool", [True, False])
-def test_video_ingest_canonicalizes_only_work_tool_identity(work_tool):
-    uri = "file:///media/%73ample.mp4"
-    canonical = "file:///media/sample.mp4"
-    project = "repo-a"
-    wire_id = api_contract.video_payload_id(project, uri) if work_tool else "custom-import"
-    api = SimpleNamespace(
-        prepare_video_ingest=Mock(return_value=canonical),
-        submit_ingest=Mock(return_value={}),
-    )
+def test_video_add_preserves_payload_and_has_no_task_endpoint():
+    uri = "file:///media/sample.mp4"
+    payload_id = api_contract.video_payload_id("repo-a", uri)
+    api = SimpleNamespace(add=Mock(return_value=[]))
     security = object()
     scope = Scope(org="org", user="owner")
-    payload = {
+    metadata = {"pipeline": "video", "project": "repo-a", "payload_id": payload_id}
+    invoke_api(api, "add", {
         "scope": dataclasses.asdict(scope), "source": "video", "content": uri,
-        "payload_id": wire_id, "source_ref": wire_id,
-        "system_metadata": {
-            "pipeline": "video", "project": project, "infer": True, "payload_id": wire_id,
-        },
-    }
-    invoke_api(api, "submit_ingest", payload, security)
-    if work_tool:
-        api.prepare_video_ingest.assert_called_once_with(
-            uri, scope, security=security, project=project,
-        )
-    else:
-        api.prepare_video_ingest.assert_not_called()
-    expected = api_contract.video_payload_id(project, canonical) if work_tool else wire_id
-    submitted = api.submit_ingest.call_args.kwargs
-    assert submitted["content"] == (canonical if work_tool else uri)
-    assert submitted["payload_id"] == submitted["source_ref"] == expected
-    assert submitted["system_metadata"] == {**payload["system_metadata"], "payload_id": expected}
-    assert submitted["security"] is security and submitted["scope"] == scope
+        "system_metadata": metadata,
+    }, security)
+    api.add.assert_called_once_with(
+        content=uri, source=Modality.VIDEO, scope=scope,
+        system_metadata=metadata, security=security,
+    )
+    assert not api_contract.is_known_verb("submit_ingest")
 
 
-def test_http_method_registry_exactly_matches_memory_api() -> None:
-    assert api_contract.api_method_names() == MemoryAPI.__abstractmethods__
+def test_audio_evidence_explicit_route_uses_authenticated_media_service():
+    evidence = Mock(return_value={"coverage": "full"})
+    api = SimpleNamespace(media_resources=SimpleNamespace(audio=SimpleNamespace(evidence=evidence)))
+    security = object()
+    payload = {"unit_id": "a", "scope": {"org": "local", "user": "developer"}}
+    assert invoke_api(api, "audio_evidence", payload, security) == {"coverage": "full"}
+    evidence.assert_called_once_with("a", Scope(**payload["scope"]), security=security)
+    with pytest.raises(ValidationError):
+        invoke_api(api, "audio_evidence", dict(payload, security={}), security)
+    assert evidence.call_count == 1
+
+
+def test_media_operations_do_not_expand_memory_api():
+    for name in (
+        "add_image_upload", "get_image_original", "get_image_preview", "supports_image_ingest",
+        "audio_original", "audio_evidence", "add_audio_upload", "supports_audio_ingest",
+        "video_resources", "video_embedding_configured", "supports_video_ingest",
+        "prepare_video_ingest",
+    ):
+        assert not hasattr(MemoryAPI, name)
+    for name in ("media_resources", "upload", "original", "preview", "evidence", "capabilities"):
+        assert not api_contract.is_known_verb(name)
+
+
+def test_http_method_registry_includes_only_core_and_explicit_media_queries() -> None:
+    assert api_contract.api_method_names() == MemoryAPI.__abstractmethods__ | {"audio_evidence"}
+    assert "audio_evidence" not in MemoryAPI.__abstractmethods__
     assert {
         "continuity_task",
         "continuity_relation",
@@ -94,7 +103,10 @@ def test_http_method_registry_exactly_matches_memory_api() -> None:
 
 @pytest.mark.parametrize("verb", sorted(api_contract.api_method_names()))
 def test_http_request_fields_are_derived_from_api_signature(verb: str) -> None:
-    signature = inspect.signature(getattr(MemoryAPI, verb))
+    from jiuwen_memory.api import AudioResourceService
+
+    method = AudioResourceService.evidence if verb == "audio_evidence" else getattr(MemoryAPI, verb)
+    signature = inspect.signature(method)
     expected = set(signature.parameters) - {"self", "security"}
     if verb in {"add", "add_async", "batch_add", "batch_add_async"}:
         # operation_id is an internal receipt key, not a transport parameter.
