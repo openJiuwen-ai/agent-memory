@@ -194,7 +194,7 @@ def test_loopback_only_authenticator_defaults_to_no_rate_limit() -> None:
 def test_workload_guard_is_withheld_when_the_authenticator_declares_no_need() -> None:
     """预算是否传给中间件由认证实现的成本模型决定，不由 Server 猜。
 
-    api_key 每次 authenticate 跑一次 Argon2id verify，未声明豁免（基类默认 True）
+    api_key 仍可能执行 Argon2id verify，未声明豁免（基类默认 True）
     -> 拿得到预算；dev 显式声明无重型校验 -> 拿不到。
     """
     api_key_config = _config(

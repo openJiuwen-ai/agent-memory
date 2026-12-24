@@ -91,9 +91,9 @@ class PrincipalKeyStore(ABC):
         ``AuthenticationError``。这不构成 fail-open——调用方拿到 None 唯一能做的
         就是拒绝。
 
-        实现必须满足 §2.3.2：前缀索引定位候选、常时间比对、**未命中时补一次
-        dummy verify** 把耗时 pad 到与命中路径同量级，否则「前缀是否存在」成为
-        可测量的侧信道。
+        实现必须满足 §2.3.2。前缀索引定位候选，校验标记采用常时间比对。
+        无有效候选时补一次 dummy verify，使错误凭据的处理成本不因前缀存在而降低。
+        复用成功校验标记时仍须逐请求复核撤销状态并生成独立身份。
         """
 
     @abstractmethod
