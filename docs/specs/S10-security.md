@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-18 |
+| 最近一次修订日期 | 2026-12-24 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -194,6 +194,10 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   id 形状猜测撤销语义。声明需要复核却缺少 id 或注册 issuer 时 fail-closed。
   `AuthContext` 仍是纯数据值对象，不携带 Callable 或 Store 引用。唯一 PEP 必须通过与
   Authenticator 共用真源的 Registry 逐请求复核，使撤销前缓存的上下文立即失效。
+
+- **内存凭据校验复用**。内存 KeyStore 可短时复用已通过完整校验的凭据标记。
+  标记仅在当前实例和当前凭据记录内有效。命中时仍逐次验证完整 Key、复核撤销状态、
+  构造独立身份，沿用入口的限流、并发保护、审计和逐请求授权。撤销立即失效。
 
 - **主体凭据持久化与本地运维**。SQLite 凭据记录保存完整 Scope，重启后仍有效，角色按
   org/user/agent 登记。凭据操作限于单实例本地卷的同 UID 运维进程。进程用服务配置和密钥，

@@ -1,13 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """进程内 :class:`~common.security.authentication.key_store.PrincipalKeyStore`，Argon2id 校验。
 
-**已知限制（两条，均在归档文档「已知遗留」列明）**：
-
-1. **性能**：Argon2id 128 MiB × time_cost=4 的单次 verify 在典型硬件上
-   50~200ms，意味着 API 吞吐上限约 5~20 QPS/核。第一期**不做验证缓存**——
-   缓存会带来撤销延迟（撤销后缓存内 key 仍有效 = 安全漏洞）这个新的安全问题，
-   在没有生产流量的阶段不值得引入。高 QPS 场景需要带撤销传播的缓存。
-2. **持久化**：本实现不持久化。受信宿主可在启动时恢复安装阶段保存的普通用户密钥。
+同一凭据的并发请求合并慢校验，短时复用成功校验的标记。每次解析都复核撤销状态，
+独立构造身份。本实现不持久化。受信宿主可在启动时恢复安装阶段保存的普通用户密钥。
 
 注册名是 ``memory`` 而非 ``argon2``：Argon2 描述的是**哈希算法**（内部细节），
 ``memory`` 描述的是**存储后端**，与主干 ``sqlite_permission_manager`` /
@@ -16,9 +11,12 @@
 
 from __future__ import annotations
 
+import hmac
 import re
+import secrets
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from time import monotonic
 from typing import Any
 
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
@@ -37,6 +35,7 @@ from jiuwen_memory.common.security.types import AuthContext, Role
 from jiuwen_memory.common.type_def.scope import Scope
 
 _DUMMY_KEY = "dummy-key-for-timing-pad"
+_VERIFICATION_TTL_SECONDS = 60
 
 _CREDENTIAL = "api_key"  # 本注册表签发的凭据类型；认证方法名由认证实现补齐
 
@@ -50,6 +49,9 @@ class _Record:
     actor: Scope
     role: Role
     revoked: bool = False
+    verify_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    verified_tag: bytes = field(default=b"", repr=False, compare=False)
+    verified_until: float = field(default=0.0, repr=False, compare=False)
 
 
 class InMemoryKeyStore(PrincipalKeyStore):
@@ -63,6 +65,7 @@ class InMemoryKeyStore(PrincipalKeyStore):
     def __init__(self, hasher: Any, mismatch_errors: tuple[type[BaseException], ...]) -> None:
         self._hasher = hasher
         self._mismatch_errors = mismatch_errors
+        self._cache_secret = secrets.token_bytes(32)
         self._records: dict[str, _Record] = {}  # key_fp -> record
         self._prefix_index: dict[str, list[str]] = {}  # key 前缀 -> [key_fp]
         # role 按 **principal**（org + user/agent）索引，不含 space、不含 session：
@@ -73,11 +76,7 @@ class InMemoryKeyStore(PrincipalKeyStore):
         # 显式初始化的主体不依赖某把 API Key，撤销最后一把 Key 不删除该登记。
         self._registered_roles: dict[tuple[str, str, str], Role] = {}
         self._roles: dict[tuple[str, str, str], Role] = {}  # (org, user, agent) -> role
-        # 状态锁：issue 的「检查 role -> hash -> 写 record/role」、revoke 的「标记撤销
-        # -> 重算 role」、resolve 的「取候选 -> 确认未撤销」都必须原子（验收复验 P2-role：
-        # 否则两线程并发 issue 不同 role，都看到 existing=None，最终 _records 同时存在
-        # USER/ADMIN 而 _roles 只留最后写入者）。RLock 因 resolve 在锁内调 _verify 之外
-        # 不需要重入，但 revoke/get_role 可能被同链路调用，RLock 更稳。
+        # 状态锁保护角色、记录及校验标记。持锁期间不等待记录锁，也不执行 Argon2。
         self._lock = threading.RLock()
         # dummy 哈希供 resolve 未命中时 pad 时间。装配期算一次（约 100ms），
         # 之后每次 resolve 复用。
@@ -104,6 +103,35 @@ class InMemoryKeyStore(PrincipalKeyStore):
             return bool(self._hasher.verify(stored_hash, provided))
         except self._mismatch_errors:
             return False
+
+    def _resolve_candidate(self, record: _Record, provided: str) -> AuthContext | None:
+        # 校验标记只在当前 Store 内有效，绑定整把 Key 和该记录的 Argon2 编码。
+        tag = hmac.digest(
+            self._cache_secret, record.key_hash.encode() + b"\0" + provided.encode(), "sha256"
+        )
+        # 同一条记录只有一个请求执行慢校验。等待者拿到锁后重新判断有效期。
+        with record.verify_lock:
+            with self._lock:
+                if record.revoked:
+                    return None
+                hit = monotonic() < record.verified_until and hmac.compare_digest(
+                    tag, record.verified_tag
+                )
+            if not hit and not self._verify(record.key_hash, provided):
+                return None
+            with self._lock:
+                # 慢校验期间 revoke 可立即完成。已撤销的记录不能重新写回标记。
+                if self._records.get(record.key_fp) is not record or record.revoked:
+                    return None
+                if not hit:
+                    record.verified_tag = tag
+                    record.verified_until = monotonic() + _VERIFICATION_TTL_SECONDS
+                return AuthContext(
+                    actor=replace(record.actor),
+                    role=record.role,
+                    credential_type=_CREDENTIAL,
+                    credential_id=record.key_fp,
+                )
 
     # -- 契约 ------------------------------------------------------------ #
 
@@ -181,40 +209,18 @@ class InMemoryKeyStore(PrincipalKeyStore):
             self._roles[role_key] = role
 
     def resolve(self, api_key: str) -> AuthContext | None:
-        # 并发契约（验收复验 P2-role）：不在锁内跑完整 Argon2（~200ms，会串行化所有
-        # 认证）。先锁内取候选快照，锁外 verify，命中后再锁内确认记录未被撤销。
+        # 指纹只筛选候选，避免前缀相同的其他 Key 占用该记录的校验锁。
+        supplied_fp = fingerprint(api_key)
         with self._lock:
-            candidates = [
-                self._records.get(key_fp)
-                for key_fp in self._prefix_index.get(key_prefix(api_key), ())
-            ]
-            candidates = [r for r in candidates if r is not None and not r.revoked]
-        verified_any = False
-        for record in candidates:
-            verified_any = True
-            if self._verify(record.key_hash, api_key):
-                # 命中：锁内确认记录仍存在且未撤销（revoke 可能在这期间发生）
-                with self._lock:
-                    current = self._records.get(record.key_fp)
-                    if current is None or current.revoked:
-                        continue
-                    return AuthContext(
-                        actor=replace(current.actor),
-                        role=current.role,
-                        credential_type=_CREDENTIAL,
-                        credential_id=record.key_fp,
-                    )
-
-        # 无候选时补一次 dummy verify，把耗时 pad 到与「有候选」路径同量级。
-        # 少了它，「前缀不存在」比「前缀存在但 key 错」快一整个 Argon2 verify
-        # （~200ms），可用来枚举有效 key 前缀（§2.3.2）。
-        #
-        # 条件是 `not verified_any` 而非无条件：无条件 pad 会让「有候选但 key 错」
-        # 跑两次 verify，反而造出一个反向的 2x 时间差--同样是可测量的侧信道。
-        # 三条路径（命中 / 有候选未命中 / 无候选）都恰好一次 verify 才是对的。
-        if not verified_any:
+            bucket = self._prefix_index.get(key_prefix(api_key), ())
+            record = self._records.get(supplied_fp) if supplied_fp in bucket else None
+            if record is not None and record.revoked:
+                record = None
+        if record is None:
+            # 不论前缀是否存在，无有效候选时都执行一次慢校验。
             self._verify(self._dummy_hash, api_key)
-        return None
+            return None
+        return self._resolve_candidate(record, api_key)
 
     def revoke(self, key_fp: str) -> None:
         with self._lock:
@@ -222,6 +228,8 @@ class InMemoryKeyStore(PrincipalKeyStore):
             if record is None:
                 return  # 幂等
             record.revoked = True
+            record.verified_tag = b""
+            record.verified_until = 0.0
             # 按剩余有效 key 重算 role（审计验收 P2-role）：此前「还有任意有效 key 就保留
             # 当前 _roles」不重算，会残留被撤销 key 的 role。现在取剩余有效 key 的 role--
             # 因 issue 已禁止同 principal 不同 role，剩余 key 的 role 恒与被撤销的一致，

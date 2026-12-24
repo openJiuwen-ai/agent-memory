@@ -94,7 +94,7 @@ def authenticated(
     限流拒绝也能关联响应和拒绝审计；缺省时由 ``new_request_context`` 生成 ID。
 
     ``limiter`` 在 ``authenticate`` **之前**执行（安全能力 F04 §请求执行流程）：认证本身就是
-    要保护的资源——API_KEY 模式下每次 authenticate 跑一次 Argon2id verify（128 MiB ×
+    要保护的资源——API_KEY 的首次校验、过期复核与无效凭据均可能触发 Argon2id（128 MiB ×
     time_cost=4），放在认证之后限流就等于「先让攻击者把 CPU 用掉，再告诉他
     超限了」。``limiter=None`` 表示不限流（进程内直连 / MCP stdio 无网络对端）。
 

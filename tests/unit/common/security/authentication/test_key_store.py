@@ -5,12 +5,19 @@ from __future__ import annotations
 # The plaintext-retention assertion must inspect the in-memory registry directly.
 # pylint: disable=protected-access
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
+from jiuwen_memory.common.security.authentication.authentication_impl import memory_key_store
+from jiuwen_memory.common.security.authentication.authentication_impl._api_key_hash import (
+    build_hasher,
+)
 from jiuwen_memory.common.security.authentication.key_store import (
     KeyStoreProducer,
     fingerprint,
@@ -28,6 +35,14 @@ def store():
     """module 作用域：Argon2 的 dummy hash 每次构造约 200ms，不必每条测试重算。"""
     register_plugins()
     return KeyStoreProducer.build("memory", {}, AssemblyContext())
+
+
+@pytest.fixture
+def measured_store():
+    """通过构造参数观察真实的 Argon2 调用，每个用例独立计数。"""
+    hasher, errors = build_hasher("memory")
+    observed = Mock(wraps=hasher)
+    return memory_key_store.InMemoryKeyStore(observed, errors), observed.verify
 
 
 # -- issue ------------------------------------------------------------------ #
@@ -86,6 +101,71 @@ def test_resolve_returns_bound_identity(store) -> None:
     assert ctx.actor == Scope(org="acme", user="alice")
     assert ctx.role is Role.ADMIN
     assert ctx.credential_id == fingerprint(key)
+
+
+def test_concurrent_resolves_share_one_verification(measured_store) -> None:
+    store, verify = measured_store
+    key = store.issue(Scope(org="acme", user="parallel"), Role.USER)
+    barrier = threading.Barrier(5, timeout=5)
+
+    def resolve():
+        barrier.wait()
+        return store.resolve(key)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(resolve) for _ in range(5)]
+        identities = [future.result(timeout=10) for future in futures]
+    assert verify.call_count == 1
+    assert all(ctx.actor.user == "parallel" for ctx in identities)
+    assert len({id(ctx.actor) for ctx in identities}) == 5
+
+
+def test_verified_key_has_fixed_expiry_and_does_not_match_a_prefix(measured_store, monkeypatch):
+    store, verify = measured_store
+    key = generate_api_key()
+    store.restore_user_key(Scope(org="ee", user="restored"), key)
+    now = 0
+    monkeypatch.setattr(memory_key_store, "monotonic", lambda: now)
+    assert store.resolve(key) is not None
+    now = 59
+    assert store.resolve(key) is not None
+    assert verify.call_count == 1
+    assert store.resolve(key[:-1] + ("A" if key[-1] != "A" else "B")) is None
+    assert verify.call_count == 2
+    now = 60
+    assert store.resolve(key) is not None
+    assert verify.call_count == 3
+    store.revoke(fingerprint(key))
+    assert store.resolve(key) is None
+    assert verify.call_count == 4
+
+
+def test_revocation_during_verification_prevents_cache_fill(measured_store, monkeypatch) -> None:
+    store, verify = measured_store
+    key = store.issue(Scope(org="acme", user="revoke-in-flight"), Role.USER)
+    entered = threading.Event()
+    resume = threading.Event()
+
+    def pause_verification(*_args):
+        entered.set()
+        assert resume.wait(timeout=5)
+        return DEFAULT  # 继续执行被包装的 Argon2 校验
+
+    verify.side_effect = pause_verification
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(store.resolve, key)
+        assert entered.wait(timeout=5)
+        store.revoke(fingerprint(key))
+        # 撤销后不得再为这次在途校验设置有效期。
+        clock = Mock()
+        monkeypatch.setattr(memory_key_store, "monotonic", clock)
+        resume.set()
+        assert pending.result(timeout=10) is None
+    clock.assert_not_called()
+    assert store.is_revoked(fingerprint(key))
+    assert store.resolve(key) is None
+    assert verify.call_count == 2
+    assert verify.call_args_list[0].args[0] != verify.call_args_list[1].args[0]
 
 
 def test_resolve_misses_on_wrong_key(store) -> None:
@@ -203,8 +283,6 @@ def test_concurrent_issue_conflicting_role_is_atomic(store) -> None:
     严格断言（审计第三次）：join(timeout) 确认线程退出、捕获非 ValidationError 异常
     上抛、结果数 2 / 成功 1 / 冲突 1。实现本身经审计 20 轮强制同拍攻击验证。
     """
-    import threading
-
     actor = Scope(org="acme", user="race-principal-strict")
     barrier = threading.Barrier(2)
     results: list = []
