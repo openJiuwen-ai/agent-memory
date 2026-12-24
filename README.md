@@ -80,19 +80,20 @@ Pick the setup that fits the scenario:
 
 Works with local clients such as **Codex, DSH, Hermes, WorkBuddy, and JiuwenSwarm** (requires `.[local]`), configuring client integrations automatically and providing a browser-based management UI.
 
-The default embedding model requires `JIUWEN_MEMORY_EMBED_API_KEY` to index new memories. Because connecting local clients during `init` starts the background service, set the environment variable before running `init` (also set `JIUWEN_MEMORY_LLM_API_KEY` when using the default remote LLM for extraction or evolution; if the service is already running, apply updated keys with `jiuwen-memory service restart`):
+Set `JIUWEN_MEMORY_EMBED_API_KEY` before starting the service so the default embedding model can index new memories. For extraction or evolution with the default remote LLM, also set `JIUWEN_MEMORY_LLM_API_KEY`. Run `jiuwen-memory service restart` to apply new keys to a running standalone service.
 
 - **Linux / macOS (Bash)**: `export JIUWEN_MEMORY_EMBED_API_KEY="embedding-api-key"`
 - **Windows (PowerShell)**: `$env:JIUWEN_MEMORY_EMBED_API_KEY = "embedding-api-key"`
 
 ```bash
-# Initialize local config, scan & connect installed clients, then open the Web Portal
+# Initialize the local configuration, start the service and open the Portal
 jiuwen-memory init
+jiuwen-memory service start
 jiuwen-memory portal
 ```
 
-- `init` creates the local data directory and prompts to configure MCP tools and optional memory hooks; clients can also be managed later via `jiuwen-memory scan` or `jiuwen-memory connect <host>`.
-- `portal` starts (or reuses) the local service and prints a one-time URL to view, search, add, edit, or forget memories, manage client connections, and update model settings. See the [Portal User Guide](<docs/en/Agent Integration Guide/Portal User Guide.md>) for full instructions.
+- `init` creates the data directory and asks permission to scan for clients in interactive terminals. With the service stopped, it only lists candidates. Once the service is running, you can manage connections with `jiuwen-memory scan` or `jiuwen-memory connect <host>`.
+- `portal` uses the running local service to print a one-time URL to view, search, add, edit, or forget memories, manage client connections, and update model settings. See the [Portal User Guide](<docs/en/Agent Integration Guide/Portal User Guide.md>) for full instructions.
 
 #### 2. Standalone MCP Server (Cursor / Claude Desktop / VS Code)
 

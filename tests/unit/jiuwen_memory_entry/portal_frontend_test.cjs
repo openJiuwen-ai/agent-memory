@@ -2177,6 +2177,74 @@ async function profileSummaryUpdateUsesExistingJobs() {
   assert.equal(button.disabled, false);
 }
 
+async function swarmConnectionsRequireExplicitRestoreConsent() {
+  const client = {host:'codex', variant:'', status:'available', found:true, target:'probe'};
+  const state = {availability:'ready', clients:[client], auto_connect:false,
+    scanned:true, busy:false, issues:[], swarm_managed:true, swarm_restore:[], swarm_pending:[]};
+  const actions = [];
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    actions.push(body);
+    return response(state);
+  });
+  await page.run("switchTab('agents')");
+  const connect = () => page.get('agent-cards').children[0].children[1].onclick();
+  await connect();
+  assert.equal(page.get('agent-consent-dialog').open, true);
+  assert.equal(page.get('agent-swarm-consent').hidden, false);
+  assert.equal(page.get('agent-swarm-restore').checked, false);
+  page.get('agent-swarm-restore').checked = true;
+  await page.get('agent-confirm-enable').onclick();
+  assert.equal(actions.at(-1).swarm_restore, true);
+  await connect();
+  assert.equal(page.get('agent-swarm-restore').checked, false);
+  await page.get('agent-confirm-enable').onclick();
+  assert.equal(actions.at(-1).swarm_restore, undefined);
+  await connect();
+  page.get('agent-swarm-restore').checked = true;
+  state.busy = true;
+  await page.get('agent-confirm-enable').onclick();
+  state.busy = false;
+  state.confirmation = {
+    host:'codex', target:'probe', replacement_token:'a'.repeat(64), items:[],
+  };
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-replace-dialog').open, true);
+  delete state.confirmation;
+  await page.get('agent-confirm-replace').onclick();
+  assert.equal(actions.at(-1).swarm_restore, true);
+  assert.equal(actions.at(-1).replacement_token, 'a'.repeat(64));
+  Object.assign(client, {status:'connected', target:'codex-example', verify_target:'codex-example'});
+  state.worker_connections = [];
+  await page.run('loadAgents()');
+  const buttons = () => page.get('agent-cards').children[0].children[1].children;
+  assert.equal(buttons().length, 2, 'Existing connections only offer verify and disconnect');
+  state.worker_connections = ['codex-example'];
+  state.issues = ['restore_not_saved'];
+  await page.run('loadAgents()');
+  assert.equal(buttons().length, 3);
+  assert.equal(page.get('agent-message').textContent, page.run("textOf(msg('agentRestoreNotSaved'))"));
+  state.issues = [];
+  await buttons()[1].onclick();
+  assert.equal(actions.at(-1).action, 'set_restore');
+  assert.equal(actions.at(-1).swarm_restore, true);
+  state.swarm_pending = [{target:'codex-example', state:'cleanup'}];
+  state.swarm_restore = ['codex-example'];
+  state.clients = [{host:'dsh', variant:'desktop', status:'cleanup', found:true, target:null}];
+  await page.run('loadAgents()');
+  const pending = page.get('agent-cards').children[0];
+  assert.equal(pending.children[0].children[2].textContent, '待清理');
+  assert.equal(pending.children[1].className, 'agent-note');
+  assert.equal(pending.children.length, 2, 'A pending cleanup excludes live connection actions');
+  assert.equal(page.get('agent-swarm-pending').hidden, false);
+  assert.match(page.get('agent-swarm-message').textContent, /codex-example/);
+  await page.get('agent-swarm-options').children[0].onclick();
+  assert.equal(actions.at(-1).action, 'set_restore');
+  assert.equal(actions.at(-1).swarm_restore, false);
+  await page.get('agent-swarm-retry').onclick();
+  assert.equal(actions.at(-1).action, 'retry_swarm');
+}
+
 async function workBuddyConnectsDirectlyAndShowsClientAuthorization() {
   for (const variant of ['community', 'enterprise']) {
     const client = {host:'workbuddy', variant, status:'available', found:true, target:'probe'};
@@ -3667,6 +3735,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await newLaunchReloadsExpiredDocument();
   await workBuddyConnectsDirectlyAndShowsClientAuthorization();
   await agentReplacementWaitsForExplicitConfirmation();
+  await swarmConnectionsRequireExplicitRestoreConsent();
   await agentConnectionsUseConsentAndInstanceTargets();
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(false);
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(true);

@@ -208,8 +208,9 @@ HTTP 需先在**服务端**加载 `deploy/local/document-memory-http.yaml`，或
 AgentMemoryMemoryProvider(connection="local", install_id="jiuwenswarm-<id>")
 ```
 
-先用 `jiuwen-memory connect jiuwenswarm` 建立安装与令牌。本机模式经 `ensure_service` 自动拉起
-服务、读 `installs/<install_id>/token`，`prefetch` 走 `/local/hook/recall`、`sync_turn` 走
+本机 Provider 只连接已运行的服务。可由 Swarm Worker 启动服务，或由用户手动执行
+`jiuwen-memory service start` 后再执行 `jiuwen-memory connect jiuwenswarm`。
+本机 Provider 读取 `installs/<install_id>/token`，`prefetch` 走 `/local/hook/recall`、`sync_turn` 走
 `/local/hook/capture`，Scope 保持 SDK 五维直映射（不重写身份）。Swarm 场景要求 Rail
 在召回和写回时传递同一组 `host_session_id` 和 `event_id`。两轮输入相同也独立写回，
 Provider 重建后仍可凭同一标识匹配服务端未过期的待写记录。缺少 `event_id` 时仍召回，

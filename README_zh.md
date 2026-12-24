@@ -86,19 +86,20 @@ python -m pip install -e ".[local]"  # 追加本机常驻服务与 Portal 管理
 
 适用于 **Codex、DSH、Hermes、WorkBuddy、JiuwenSwarm** 等本机客户端（需已安装 `.[local]`），可自动完成配置写入，并提供 Web 界面集中管理记忆。
 
-默认向量模型需要 `JIUWEN_MEMORY_EMBED_API_KEY` 才能为新增记忆建立索引。由于 `init` 扫描并接入客户端时会直接拉起后台服务，需先设置环境变量再执行初始化（若使用默认远程 LLM 做抽取或演进，可一并设置 `JIUWEN_MEMORY_LLM_API_KEY`；若服务已在运行，设置后执行 `jiuwen-memory service restart` 生效）：
+请在启动服务前设置 `JIUWEN_MEMORY_EMBED_API_KEY`，以便默认向量模型为新增记忆建立索引。使用默认远程 LLM 做抽取或演进时，还需设置 `JIUWEN_MEMORY_LLM_API_KEY`。独立服务已在运行时，执行 `jiuwen-memory service restart` 使新的环境变量生效。
 
 - **Linux / macOS（Bash）**：`export JIUWEN_MEMORY_EMBED_API_KEY="向量模型_API_Key"`
 - **Windows（PowerShell）**：`$env:JIUWEN_MEMORY_EMBED_API_KEY = "向量模型_API_Key"`
 
 ```bash
-# 初始化本机配置、扫描并接入已安装的 Agent 客户端，然后打开 Web Portal
+# 初始化本机配置，启动服务，再打开 Web Portal
 jiuwen-memory init
+jiuwen-memory service start
 jiuwen-memory portal
 ```
 
-- `init` 会创建本机配置目录，并按提示配置 MCP 工具及可选记忆钩子；后续可通过 `jiuwen-memory scan` 或 `jiuwen-memory connect <客户端名>` 管理接入。
-- `portal` 会启动（或复用）本机服务并打印一次性访问链接，在浏览器中打开即可查看、检索、新增、修改或遗忘记忆，管理客户端连接状态，并在线调整模型配置。完整操作说明见 [Portal 使用指南](<docs/zh/Agent接入指导/Portal使用指南.md>)。
+- `init` 创建本机配置目录，在交互终端询问扫描授权。服务未运行时只列出候选客户端。服务启动后，可用 `jiuwen-memory scan` 或 `jiuwen-memory connect <客户端名>` 管理接入。
+- `portal` 连接已运行的本机服务并打印一次性访问链接，在浏览器中打开即可查看、检索、新增、修改或遗忘记忆，管理客户端连接状态，并在线调整模型配置。完整操作说明见 [Portal 使用指南](<docs/zh/Agent接入指导/Portal使用指南.md>)。
 
 #### 2. 独立 MCP Server 接入（Cursor / Claude Desktop / VS Code 等）
 

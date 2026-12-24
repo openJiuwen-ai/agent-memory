@@ -1,6 +1,7 @@
 """The browser catalog, scan consent and per-instance selection."""
 
 import json
+import os
 import subprocess
 from dataclasses import replace
 from types import SimpleNamespace
@@ -338,10 +339,11 @@ def test_install_in_another_root_cannot_capture_a_new_connection(home, tmp_path,
     }
     assert a not in json.dumps(cards) and b not in json.dumps(cards)
 
-    def offline(_home):
-        raise RuntimeError("no service in this unit test")
+    def disconnected(*_args):
+        raise RuntimeError("lost the service after selecting the installation")
 
-    monkeypatch.setattr(install.discovery_module, "ensure_service", offline)
+    monkeypatch.setattr(install.discovery_module, "ensure_service", lambda _home: object())
+    monkeypatch.setattr(install, "_egress_rows", disconnected)
     result = portal_agents.run_action(home, "connect", probe_target("codex", {"config_root": b}))
     assert result["issues"] == ["connect_failed:codex"]
     assert not (home.installs_dir / "old" / "token").exists()
@@ -1222,7 +1224,7 @@ def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     old = Installation("old", "dsh", "old", Scope(org="local"), "default",
                        state=STATE_CONNECTED, entries=[{"path": str(path)}])
     (desktop,) = install.covered_instances(old)
-    assert desktop == InstanceRef("dsh", str(tmp_path), profile="desktop")
+    assert desktop == InstanceRef("dsh", os.path.normcase(str(tmp_path)), profile="desktop")
     removed = replace(old, state="disconnected", instance=InstanceRef("dsh", str(tmp_path)),
                       entries=[], disconnected_profiles=("desktop",))
     snapshot = {"instances": [
@@ -1269,9 +1271,9 @@ def test_portal_disconnect_reports_cleanup_incomplete_separately_from_user_edits
     )
     assert all("cleanup_command" not in c for c in client_cards({}, [pending]))
     one = client_cards({}, [pending], local_home=home)
-    assert next(c for c in one if c["host"] == "dsh")["cleanup_command"].startswith(
-        f"jiuwen-memory disconnect {record.install_id}"
-    )
+    command = next(c for c in one if c.get("host") == "dsh").get("cleanup_command")
+    target = f"'{record.install_id}'" if os.name == "nt" else record.install_id
+    assert command.startswith(f"jiuwen-memory disconnect {target} --home ")
     other = replace(pending, install_id="dsh-2222222222222222")
     cards = client_cards({}, [pending, other], local_home=home)
     assert all("cleanup_command" not in c for c in cards)

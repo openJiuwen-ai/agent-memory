@@ -1,5 +1,6 @@
 """Scheduled sync retains synchronous writes and retries explicit rejections."""
 
+import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +21,12 @@ def test_scheduled_sync_extends_only_the_write_timeout(tmp_path, monkeypatch):
         '{"sync": {"allowed": true, "interval": 60}}', encoding="utf-8",
     )
     (install / "token").write_text("test-token", encoding="utf-8")
+    for pending in ("paused", "cleanup", "restore_failed"):
+        suspended = home.installs_dir / pending
+        suspended.mkdir()
+        data = {"sync": {"allowed": True, "interval": 60}, "swarm_pending": pending}
+        (suspended / "install.json").write_text(json.dumps(data), encoding="utf-8")
+        (suspended / "token").write_text("revoked", encoding="utf-8")
     calls = []
     targets = []
     waits = iter([False, True])
@@ -182,7 +189,12 @@ def test_sync_scheduler_stops_after_in_flight_request(tmp_path, monkeypatch, pha
     monkeypatch.setattr(
         service_module, "threading", SimpleNamespace(Event=SchedulerStop, Thread=make_thread),
     )
-    instance = SimpleNamespace(home=home, _sync_last={})
+    stopped = threading.Event()
+    stopped.set()
+    pending = []
+    instance = SimpleNamespace(
+        home=home, _sync_last={}, _stop=stopped, _swarm_generation="worker", _swarm_pending=pending
+    )
     service_module.LocalService._start_sync_scheduler(instance)
     old_thread = threads[0]
     try:
@@ -192,6 +204,7 @@ def test_sync_scheduler_stops_after_in_flight_request(tmp_path, monkeypatch, pha
         with patch.object(old_thread, "join", return_value=None) as blocked_join:
             service_module.LocalService._stop_sync_scheduler(instance)
             blocked_join.assert_called_once_with(timeout=5.0)
+            assert pending == ["sync_scheduler"]
         assert old_thread.is_alive(), "request should remain blocked after bounded shutdown"
         if restart:
             service_module.LocalService._start_sync_scheduler(instance)

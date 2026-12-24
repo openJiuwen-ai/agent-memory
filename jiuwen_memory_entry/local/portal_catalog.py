@@ -169,6 +169,7 @@ def client_cards(
     snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None, *,
     scan_current: bool = True, local_home: MemoryHome | None = None,
     mcp_matches: Callable[[Installation, InstanceRef], bool] | None = None,
+    restored: dict[str, int] | None = None,
 ) -> list[dict]:
     """Combine discovery data and installations into the Portal client list."""
     grant = grant or ScanGrant()
@@ -200,7 +201,9 @@ def client_cards(
     installed = []
     failed = []
     for installation in installs:
-        if installation.state == STATE_DISCONNECTED:
+        if installation.swarm_pending == "cleanup":
+            installed.extend((installation, ref) for ref in covered_instances(installation))
+        elif installation.state == STATE_DISCONNECTED:
             disconnected.extend(covered_instances(installation))
             if any(e.get("cleanup_status") == "incomplete" for e in installation.entries):
                 pending_cleanup.add(installation.install_id)
@@ -231,10 +234,21 @@ def client_cards(
 
     def installed_card(install, variant, found, ref: InstanceRef | None = None):
         ref = ref or install_instance_ref(install)
+        if install.swarm_pending == "cleanup":
+            # Keep the instance reserved, with no live credential or reconnect action.
+            result = card(
+                install.host, variant, found=found, status="cleanup",
+                label=Path(ref.project_root or ref.config_root).name,
+            )
+            result["import_target"] = import_target(ref)
+            return result
+        # A later background scan can confirm the same instance or report it missing.
+        restored_at = (restored or {}).get(install.install_id, 0) if install.worker_scoped else 0
+        verified_here = restored_at > 0 and (found or restored_at > snapshot.get("at", 0))
         result = card(
             install.host,
             variant,
-            found=found,
+            found=found or verified_here,
             # A successful handshake is historical evidence. After a completed
             # scan, an install record absent from discovery must not be presented
             # as a currently connected host (for example, an uninstalled DSH
@@ -242,7 +256,7 @@ def client_cards(
             # a previous process is historical too; require a scan in this process.
             status=(
                 "unverified"
-                if not scan_current or (snapshot and not found)
+                if not verified_here and (not scan_current or (snapshot and not found))
                 else "connected" if install.mcp_check == VERIFIED else "unverified"
             ),
             target=install.install_id,
@@ -250,7 +264,8 @@ def client_cards(
             label=Path(ref.project_root or ref.config_root).name,
         )
         result["verify_target"] = install.install_id
-        if found and scan_current and len(covered_instances(install)) == 1:
+        detected_here = verified_here or (found and scan_current)
+        if detected_here and len(covered_instances(install)) == 1:
             target = probe_target(install.host, asdict(ref))
             result["connect_target"] = target
             if result["status"] == "connected" and mcp_matches and not mcp_matches(install, ref):
@@ -364,7 +379,9 @@ def client_cards(
                     blocker = value
                 if found:
                     break
-        if status.state == "conflict":
+        if status.state == "cleanup":
+            item = card("dsh", variant, found=found, status="cleanup", label=Path(root).name)
+        elif status.state == "conflict":
             item = card(
                 "dsh", variant, found=found, status="failed",
                 target=None, label=Path(root).name,

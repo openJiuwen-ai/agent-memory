@@ -1,7 +1,7 @@
 """MCP bridge: remote service when configured, local service otherwise (F17 D10).
 
 Remote mode keeps the existing behaviour (``AGENT_MEMORY_URL`` + ``AGENT_MEMORY_API_KEY``).
-Local mode discovers the machine's service (starting it when needed), authenticates
+Local mode discovers an already running service, authenticates
 with the install token named by ``JIUWEN_MEMORY_INSTALL`` and keeps a lease alive so the
 service stays up while this host runs. Agents may close tasks through their own
 active bindings; cross-connector binding management and attach remain unavailable.
@@ -13,6 +13,7 @@ import logging
 import os
 import threading
 from ipaddress import ip_address
+from os import _exit
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -146,9 +147,11 @@ class _LocalConnection:
             self._close_continuity(retired)
 
     def _refresh(self, expected) -> None:
-        from jiuwen_memory_entry.local.discovery import ensure_service
+        from jiuwen_memory_entry.local.discovery import ServiceUnavailable, live_discovery
 
-        discovery = ensure_service(self.home)
+        discovery = live_discovery(self.home)
+        if discovery is None or not _same_service(discovery, self.discovery):
+            raise ServiceUnavailable("the original memory service has stopped")
         token_path = self.home.installs_dir / self.install_id / "token"
         token = token_path.read_text(encoding="utf-8").strip()
         with self._lock:
@@ -247,7 +250,8 @@ def _connect():
             "remote",
             None,
         )
-    from jiuwen_memory_entry.local.discovery import ensure_service
+    from jiuwen_memory_entry.local._swarm import _bridge_lock, _bridge_retired
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable, live_discovery
     from jiuwen_memory_entry.local.home import resolve_home
 
     home = resolve_home()
@@ -267,7 +271,11 @@ def _connect():
             f"install record for {install!r} has no project; run `jiuwen-memory connect` "
             "again"
         )
-    discovery = ensure_service(home)
+    discovery = live_discovery(home)
+    if discovery is None:
+        raise ServiceUnavailable("start the memory service before connecting the MCP bridge")
+    if _bridge_retired(home, _bridge_lock(discovery)):
+        raise ServiceUnavailable("the packaged bridge has stopped with its Worker")
     token = token_path.read_text(encoding="utf-8").strip()
     connector_id = ""
     hooks = False
@@ -351,6 +359,54 @@ def schemas_for(
     )
 
 
+def _same_service(current, original):
+    return (current.pid, current.instance_nonce, current.home) == (
+        original.pid, original.instance_nonce, original.home,
+    )
+
+
+def _watch_service(local, stopped: threading.Event) -> None:
+    """Only run in the dedicated Local stdio process. Its host may keep stdin open."""
+    from jiuwen_memory_entry.local._swarm import (
+        _bridge_lock,
+        _bridge_retired,
+        _held,
+        _owner,
+        _worker_alive,
+    )
+    from jiuwen_memory_entry.local.discovery import probe, read_discovery
+
+    home, original = local.home, local.discovery
+    generation = None
+    bridge = _bridge_lock(original)
+    misses = 0
+    while not stopped.wait(0.5):
+        try:
+            if generation is None:
+                generation = _owner(home)
+            current = read_discovery(home)
+            if current and not _same_service(current, original):
+                break
+            if generation and not _worker_alive(home, generation):
+                break
+            if _bridge_retired(home, bridge):
+                break
+            # A reload preserves the instance and the server lock. A crashed
+            # process may leave a stale discovery file but cannot retain its lock.
+            if current and (_held(home, "local-server.lock") or probe(current)):
+                misses = 0
+                continue
+        except (OSError, ValueError):
+            logger.debug("cannot read Local service identity, counting a missed check")
+        misses += 1
+        if misses >= 3:
+            break
+    if not stopped.is_set():
+        # The stdio reader can be blocked indefinitely on the host's pipe.
+        # This process owns no stores. It must never terminate the parent Agent.
+        _exit(0)
+
+
 def _create_server(client, mode, local):
     import mcp.types as types
     from mcp.server.lowlevel import Server
@@ -397,13 +453,20 @@ async def run():
     from mcp.server.stdio import stdio_server
 
     client, mode, local = _connect()
+    stopped = threading.Event()
     try:
         if local is not None:
             local.start()
+            if __name__ == "__main__" and mode == "local":
+                threading.Thread(
+                    target=_watch_service, args=(local, stopped), daemon=True,
+                    name="memory-service-watch",
+                ).start()
         server = _create_server(client, mode, local)
         async with stdio_server() as (read, write):
             await server.run(read, write, server.create_initialization_options())
     finally:
+        stopped.set()
         client.close()
 
 

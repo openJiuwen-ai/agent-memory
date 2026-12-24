@@ -154,6 +154,19 @@ def test_apply_writes_connector_and_install(home, tmp_path):
     store.close()
 
 
+def test_migration_requires_running_service_before_writing(tmp_path):
+    offline = MemoryHome(tmp_path / "offline")
+    init_home(offline, document_root=tmp_path / "docs", model=MODEL)
+    _config(tmp_path)
+    plan = plan_migration(tmp_path / "swarm.yaml", actor_export=None)
+    before = offline.service_config.read_bytes()
+    with pytest.raises(MigrationError, match="jiuwen-memory service start"):
+        apply_migration(offline, plan, confirm=lambda _text: True)
+    assert offline.service_config.read_bytes() == before
+    assert not offline.service_config.with_name("service.yaml.failed").exists()
+    assert not list(offline.installs_dir.glob("*/install.json"))
+
+
 def test_apply_rolls_back_when_verification_fails(home, tmp_path):
     _config(tmp_path)
     plan = plan_migration(tmp_path / "swarm.yaml", actor_export=None)

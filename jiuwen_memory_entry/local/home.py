@@ -7,6 +7,7 @@ user per data directory, independent of which host configuration started it.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -218,13 +219,27 @@ def init_home(
     org: str = "local",
     space: str = "default",
     force: bool = False,
+    swarm_managed: bool = False,
 ) -> None:
     """Create the data directories and render ``service.yaml`` from the template.
 
     Windows creates missing root and data directories with a private ACL.
     Existing configuration is never overwritten silently: re-running ``init`` after a
     user has edited the file raises :class:`ConflictError` unless ``force`` is set.
+    Swarm-owned homes must be fresh dedicated directories with in-home storage.
     """
+    from jiuwen_memory_entry.local.discovery import _SWARM_OWNER
+
+    if swarm_managed:
+        root = home.root.resolve()
+        if force or (root.exists() and any(root.iterdir())):
+            raise ConflictError(message="Swarm requires a fresh, dedicated memory home")
+        if not home.root.is_absolute() or root == default_document_root().resolve():
+            raise ValidationError("Swarm requires a dedicated absolute data directory")
+        if Path(document_root).resolve() != root / "documents":
+            raise ValidationError("Swarm Markdown storage must use <home>/documents")
+    elif (home.run_dir / _SWARM_OWNER).exists():
+        raise ConflictError(message="cannot reinitialize a Swarm memory home")
     if home.service_config.exists() and not force:
         raise ConflictError(
             message=f"service configuration already exists: {home.service_config}"
@@ -262,5 +277,9 @@ def init_home(
         rendered = rendered.replace("{{" + name + "}}", replacement)
     if "{{" in rendered:
         raise ValidationError("service template still contains unresolved placeholders")
+    # A frozen host's executable belongs to that release, not to the user's data.
+    if not getattr(sys, "frozen", False):
+        _write_private(home.interpreter_file, sys.executable + "\n")
+    if swarm_managed:
+        _write_private(home.run_dir / _SWARM_OWNER, json.dumps({"home": home.canonical}))
     _write_private(home.service_config, rendered)
-    _write_private(home.interpreter_file, sys.executable + "\n")

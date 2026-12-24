@@ -23,11 +23,12 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import wait as wait_for_searches
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from os import _exit
 from pathlib import Path
 
 from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
@@ -73,6 +74,16 @@ from jiuwen_memory_entry.http_server.__main__ import (  # noqa: E402
     _read_body,
 )
 from jiuwen_memory_entry.local import discovery  # noqa: E402
+from jiuwen_memory_entry.local._swarm import (  # noqa: E402
+    _publish_swarm,
+    _worker_alive,
+)
+from jiuwen_memory_entry.local._swarm_connections import _suspend_clients  # noqa: E402
+from jiuwen_memory_entry.local.discovery import (  # noqa: E402
+    _SWARM_GENERATION,
+    _SWARM_SESSION,
+    _WORKER_CLIENT,
+)
 from jiuwen_memory_entry.local.hooks import (  # noqa: E402
     CaptureRequest,
     HookService,
@@ -89,7 +100,7 @@ from jiuwen_memory_entry.local.install import (  # noqa: E402
     covered_instances,
     effective_capture,
 )
-from jiuwen_memory_entry.local.locks import source_sync_lock_path  # noqa: E402
+from jiuwen_memory_entry.local.locks import file_lock, source_sync_lock_path  # noqa: E402
 from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
@@ -110,6 +121,8 @@ LEASE_SECONDS = 60.0
 IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
 SCAN_LOG_FILE = "scan.log"
+_AGENT_DRAIN_SECONDS = 10.0
+_SWARM_SHUTDOWN_SECONDS = 30.0
 OPERATOR_MEMORY_VERBS = frozenset({"delete", "get", "list", "search", "update"})
 
 
@@ -202,12 +215,14 @@ class _LocalHttpServer(HttpServer):
         *,
         service: LocalService,
         portal_sessions,
+        stopping: threading.Event | None = None,
     ) -> None:
         super().__init__(
             config, runtime, security_runtime, portal_sessions=portal_sessions
         )
         self.agent_connections = service.agent_connections
         self._service = service
+        self._stopping = stopping
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
         self._search_recall_executor = RecallExecutor()
@@ -378,6 +393,7 @@ class _LocalHttpServer(HttpServer):
         base = super().handler_cls()
         srv = self
         service = self._service
+        stopping = self._stopping
 
         class Handler(base):
             @staticmethod
@@ -408,7 +424,16 @@ class _LocalHttpServer(HttpServer):
                     raise ValidationError("invalid installed MCP add")
                 return bind_document_write(security, "agent")
 
+            @staticmethod
+            def _is_stopping() -> bool:
+                return stopping is not None and stopping.is_set()
+
             def handle_one_request(self) -> None:
+                # Keep the listener available for identity checks during shutdown.
+                # These requests can only get a stopping response, never use the runtime.
+                if self._is_stopping():
+                    super().handle_one_request()
+                    return
                 service.touch()
                 with service.in_flight():
                     super().handle_one_request()
@@ -417,6 +442,8 @@ class _LocalHttpServer(HttpServer):
                 path = self.path.rstrip("/")
                 if path == "/local/health":
                     return srv.local_health(self)
+                if self._is_stopping():
+                    return self.send(503, {"error": "Stopping"}, request_id=uuid.uuid4().hex)
                 if path == "/local/status":
                     return srv.local_status(self)
                 if path == "/local/egress":
@@ -429,6 +456,8 @@ class _LocalHttpServer(HttpServer):
                 return None
 
             def handle_post(self) -> None:
+                if self._is_stopping():
+                    return self.send(503, {"error": "Stopping"}, request_id=uuid.uuid4().hex)
                 path = self.path.rstrip("/")
                 if path == "/local/lease":
                     return srv.local_lease(self)
@@ -476,6 +505,8 @@ class _LocalHttpServer(HttpServer):
                 return None
 
             def handle_delete(self) -> None:
+                if self._is_stopping():
+                    return self.send(503, {"error": "Stopping"}, request_id=uuid.uuid4().hex)
                 if self.path.rstrip("/") == "/local/lease":
                     return srv.local_release(self)
                 super().handle_unsupported()
@@ -731,9 +762,11 @@ class _LocalHttpServer(HttpServer):
 
     def _local_health(self, handler) -> None:
         """Unauthenticated liveness probe carrying the discovery nonce (Review Focus 1)."""
+        stopping = self._stopping is not None and self._stopping.is_set()
         handler.send(
-            200,
+            503 if stopping else 200,
             {
+                **({"error": "Stopping"} if stopping else {}),
                 "home": self._service.home.canonical,
                 "instance_nonce": self._service.nonce,
                 "protocol": discovery.PROTOCOL_VERSION,
@@ -1461,7 +1494,6 @@ class _LocalHttpServer(HttpServer):
                     strip_context_blocks,
                 )
                 from jiuwen_memory_entry.local.install import _load_install
-                from jiuwen_memory_entry.local.locks import file_lock
                 from jiuwen_memory_entry.local.sync.engine import SyncEngine
                 from jiuwen_memory_entry.local.sync.grant import SyncGrant
                 from jiuwen_memory_entry.local.sync.ledger import (
@@ -1878,6 +1910,7 @@ class _LocalAgentImportTarget:
     scope: Scope
     token_db: str
     target_install_id: str
+    child_runner: Callable | None = None
 
     @property
     def memory_scope(self) -> Scope:
@@ -1918,19 +1951,20 @@ class _LocalAgentImportTarget:
         finally:
             store.close()
 
-    @staticmethod
-    def source_roots(home: MemoryHome, source_key: str):
+    def source_roots(self, home: MemoryHome, source_key: str):
         from jiuwen_memory_entry.local.portal_catalog import ImportSource
 
         try:
-            completed = subprocess.run(
+            run = self.child_runner or subprocess.run
+            completed = run(
                 [
                     sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
                     str(home.root), "sources", source_key,
                 ],
                 env=home.worker_env(),
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=60,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -1984,15 +2018,27 @@ class LocalService:
         from jiuwen_memory_entry.local.sync.tasks import SyncTaskManager, SyncTaskStore
 
         self.home = home
+        self._stop = threading.Event()
+        self._swarm_generation = ""
         self._sync_tasks = SyncTaskManager(
-            SyncTaskStore(home.data_dir / "local_sync_tasks.db")
+            SyncTaskStore(home.data_dir / "local_sync_tasks.db"),
+            stopping=lambda: bool(self._swarm_generation) and self._stop.is_set(),
         )
         self._portal_import_lock = threading.Lock()
         self._portal_import_activity = PortalImportActivity()
         self._portal_imports: dict[_PortalImportKey, object] = {}
+        self._swarm_ready = False
+        self._worker_check_failed = False
+        self._listener = None
+        self._swarm_suspended = False
+        self._worker_monitor: threading.Thread | None = None
+        self._shutdown_stage = ""
+        self._swarm_pending: list[str] = []
         self.agent_connections = PortalAgentConnections(
             home, lambda security, _operation: is_operator(security, self.token_db()),
             operator_homes=True, before_disconnect=self._portal_import_activity.before_disconnect,
+            stopping=self._stop, worker_generation=lambda: self._swarm_generation,
+            activity=self._portal_import_activity, child_runner=self._run_agent_operation,
         )
         self.nonce = secrets.token_hex(16)
         self._portal_sessions = BrowserSessions()
@@ -2013,7 +2059,6 @@ class LocalService:
         # 窗口里提前返回。
         self._reload_requested = 0
         self._reload_generation = 0
-        self._stop = threading.Event()
         self._reload = threading.Event()
         self._recovery_stop: threading.Event | None = None
         self._recovery_thread: threading.Thread | None = None
@@ -2027,6 +2072,8 @@ class LocalService:
         self._scan_stop: threading.Event | None = None
         self._scan_thread: threading.Thread | None = None
         self._scan_proc: subprocess.Popen | None = None
+        self._agent_children: set[subprocess.Popen] = set()
+        self._child_lock = threading.Lock()
         self._httpd: object | None = None
         self._turns: TurnStore | None = None
 
@@ -2098,7 +2145,9 @@ class LocalService:
             if current is not None:
                 return current
 
-            target = _LocalAgentImportTarget(target_scope, self.token_db(), install_id)
+            target = _LocalAgentImportTarget(
+                target_scope, self.token_db(), install_id, self._run_agent_operation,
+            )
             project = Scope(org=target_scope.org, space=target_scope.space)
 
             def authorize(current_security, operation):
@@ -2170,12 +2219,12 @@ class LocalService:
             ),
         )
 
-    def _close_portal_imports(self) -> None:
+    def _prepare_import_close(self):
         with self._portal_import_lock:
             managers = tuple(self._portal_imports.values())
             prepared = self._portal_import_activity.prepare_close(managers)
             self._portal_imports.clear()
-        self._portal_import_activity.finish_close(prepared)
+            return prepared
 
     def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
         maintenance = self._space_maintenance
@@ -2230,6 +2279,8 @@ class LocalService:
         from jiuwen_memory_entry.local.sync.grant import SyncGrant
 
         def check(_current=None) -> bool:
+            if self._swarm_generation and self._stop.is_set():
+                return False
             fresh = _load_install(self.home, install.install_id)
             fresh_grant = SyncGrant.from_dict(fresh.sync or {}) if fresh else None
             if fresh is None:
@@ -2332,7 +2383,7 @@ class LocalService:
         with self._portal_import_activity.lock:
             return bool(
                 self._portal_import_activity.reload_pending
-                and self._portal_import_activity.busy()
+                and (self._portal_import_activity.busy() or self._portal_import_activity.restoring)
             )
 
     def touch(self) -> None:
@@ -2372,7 +2423,7 @@ class LocalService:
             self._reload_requested += 1
             target = self._reload_requested
             activity.reload_pending = True
-            self._reloading = not activity.busy()
+            self._reloading = not activity.busy() and not activity.restoring
             self._reload.set()
         return target
 
@@ -2580,6 +2631,7 @@ class LocalService:
                 runtime.security_runtime,
                 service=self,
                 portal_sessions=self._portal_sessions,
+                stopping=self._stop,
             )
         except BaseException:
             runtime.close(wait=True)
@@ -2708,6 +2760,8 @@ class LocalService:
 
     def should_exit_idle(self) -> bool:
         """Return whether the service can stop after its idle timeout."""
+        if self._swarm_generation:
+            return False
         scan_worker = self._scan_proc
         if self.agent_connections.busy or (scan_worker is not None and scan_worker.poll() is None):
             return False
@@ -2735,22 +2789,175 @@ class LocalService:
         """Backward-compatible internal name for lifecycle checks."""
         return self.should_exit_idle()
 
+    def _can_serve(self) -> bool:
+        if self._stop.is_set():
+            return False
+        generation = self._swarm_generation
+        if not generation:
+            return True
+        try:
+            if _worker_alive(self.home, generation):
+                return not self._stop.is_set()
+        except (OSError, ValueError) as exc:
+            logger.error("Worker ownership check failed (%s)", type(exc).__name__)
+            self._worker_check_failed = True
+            self._swarm_pending.append("worker_identity")
+        self.request_stop()
+        return False
+
+    def _check_worker(self) -> None:
+        if not self._can_serve() or not self._swarm_generation or self._swarm_ready:
+            return
+        if self.agent_connections.start_scan_schedule() and self._can_serve():
+            _publish_swarm(self.home, self._swarm_generation, self.nonce, "ready")
+            self._swarm_ready = True
+
+    def _monitor_worker(self, finished: threading.Event) -> None:
+        # A reload can block in the old runtime's close(). Keep both ownership
+        # detection and the single shutdown deadline independent of that thread.
+        while not self._stop.wait(0.1):
+            if finished.is_set():
+                return
+            if not self._can_serve():
+                break
+        if not finished.wait(_SWARM_SHUTDOWN_SECONDS):
+            self._shutdown_timeout()
+
+    @contextmanager
+    def _monitor_service_lifetime(self):
+        # Only a dedicated -m child may exit the process, never an embedding host.
+        if __name__ != "__main__" or not self._swarm_generation:
+            yield
+            return
+        finished = threading.Event()
+        self._worker_monitor = threading.Thread(
+            target=self._monitor_worker, args=(finished,), name="swarm-worker-monitor", daemon=True,
+        )
+        self._worker_monitor.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            self._worker_monitor.join()
+
+    def _shutdown_timeout(self) -> None:
+        # A blocked model call cannot be cancelled safely from another thread.
+        # Keep the runtime lock until process death. Startup reconciles unfinished work.
+        try:
+            pending = [*self._swarm_pending, "shutdown_timeout"]
+            # Never take a task or import lock on the timeout thread.
+            if self._shutdown_stage:
+                pending.append(self._shutdown_stage)
+            if not self._swarm_suspended:
+                pending.append("client_cleanup")
+            _publish_swarm(self.home, self._swarm_generation, self.nonce, "failed", pending=pending)
+        finally:
+            _exit(1)
+
+    def _suspend_swarm(self) -> None:
+        if self._swarm_suspended or not self._swarm_generation:
+            return
+        self.request_stop()
+        deadline = time.monotonic() + _AGENT_DRAIN_SECONDS
+        # Let writers leave their item boundary and release sync.lock before rollback.
+        while True:
+            scan = self._scan_proc
+            agents = self.agent_connections.busy or (scan is not None and scan.poll() is None)
+            writers = self._sync_tasks.active or self._portal_import_activity.busy()
+            if not agents and not writers:
+                break
+            if time.monotonic() >= deadline:
+                if agents:
+                    self._swarm_pending.append("agent_operations")
+                break
+            time.sleep(0.05)
+        # A late spawn either observes _stop or registers its handle under this lock.
+        with self._child_lock:
+            children = (self._scan_proc, *self._agent_children)
+        for child in children:
+            if child is not None and child.poll() is None:
+                try:
+                    self._reap_child(child)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    logger.error("Could not stop Agent subprocess (%s)", type(exc).__name__)
+                    self._swarm_pending.append("agent_subprocess")
+        try:
+            self._swarm_pending.extend(_suspend_clients(self.home))
+        except Exception as exc:  # noqa: BLE001 - still release storage and the listening port
+            logger.error("Swarm client cleanup incomplete (%s)", type(exc).__name__)
+            self._swarm_pending.append("client_cleanup")
+        self._swarm_suspended = True
+
+    @staticmethod
+    def _reap_child(child):
+        """Only signal the exact subprocess launched by this service."""
+        child.terminate()
+        try:
+            child.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=2)
+
+    def _spawn_child(self, command, *, scan, **options):
+        with self._child_lock:
+            if not self._can_serve():
+                raise OSError("service is stopping")
+            child = subprocess.Popen(command, **options)
+            if scan:
+                self._scan_proc = child
+            else:
+                self._agent_children.add(child)
+            return child
+
+    def _run_agent_operation(self, command, *, check, timeout, **options):
+        if not self._swarm_generation:
+            return subprocess.run(command, check=check, timeout=timeout, **options)
+        child = self._spawn_child(command, scan=False, **options)
+        output = None
+        try:
+            if options.get("stdout") == subprocess.PIPE:
+                output, _ = child.communicate(timeout=timeout)
+                code = child.returncode
+            else:
+                code = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._reap_child(child)
+            raise
+        finally:
+            with self._child_lock:
+                if child.poll() is not None:
+                    self._agent_children.discard(child)
+        if check and code:
+            raise subprocess.CalledProcessError(code, command)
+        return subprocess.CompletedProcess(command, code, stdout=output)
+
     def _serve_cycle(self, httpd) -> None:
+        if not self._can_serve():
+            return
         thread = threading.Thread(
             target=httpd.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True
         )
         thread.start()
+        self._listener = thread
+        drained = False
         try:
             while not self._stop.is_set():
+                if self._worker_monitor is None or not self._swarm_ready:
+                    self._check_worker()
+                if self._stop.is_set():
+                    return
                 with self._portal_import_activity.lock:
                     reload_ready = self._reload.is_set() and (
                         not self._portal_import_activity.busy()
+                        and not self._portal_import_activity.restoring
                     )
                     if reload_ready:
                         self._reload.clear()
                         self._reloading = True
                 if reload_ready:
                     self._drain()
+                    drained = True
+                    self._can_serve()
                     return
                 if self.should_exit_idle():
                     logger.info("local service idle for %.0fs, exiting", IDLE_EXIT_SECONDS)
@@ -2759,8 +2966,10 @@ class LocalService:
                 time.sleep(0.1)
         finally:
             self._reloading = True
-            httpd.shutdown()
-            thread.join(timeout=10.0)
+            if self._stop.is_set() and self._swarm_generation and not drained:
+                self._shutdown_stage = "in_flight"
+                self._drain()
+                self._shutdown_stage = ""
 
     def _drain(self, timeout: float = 10.0) -> None:
         deadline = time.monotonic() + timeout
@@ -2771,29 +2980,77 @@ class LocalService:
                 return
             time.sleep(0.02)
         logger.warning("local service drain timed out with %s request(s) in flight", pending)
+        if self._stop.is_set() and self._swarm_generation:
+            self._swarm_pending.append("in_flight")
 
     def serve(self) -> int:
         """Run until stopped; returns a process exit code."""
         if not self.home.service_config.exists():
             logger.error("service is not initialized: %s", self.home.service_config)
             return 2
+        # A standalone instance never adopts a Worker that appears after launch.
+        generation = os.environ.pop(_SWARM_GENERATION, "")
+        with file_lock(self.home.run_dir / "local-server.lock", timeout=0.1):
+            ticket = self.home.run_dir / _SWARM_SESSION
+            if generation:
+                try:
+                    alive = _worker_alive(self.home, generation)
+                except (OSError, ValueError) as exc:
+                    logger.error("Cannot identify Worker at startup (%s)", type(exc).__name__)
+                    return 2
+                if not alive:
+                    return 2
+                self._swarm_generation = generation
+            elif ticket.exists():
+                from jiuwen_memory_entry.local._swarm import _held
+
+                if _held(self.home, "swarm-worker.lock"):
+                    return 2
+                ticket.unlink(missing_ok=True)
+            code = None
+            try:
+                with self._monitor_service_lifetime():
+                    # A crash can leave temporary credentials even on the next manual start.
+                    _suspend_clients(self.home, before_start=True)
+                    code = self._serve()
+                return code
+            finally:
+                if generation:
+                    state = "closed" if code == 0 else "failed"
+                    try:
+                        _publish_swarm(
+                            self.home, generation, self.nonce, state, pending=self._swarm_pending,
+                        )
+                    except OSError as exc:
+                        logger.error("Could not record Swarm exit (%s)", type(exc).__name__)
+                    try:
+                        ticket.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("Could not remove Swarm ticket (%s)", type(exc).__name__)
+
+    def _serve(self) -> int:
         harden_private_paths(self.home)
         self._install_signals()
-        exit_code = 0
         try:
-            while not self._stop.is_set():
+            while self._can_serve():
                 server = self._assemble()
                 self._server = server
+                if not self._can_serve():
+                    server.close(wait=True)
+                    break
                 httpd = self.bind_server(server)
                 self._httpd = httpd
-                self._publish()
+                if not self._can_serve():
+                    self._close_cycle(httpd, server)
+                    break
                 try:
                     server.startup_stop_requested = self._stop.is_set
+                    self._publish()
                     server.start()
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise
-                if self._stop.is_set():
+                if not self._can_serve():
                     self._close_cycle(httpd, server)
                     break
                 self._sync_tasks.start()
@@ -2815,13 +3072,17 @@ class LocalService:
                 finally:
                     self._close_cycle(httpd, server)
         finally:
-            self._close_portal_imports()
-            self._portal_import_activity.close()
-            self._sync_tasks.close()
-            self._scan_proc = None
-            discovery.clear_discovery(self.home, nonce=self.nonce)
-            self._portal_sessions.close()
-        return exit_code
+            try:
+                # Fallback for exceptional shutdown outside the normal _close_cycle path.
+                self._suspend_swarm()
+                self._portal_import_activity.finish_close(self._prepare_import_close())
+                self._portal_import_activity.close()
+                self._sync_tasks.close()
+            finally:
+                self._scan_proc = None
+                discovery.clear_discovery(self.home, nonce=self.nonce)
+                self._portal_sessions.close()
+        return 1 if self._worker_check_failed else 0
 
     def _start_recovery(self) -> None:
         try:
@@ -2862,6 +3123,8 @@ class LocalService:
                     if stop.is_set():
                         return
                     data = _read_record(record)
+                    if data.get("swarm_pending"):
+                        continue
                     sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
                     interval = int(sync.get("interval", 0) or 0)
                     if interval <= 0 or not sync.get("allowed"):
@@ -2909,6 +3172,10 @@ class LocalService:
             stop.set()
         if thread is not None:
             thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning("sync thread did not stop within 5s")
+                if self._stop.is_set() and self._swarm_generation:
+                    self._swarm_pending.append("sync_scheduler")
 
     def _start_scan_scheduler(self) -> None:
         """Start the periodic host scan (F17 D16).
@@ -2941,6 +3208,8 @@ class LocalService:
             thread.join(timeout=5.0)
             if thread.is_alive():
                 logger.warning("scan thread did not stop within 5s")
+                if self._stop.is_set() and self._swarm_generation:
+                    self._swarm_pending.append("scan_scheduler")
         # The scan itself may have requested this reload. The next cycle keeps its handle.
 
     def _scan_tick(self, now: float) -> bool:
@@ -2953,6 +3222,8 @@ class LocalService:
         stops and joins the thread the check runs on — each would wait for the
         other.
         """
+        if self._stop.is_set() or (self._swarm_generation and self.agent_connections.busy):
+            return False
         # 上一个扫描还在跑就不再启动；已结束则丢弃句柄完成回收。
         proc = self._scan_proc
         if proc is not None:
@@ -2966,9 +3237,14 @@ class LocalService:
             return False
         self.home.data_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.home.data_dir / SCAN_LOG_FILE
+        env = self.home.worker_env()
+        if self._swarm_generation:
+            env[_WORKER_CLIENT] = self._swarm_generation
         log = open(log_path, "ab")
         try:
-            spawned = subprocess.Popen(
+            if self._stop.is_set():
+                return False
+            self._spawn_child(
                 [
                     sys.executable,
                     "-m",
@@ -2979,17 +3255,16 @@ class LocalService:
                     "--home",
                     str(self.home.root),
                 ],
-                stdin=subprocess.DEVNULL,
+                scan=True, stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
                 start_new_session=True,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                env=self.home.worker_env(),
+                env=env,
             )
         finally:
             # Popen 已复制文件描述符，父进程即可关闭自己的句柄。
             log.close()
-        self._scan_proc = spawned
         record_scan_start(self.home, now)
         return True
 
@@ -3021,14 +3296,54 @@ class LocalService:
             thread.join(timeout=10.0)
             if thread.is_alive():
                 logger.warning("recovery thread did not stop within 10s")
+                if self._stop.is_set() and self._swarm_generation:
+                    self._swarm_pending.append("operation_recovery")
 
     def _close_cycle(self, httpd, server) -> None:
+        try:
+            if self._can_serve():
+                self._stop_listener(httpd)
+            self._stop_cycle_workers()
+        finally:
+            self._stop_listener(httpd)
+            try:
+                httpd.server_close()
+            finally:
+                self._shutdown_stage = "runtime_close"
+                server.close(wait=True)
+                self._shutdown_stage = ""
+                self._httpd = None
+                self._server = None
+                self._space_maintenance = None
+
+    def _stop_listener(self, httpd) -> None:
+        if self._listener is not None:
+            httpd.shutdown()
+            self._listener.join(timeout=10.0)
+            self._listener = None
+
+    def _check_shutdown(self) -> None:
+        if not self._swarm_suspended and not self._can_serve():
+            self._suspend_swarm()
+
+    def _stop_cycle_workers(self) -> None:
         # Stop the runtime's background workers before its API/TurnStore are closed.
-        self._sync_tasks.pause()
+        prepared = self._prepare_import_close()
+        self._check_shutdown()
+        self._shutdown_stage = "sync_tasks"
+        self._sync_tasks.pause(on_wait=self._check_shutdown if self._swarm_generation else None)
+        self._shutdown_stage = "portal_import"
+        self._portal_import_activity.finish_close(prepared)
+        # A synchronous HTTP write may still own the runtime after the initial drain.
+        # Only the dedicated service has a process deadline bounding this final wait.
+        if self._worker_monitor is not None and self._stop.is_set():
+            self._shutdown_stage = "in_flight"
+            while self._in_flight:
+                time.sleep(0.02)
+        self._shutdown_stage = ""
         self._stop_recovery()
         self._stop_sync_scheduler()
         self._stop_scan_scheduler()
-        self._close_portal_imports()
         if self._recall_executor is not None:
             self._recall_executor.close()
             self._recall_executor = None
@@ -3044,13 +3359,6 @@ class LocalService:
         if self._turns is not None:
             self._turns.close()
             self._turns = None
-        try:
-            httpd.server_close()
-        finally:
-            server.close(wait=True)
-            self._httpd = None
-            self._server = None
-            self._space_maintenance = None
 
     def _install_signals(self) -> None:
         for signum in (signal.SIGINT, signal.SIGTERM):

@@ -1524,6 +1524,7 @@ def test_init_non_interactive_prints_scan_hint(tmp_path, monkeypatch, capsys):
     assert cli.main(argv) == 0
 
     output = capsys.readouterr().out
+    assert "jiuwen-memory service start" in output
     assert 'run "jiuwen-memory scan" to find and connect local agents' in output
     assert calls == [], "init never scans on its own"
     assert not (home.root / "scan.json").exists()
@@ -1532,7 +1533,7 @@ def test_init_non_interactive_prints_scan_hint(tmp_path, monkeypatch, capsys):
 def test_init_interactive_offers_the_scan(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "home")
     _fake_host_homes(monkeypatch, tmp_path)
-    calls = _probe(monkeypatch)
+    calls = _probe(monkeypatch, _codex(tmp_path))
     connects = _record_connects(monkeypatch)
     prompts = _terminal(monkeypatch, [""])
 
@@ -1542,7 +1543,7 @@ def test_init_interactive_offers_the_scan(tmp_path, monkeypatch):
     assert home.service_config.is_file()
     assert prompts == ["allow scanning? [Y/n] "], "a successful init offers the scan grant"
     assert load_scan_grant(home).allowed is True and len(calls) == 1
-    assert connects == [], "nothing was found under the fake homes"
+    assert connects == [], "offline init may list candidates but must not connect"
 
 
 def test_pending_sync_hint_precedes_other_commands(tmp_path, monkeypatch, capsys):
@@ -1655,6 +1656,18 @@ def _codex_sync_install(tmp_path):
     return home, install_id
 
 
+def test_sync_run_does_not_start_a_stopped_service(tmp_path, monkeypatch, capsys):
+    home, install_id = _codex_sync_install(tmp_path)
+    monkeypatch.setattr(
+        discovery_module, "_start_locked", lambda *_: pytest.fail("unexpected startup")
+    )
+    assert cli.main([
+        "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
+    ]) == 1
+    assert "jiuwen-memory service start" in capsys.readouterr().err
+    assert not home.discovery_file.exists()
+
+
 @pytest.mark.parametrize("extra", [[], ["--dry-run"]])
 def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypatch, capsys, extra):
     """Issue #380: 报告里已有 failed 条目时，sync 不能以 0 退出。"""
@@ -1671,7 +1684,7 @@ def test_sync_run_exits_nonzero_when_the_report_has_failures(tmp_path, monkeypat
             return 200, {"failed": [["", "source scan: TypeError"]], "plan_id": ""}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
-    monkeypatch.setattr(cli, "live_discovery", lambda _home: object())
+    monkeypatch.setattr(cli, "ensure_service", lambda _home: object())
     argv = [
         "sync", "run", "codex", "--install", install_id, "--yes", *extra,
         "--home", str(home.root),
@@ -1704,7 +1717,7 @@ def test_sync_apply_failure_after_a_successful_preview_exits_nonzero(
             return 200, {"failed": [], "plan_id": "plan-1"}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
-    monkeypatch.setattr(cli, "live_discovery", lambda _home: object())
+    monkeypatch.setattr(cli, "ensure_service", lambda _home: object())
     argv = [
         "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
     ]
@@ -1743,7 +1756,8 @@ def test_sync_request_timeout_by_operation(tmp_path, monkeypatch, action, extra,
             return 200, {"failed": [], "plan_id": "plan-1"}
 
     monkeypatch.setattr(cli, "ServiceClient", Fake)
-    monkeypatch.setattr(cli, "live_discovery", lambda _home: object())
+    monkeypatch.setattr(cli, "live_discovery" if action == "status" else "ensure_service",
+                        lambda _home: object())
     assert cli.main([
         "sync", action, "codex", "--install", install_id, *extra,
         "--home", str(home.root),
@@ -1775,7 +1789,7 @@ def test_sync_timeout_is_not_automatically_retried(tmp_path, monkeypatch, capsys
         submissions.append(payload)
         raise TimeoutError("timed out")
 
-    monkeypatch.setattr(cli, "live_discovery", lambda _home: found)
+    monkeypatch.setattr(cli, "ensure_service", lambda _home: found)
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     assert cli.main([
         "sync", "run", "codex", "--install", install_id, "--yes", "--home", str(home.root),
@@ -1808,6 +1822,7 @@ def test_scan_distinguishes_connection_from_unconfirmed_import(tmp_path, monkeyp
 
     monkeypatch.setattr(scan_module, "connect_results", connect)
     monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
+    monkeypatch.setattr(cli, "ensure_service", lambda _home: argparse.Namespace(port=0))
     monkeypatch.setattr(cli.ServiceClient, "egress", lambda client: [])
     _terminal(monkeypatch, ["", "y", "y", "y"])
 
@@ -1849,7 +1864,7 @@ def test_sync_applies_eligible_items_and_checks_final_unconfirmed_count(
         assert payload["plan_id"] == "p"
         return 202, {"state": "queued", "task_id": payload["task_id"]}
 
-    monkeypatch.setattr(cli, "live_discovery", lambda _home: argparse.Namespace(port=0))
+    monkeypatch.setattr(cli, "ensure_service", lambda _home: argparse.Namespace(port=0))
     monkeypatch.setattr(cli.ServiceClient, "post", post)
     argv = ["sync", "run", "codex", "--install", install_id, "--home", str(home.root)]
     assert cli.main([*argv, "--dry-run"]) == 0
@@ -1887,7 +1902,7 @@ def test_sync_task_resumes_polling_and_returns_terminal_exit_code(
         assert path == "/local/sync/task", "resuming must never resubmit writes"
         return 200, next(replies)
 
-    monkeypatch.setattr(cli, "live_discovery", lambda home: SimpleNamespace(port=0))
+    monkeypatch.setattr(cli, "ensure_service", lambda home: SimpleNamespace(port=0))
     monkeypatch.setattr(cli.ServiceClient, "post", post)
     monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
     assert cli.main([

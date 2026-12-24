@@ -4,11 +4,14 @@
 
 | 文件 | 职责 |
 |---|---|
-| index.js | 发现/探活（instance_nonce）、安装令牌读取、`system-prompt/assemble` 注入、`turn/end` 回写、`jiuwen-memory service ensure` 兜底 |
+| index.js | 发现/探活（instance_nonce）、安装令牌读取、`system-prompt/assemble` 注入、`turn/end` 回写 |
 | test/hook.test.js | `node --test`：上下文注入、服务不可达原样返回、nonce 失配、只取人发消息、令牌解析 |
 | README.md | 事件约定、安装命令、实测结论 |
 
 ## 行为铁律
+
+- 插件仅复用已运行的服务，发现失败时跳过本轮记忆操作，不调用 `service ensure`。
+- 禁止自启的回归测试直接监测 Node 子进程入口，测试结束后恢复内置模块绑定。
 
 - 插件不持有记忆状态：每轮现读发现文件与令牌，nonce 不匹配视为不可用。
 - 记忆故障不阻断该轮：探活、recall、capture 失败都返回原载荷/静默。

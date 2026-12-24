@@ -23,6 +23,24 @@ def _finished(manager, task_id, install_id="i"):
     raise AssertionError("background task did not reach a terminal state")
 
 
+def test_worker_stop_interrupts_sync_between_items_and_preserves_progress(tmp_path):
+    stopping = Event()
+    store = SyncTaskStore(tmp_path / "sync.db")
+
+    def running(progress):
+        progress(0, 3)
+        stopping.set()
+        progress(1, 3)
+        pytest.fail("started another write after shutdown")
+
+    key = "e" * 32
+    with closing(SyncTaskManager(store, stopping=stopping.is_set)) as manager:
+        manager.submit(key, "i", "p", running)
+        task = _finished(manager, key)
+        assert task.get("state") == "interrupted"
+        assert task.get("progress") == {"phase": "interrupted", "completed": 1, "total": 3}
+
+
 def test_store_replay_checks_both_install_and_plan(tmp_path):
     store = SyncTaskStore(tmp_path / "tasks.db")
     task, created = store.create("a" * 32, "i", "p")

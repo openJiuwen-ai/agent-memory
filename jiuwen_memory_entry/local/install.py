@@ -13,6 +13,7 @@ import json
 import logging
 import secrets
 import shutil
+import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -32,6 +33,7 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local.client import ServiceClient, ServiceUnavailable
+from jiuwen_memory_entry.local.discovery import _recorded_interpreter
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private, resolve_home
 from jiuwen_memory_entry.local.hosts import (
     CAPABILITIES,
@@ -58,6 +60,7 @@ DEFAULT_CAPTURE = "task"
 STATE_INSTALLING = "installing"
 STATE_CONNECTED = "connected"
 STATE_DISCONNECTED = "disconnected"
+SWARM_CLEANUP_REQUIRED = "complete Swarm cleanup before reconnecting"
 SETTINGS_LOCK_TIMEOUT = 10.0
 TAKEOVER_NEEDS_SYNC = "sync must complete before takeover"
 TAKEOVER_USER_CHANGED = (
@@ -106,6 +109,10 @@ class Installation:
     mcp_check: str = ""
     disconnected_profiles: tuple[str, ...] = ()
     replacement_record_ids: tuple[str, ...] = ()
+    worker_scoped: bool = False
+    swarm_restore: bool = False
+    swarm_pending: str = ""
+    bridge_interpreter: str = ""
 
 
 INSTANCE_FIELDS = ("config_root", "profile", "edition", "scope", "project_root")
@@ -234,6 +241,9 @@ def dsh_profile_ownership(
         if item.host == "dsh" and any(known.matches(ref) for known in covered_instances(item))
     ]
     matching = [item for item in matching if _occupies_dsh_profile(item)]
+    pending = tuple(item.install_id for item in matching if item.swarm_pending == "cleanup")
+    if pending:
+        return DshProfileStatus("cleanup", pending)
     active = [
         item for item in matching if item.state in {STATE_CONNECTED, STATE_INSTALLING}
     ]
@@ -381,8 +391,10 @@ def _update_record(home: MemoryHome, install: Installation, **changes) -> Instal
 
 def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
     data = _read_record(_record_path(home, install_id))
-    if not data:
-        return None
+    return _installation_from_record(install_id, data) if data else None
+
+
+def _installation_from_record(install_id: str, data: dict) -> Installation:
     return Installation(
         install_id=install_id,
         host=str(data.get("host", "")),
@@ -416,6 +428,10 @@ def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
         mcp_check=str(data.get("mcp_check", "")),
         disconnected_profiles=tuple(data.get("disconnected_profiles") or ()),
         replacement_record_ids=tuple(data.get("replacement_record_ids") or ()),
+        worker_scoped=data.get("worker_scoped") is True,
+        swarm_restore=data.get("swarm_restore") is True,
+        swarm_pending=str(data.get("swarm_pending", "")),
+        bridge_interpreter=str(data.get("bridge_interpreter") or ""),
     )
 
 
@@ -439,21 +455,28 @@ def select_install(
     edition: str | None = None,
     scope: str | None = None,
     project_root: str | None = None,
+    include_suspended: bool = False,
 ) -> Installation | None:
     """Select one live install; ambiguous host-only selection is an error."""
+
+    def selectable(record):
+        return record.state != STATE_DISCONNECTED or (
+            include_suspended and bool(record.swarm_pending)
+        )
+
     if install_id:
         install = _load_install(home, install_id)
-        if install is None or install.host != host or install.state == STATE_DISCONNECTED:
+        if install is None or install.host != host or not selectable(install):
             return None
         return install
     candidates: list[Installation] = []
     if home.installs_dir.is_dir():
         for record in sorted(home.installs_dir.glob("*/install.json")):
             data = _read_record(record)
-            if data.get("host") != host or data.get("state") == STATE_DISCONNECTED:
+            if data.get("host") != host:
                 continue
-            install = _load_install(home, record.parent.name)
-            if install is None:
+            install = _installation_from_record(record.parent.name, data)
+            if not selectable(install):
                 continue
             ref = install_instance_ref(install)
             filters = {
@@ -465,6 +488,10 @@ def select_install(
             }
             if all(value is None or getattr(ref, key) == value for key, value in filters.items()):
                 candidates.append(install)
+    return _unique_install(host, candidates)
+
+
+def _unique_install(host: str, candidates: list[Installation]) -> Installation | None:
     if len(candidates) > 1:
         descriptions = ", ".join(
             f"{item.install_id}({item.instance})" if item.instance else item.install_id
@@ -537,6 +564,7 @@ def step_install_id(
     instance: InstanceRef | None = None,
     reconnect_id: str = "",
     replacement_record_ids: tuple[str, ...] = (),
+    worker_scoped: bool = False,
 ) -> Installation:
     """Step 0: stable install id, persisted before any side effect."""
     if host not in HOSTS:
@@ -547,57 +575,57 @@ def step_install_id(
         instance = canonical_instance(host, asdict(instance))
     initial_hooks = HOSTS[host].default_hooks if hooks is None else hooks
 
-    def is_disconnected_instance(previous: Installation | None) -> bool:
-        if previous is None or previous.host != host:
+    def is_disconnected_instance(previous: Installation) -> bool:
+        if previous.host != host:
             return False
         if previous.state != STATE_DISCONNECTED or previous.actor.org != org:
             return False
         return covered_instances(previous) == (instance,)
 
     with _settings_lock(home):
+        # Check all owners before selecting a live record or rotating a disconnected token.
+        known = _all_installs(home)
+        for item in known:
+            if item.host != host or item.swarm_pending != "cleanup":
+                continue
+            if instance is None or instance in covered_instances(item):
+                raise ConflictError(message=SWARM_CLEANUP_REQUIRED)
         if host == "dsh" and instance is not None:
-            status = dsh_profile_status(home, instance, installs=_all_installs(home))
+            status = dsh_profile_status(home, instance, installs=known)
             if status.state == "conflict":
                 raise ValidationError(
                     "conflicting DSH installations: " + ", ".join(status.install_ids)
                 )
             if status.state in {"connected", "installing"}:
-                current = _load_install(home, status.install_id)
-                if current is None:
-                    raise ValidationError("DSH installation record changed")
-                return current
+                return next(item for item in known if item.install_id == status.install_id)
             if status.state == "disconnected":
                 if reconnect_id and reconnect_id != status.install_id:
                     raise ValidationError("the disconnected DSH installation changed")
                 reconnect_id = status.install_id
             elif reconnect_id:
                 raise ValidationError("the disconnected DSH installation changed")
-        existing = select_installation(home, host, instance=instance)
+        live = [item for item in known if item.host == host and item.state != STATE_DISCONNECTED]
+        if instance is not None:
+            live = [item for item in live if install_instance_ref(item) == instance]
+        existing = _unique_install(host, live)
         if existing is not None:
             # Reconnect must not mutate the live install before confirmation: the
             # service reads this record per request, so changing capture here would
             # take effect while the user is still deciding.
             return existing
-        if not reconnect_id and instance is not None and home.installs_dir.is_dir():
-            previous_matches = []
-            for record in sorted(home.installs_dir.glob("*/install.json")):
-                previous = _load_install(home, record.parent.name)
-                if is_disconnected_instance(previous):
-                    previous_matches.append(previous)
+        if not reconnect_id and instance is not None:
+            previous_matches = [item for item in known if is_disconnected_instance(item)]
             if previous_matches:
                 reconnect_id = max(previous_matches, key=lambda item: item.created_at).install_id
         if reconnect_id:
-            previous = _load_install(home, reconnect_id)
-            if (
-                previous is None or previous.state != STATE_DISCONNECTED
-                or previous.actor.org != org
-            ):
+            if not instance or not instance.config_root:
                 raise ValidationError("the disconnected installation changed")
-            if (
-                not instance or not instance.config_root
-                or covered_instances(previous) != (instance,)
-            ):
+            previous = next((item for item in known if item.install_id == reconnect_id), None)
+            if previous is None or not is_disconnected_instance(previous):
                 raise ValidationError("the disconnected installation changed")
+            if previous.swarm_pending:
+                # Keep the original grant and revoked credentials intact until confirmation.
+                return previous
             # Reuse only this confirmed instance's identity (and its existing membership).
             # Replace the revoked secret before making the install eligible for retry.
             _write_private(_install_dir(home, reconnect_id) / "token", issue_token() + "\n")
@@ -613,6 +641,10 @@ def step_install_id(
                 edition=edition,
                 disconnected_profiles=(),
                 replacement_record_ids=tuple(sorted(set(replacement_record_ids))),
+                worker_scoped=worker_scoped,
+                bridge_interpreter=sys.executable if worker_scoped else "",
+                swarm_restore=False,
+                swarm_pending="",
             )
             _write_record(home, install)
             return install
@@ -628,6 +660,8 @@ def step_install_id(
             project=project_name,
             capture=effective_capture(host, capture),
             created_at=time.time(),
+            worker_scoped=worker_scoped,
+            bridge_interpreter=sys.executable if worker_scoped else "",
             hooks=initial_hooks,
             profile=profile,
             edition=edition,
@@ -830,13 +864,18 @@ def step_reload(home: MemoryHome, install: Installation, token: str, discovery) 
     falls back to the previous ``reloading`` flag check. Return whether the
     service deferred reload until its import queue is empty.
     """
-    body = ServiceClient(discovery, token).reload()
+    return _reload_and_wait(discovery, token, timeout=120.0)
+
+
+def _reload_and_wait(discovery, token: str, *, timeout: float) -> bool:
+    client = ServiceClient(discovery, token)
+    body = client.reload()
     target = body.get("target_generation") if isinstance(body, dict) else None
-    deadline = time.monotonic() + 120.0
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            status = ServiceClient(discovery, token).status()
-        except Exception:
+            status = client.status()
+        except ServiceUnavailable:
             time.sleep(0.2)
             continue
         _check_status_instance(status, discovery)
@@ -1204,6 +1243,31 @@ def complete_connect_result(
     )
 
 
+def _lost_worker(home, generation) -> bool:
+    from jiuwen_memory_entry.local._swarm import _check_connection, _WorkerStopped
+
+    # A transport error alone does not establish that this Worker exited.
+    try:
+        _check_connection(home, generation)
+    except _WorkerStopped:
+        return True
+    except (ServiceUnavailable, OSError, ValueError):
+        logger.warning("Cannot verify Worker ownership during connection rollback")
+    return False
+
+
+def _record_connect_failure(home, install, issue, was_connected) -> None:
+    with _settings_lock(home):
+        current = _load_install(home, install.install_id) or install
+        if current.swarm_pending or current.state == STATE_DISCONNECTED:
+            return
+        state = STATE_CONNECTED if was_connected else STATE_INSTALLING
+        check = issue or (current.mcp_check if was_connected else "")
+        _write_record(
+            home, replace(current, state=state, mcp_check=check, replacement_record_ids=()),
+        )
+
+
 def connect(
     home: MemoryHome,
     host: str,
@@ -1228,6 +1292,8 @@ def connect(
     replacement_token: str = "",
 ) -> ConnectResult:
     """Run D5 steps 0–6; every step is idempotent and re-runnable."""
+    from jiuwen_memory_entry.local._swarm import _check_connection, _WorkerStopped
+
     settings = _settings(home)
     org_name = org or str((settings.get("local") or {}).get("org", "local"))
     install = None
@@ -1238,6 +1304,7 @@ def connect(
     ignored_snapshot = ignored_before if restore_scan else None
     locks = ExitStack()
     try:
+        generation = _check_connection(home)
         host_spec = HOSTS[host]
         if host == "dsh" and profile not in {"", "default", *host_spec.variants}:
             raise ValidationError("DSH supports only the desktop and web profiles")
@@ -1316,6 +1383,10 @@ def connect(
                 reconnect_id = status.install_id
             elif reconnect_id:
                 raise ValidationError("the disconnected DSH installation changed")
+        generation = _check_connection(home, generation)
+        # A stopped service must not leave an installation or rotate its credentials.
+        discovery = discovery_module.ensure_service(home)
+        temporary = bool(generation) and host != "jiuwenswarm"
         install = step_install_id(
             home,
             host,
@@ -1330,23 +1401,40 @@ def connect(
             replacement_record_ids=(
                 replacement_record_ids if replacements else ()
             ),
+            worker_scoped=temporary,
         )
         was_connected = install.state == STATE_CONNECTED
+        # A failed independent install may already own part of the host configuration.
+        # Don't silently adopt those entries or mix two owners in the same record.
+        adopting = temporary and install.state == STATE_INSTALLING and not install.worker_scoped
+        if adopting and install.entries:
+            return ConnectResult(
+                install.install_id, "incomplete",
+                message="finish or disconnect the partial installation in the independent service",
+            )
         candidate_capture = capture or install.capture
         candidate_project = project or install.project
         candidate_hooks = install.hooks if hooks is None else hooks
         candidate_profile = profile or install.profile
         candidate_edition = resolved_edition or install.edition
-        if repair_token and host == "jiuwenswarm" and not swarm_installation_credentials_valid(
+        defer_token = bool(install.swarm_pending) or adopting
+        if defer_token:
+            # Inspect destinations without changing credentials before confirmation.
+            from jiuwen_memory.api import EgressInventory
+
+            rows = EgressInventory.from_settings(settings.get("memory_api") or {}).as_list()
+        elif repair_token and host == "jiuwenswarm" and not swarm_installation_credentials_valid(
             home, install.install_id,
         ):
             token = step_token(home, install, replace_token=True)
         else:
             token = step_token(home, install)
-        discovery = discovery_module.ensure_service(home)
         # Confirm before any space ownership/membership is created: a "no" must leave
         # no service-side residue, and undoing space provisioning is not reliable.
-        rows = _egress_rows(home, install, token, discovery)
+        if not defer_token:
+            # Registration may have outlived the Worker. Don't send this token to a new instance.
+            _check_connection(home, generation)
+            rows = _egress_rows(home, install, token, discovery)
         prompt = _egress_text(rows)
         if candidate_hooks and HOSTS[host].hook_writer is not None:
             hook = HOSTS[host].hook_writer()
@@ -1384,7 +1472,7 @@ def connect(
         if confirm is not None and not confirm(
             f"{prompt}\ncontinue and write host configuration?"
         ):
-            if not was_connected:
+            if not was_connected and not defer_token:
                 _abort_connection(home, install, discovery, token)
             return ConnectResult(
                 install_id=install.install_id,
@@ -1394,6 +1482,15 @@ def connect(
                 else "aborted on request; no host configuration was written",
             )
         confirmed = True
+        _check_connection(home, generation)
+        if defer_token:
+            install = _update_record(
+                home, install, state=STATE_INSTALLING, disconnected_profiles=(),
+                worker_scoped=temporary, swarm_pending="", swarm_restore=False,
+                replacement_record_ids=replacement_record_ids,
+                bridge_interpreter=sys.executable if temporary else "",
+            )
+            token = step_token(home, install, replace_token=True)
         if not install.instance or not install.instance.config_root:
             install = _update_record(home, install, instance=instance)
         if not candidate_hooks and install.takeover:
@@ -1418,8 +1515,11 @@ def connect(
         status = {} if reload_deferred else step_status(home, install, token, discovery)
         if write_host_config:
             with host_config_lock() if host_config_lock is not None else nullcontext():
+                _check_connection(home, generation)
+
                 def commit_host_write(written: list[EntryRef]) -> None:
                     nonlocal install
+                    _check_connection(home, generation)
                     install = _update_record(
                         home,
                         install,
@@ -1434,6 +1534,7 @@ def connect(
                     host_options["commit"] = commit_host_write
                 host_written = step_hosts(home, install, **host_options)
             entries = host_written.entries
+            _check_connection(home, generation)
         else:
             entries = ()
         if not (write_host_config and replacements):
@@ -1467,22 +1568,21 @@ def connect(
             issue = "skill_config_conflict"
         elif isinstance(exc, HostConfigConflict):
             issue = exc.code
-        if install is not None and (confirmed or not was_connected):
-            # A pre-confirmation failure on a live reconnect changed nothing; rewriting
-            # its state to installing would make a later cancel take the cleanup path
-            # and revoke the still-valid connection.
-            with _settings_lock(home):
-                current = _load_install(home, install.install_id) or install
-                state = STATE_CONNECTED if was_connected else STATE_INSTALLING
-                check = issue or (current.mcp_check if was_connected else "")
-                _write_record(
-                    home,
-                    replace(
-                        current,
-                        state=state,
-                        mcp_check=check,
-                        replacement_record_ids=(),
-                    ),
+        if isinstance(exc, _WorkerStopped):
+            issue = "worker_stopped"
+        if install is not None and not install.swarm_pending:
+            try:
+                if install.worker_scoped and (
+                    issue == "worker_stopped" or _lost_worker(home, generation)
+                ):
+                    issue = "worker_stopped"
+                    _mark_and_revoke(home, install)
+                elif confirmed or (not was_connected and not adopting):
+                    # Leave an existing independent installation unchanged before confirmation.
+                    _record_connect_failure(home, install, issue, was_connected)
+            except Exception as error:  # noqa: BLE001 - preserve the original connect failure
+                logger.error(
+                    "Could not finalize failed %s connection (%s)", host, type(error).__name__,
                 )
         return ConnectResult(
             install_id=install.install_id if install is not None else "",
@@ -1509,21 +1609,14 @@ def _abort_connection(
         ServiceClient(discovery, token).reload()
     except Exception:  # noqa: BLE001 - revocation still takes effect
         pass
-    try:
-        store = LocalTokenStore(_token_db(home, _settings(home)))
-        try:
-            store.revoke(install.install_id)
-        finally:
-            store.close()
-    except Exception:  # noqa: BLE001 - cleanup is best effort
-        pass
-    _write_record(
-        home,
-        replace(
-            install,
-            state=STATE_DISCONNECTED,
-            replacement_record_ids=(),
-        ),
+    if install.worker_scoped:
+        # Persist cleanup before revocation. On failure the next startup must retry.
+        _mark_and_revoke(home, install)
+    else:
+        _revoke_install_token(home, install)
+    pending = "cleanup" if install.worker_scoped and install.entries else ""
+    _update_record(
+        home, install, state=STATE_DISCONNECTED, swarm_pending=pending, replacement_record_ids=(),
     )
 
 
@@ -1565,12 +1658,12 @@ def _entry_from_record(record: dict) -> EntryRef:
 
 
 @contextmanager
-def lock_instances(home: MemoryHome, refs: tuple[InstanceRef, ...]):
+def lock_instances(home: MemoryHome, refs: tuple[InstanceRef, ...], *, timeout: float = 30):
     from jiuwen_memory_entry.local.scan import instance_key, instance_lock
 
     with ExitStack() as stack:
         for key in sorted({instance_key(ref.kind, asdict(ref)) for ref in refs}):
-            stack.enter_context(instance_lock(home, key))
+            stack.enter_context(instance_lock(home, key, timeout=timeout))
         yield
 
 
@@ -1592,12 +1685,10 @@ def _disconnect_locked(home: MemoryHome, install_id: str) -> list[EntryRef]:
     install = _load_install(home, install_id)
     if install is None:
         raise ValidationError(f"unknown install: {install_id}")
-    settings = _settings(home)
-    store = LocalTokenStore(_token_db(home, settings))
-    try:
-        store.revoke(install.install_id)
-    finally:
-        store.close()
+    # Persist a permanent opt-out before any interruptible side effects.
+    if install.swarm_restore or install.swarm_pending:
+        install = _update_record(home, install, swarm_restore=False, swarm_pending="")
+    _revoke_install_token(home, install)
     with _settings_lock(home):
         settings = _settings(home)
         memory_api = settings.setdefault("memory_api", {})
@@ -1608,18 +1699,37 @@ def _disconnect_locked(home: MemoryHome, install_id: str) -> list[EntryRef]:
     if discovery is not None:
         # The install token is already revoked; another install's token reloads the
         # service so the removed connection stops being served.
-        candidate = next((token for other, token in _library(home)
-                          if other.install_id != install.install_id), "")
-        if candidate:
+        for other, candidate in _library(home):
+            if other.install_id == install.install_id or other.swarm_pending:
+                continue
             try:
-                ServiceClient(discovery, candidate).reload()
-            except Exception:  # noqa: BLE001 - revocation already took effect
-                pass
+                # An immediate reconnect must not mistake the port rebind for an
+                # offline service. Never restart it or block rollback indefinitely.
+                _reload_and_wait(discovery, candidate, timeout=10.0)
+            except Exception as exc:  # noqa: BLE001 - revocation must still roll back host config
+                logger.warning("Disconnect reload not confirmed (%s)", type(exc).__name__)
+            break
     return finish_disconnect(home, install)
 
 
+def _mark_and_revoke(home: MemoryHome, install: Installation) -> Installation:
+    # Write intent first. After a power loss, startup repeats this before opening HTTP.
+    try:
+        return _update_record(home, install, swarm_pending="cleanup")
+    finally:
+        _revoke_install_token(home, install)
+
+
+def _revoke_install_token(home: MemoryHome, install: Installation) -> None:
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        store.revoke(install.install_id)
+    finally:
+        store.close()
+
+
 def finish_disconnect(
-    home: MemoryHome, install: Installation, *, http_url: str = ""
+    home: MemoryHome, install: Installation, *, http_url: str = "", suspend: bool = False
 ) -> list[EntryRef]:
     """Remove this installation's recorded host entries after revoking access."""
     covered = covered_instances(install)
@@ -1648,7 +1758,13 @@ def finish_disconnect(
         takeover=takeover,
         mcp_check="",
         replacement_record_ids=(),
+        worker_scoped=False,
+        bridge_interpreter="",
+        swarm_restore=suspend and install.swarm_restore,
+        swarm_pending=("cleanup" if kept else "paused") if suspend else "",
     )
+    if suspend:
+        return kept
     from jiuwen_memory_entry.local.scan import dismiss_instance, resolve_pending_sync
 
     for ref in covered:
@@ -1716,10 +1832,14 @@ def set_hooks(
         current = _load_install(home, install_id)
         if not current or current.state == STATE_DISCONNECTED:
             raise ValidationError("the selected installation is disconnected")
+        if current.swarm_pending:
+            raise ConflictError(message=SWARM_CLEANUP_REQUIRED)
         return _set_hooks_locked(home, current, enabled, confirm)
 
 
 def _set_hooks_locked(home, install, enabled, confirm):
+    from jiuwen_memory_entry.local._swarm import _check_connection, _WorkerStopped
+
     install_id = install.install_id
     if HOSTS[install.host].native_hooks:
         return ConnectResult(
@@ -1735,6 +1855,9 @@ def _set_hooks_locked(home, install, enabled, confirm):
     writer = HOSTS[install.host].hook_writer()
     note = ""
     try:
+        generation = _check_connection(home) if install.worker_scoped else ""
+        if install.worker_scoped and not generation:
+            raise _WorkerStopped("the Swarm Worker is no longer accepting hooks")
         if enabled:
             available = getattr(writer, "available", None)
             if callable(available) and not available():
@@ -1750,6 +1873,8 @@ def _set_hooks_locked(home, install, enabled, confirm):
                     state="aborted",
                     message="hook enable aborted; host configuration was not changed",
                 )
+            if generation:
+                _check_connection(home, generation)
             old = [_entry_from_record(item) for item in install.entries]
             updates = []
             try:
@@ -1767,10 +1892,10 @@ def _set_hooks_locked(home, install, enabled, confirm):
                 kept = _undo_pending_layer(install.host, host_install, rollback_updates)
                 if kept:
                     records = [_entry_record(e) for e in _merge_entries(old, kept)]
-                    _write_record(home, replace(install, entries=records))
+                    _update_record(home, install, entries=records)
                 raise
             records = [_entry_record(e) for e in _merge_entries(old, updates)]
-            install = replace(install, hooks=True, entries=records)
+            _update_record(home, install, hooks=True, entries=records)
         else:
             takeover, _pending, note = (
                 _restore_takeover(install, host_install)
@@ -1785,7 +1910,7 @@ def _set_hooks_locked(home, install, enabled, confirm):
             ]
             records.extend(_entry_record(entry) for entry in kept)
             if any(entry.cleanup_status == "incomplete" for entry in kept):
-                _write_record(home, replace(install, entries=records, takeover=takeover))
+                _update_record(home, install, entries=records, takeover=takeover)
                 return ConnectResult(
                     install_id=install_id,
                     state="incomplete",
@@ -1797,14 +1922,13 @@ def _set_hooks_locked(home, install, enabled, confirm):
                 root = Path(ref.config_root) if ref.config_root else None
                 remaining = spec.retired_cleaner().cleanup_retired(host_install, root=root)
                 if remaining:
-                    _write_record(home, replace(install, entries=records, takeover=takeover))
+                    _update_record(home, install, entries=records, takeover=takeover)
                     return ConnectResult(
                         install_id=install_id,
                         state="incomplete",
                         message=f"could not remove retired {install.host} hook configuration",
                     )
-            install = replace(install, hooks=False, entries=records, takeover=takeover)
-        _write_record(home, install)
+            _update_record(home, install, hooks=False, entries=records, takeover=takeover)
         return ConnectResult(
             install_id=install_id, state="complete",
             message=f"hooks {'enabled' if enabled else 'disabled'} for {install.host}"
@@ -1841,10 +1965,16 @@ def _retired_install_ids(
 
 def _host_install(home: MemoryHome, install: Installation, *, http_url: str = "") -> HostInstall:
     """Build the launch settings for this installation's interpreter and data directory."""
-    try:
-        interpreter = home.interpreter_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        interpreter = ""
+    # A temporary bridge must use the same release and exit protocol as its service.
+    previous_interpreter = ""
+    if install.worker_scoped:
+        interpreter = install.bridge_interpreter or sys.executable
+    else:
+        interpreter = _recorded_interpreter(home, for_matching=True)
+        if Path(interpreter).stem.lower() in {"workswarm", "jiuwenswarm"}:
+            if Path(interpreter).is_absolute() and not http_url:
+                previous_interpreter = interpreter
+            interpreter = ""
     ref = install_instance_ref(install)
     previous_ids = _retired_install_ids(
         entry.get("value") for entry in install.entries if entry.get("layer") == "mcp"
@@ -1855,6 +1985,7 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         connector_id=install.connector_id,
         project=install.project,
         interpreter=interpreter,
+        previous_interpreter=previous_interpreter,
         memory_home=str(home.root.resolve()),
         http_url=http_url,
         previous_install_id=previous_ids[0] if previous_ids else "",
@@ -2224,7 +2355,13 @@ def current_mcp_config_matches(
         config_root=Path(ref.config_root),
     )
     try:
-        return HOSTS[install.host].mcp_writer().verify(launch)
+        writer = HOSTS[install.host].mcp_writer()
+        if writer.verify(launch):
+            return True
+        # Match the recorded packaged command under the same rules as explicit verification.
+        return bool(launch.previous_interpreter) and writer.verify(
+            replace(launch, interpreter=launch.previous_interpreter)
+        )
     except (OSError, ValueError, ValidationError):
         return False
 
@@ -2243,6 +2380,10 @@ def _configured_bridge(home: MemoryHome, install: Installation, *, http_url="") 
 
     if matches(host_install):
         return host_install
+    if host_install.previous_interpreter:
+        recorded = replace(host_install, interpreter=host_install.previous_interpreter)
+        if matches(recorded):
+            return recorded
     # Older writers left the home implicit, including clients started with
     # JIUWEN_MEMORY_HOME set. Check the launcher's actual directory selection.
     legacy = replace(host_install, memory_home="")
@@ -2265,7 +2406,7 @@ def verify_connection(home: MemoryHome, install: Installation, *, http_url="") -
             try:
                 discovery_module.ensure_service(home)
             except (ConflictError, ValidationError, OSError, RuntimeError) as exc:
-                logger.warning("Could not start the service for %s verification (%s)",
+                logger.warning("Could not reach the service for %s verification (%s)",
                                install.host, type(exc).__name__)
                 raise BridgeCheckError("mcp_service_failed") from exc
         check_bridge(host_install, home.run_dir)

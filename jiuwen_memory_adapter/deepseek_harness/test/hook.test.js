@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,6 +11,7 @@ import {
   CONTEXT_NAME,
   CONTEXT_OPEN,
   createPlugin,
+  ensureService,
   pickTurnMessages,
   readInstallToken,
   renderContext,
@@ -29,6 +32,21 @@ function makeHome({ nonce = "abc" } = {}) {
   );
   return home;
 }
+
+test("DSH never starts a stopped service, even in a normal home", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "dsh-memory-"));
+  mkdirSync(join(home, "run"));
+  const launches = ["spawnSync", "spawn", "execFile", "execFileSync", "exec", "execSync", "fork"]
+    .map(name => t.mock.method(childProcess, name, () => assert.fail("unexpected process launch")));
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await ensureService(home), null);
+    for (const launch of launches) assert.equal(launch.mock.callCount(), 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
 
 function fakeFetch(handler) {
   const calls = [];
@@ -93,7 +111,6 @@ test("assemble leaves the payload alone when the service is unreachable", async 
     env: { JIUWEN_MEMORY_HOME: home },
     fetchImpl,
     home,
-    spawnSyncImpl: () => ({}),
   });
   const payload = { session_id: "s1", prompt: "why?", contexts: [] };
   const result = await plugin.hooks["system-prompt/assemble"](payload);
