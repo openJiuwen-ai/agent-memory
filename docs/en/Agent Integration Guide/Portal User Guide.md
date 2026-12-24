@@ -172,6 +172,12 @@ DSH Desktop and Web UI share official conversations under the same configuration
 5. Select individual records or use **Select This Page** to copy them or export Markdown or
    JSON. **Forget Selected** is available when every selected record is active. The Portal
    processes each record individually and reports any failures when it finishes.
+   - To compare versions, set the status to **All** and select both entries on the same page.
+     Choose **Export Markdown with Sources** to include the status, source app and recording time
+     above each entry in a separate blockquote. The filename ends in `-with-source.md`. Bound experience entries show
+     the update time. Times use the browser's local time zone.
+   - A correction and its previous version can share a timestamp. Use **Active** and **Superseded**
+     to tell them apart. If any selected record cannot be read, no file is downloaded.
 
 Select **English** or **中文** in the top bar to switch the interface language. Current filters
 and search results stay in place.

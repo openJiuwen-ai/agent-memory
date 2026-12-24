@@ -145,7 +145,7 @@ function setup(handler, listHandler, {
   const context = vm.createContext({
     window, Event, CustomEvent: class extends Event {constructor(type,options){super(type);this.detail=options?.detail;}},
     location: {hash,pathname:"/portal/",search:"",reload() { reloads++; }},
-    URL,URLSearchParams,history,
+    Blob,URL,URLSearchParams,history,
     document, localStorage: storage,
     setInterval: () => 0, ...timers, ResizeObserver: class { observe() {} disconnect() {} },
     navigator: {clipboard: {writeText: async text => {copied.push(text);}}},
@@ -1345,6 +1345,70 @@ async function freshCopy(){
   await new Promise(resolve=>setImmediate(resolve));
   page.run("cards('memory-list',[{ref:recordKey({},'r'),content:'old cache'}]);checked.add(recordKey({},'r'))");
   await page.run("exportSelected('copy')");assert.deepEqual(page.copied,['fresh authorized text']);
+}
+async function markdownExportWithSource() {
+  let oldContent = '700';
+  let revoked = false;
+  const page = setup(async (action, {unit_id}) => {
+    assert.equal(action, 'get');
+    if (unit_id === 'old' && revoked) return response({message:'access revoked'}, false, 403);
+    const current = unit_id === 'new';
+    return response({
+      ...unit(current ? '650\nreceipt required' : oldContent), id:unit_id,
+      scope:{session:'private-session'}, source_ref:'private-ref',
+      lifecycle:current ? 'active' : 'superseded',
+      system_metadata:current ? {source_app:'Finance\n[team](url)'} : {},
+      temporal:{t_ingest:'2026-12-21T03:00:00Z'},
+    });
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  // Capture the actual download without changing the host's URL or document.
+  page.run(`
+    const downloads = [];
+    URL = class extends URL {
+      static createObjectURL(blob) { return blob; }
+      static revokeObjectURL() {}
+    };
+    document.body = {append(link) {
+      link.click = () => downloads.push({file:link.download, blob:link.href});
+      link.remove = () => {};
+    }};
+    const selected = ['new','old'].map(id => ({ref:recordKey({}, id), content:'stale', lifecycle:'active'}));
+    cards('memory-list', selected);
+    for (const item of selected) checked.add(item.ref);
+    updateSelection();
+  `);
+  const button = page.get('export-with-source');
+  assert.equal(button.textContent, '导出带来源的 Markdown');
+  const pending = button.onclick();
+  assert.equal(button.disabled, true);
+  await pending;
+  const downloads = page.run('downloads');
+  assert.equal(downloads.length, 1);
+  assert.match(downloads[0].file, /-with-source\.md$/);
+  const markdown = await downloads[0].blob.text();
+  assert.match(markdown, /^> \*\*有效\*\* · 来源应用：Finance \\\[team\\\]\\\(url\\\) · 记录时间：[^\n]*2026/);
+  assert.match(markdown, /\n>\n> 650\n> receipt required\n\n---\n\n> \*\*已纠正旧版本\*\* · 来源应用：未标注来源/);
+  assert.ok(markdown.endsWith('\n>\n> 700'));
+  assert.doesNotMatch(markdown, /stale|private-|unit_id/);
+  await page.get('export-selected').onclick();
+  assert.equal(await downloads[1].blob.text(), '650\nreceipt required\n\n---\n\n700');
+  revoked = true;
+  await button.onclick();
+  assert.equal(downloads.length, 2, 'a failed second read must not download the first record');
+  assert.match(page.get('notice').textContent, /access revoked/);
+  assert.equal(button.disabled, false);
+  // Exercise the actual download with an unterminated code block before the active version.
+  revoked = false;
+  oldContent = '```js\nconst limit = 700;';
+  page.run('rows.memories.reverse()');
+  await button.onclick();
+  const fenced = await downloads[2].blob.text();
+  assert.match(fenced, /const limit = 700;[\s\S]+\*\*有效\*\*/);
+  if (process.argv[3]) fs.writeFileSync(process.argv[3], fenced);
+  page.get('language-toggle').onclick();
+  const experience = page.run("markdownWithSource(experienceRow({content:'note', updated_at:null}))");
+  assert.equal(experience, '> **Active** · Source App: Source Unknown · Updated: Time not recorded\n>\n> note');
 }
 async function overviewCountsAndFailure(){
   let fail=false, empty=false, overviewCalls=0, listCalls=0;
@@ -3436,6 +3500,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await profileSummaryUpdateUsesExistingJobs();
   await overviewCountsAndFailure();
   await freshCopy();
+  await markdownExportWithSource();
   await singleForgetUnlocksRemainingMemory();
   await partialBatchForget();
   await exportAuthorizationFailure();

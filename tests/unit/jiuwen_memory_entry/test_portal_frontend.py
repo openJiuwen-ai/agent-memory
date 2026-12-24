@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parents[3]
 PAGE = ROOT / "jiuwen_memory_entry" / "portal" / "index.html"
@@ -13,13 +14,14 @@ SCRIPT = Path(__file__).with_name("portal_frontend_test.cjs")
 
 
 @pytest.mark.unit
-def test_portal_frontend_keeps_drafts_and_uses_fresh_detail() -> None:
+def test_portal_frontend_keeps_drafts_and_uses_fresh_detail(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required for the Portal frontend regression")
 
+    export = tmp_path / "with-source.md"
     result = subprocess.run(
-        [node, str(SCRIPT), str(PAGE)],
+        [node, str(SCRIPT), str(PAGE), str(export)],
         capture_output=True,
         stdin=subprocess.DEVNULL,
         check=False,
@@ -29,6 +31,13 @@ def test_portal_frontend_keeps_drafts_and_uses_fresh_detail() -> None:
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+    # An unclosed fence in the superseded record must not absorb the next record.
+    html = MarkdownIt().render(export.read_text(encoding="utf-8"))
+    assert "<pre><code" in html
+    before, separator, after = html.partition("<hr")
+    assert separator and "</code></pre>" in before
+    assert "<strong>有效</strong>" in after and "<p>650" in after
 
 
 @pytest.mark.unit
