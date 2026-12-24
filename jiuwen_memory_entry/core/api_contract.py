@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import inspect
+import json
 import types
 import typing
 from collections.abc import Awaitable, Mapping, Sequence, Set
@@ -178,6 +180,34 @@ def _decode_argument(verb: str, name: str, value: Any, annotation: Any) -> Any:
     return _decode(value, annotation, path=name)
 
 
+def video_payload_id(project: str, uri: str) -> str:
+    """Identify a Work video by project and URI within the authorized scope."""
+    identity = json.dumps(["video", project, uri], ensure_ascii=False)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _prepare_work_video(api: Any, arguments: dict[str, Any], security: Any) -> None:
+    # Generic background imports own their IDs and perform admission in the worker.
+    metadata = arguments.get("system_metadata") or {}
+    uri = arguments["content"]
+    if metadata.get("pipeline") != "video" or not uri.startswith("file:///"):
+        return
+    project = str(metadata.get("project") or "")
+    wire_id = video_payload_id(project, uri)
+    identifiers = (arguments["payload_id"], arguments["source_ref"], metadata.get("payload_id"))
+    if any(value != wire_id for value in identifiers):
+        return
+
+    canonical = api.prepare_video_ingest(
+        uri, arguments["scope"], security=security, project=project,
+    )
+    payload_id = video_payload_id(project, canonical)
+    arguments.update(
+        content=canonical, payload_id=payload_id, source_ref=payload_id,
+        system_metadata={**metadata, "payload_id": payload_id},
+    )
+
+
 async def _await_api_result(result: Awaitable[Any]) -> Any:
     return await result
 
@@ -202,6 +232,8 @@ def invoke_api(
             "method": verb, "fields": sorted(payload) if isinstance(payload, dict) else [],
         }, level=TraceLevel.DEBUG)
         arguments = parse_request(verb, payload, allow_internal=allow_internal)
+        if verb == "submit_ingest" and arguments["source"] == "video":
+            _prepare_work_video(api, arguments, security)
         result = getattr(api, verb)(**arguments, security=security)
         if method_contract(verb).is_async:
             if not inspect.isawaitable(result):

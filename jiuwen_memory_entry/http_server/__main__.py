@@ -606,6 +606,8 @@ class HttpServer(Server):
                         self.send_api_error("NotFound", request_id=request_id)
                 elif self.path.rstrip("/") == "/healthz":
                     body = {"status": "ok", "profile": srv.config.profile}
+                    if srv.api.supports_video_ingest():
+                        body["video_ingest"] = True
                     authenticator = srv.authenticator
                     if (
                         authenticator is not None

@@ -16,7 +16,7 @@
 视频 ASR 的 `token_plan` 实现复用 `transcribe(audio_path, language, chunk_seconds)` 契约，
 将本地音轨按最多 290 秒分段，使用 DashScope JSON Base64 请求，单段 WAV 上限 10 MiB。
 句子 begin_time/end_time 毫秒转换后加分段偏移，再输出统一视频相对时间；缺失结果结构、
-有文字无有效时间戳必须报错，显式空语音结果可返回空列表。每次请求前后检查摄入取消；
+有文字无有效时间戳必须报错，显式空语音结果可返回空列表。仅当 HTTP 400 同时包含错误码 `CLIENT_ERROR` 和消息 `ASR_RESPONSE_HAVE_NO_WORDS` 时将当前分段视为无语音。每次请求前后检查摄入取消；
 POST 不做隐式重试，超时和 TLS 沿用 ASR 配置。提供方选择及 URL 契约见 S08。
 
 摄入控制器绑定任务局部的取消信号，common 只提供检查与可唤醒等待，不依赖 control。

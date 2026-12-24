@@ -83,3 +83,33 @@ def test_token_plan_rejects_wrong_endpoint_and_accepts_full_url():
 def test_token_plan_does_not_silently_accept_malformed_results(payload):
     with pytest.raises(BackendError):
         module.parse_segments(payload, 0)
+
+
+@pytest.mark.parametrize("silence", [True, False])
+def test_token_plan_skips_only_explicit_no_words_chunks(tmp_path, monkeypatch, silence):
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"synthetic")
+    monkeypatch.setattr(
+        module, "_split_audio_to_chunks", lambda *a, **kw: [(audio, 0), (audio, 15)]
+    )
+    responses = iter([
+        httpx.Response(400, json={
+            "code": "CLIENT_ERROR",
+            "message": "ASR_RESPONSE_HAVE_NO_WORDS" if silence else "INVALID_AUDIO",
+        }),
+        httpx.Response(200, json={"output": {"sentence": {
+            "text": "speech", "begin_time": 0, "end_time": 1000,
+        }}}),
+    ])
+    client = httpx.Client(transport=httpx.MockTransport(lambda request: next(responses)))
+    monkeypatch.setattr(module.httpx, "Client", lambda **kwargs: client)
+    asr = module.TokenPlanVideoAsr(
+        model_name="test-asr", base_url="https://example.test/api/v1", api_key="test-secret",
+    )
+    if not silence:
+        with pytest.raises(BackendError):
+            asr.transcribe(audio, language=None, chunk_seconds=15)
+        return
+    assert asr.transcribe(audio, language=None, chunk_seconds=15) == [
+        {"start": "00:00:15", "end": "00:00:16", "text": "speech"},
+    ]

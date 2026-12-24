@@ -40,9 +40,8 @@
   const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = '.mp4,.webm';
   fileInput.hidden = true; document.body.append(fileInput);
   const textAdd = el('button', '＋ 添加视频');
-  const addActions = el('div',undefined,'row video-add-actions');
-  $('open-add').parentElement.classList.add('video-add-heading');
-  $('open-add').insertAdjacentElement('beforebegin', addActions); addActions.append($('open-add'),textAdd);
+  textAdd.hidden = true;
+  $('refresh').insertAdjacentElement('afterend', textAdd);
 
   async function call(path, method = 'GET', body) {
     await browserReady;
@@ -525,95 +524,224 @@
     }finally{if(generation===uploadGeneration){xhr=null;cancel.disabled=false;}}
   };
 
-  const modelTitles={embedding:'Embedding 向量模型',vision:'视频理解',asr:'音频处理'};
-  const modelPanel=el('section',undefined,'media-model-panel');modelPanel.hidden=true;
-  modelPanel.append(el('h2','多模态模型'),el('p','关闭开关会暂停新视频解析，已保存的配置会保留。','video-hint'));
-  const modelList=el('div',undefined,'media-model-list');modelPanel.append(modelList);
-  const modelNotice=el('p','','video-error');modelNotice.setAttribute('role','status');modelPanel.append(modelNotice);
-  $('settings-list').insertAdjacentElement('afterend',modelPanel);
-  const modelDialog=el('dialog',undefined,'media-model-dialog');modelDialog.setAttribute('aria-labelledby','media-model-title');
-  const modelHeader=el('div',undefined,'media-model-dialog-header');
-  const modelTitle=el('h2');modelTitle.id='media-model-title';
-  const closeModel=el('button','×','quiet');closeModel.setAttribute('aria-label','关闭模型配置');
-  modelHeader.append(modelTitle,closeModel);
-  const modelBody=el('div',undefined,'media-model-dialog-body');
-  const modelStatus=el('p','','video-hint');modelStatus.setAttribute('role','status');
-  const modelFooter=el('div',undefined,'media-model-dialog-footer');
-  const cancelModel=el('button','取消'),saveModel=el('button','保存','primary');
-  modelFooter.append(cancelModel,saveModel);modelDialog.append(modelHeader,modelBody,modelFooter);document.body.append(modelDialog);
-  const modelInputs={},modelForms={},modelRows={},modelSummaries={},modelToggles={},modelConfigButtons={};
-  let modelData=null,modelBusy=false,modelReadSequence=0,modelOpenSequence=0,editingModel=null,enableOnSave=false,modelConflict=false;
-  function modelField(label,input){const box=el('div',undefined,'setting-field');if(input.type==='checkbox'){const title=el('label',label,'video-model-checkbox');title.append(input);box.append(title);return box;}const title=el('label',label);title.htmlFor=input.id;box.append(title,input);return box;}
-  for(const name of ['embedding','vision','asr']){
-    const row=el('div',undefined,'media-model-row');const info=el('div',undefined,'media-model-info');
-    const title=el('button',modelTitles[name],'media-model-title');title.onclick=()=>openModel(name,false);
-    const summary=el('p','未配置');info.append(title,summary);modelSummaries[name]=summary;
-    const controls=el('div',undefined,'media-model-controls');const configure=el('button','配置','media-model-configure');configure.setAttribute('aria-label','配置'+modelTitles[name]);configure.onclick=()=>openModel(name,false);controls.append(configure);modelConfigButtons[name]=configure;
-    if(name!=='embedding'){
-      const toggle=el('button',undefined,'media-model-switch');toggle.setAttribute('role','switch');toggle.setAttribute('aria-label','启用'+modelTitles[name]);toggle.setAttribute('aria-checked','false');toggle.append(el('span',undefined,'media-model-switch-knob'));toggle.onclick=()=>toggleModel(name);controls.append(toggle);modelToggles[name]=toggle;
-    }
-    row.append(info,controls);modelList.append(row);modelRows[name]=row;
-    const fields=el('div',undefined,'settings-fields');modelForms[name]=fields;modelInputs[name]={};
-    const provider=el('select');provider.id='media-'+name+'-provider';provider.setAttribute('aria-label',modelTitles[name]+' 模型提供方');
-    const providers=name==='embedding'?[['bge_m3','本地 BGE-M3（Docker 模型目录）'],['openai','OpenAI 兼容接口']]:name==='asr'?[['openai_transcription','OpenAI 兼容转写接口'],['token_plan','阿里云百炼 Token Plan']]:[['openai','OpenAI 兼容服务'],['token_plan','阿里云百炼 Token Plan']];
-    for(const [value,label]of providers){const option=el('option',label);option.value=value;provider.append(option);}
-    fields.append(modelField('模型提供方',provider));modelInputs[name].provider=provider;
-    const definitions=[['base_url','服务地址','url'],['model','模型名','text'],['api_key','API Key（留空保留已保存的 Key）','password'],['no_auth','此服务无需 API Key','checkbox']];
-    if(name==='embedding')definitions.unshift(['local_path','容器内模型目录（/models-local 下）','text'],['dimension','向量维度（与当前向量库一致）','number']);
-    for(const [key,label,type]of definitions){const input=el('input');input.type=type;input.id='media-'+name+'-'+key;input.autocomplete='off';input.setAttribute('aria-label',modelTitles[name]+' '+label);if(key==='dimension')input.readOnly=true;fields.append(modelField(label,input));modelInputs[name][key]=input;}
-    provider.onchange=()=>showModelFields(name);
-  }
-  function showModelFields(name){if(name!=='embedding')return;const local=modelInputs[name].provider.value==='bge_m3';for(const [key,input]of Object.entries(modelInputs[name])){if(key==='provider'||key==='dimension')continue;input.parentElement.hidden=key==='local_path'?!local:local;}}
-  function configured(name){const item=modelData?.models[name];return !!(item?.model&&(name==='embedding'&&item.provider==='bge_m3'?item.local_path:item.base_url));}
-  function syncModelRows(){
-    if(!modelData)return;modelPanel.hidden=false;
-    for(const name of ['embedding','vision','asr']){
-      const item=modelData.models[name];modelRows[name].hidden=!item;if(!item)continue;
-      const complete=configured(name),enabled=complete&&item.enabled!==false;
-      const state=!complete?'未配置':name==='embedding'?(modelData.embedding_requires_restart?'重启后生效':'已配置'):(enabled?(modelData.video_requires_restart?'已保存，重启后生效':'已启用'):'已停用，新视频暂停解析');
-      modelSummaries[name].textContent=state+(complete?' · '+item.model:'');
-      modelConfigButtons[name].disabled=modelBusy;
-      if(modelToggles[name]){modelToggles[name].hidden=false;modelToggles[name].disabled=modelBusy||!modelData.video_hot_update;modelToggles[name].title=modelData.video_hot_update?'':'重启记忆服务后可启停';modelToggles[name].setAttribute('aria-checked',String(enabled));}
-    }
-  }
-  function setModelBusy(busy){modelBusy=busy;saveModel.disabled=busy||modelConflict;closeModel.disabled=cancelModel.disabled=busy;for(const inputs of Object.values(modelInputs))for(const input of Object.values(inputs))input.disabled=busy;syncModelRows();}
-  async function loadModels(){
-    const sequence=++modelReadSequence;
-    try{const data=await call('/settings');if(sequence!==modelReadSequence)return false;modelData=data;modelVersion=data.version;modelNotice.textContent='';syncModelRows();
-      if(typeof videoModelSettingsAvailable!=='undefined'&&!videoModelSettingsAvailable){videoModelSettingsAvailable=true;if(typeof renderSettings==='function')renderSettings();}
-      return true;
-    }catch(error){if(sequence===modelReadSequence&&!sessionExpired)modelNotice.textContent='读取模型配置失败：'+error.message;return false;}
-  }
-  function closeModelDialog(){if(modelBusy)return;++modelOpenSequence;modelDialog.close();if(editingModel)modelInputs[editingModel].api_key.value='';editingModel=null;}
-  closeModel.onclick=cancelModel.onclick=closeModelDialog;
-  modelDialog.addEventListener('cancel',event=>{event.preventDefault();closeModelDialog();});
-  async function openModel(name,enable){
-    if(modelBusy)return;const sequence=++modelOpenSequence;modelConflict=false;editingModel=name;enableOnSave=enable;modelTitle.textContent='配置'+modelTitles[name];modelBody.replaceChildren(modelForms[name],modelStatus);modelStatus.textContent='正在读取配置…';modelDialog.showModal();saveModel.disabled=true;for(const input of Object.values(modelInputs[name]))input.disabled=true;
-    if(!await loadModels()){if(sequence===modelOpenSequence)modelStatus.textContent='读取失败，请关闭后重试。';return;}
-    if(sequence!==modelOpenSequence||!modelDialog.open)return;
-    const item=modelData.models[name];if(!item){modelStatus.textContent='宿主未开放此配置。';return;}
-    for(const [key,input]of Object.entries(modelInputs[name])){if(key==='api_key'){input.value='';input.placeholder=item.key_configured?'已保存 Key，留空保留':'填写 Key 或勾选无需 Key';}else if(key==='no_auth')input.checked=!!item[key];else input.value=item[key]??'';}
-    for(const input of Object.values(modelInputs[name]))input.disabled=false;
-    showModelFields(name);modelStatus.textContent=name==='embedding'?'保存后重启生效；更换模型需重建已有向量索引。':enable?'保存后启用此能力。':'API Key 留空时保留已保存的凭据。';saveModel.disabled=false;
-  }
-  async function refreshModelCapabilities(){capabilities=null;try{await getCapabilities();}catch{capabilities=null;}}
-  async function toggleModel(name){
-    if(modelBusy||!modelData?.video_hot_update)return;if(!configured(name)){await openModel(name,true);return;}
-    const enabled=modelData.models[name].enabled===false;setModelBusy(true);modelNotice.textContent='';
-    try{++modelReadSequence;const data=await call('/settings','POST',{version:modelVersion,models:{[name]:{enabled}}});modelData=data;modelVersion=data.version;await refreshModelCapabilities();}
-    catch(error){if(error.status===409)await loadModels();modelNotice.textContent='切换失败，请重试：'+error.message;}
-    finally{setModelBusy(false);}
-  }
-  saveModel.onclick=async()=>{
-    if(modelBusy||modelConflict||saveModel.disabled||!editingModel)return;const name=editingModel;
-    const value=Object.fromEntries(Object.entries(modelInputs[name]).map(([key,input])=>[key,key==='no_auth'?!!input.checked:key==='dimension'?Number(input.value):input.value]));
-    if(name!=='embedding'&&modelData.video_hot_update)value.enabled=enableOnSave||modelData.models[name].enabled!==false;
-    setModelBusy(true);modelStatus.textContent='正在保存…';
-    try{++modelReadSequence;const data=await call('/settings','POST',{version:modelVersion,models:{[name]:value}});modelData=data;modelVersion=data.version;modelInputs[name].api_key.value='';await refreshModelCapabilities();setModelBusy(false);closeModelDialog();modelNotice.textContent=data.video_requires_restart?'配置已保存，请完成视频与音频配置后重启记忆服务生效。':name==='embedding'?'配置已保存，重启记忆服务生效。':'配置已保存并应用。';}
-    catch(error){modelConflict=error.status===409;modelStatus.textContent=modelConflict?'配置已被其他页面修改。请记录当前更改，关闭后重新打开配置并核对。':'保存失败，草稿已保留：'+error.message;}
-    finally{setModelBusy(false);}
+  const modelTitles = {
+    vision: ui('视频理解', 'Video understanding'),
+    asr: ui('音频处理', 'Audio transcription'),
+    embedding: ui('Embedding 向量模型', 'Embedding model'),
   };
-  $('tab-settings').addEventListener('click',()=>{if(!modelBusy&&!modelDialog.open)void loadModels();});
+  const modelProviders = {
+    vision: [['openai', ui('OpenAI 兼容服务', 'OpenAI compatible')], ['token_plan', 'DashScope Token Plan']],
+    asr: [['openai_transcription', ui('OpenAI 兼容转写接口', 'OpenAI compatible transcription')], ['token_plan', 'DashScope Token Plan']],
+    embedding: [['openai', ui('OpenAI 兼容接口', 'OpenAI compatible')], ['bge_m3', ui('本地 BGE-M3（Docker 模型目录）', 'Local BGE-M3 (Docker)')]],
+  };
+  const modelPanel = el('div', undefined, 'media-model-panel');
+  modelPanel.hidden = true;
+  $('settings-list').insertAdjacentElement('afterend', modelPanel);
+  const cards = {};
+  let modelData = null, modelBusy = false, modelReadSequence = 0, modelConflict = false;
+
+  function createModelCard(name) {
+    const title = modelTitles[name];
+    const row = el('section', undefined, 'settings-group');
+    const heading = el('div', undefined, 'row settings-group-heading');
+    const badge = el('span', '', 'badge');
+    heading.append(el('h2', title), badge);
+    const fields = el('div', undefined, 'settings-fields');
+    const inputs = {};
+    let toggle;
+    if (name !== 'embedding') {
+      toggle = el('button', undefined, 'media-model-switch');
+      toggle.setAttribute('role', 'switch');
+      toggle.setAttribute('aria-label', ui('启用', 'Enable ') + title);
+      toggle.append(el('span', undefined, 'media-model-switch-knob'));
+      toggle.onclick = () => toggleModel(name);
+      heading.append(toggle);
+    }
+    const actions = el('div', undefined, 'row settings-test');
+    const save = el('button', ui('保存配置', 'Save settings'), 'pill-button');
+    save.setAttribute('aria-label', ui('保存', 'Save ') + title);
+    const discard = el('button', ui('放弃更改', 'Discard changes'), 'link');
+    const status = el('span', '', 'test-status');
+    status.setAttribute('role', 'status');
+    actions.append(save, discard, status);
+    row.append(heading, fields, actions);
+    modelPanel.append(row);
+    const card = {row, badge, inputs, toggle, save, discard, status, dirty: false};
+    function field(key, label, type) {
+      const box = el('div', undefined, 'setting-field');
+      const header = el('div', undefined, 'setting-field-heading');
+      const caption = el('label', label);
+      const input = el(type === 'select' ? 'select' : 'input');
+      input.id = 'media-' + name + '-' + key;
+      input.setAttribute('aria-label', title + ' ' + label);
+      caption.htmlFor = input.id;
+      if (type !== 'select') {
+        input.type = type;
+        input.autocomplete = 'off';
+      }
+      header.append(caption);
+      box.append(header, input);
+      fields.append(box);
+      inputs[key] = input;
+      return header;
+    }
+    field('provider', ui('模型提供方', 'Provider'), 'select');
+    for (const [value, label] of modelProviders[name]) {
+      const option = el('option', label);
+      option.value = value;
+      inputs.provider.append(option);
+    }
+    field('model', ui('模型名称', 'Model name'), 'text');
+    field('base_url', ui('服务地址', 'Base URL'), 'url');
+    const keyHeader = field('api_key', 'API Key', 'password');
+    const noAuth = el('input');
+    noAuth.type = 'checkbox';
+    noAuth.id = 'media-' + name + '-no_auth';
+    inputs.no_auth = noAuth;
+    const noAuthLabel = el('label', ui('无需密钥', 'No key required'), 'video-model-checkbox');
+    noAuthLabel.append(noAuth);
+    keyHeader.append(noAuthLabel);
+    if (name === 'embedding') {
+      field('local_path', ui('容器内模型目录（/models-local 下）', 'Local path under /models-local'), 'text');
+      field('dimension', ui('向量维度（与当前索引一致）', 'Index dimension'), 'number');
+      inputs.dimension.readOnly = true;
+    }
+    function edit() {
+      card.dirty = true;
+      if (!modelConflict) status.textContent = '';
+      syncModelCards();
+    }
+    for (const input of Object.values(inputs)) input.oninput = input.onchange = edit;
+    save.onclick = () => saveModel(name);
+    discard.onclick = async () => {
+      if (modelBusy) return;
+      card.dirty = false;
+      restoreModel(name);
+      if (modelConflict && !hasDrafts()) await loadModels();
+      syncModelCards();
+    };
+    return card;
+  }
+
+  for (const name of Object.keys(modelTitles)) cards[name] = createModelCard(name);
+  function hasDrafts() { return Object.values(cards).some(card => card.dirty); }
+  function restoreModel(name) {
+    const card = cards[name], item = modelData.models[name];
+    if (!item) return;
+    for (const [key, input] of Object.entries(card.inputs)) {
+      if (key === 'api_key') {
+        input.value = '';
+        input.placeholder = item.key_configured ? ui('已保存，留空保留', 'Saved, leave blank to keep') : ui('请输入 API Key', 'Enter API key');
+      } else if (key === 'no_auth') input.checked = !!item[key];
+      else input.value = item[key] ?? '';
+    }
+    card.status.textContent = '';
+  }
+  function syncModelCards() {
+    if (!modelData) return;
+    modelPanel.hidden = false;
+    for (const [name, card] of Object.entries(cards)) {
+      const item = modelData.models[name];
+      card.row.hidden = !item;
+      if (!item) continue;
+      const {inputs, toggle, badge, status} = card;
+      const local = name === 'embedding' && inputs.provider.value === 'bge_m3';
+      if (name === 'embedding') {
+        inputs.local_path.parentElement.hidden = !local;
+        for (const key of ['model', 'base_url', 'api_key']) inputs[key].parentElement.hidden = local;
+      }
+      for (const input of Object.values(inputs)) input.disabled = modelBusy;
+      inputs.api_key.disabled = modelBusy || inputs.no_auth.checked;
+      const complete = !!(item.model && (item.provider === 'bge_m3' ? item.local_path : item.base_url));
+      const enabled = complete && item.enabled !== false;
+      const restart = name === 'embedding' ? modelData.embedding_requires_restart : modelData.video_requires_restart;
+      badge.textContent = !complete ? ui('未配置', 'Not configured') :
+        !enabled ? ui('已停用', 'Disabled') : restart ? ui('重启后生效', 'Restart required') :
+        toggle ? ui('已启用', 'Enabled') : ui('已配置', 'Configured');
+      if (toggle) {
+        toggle.hidden = false;
+        toggle.disabled = modelBusy || modelConflict || !modelData.video_hot_update;
+        toggle.title = modelData.video_hot_update ? ui('关闭后暂停新视频解析', 'Disable to pause new videos') :
+          ui('配齐视频和音频模型并重启后可启停', 'Configure both models and restart first');
+        toggle.setAttribute('aria-checked', String(enabled));
+      }
+      card.save.disabled = modelBusy || modelConflict || !card.dirty;
+      card.discard.hidden = !card.dirty;
+      card.discard.disabled = modelBusy;
+      if (modelConflict) status.textContent = ui('配置已变更，请放弃草稿并刷新后重试。', 'Settings changed. Discard drafts and refresh.');
+    }
+  }
+  function acceptModels(data, saved) {
+    modelData = data;
+    modelVersion = data.version;
+    modelConflict = false;
+    if (saved) cards[saved].dirty = false;
+    for (const [name, card] of Object.entries(cards)) if (!card.dirty) restoreModel(name);
+    syncModelCards();
+  }
+  async function loadModels() {
+    if (modelBusy || hasDrafts()) return;
+    const sequence = ++modelReadSequence;
+    try {
+      const data = await call('/settings');
+      if (sequence !== modelReadSequence || hasDrafts()) return;
+      acceptModels(data);
+      if (typeof videoModelSettingsAvailable !== 'undefined' && !videoModelSettingsAvailable) {
+        videoModelSettingsAvailable = true;
+        if (typeof renderSettings === 'function') renderSettings();
+      }
+    } catch (error) {
+      if (sequence !== modelReadSequence || sessionExpired || !modelData) return;
+      for (const card of Object.values(cards)) card.status.textContent = ui('读取失败，点击刷新重试。', 'Could not load settings. Refresh to retry.');
+    }
+  }
+  async function updateModel(name, value, saving) {
+    if (modelBusy || modelConflict) return;
+    ++modelReadSequence;
+    modelBusy = true;
+    syncModelCards();
+    const status = cards[name].status;
+    status.textContent = ui('正在保存…', 'Saving…');
+    try {
+      const data = await call('/settings', 'POST', {version: modelVersion, models: {[name]: value}});
+      acceptModels(data, saving ? name : null);
+      capabilities = null;
+      try { await getCapabilities(); } catch { capabilities = null; }
+      const restart = name === 'embedding' ? data.embedding_requires_restart : data.video_requires_restart;
+      status.textContent = restart ? ui('已保存，重启记忆服务生效。', 'Saved. Restart Memory to apply.') : ui('已保存', 'Saved');
+    } catch (error) {
+      modelConflict = error.status === 409;
+      status.textContent = ui('保存失败，草稿已保留。', 'Save failed. Draft retained. ') + error.message;
+    } finally {
+      modelBusy = false;
+      syncModelCards();
+    }
+  }
+  async function toggleModel(name) {
+    const card = cards[name];
+    if (card.toggle.disabled) return;
+    const item = modelData.models[name];
+    if (!item.model || !item.base_url) {
+      card.status.textContent = ui('请先填写并保存模型配置。', 'Configure and save this model first.');
+      return;
+    }
+    await updateModel(name, {enabled: item.enabled === false}, false);
+  }
+  async function saveModel(name) {
+    const card = cards[name];
+    if (card.save.disabled) return;
+    const value = Object.fromEntries(Object.entries(card.inputs).map(([key, input]) =>
+      [key, key === 'no_auth' ? !!input.checked : key === 'dimension' ? Number(input.value) : input.value]));
+    if (value.no_auth || value.provider === 'bge_m3') value.api_key = '';
+    if (card.toggle && modelData.video_hot_update) {
+      const old = modelData.models[name];
+      value.enabled = !old.model || old.enabled !== false;
+    }
+    await updateModel(name, value, true);
+  }
+  $('tab-settings').addEventListener('click', loadModels);
+  $('reload-settings').addEventListener('click', loadModels);
+
   const videoTopic=$('topic-video');
   void (async()=>{try{capabilities=await getCapabilities();if(videoTopic)videoTopic.hidden=!capabilities.available;textAdd.hidden=!capabilities.available;textAdd.disabled=!capabilities.upload_enabled;if(!capabilities.available&&typeof activeTab!=='undefined'&&activeTab==='video')await switchTab('memories');else syncMemoryContext(memoryViewContext());}catch{if(videoTopic)videoTopic.hidden=true;textAdd.hidden=true;}})();
 })();

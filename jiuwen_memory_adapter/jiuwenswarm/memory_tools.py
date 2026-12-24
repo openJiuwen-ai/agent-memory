@@ -25,7 +25,10 @@ VIDEO_SUBMIT_SCHEMA: dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
-            "uri": {"type": "string", "description": "Local file:/// video URI"},
+            "uri": {
+                "type": "string",
+                "description": "file:/// video URI readable by the memory service (no upload)",
+            },
             "project": {
                 "type": "string",
                 "description": "Project coordinate. Omit to use the current project, if set.",

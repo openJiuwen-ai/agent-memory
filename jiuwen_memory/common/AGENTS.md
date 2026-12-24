@@ -113,7 +113,7 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 
 视频 ASR 另支持 `asr.token_plan` 同步 DashScope 协议，复用本地音轨分段，段长最多 290 秒；
 JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统一返回视频相对时间。
-有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，
+仅将 HTTP 400 的 CLIENT_ERROR 且消息为 ASR_RESPONSE_HAVE_NO_WORDS 的分段视为无语音，其余请求错误继续报错。有转写文字但无有效时间戳必须失败，不伪造覆盖全段的时间。旧 OpenAI 默认 600 秒分段不变，
 具体远程服务可能有额外时长/文件大小限制。Token Plan 注册与协议实现在 `token_plan_asr.py`。
 
 - **委托真源单点选择**：委托存储由 Authorizer 选择。启用凭据委托绑定时，Security

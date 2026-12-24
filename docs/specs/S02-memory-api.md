@@ -1165,6 +1165,15 @@ Pre-flight WRITE 鉴权，不落盘。用于长耗时摄入任务入队前拒绝
 `UnsupportedCapabilityError`。这一步只做准入，不提交任务、不写入记忆。
 调用方可用规范化 URI 计算幂等键，再调用 `submit_ingest`。后台写入仍独立鉴权并验证文件。
 
+HTTP 和 Local 的 `GET /healthz` 仅在视频摄入可用时返回 `video_ingest: true`。
+Work 客户端在初始化后发现视频工具，旧服务省略该字段时保持关闭。
+`POST /v1/submit_ingest` 的 `source=video`、`content=file:///…` 指向服务端文件。
+Work 视频工具请求使用 `pipeline=video`，且 payload_id、source_ref 和元数据中的 payload_id
+均为项目与请求 URI 的视频标识。服务按请求身份、Scope 和项目执行准入，再按项目与规范化
+URI 重算这三个字段后入队。等价 URI 在同一 Scope 和项目内复用任务，查询使用相同 Scope
+调用 `/v1/job_status`。通用后台摄入保留调用方标识与后台文件校验。
+此路径不上传文件，也不授予额外目录权限。
+
 #### submit_ingest
 
 **状态：已实现**

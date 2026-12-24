@@ -6,6 +6,8 @@ from __future__ import annotations
 import dataclasses
 import inspect
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -35,6 +37,40 @@ from jiuwen_memory_entry.core import api_contract
 from jiuwen_memory_entry.core.api_contract import invoke_api
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("work_tool", [True, False])
+def test_video_ingest_canonicalizes_only_work_tool_identity(work_tool):
+    uri = "file:///media/%73ample.mp4"
+    canonical = "file:///media/sample.mp4"
+    project = "repo-a"
+    wire_id = api_contract.video_payload_id(project, uri) if work_tool else "custom-import"
+    api = SimpleNamespace(
+        prepare_video_ingest=Mock(return_value=canonical),
+        submit_ingest=Mock(return_value={}),
+    )
+    security = object()
+    scope = Scope(org="org", user="owner")
+    payload = {
+        "scope": dataclasses.asdict(scope), "source": "video", "content": uri,
+        "payload_id": wire_id, "source_ref": wire_id,
+        "system_metadata": {
+            "pipeline": "video", "project": project, "infer": True, "payload_id": wire_id,
+        },
+    }
+    invoke_api(api, "submit_ingest", payload, security)
+    if work_tool:
+        api.prepare_video_ingest.assert_called_once_with(
+            uri, scope, security=security, project=project,
+        )
+    else:
+        api.prepare_video_ingest.assert_not_called()
+    expected = api_contract.video_payload_id(project, canonical) if work_tool else wire_id
+    submitted = api.submit_ingest.call_args.kwargs
+    assert submitted["content"] == (canonical if work_tool else uri)
+    assert submitted["payload_id"] == submitted["source_ref"] == expected
+    assert submitted["system_metadata"] == {**payload["system_metadata"], "payload_id": expected}
+    assert submitted["security"] is security and submitted["scope"] == scope
 
 
 def test_http_method_registry_exactly_matches_memory_api() -> None:
