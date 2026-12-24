@@ -2031,7 +2031,7 @@ class LocalService:
         self._worker_check_failed = False
         self._listener = None
         self._swarm_suspended = False
-        self._shutdown_timer: threading.Timer | None = None
+        self._worker_monitor: threading.Thread | None = None
         self._shutdown_stage = ""
         self._swarm_pending: list[str] = []
         self.agent_connections = PortalAgentConnections(
@@ -2812,13 +2812,33 @@ class LocalService:
             _publish_swarm(self.home, self._swarm_generation, self.nonce, "ready")
             self._swarm_ready = True
 
-    def _arm_shutdown_timeout(self) -> None:
-        # Only the dedicated -m service may exit the process. Never exit an embedding host.
-        if __name__ != "__main__" or not self._swarm_generation or self._shutdown_timer:
+    def _monitor_worker(self, finished: threading.Event) -> None:
+        # A reload can block in the old runtime's close(). Keep both ownership
+        # detection and the single shutdown deadline independent of that thread.
+        while not self._stop.wait(0.1):
+            if finished.is_set():
+                return
+            if not self._can_serve():
+                break
+        if not finished.wait(_SWARM_SHUTDOWN_SECONDS):
+            self._shutdown_timeout()
+
+    @contextmanager
+    def _monitor_service_lifetime(self):
+        # Only a dedicated -m child may exit the process, never an embedding host.
+        if __name__ != "__main__" or not self._swarm_generation:
+            yield
             return
-        self._shutdown_timer = threading.Timer(_SWARM_SHUTDOWN_SECONDS, self._shutdown_timeout)
-        self._shutdown_timer.daemon = True
-        self._shutdown_timer.start()
+        finished = threading.Event()
+        self._worker_monitor = threading.Thread(
+            target=self._monitor_worker, args=(finished,), name="swarm-worker-monitor", daemon=True,
+        )
+        self._worker_monitor.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            self._worker_monitor.join()
 
     def _shutdown_timeout(self) -> None:
         # A blocked model call cannot be cancelled safely from another thread.
@@ -2838,7 +2858,6 @@ class LocalService:
         if self._swarm_suspended or not self._swarm_generation:
             return
         self.request_stop()
-        self._arm_shutdown_timeout()
         deadline = time.monotonic() + _AGENT_DRAIN_SECONDS
         # Let writers leave their item boundary and release sync.lock before rollback.
         while True:
@@ -2923,7 +2942,8 @@ class LocalService:
         drained = False
         try:
             while not self._stop.is_set():
-                self._check_worker()
+                if self._worker_monitor is None or not self._swarm_ready:
+                    self._check_worker()
                 if self._stop.is_set():
                     return
                 with self._portal_import_activity.lock:
@@ -2948,7 +2968,6 @@ class LocalService:
             self._reloading = True
             if self._stop.is_set() and self._swarm_generation and not drained:
                 self._shutdown_stage = "in_flight"
-                self._arm_shutdown_timeout()
                 self._drain()
                 self._shutdown_stage = ""
 
@@ -2990,14 +3009,12 @@ class LocalService:
                 ticket.unlink(missing_ok=True)
             code = None
             try:
-                # A crash can leave temporary credentials even on the next manual start.
-                _suspend_clients(self.home, before_start=True)
-                code = self._serve()
+                with self._monitor_service_lifetime():
+                    # A crash can leave temporary credentials even on the next manual start.
+                    _suspend_clients(self.home, before_start=True)
+                    code = self._serve()
                 return code
             finally:
-                if self._shutdown_timer:
-                    self._shutdown_timer.cancel()
-                    self._shutdown_timer.join()
                 if generation:
                     state = "closed" if code == 0 else "failed"
                     try:
@@ -3292,7 +3309,9 @@ class LocalService:
             try:
                 httpd.server_close()
             finally:
+                self._shutdown_stage = "runtime_close"
                 server.close(wait=True)
+                self._shutdown_stage = ""
                 self._httpd = None
                 self._server = None
                 self._space_maintenance = None
@@ -3317,7 +3336,7 @@ class LocalService:
         self._portal_import_activity.finish_close(prepared)
         # A synchronous HTTP write may still own the runtime after the initial drain.
         # Only the dedicated service has a process deadline bounding this final wait.
-        if self._shutdown_timer:
+        if self._worker_monitor is not None and self._stop.is_set():
             self._shutdown_stage = "in_flight"
             while self._in_flight:
                 time.sleep(0.02)

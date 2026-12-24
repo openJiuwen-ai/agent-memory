@@ -10,13 +10,14 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
+from pathlib import Path
 from tomllib import load as load_toml
 
 import pytest
 import yaml
 
 from jiuwen_memory.api import ConflictError, Scope
-from jiuwen_memory_entry.local import cli, discovery, install
+from jiuwen_memory_entry.local import cli, discovery, install, swarm
 from jiuwen_memory_entry.local._swarm import _held, _read
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import _SWARM_GENERATION, _SWARM_SESSION, _confirm_stopping
@@ -89,6 +90,95 @@ os._exit(42)
     assert not (home.run_dir / _SWARM_SESSION).exists()
 
 
+def _wait_for_child(child, condition):
+    deadline = time.monotonic() + 60
+    while not condition():
+        assert child.poll() is None, child.returncode
+        assert time.monotonic() < deadline, "child did not reach the expected state"
+        time.sleep(0.05)
+
+
+def test_worker_crash_while_reload_waits_for_shared_recall(home):
+    """Kill the lock owner only after the service enters a real blocking executor close."""
+    worker_code = """
+import sys
+from pathlib import Path
+from jiuwen_memory_entry.local.locks import file_lock
+
+run = Path(sys.argv[1])
+with file_lock(run / "swarm-worker.lock"):
+    (run / "worker-session.json").write_text('{"generation":"reload"}', encoding="utf-8")
+    sys.stdin.buffer.read()
+"""
+    service_code = """
+import runpy
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+from jiuwen_memory_entry.local.hooks import RecallExecutor
+
+marker = Path(sys.argv[1]) / "run" / "closing"
+close = RecallExecutor.close
+
+
+def stalled_close(self, *, wait=False):
+    if wait:
+        self.start(lambda: threading.Event().wait(60))
+        patch("__main__._SWARM_SHUTDOWN_SECONDS", 1).start()
+        marker.touch()
+    close(self, wait=wait)
+
+
+RecallExecutor.close = stalled_close
+runpy.run_module("jiuwen_memory_entry.local.service", run_name="__main__", alter_sys=True)
+"""
+    token = install.step_token(home, install.Installation(
+        "reload-test", "jiuwenswarm", "reload-test", Scope(org="local", user="test"), "default",
+    ))
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    # Keep the actual process handles, not the Windows venv redirector's handles.
+    python = sys.executable
+    worker_env = os.environ.copy()
+    if os.name == "nt" and sys.base_prefix != sys.prefix:
+        python = str(Path(sys.base_prefix) / "python.exe")
+        worker_env["__PYVENV_LAUNCHER__"] = sys.executable
+    with subprocess.Popen(
+        [python, "-c", worker_code, str(home.run_dir)], env=worker_env, stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL, creationflags=flags,
+    ) as worker:
+        _wait_for_child(worker, (home.run_dir / _SWARM_SESSION).exists)
+        env = discovery.service_env(home)
+        env[_SWARM_GENERATION] = "reload"
+        if python != sys.executable:
+            env["__PYVENV_LAUNCHER__"] = sys.executable
+        with subprocess.Popen(
+            [python, "-c", service_code, str(home.root)], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, creationflags=flags,
+        ) as child:
+            try:
+                _wait_for_child(
+                    child, lambda: _read(home, "swarm-result.json").get("state") == "ready",
+                )
+                live = discovery.live_discovery(home)
+                assert live and live.pid == child.pid
+                ServiceClient(live, token).reload()
+                _wait_for_child(child, (home.run_dir / "closing").exists)
+                assert _held(home, "local-server.lock")
+                worker.kill()
+                worker.wait(timeout=5)
+                assert child.wait(timeout=5) == 1
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+    result = _read(home, "swarm-result.json")
+    assert result.get("instance_nonce") == live.instance_nonce
+    assert result.get("state") == "failed"
+    assert {"shutdown_timeout", "runtime_close"} <= set(result.get("pending", []))
+    assert not _held(home, "local-server.lock")
+
+
 def test_stalled_sync_exits_at_worker_deadline_and_recovers_on_restart(home):
     """Exercise the dedicated process and real shutdown timer with a non-returning call."""
     # A crashed Dreaming scheduler would make restart wait for its unrelated lease.
@@ -134,11 +224,9 @@ runpy.run_module("jiuwen_memory_entry.local.service", run_name="__main__", alter
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         ) as child:
             try:
-                deadline = time.monotonic() + 60
-                while child.poll() is None and time.monotonic() < deadline:
-                    if _read(home, "swarm-result.json").get("state") == "ready":
-                        break
-                    time.sleep(0.05)
+                _wait_for_child(
+                    child, lambda: _read(home, "swarm-result.json").get("state") == "ready",
+                )
                 live = discovery.live_discovery(home)
                 assert live and live.home == home.canonical
                 assert store.get("a" * 32, "codex-test").get("state") == "running"
@@ -522,15 +610,24 @@ def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_c
     assert codex_config.read_text(encoding="utf-8").strip() == 'model = "user-choice"'
 
 
-def test_swarm_timeout_kills_only_owned_server(home):
-    from jiuwen_memory_entry.local.swarm import SwarmLocalService
+def test_swarm_timeout_kills_only_owned_server(home, monkeypatch):
+    children = []
 
+    def track_launch(directory, *, swarm_process, **options):
+        def register(child):
+            children.append(child)
+            swarm_process(child)
+
+        return discovery.ensure_service(directory, swarm_process=register, **options)
+
+    monkeypatch.setattr(swarm, "ensure_service", track_launch)
     home = MemoryHome(home.root.with_name("managed-agent-memory"))
     _initialize(home, swarm_managed=True)
-    owner = SwarmLocalService(home)
+    owner = swarm.SwarmLocalService(home)
     instance = owner.start()
-    child = owner._processes[-1]
+    child = children[-1]
     assert child.pid == instance.pid and child.poll() is None
-    assert owner.close(timeout=0)["state"] == "killed"
+    outcome = owner.close(timeout=0)
+    assert outcome.get("state") == "killed"
     assert child.poll() is not None
     assert not _held(home, "local-server.lock")

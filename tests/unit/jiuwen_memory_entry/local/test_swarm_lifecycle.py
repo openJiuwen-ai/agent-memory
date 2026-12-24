@@ -24,6 +24,7 @@ from jiuwen_memory_entry.local import (
     portal_agents,
     portal_imports,
     scan,
+    swarm,
 )
 from jiuwen_memory_entry.local import (
     service as service_module,
@@ -97,6 +98,81 @@ def _install(home, host="codex", profile=""):
     )
     token = install.step_token(home, record)
     return _update_record(home, record, state=install.STATE_CONNECTED), token
+
+
+def test_owner_close_without_a_launch_has_nothing_to_clean(home):
+    owner = swarm.SwarmLocalService(home)
+    assert owner.closed_status() is None
+    assert owner.close(timeout=0) == {"state": "closed", "pending": []}
+
+
+def test_owner_acknowledges_only_its_own_completed_cleanup(home, monkeypatch):
+    child = Mock()
+    child.poll.return_value = None
+    instance = discovery.Discovery(
+        os.getpid(), 42, 1, "current", home.canonical, 1, started_by_worker=True,
+    )
+
+    def start(_home, *, swarm_process, **kwargs):
+        swarm_process(child)
+        return instance
+
+    _write_private(home.run_dir / _SWARM_SESSION, '{"generation":"worker"}')
+    monkeypatch.setattr(swarm, "ensure_service", start)
+    owner = swarm.SwarmLocalService(home)
+    assert owner.start() is instance
+    owner.request_stop()
+    _publish_swarm(home, "worker", "current", "closed", pending=[])
+    assert owner.closed_status() is None
+    child.poll.return_value = 0
+    with file_lock(home.run_dir / "local-server.lock"):
+        assert owner.closed_status() is None
+    _publish_swarm(home, "worker", "previous", "closed", pending=[])
+    assert owner.closed_status() is None
+    _publish_swarm(home, "worker", "current", "failed", pending=["client_cleanup"])
+    with pytest.raises(discovery.ServiceUnavailable, match="client_cleanup"):
+        owner.closed_status()
+    _publish_swarm(home, "worker", "current", "closed", pending=[])
+    assert owner.close(timeout=0) == _read(home, "swarm-result.json")
+
+
+@pytest.mark.parametrize("exit_code", [1, 0])
+def test_owner_cannot_confirm_child_that_exited_before_ready(home, monkeypatch, exit_code):
+    def fail_start(_home, *, swarm_process, **kwargs):
+        child = Mock()
+        child.poll.return_value = exit_code
+        swarm_process(child)
+        raise discovery.ServiceUnavailable("startup failed")
+
+    # Neither process exit nor the last service's clean result confirms this launch.
+    _publish_swarm(home, "previous", "old", "closed", pending=[])
+    monkeypatch.setattr(swarm, "ensure_service", fail_start)
+    owner = swarm.SwarmLocalService(home)
+    with pytest.raises(discovery.ServiceUnavailable, match="startup failed"):
+        owner.start()
+    owner.request_stop()
+    assert owner.closed_status() == {"state": "unconfirmed"}
+    assert owner.close(timeout=0) == {"state": "unconfirmed"}
+
+
+def test_owner_stop_before_child_registration_does_not_acknowledge_close(home, monkeypatch):
+    owner = swarm.SwarmLocalService(home)
+    child = Mock()
+    child.poll.side_effect = [None, 1]
+
+    def delayed_start(_home, *, swarm_process, **kwargs):
+        owner.request_stop()
+        assert owner.closed_status() is None
+        assert owner.close(timeout=0) == {"state": "unconfirmed"}
+        swarm_process(child)
+        raise discovery.ServiceUnavailable("start cancelled")
+
+    monkeypatch.setattr(swarm, "ensure_service", delayed_start)
+    with pytest.raises(discovery.ServiceUnavailable, match="start cancelled"):
+        owner.start()
+    child.kill.assert_called_once_with()
+    child.wait.assert_called_once_with(timeout=2)
+    assert owner.closed_status() == {"state": "unconfirmed"}
 
 
 def test_worker_identity_uses_generation_and_lock_not_pid(home):

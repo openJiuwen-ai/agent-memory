@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-import time
 import subprocess
+import time
 from contextlib import ExitStack
+from threading import Lock
 
 from jiuwen_memory_entry.local._swarm import _held, _owner, _read
 from jiuwen_memory_entry.local.discovery import Discovery, ServiceUnavailable, ensure_service
@@ -24,14 +25,18 @@ class SwarmLocalService:
         self.instance: Discovery | None = None
         self.generation = ""
         self._worker = ExitStack()
+        self._starting = Lock()
         self._stopping = False
         self._forced = False
         self._processes: list[subprocess.Popen] = []
 
     def start(self, *, timeout: float = 120.0) -> Discovery:
-        if self._stopping:
-            raise ServiceUnavailable("the Swarm memory owner is stopping")
-        if self.instance is None:
+        # Stop must remain non-blocking even before the first process is registered.
+        with self._starting:
+            if self._stopping:
+                raise ServiceUnavailable("the Swarm memory owner is stopping")
+            if self.instance is not None:
+                return self.instance
             try:
                 instance = ensure_service(
                     self.home, timeout=timeout, swarm_worker=self._worker,
@@ -39,13 +44,15 @@ class SwarmLocalService:
                 )
                 if not instance.started_by_worker:
                     self._worker.close()
-                    raise ServiceUnavailable("managed Swarm memory cannot adopt an external service")
-                self.instance = instance
+                    raise ServiceUnavailable(
+                        "managed Swarm memory cannot adopt an external service"
+                    )
                 self.generation = _owner(self.home)
+                self.instance = instance
+                return instance
             finally:
                 if self._stopping:
                     self._worker.close()
-        return self.instance
 
     def _remember_process(self, process: subprocess.Popen) -> None:
         self._processes.append(process)
@@ -85,20 +92,24 @@ class SwarmLocalService:
 
     def closed_status(self) -> dict | None:
         """Read one acknowledgement without blocking a host's cancellation budget."""
-        if self.instance is None:
-            if not self._stopping or any(p.poll() is None for p in self._processes):
-                return None
-            return {"state": "closed", "pending": []}
-        if any(p.poll() is None for p in self._processes):
+        if self._starting.locked() or any(p.poll() is None for p in self._processes):
             return None
+        if self.instance is None:
+            if not self._stopping:
+                return None
+            # Without a ready identity even an exit code of zero cannot confirm cleanup.
+            if self._processes:
+                return {"state": "unconfirmed"}
+            return {"state": "closed", "pending": []}
         status = _read(self.home, "swarm-result.json")
-        if (
-            status.get("generation") == self.generation
-            and status.get("instance_nonce") == self.instance.instance_nonce
-            and status.get("state") in {"closed", "failed"}
-            and not _held(self.home, "local-server.lock")
-        ):
-            if status["state"] != "closed" or status.get("pending"):
-                raise ServiceUnavailable("Swarm memory cleanup incomplete: " + str(status.get("pending", [])))
-            return status
-        return None
+        if status.get("generation") != self.generation:
+            return None
+        if status.get("instance_nonce") != self.instance.instance_nonce:
+            return None
+        state = status.get("state")
+        if state not in {"closed", "failed"} or _held(self.home, "local-server.lock"):
+            return None
+        pending = status.get("pending", [])
+        if state != "closed" or pending:
+            raise ServiceUnavailable(f"Swarm memory cleanup incomplete: {pending}")
+        return status

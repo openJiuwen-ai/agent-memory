@@ -18,6 +18,9 @@ Swarm Worker 可通过 `jiuwen_memory_entry.local.swarm.SwarmLocalService(home)`
 专属实例。`start(timeout=...)` 不接管已运行的服务；内部所有权栈只用于该 Worker。
 `request_stop()` 释放所有权锁，`closed_status()` 非阻塞核对，`close(timeout=...)` 有界等待。
 超时后通过原始进程句柄强杀仍存活的托管子进程并等待退出，返回 killed。进程已退出且无确认时返回 unconfirmed。
+启动仍在进行时，`closed_status()` 返回 `None`，即使此时尚未登记子进程句柄。
+启动已经结束且从未创建子进程时，关闭可直接返回 `closed` 和空的 `pending`。
+已登记的子进程全部退出但未取得本次启动确认时，关闭返回 `unconfirmed`，即使退出码为 0。
 清理成功要求原始子进程已退出、服务锁已释放，且 `swarm-result.json` 的 generation 和
 instance_nonce 与该句柄一致，state 为 closed、pending 为空；failed 或未完成项不报告成功。
 底层 `ensure_service(..., swarm_worker=stack, swarm_process=callback)` 可向宿主提供原始
@@ -435,7 +438,9 @@ Worker 释放锁或异常退出时，其启动的服务停止接入，仅撤销�
 退出期间，仍在监听的服务以 HTTP 503 拒绝新请求。`/local/health` 的停服响应保留
 原 PID、目录和实例随机标识供核对，无法证明服务身份时禁止强制停止。
 进入停服后到达的请求不参与排空。运行锁释放后方可确认停服完成并重新启动。
-Worker 启动的 AM 服务子进程进入停服后最多收尾 30 秒。超时尽量写入 `failed`，
+Worker 启动的 AM 服务子进程进入停服后最多收尾 30 秒。重载期间持续检测 Worker，
+即使旧运行时关闭受阻，也要在检测到失联时开始计时。正常重载本身不触发停服时限。
+超时尽量写入 `failed`，
 `pending` 包含 `shutdown_timeout` 及已知未完成项，随后仅该子进程自行异常退出。
 下次启动按中断恢复，不能把超时当作配置已还原或在途写入已完成。用户独立启动的服务不受此期限约束。
 保留同步授权的暂挂、恢复失败及待清理安装不参与定时同步。待清理期间禁止更改该安装的 Hooks。

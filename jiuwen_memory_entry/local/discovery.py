@@ -306,7 +306,9 @@ def _launch(
                                   if line.partition("=")[0].strip().lower() == "home"), "")
                 base = Path(home_line.partition("=")[2].strip()) / executable.name
                 if not base.is_absolute() or not base.is_file():
-                    raise ServiceUnavailable("Cannot locate the managed LocalServer base interpreter")
+                    raise ServiceUnavailable(
+                        "Cannot locate the managed LocalServer base interpreter"
+                    )
                 env["__PYVENV_LAUNCHER__"] = str(executable)
                 command[0] = str(base)
     env[_DETACHED_ENV] = detached
