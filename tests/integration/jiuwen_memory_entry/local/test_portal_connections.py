@@ -7,6 +7,7 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -130,9 +131,9 @@ def agent_launcher(tmp_path, host):
     return launcher
 
 
-@pytest.fixture
-def service(tmp_path, monkeypatch):
-    home = MemoryHome(tmp_path / "memory")
+@contextmanager
+def _local_service(tmp_path, monkeypatch, *, prefix=""):
+    home = MemoryHome(tmp_path / f"{prefix}memory")
     for variable in HOST_HOME_VARIABLES:
         monkeypatch.setenv(variable, str(tmp_path / variable))
     monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(tmp_path / "workbuddy-project"))
@@ -140,7 +141,7 @@ def service(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     init_home(
         home,
-        document_root=tmp_path / "documents",
+        document_root=tmp_path / f"{prefix}documents",
         model=ModelSettings(
             llm_base_url="http://127.0.0.1:1/v1",
             llm_model="offline",
@@ -149,8 +150,14 @@ def service(tmp_path, monkeypatch):
         ),
     )
     _local_only(home.service_config)
-    with running_service(home, tmp_path / "resident.log") as discovery:
+    with running_service(home, tmp_path / f"{prefix}resident.log") as discovery:
         yield home, discovery
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    with _local_service(tmp_path, monkeypatch) as value:
+        yield value
 
 
 @contextmanager
@@ -427,8 +434,7 @@ class Browser:
         assert code == 200, data
         return data
 
-    def perform(self, action, *, expected_issues=(), **kwargs):
-        result = self.agents(action, **kwargs)
+    def _wait_for_agent_action(self, action, result):
         deadline = time.monotonic() + 100
         while result["busy"]:
             assert time.monotonic() < deadline, f"{action} did not finish"
@@ -442,6 +448,16 @@ class Browser:
                 continue
             assert code == 200, data
             result = data
+        return result
+
+    def perform(self, action, *, expected_issues=(), confirm_replacement=False, **kwargs):
+        result = self._wait_for_agent_action(action, self.agents(action, **kwargs))
+        if confirm_replacement and result["issues"] == ["replacement_required"]:
+            token = result["confirmation"]["replacement_token"]
+            result = self._wait_for_agent_action(
+                action,
+                self.agents(action, replace=True, replacement_token=token, **kwargs),
+            )
         assert result["issues"] == list(expected_issues)
         return {(c["host"], c["variant"]): c for c in result["clients"]}
 
@@ -844,7 +860,7 @@ def hermes_reconnect_portal(request, tmp_path, monkeypatch):
 
 
 @pytest.mark.timeout(180)
-def test_hermes_curated_skill_survives_real_portal_reconnect(
+def test_hermes_modified_skill_requires_and_applies_real_portal_replacement(
     hermes_reconnect_portal, tmp_path
 ):
     portal_kind, browser, home, discovery = hermes_reconnect_portal
@@ -903,7 +919,7 @@ def test_hermes_curated_skill_survives_real_portal_reconnect(
     cards = browser.perform(
         "connect",
         target=cards["hermes", "work"]["target"],
-        expected_issues=("kept_modified_skill",),
+        confirm_replacement=True,
     )
     assert cards["hermes", "work"]["status"] == "connected"
     assert cards["hermes", "work"]["target"] == install_id
@@ -916,23 +932,23 @@ def test_hermes_curated_skill_survives_real_portal_reconnect(
         target=cards["hermes", "work"]["verify_target"],
     )["hermes", "work"]
     assert verified["status"] == "connected"
-    assert skill.read_bytes() == skill_before
-    assert manifest.read_bytes() == manifest_before
+    assert "curator note" not in skill.read_text(encoding="utf-8")
+    assert skill.is_file() and manifest.is_file()
 
     cards = browser.perform(
         "disconnect",
         target=install_id,
-        expected_issues=("kept_changes",),
     )
     assert cards["hermes", "work"]["status"] == "disconnected"
     assert mcp_launch() is None
     assert not token_active(token_db, new_token)
-    assert skill.read_bytes() == skill_before
-    assert manifest.read_bytes() == manifest_before
+    assert not skill.exists()
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
 def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, monkeypatch, host):
+    (tmp_path / "empty-home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     agent_launcher(tmp_path, "codex")
     if host == "::1":
         try:
@@ -944,7 +960,12 @@ def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, mon
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "state"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
-    for name in ("JIUWEN_DSH_HOME", "JIUWEN_WORKBUDDY_HOME", "JIUWEN_CODEBUDDY_HOME"):
+    for name in (
+        "JIUWEN_DSH_HOME",
+        "JIUWEN_HERMES_HOME",
+        "JIUWEN_WORKBUDDY_HOME",
+        "JIUWEN_CODEBUDDY_HOME",
+    ):
         (tmp_path / name).touch()
     config = tmp_path / "JIUWEN_CODEX_HOME" / "config.toml"
     config.parent.mkdir()
@@ -970,6 +991,7 @@ def test_http_portal_without_config_keeps_connection_after_restart(tmp_path, mon
         assert config.read_text(encoding="utf-8") == original
 
 
+@pytest.mark.timeout(180)
 def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
     agent_launcher(tmp_path, "codex")
     from mcp import ClientSession, StdioServerParameters
@@ -1009,18 +1031,24 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         expected_endpoint = urljoin(selected.base, "/portal/agent-mcp")
         assert launch["env"]["JIUWEN_MEMORY_HTTP_URL"] == expected_endpoint
 
-        async def mcp_write_and_search(stderr):
+        async def mcp_write_and_search(stderr, launch_config, text):
             async with asyncio.timeout(30):
-                async with stdio_client(StdioServerParameters(**launch), errlog=stderr) as streams:
-                    async with ClientSession(*streams) as mcp:
-                        await mcp.initialize()
-                        written = await mcp.call_tool("agent_memory_add", {"content": marker})
-                        assert not written.isError and marker in written.content[0].text
-                        hits = await mcp.call_tool("agent_memory_search", {"query": marker})
-                        assert not hits.isError and marker in hits.content[0].text
+                params = StdioServerParameters(**launch_config)
+                async with (
+                    stdio_client(params, errlog=stderr) as streams,
+                    ClientSession(*streams) as mcp,
+                ):
+                    await mcp.initialize()
+                    written = await mcp.call_tool("agent_memory_add", {"content": text})
+                    assert not written.isError and text in written.content[0].text
+                    hits = await mcp.call_tool("agent_memory_search", {"query": text})
+                    assert not hits.isError and text in hits.content[0].text
 
-        with (tmp_path / "http-codex-mcp.log").open("w", encoding="utf-8") as stderr:
-            asyncio.run(mcp_write_and_search(stderr))
+        def write_and_search(launch_config, text):
+            with (tmp_path / "http-codex-mcp.log").open("a", encoding="utf-8") as stderr:
+                asyncio.run(mcp_write_and_search(stderr, launch_config, text))
+
+        write_and_search(launch, marker)
 
         for browser, expected, absent in (
             (selected, marker, control), (other, control, marker),
@@ -1035,6 +1063,51 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         headers = {"Authorization": f"Bearer {token}"}
         assert Browser(other.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
         assert Browser(selected.base).post("/portal/agent-mcp/list", {}, **headers)[0] == 404
+
+        other_card = other.perform(
+            "enable", expected_issues=["connect_failed:codex:host_config_conflict"]
+        )["codex", ""]
+        assert other_card["status"] == "failed"
+        assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"] == {
+            "jiuwen-memory": launch,
+        }
+        other_card = other.perform(
+            "connect", target=other_card["target"], confirm_replacement=True
+        )["codex", ""]
+        assert other_card["status"] == "connected"
+        assert other_card["target"] != codex["target"]
+        other_launch = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]
+        assert other_launch["jiuwen-memory"]["env"]["JIUWEN_MEMORY_HTTP_URL"] == urljoin(
+            other.base, "/portal/agent-mcp"
+        )
+        assert "JIUWEN_MEMORY_HOME" not in other_launch["jiuwen-memory"]["env"]
+        switched_marker = f"switched portal {uuid4()}"
+        write_and_search(other_launch["jiuwen-memory"], switched_marker)
+        current = selected.perform("status")["codex", ""]
+        assert current["status"] == "not_connected"
+        assert "verify_target" not in current
+        selected.perform(
+            "connect", target=current["target"], expected_issues=["replacement_required"],
+        )
+        assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"] == other_launch
+        restored = selected.perform(
+            "connect", target=current["target"], confirm_replacement=True
+        )["codex", ""]
+        assert restored["target"] == codex["target"] and restored["status"] == "connected"
+        restored_launch = tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]
+        assert restored_launch == {"jiuwen-memory": launch}
+        assert other.perform("status")["codex", ""]["status"] == "not_connected"
+        assert (directory / "installs" / codex["target"] / "token").read_text().strip() == token
+        restored_marker = f"restored portal {uuid4()}"
+        write_and_search(restored_launch["jiuwen-memory"], restored_marker)
+        for browser, expected, absent in (
+            (selected, restored_marker, switched_marker), (other, switched_marker, restored_marker),
+        ):
+            code, result = browser.call("list", {"extensions": {"personal": {}}})
+            assert code == 200, result
+            items = json.dumps(result["items"])
+            assert expected in items and absent not in items, result
+
         selected.perform("disconnect", target=codex["target"])
         assert Browser(selected.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
         assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(original)
@@ -1042,7 +1115,9 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert not default_home.service_config.exists()
 
 
-def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatch):
+def test_http_portal_unowned_skill_requires_confirmation_before_any_write(
+    tmp_path, monkeypatch
+):
     agent_launcher(tmp_path, "codex")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
@@ -1050,7 +1125,11 @@ def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatc
     codex = tmp_path / "JIUWEN_CODEX_HOME"
     codex.mkdir()
     config = codex / "config.toml"
-    original = 'model = "keep"\n'
+    original = (
+        'model = "keep"\n'
+        '[mcp_servers.jiuwen-memory]\nurl = "http://127.0.0.1:54321/mcp"\n'
+        '[mcp_servers.other]\ncommand = "another-tool"\n'
+    )
     config.write_text(original, encoding="utf-8")
     skill = codex / "skills" / "jiuwen-memory" / "SKILL.md"
     skill.parent.mkdir(parents=True)
@@ -1061,11 +1140,10 @@ def test_http_portal_failed_skill_removes_the_new_mcp_entry(tmp_path, monkeypatc
         codex_card = browser.perform(
             "connect",
             target=cards["codex", ""]["target"],
-            expected_issues=["connect_failed:codex:skill_config_conflict"],
+            expected_issues=["replacement_required"],
         )["codex", ""]
 
-    assert codex_card["status"] == "failed"
-    assert codex_card["issue"] == "skill_config_conflict"
+    assert codex_card["status"] == "available"
     assert config.read_text(encoding="utf-8") == original
     assert skill.read_text(encoding="utf-8") == "user-owned skill\n"
 
@@ -1258,7 +1336,9 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
 
 
 def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch):
-    agent_launcher(tmp_path, "workbuddy")
+    programs = tmp_path / "test-installers"
+    programs.mkdir()
+    agent_launcher(programs, "workbuddy")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(tmp_path / "memory-home"))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
@@ -1566,13 +1646,20 @@ def _check_session_import(tmp_path, host, variant, source_path):
 
 
 def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeypatch):
+    (tmp_path / "empty-home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     agent_launcher(tmp_path, "codex")
     default_home = MemoryHome(tmp_path / "resident-default")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(default_home.root))
     for name in HOST_HOME_VARIABLES:
         monkeypatch.setenv(name, str(tmp_path / name))
     # Keep installed desktop products out of this isolated test.
-    for name in ("JIUWEN_DSH_HOME", "JIUWEN_WORKBUDDY_HOME", "JIUWEN_CODEBUDDY_HOME"):
+    for name in (
+        "JIUWEN_DSH_HOME",
+        "JIUWEN_HERMES_HOME",
+        "JIUWEN_WORKBUDDY_HOME",
+        "JIUWEN_CODEBUDDY_HOME",
+    ):
         (tmp_path / name).touch()
     config = tmp_path / "auto.yml"
     memory = document_config(tmp_path / "memory")
@@ -1594,6 +1681,7 @@ def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeyp
         browser.perform("disconnect", target=selected["target"])
     hermes = tmp_path / "JIUWEN_HERMES_HOME" / "config.yaml"
     agent_launcher(tmp_path, "hermes")
+    hermes.parent.unlink()
     hermes.parent.mkdir()
     hermes.write_text("model: keep\n", encoding="utf-8")
     record_scan_start(state, time.time() - SCAN_INTERVAL - 1)
@@ -1858,8 +1946,15 @@ def test_operator_connects_and_disconnects_in_one_browser_session(service, tmp_p
 def test_cli_scan_reconnects_a_portal_disconnected_agent(
     service, tmp_path, monkeypatch, capsys
 ):
+    (tmp_path / "empty-home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     agent_launcher(tmp_path, "codex")
-    for name in ("JIUWEN_DSH_HOME", "JIUWEN_WORKBUDDY_HOME", "JIUWEN_CODEBUDDY_HOME"):
+    for name in (
+        "JIUWEN_DSH_HOME",
+        "JIUWEN_HERMES_HOME",
+        "JIUWEN_WORKBUDDY_HOME",
+        "JIUWEN_CODEBUDDY_HOME",
+    ):
         (tmp_path / name).touch()
     home, discovery = service
     codex = tmp_path / "JIUWEN_CODEX_HOME"
@@ -1893,6 +1988,7 @@ def test_cli_scan_reconnects_a_portal_disconnected_agent(
     save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
     hermes = tmp_path / "JIUWEN_HERMES_HOME"
     agent_launcher(tmp_path, "hermes")
+    hermes.unlink()
     hermes.mkdir()
     (hermes / "config.yaml").write_text("model: offline\n", encoding="utf-8")
     assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
@@ -2262,6 +2358,147 @@ def test_operator_connects_dsh_web_added_after_default_cli_install(service, tmp_
     assert cards["dsh", "web"]["status"] == "connected"
     assert web_id != desktop_id and web_id in (web / "cordis.patch.yml").read_text()
     assert (desktop / "cordis.patch.yml").read_bytes() == desktop_patch
+
+
+@pytest.mark.timeout(180)
+def test_portal_replaces_codex_settings_after_local_service_is_redeployed(tmp_path, monkeypatch):
+    agent_launcher(tmp_path, "codex")
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    config = codex / "config.toml"
+    config.write_text('model = "keep"\n', encoding="utf-8")
+    hooks = codex / "hooks.json"
+    key = ("codex", "")
+
+    with _local_service(tmp_path, monkeypatch) as (home, discovery):
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        target = browser.perform("scan")[key]["target"]
+        old = browser.perform("connect", target=target)[key]
+        assert old["status"] == "connected"
+        assert old["target"] in hooks.read_text(encoding="utf-8")
+    shutil.rmtree(home.root)
+
+    with _local_service(tmp_path, monkeypatch) as (home, discovery):
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        target = browser.perform("scan")[key]["target"]
+        before = config.read_bytes(), hooks.read_bytes()
+        browser.perform("connect", target=target, expected_issues=["replacement_required"])
+        assert (config.read_bytes(), hooks.read_bytes()) == before
+        new = browser.perform("connect", target=target, confirm_replacement=True)[key]
+        assert new["status"] == "connected" and new["target"] != old["target"]
+        actual = tomllib.loads(config.read_text(encoding="utf-8"))
+        assert actual["model"] == "keep"
+        launch = actual["mcp_servers"]["jiuwen-memory"]
+        assert launch["env"]["JIUWEN_MEMORY_INSTALL"] == new["target"]
+        assert Path(launch["env"]["JIUWEN_MEMORY_HOME"]) == home.root.resolve()
+        assert old["target"] not in hooks.read_text(encoding="utf-8")
+        assert new["target"] in hooks.read_text(encoding="utf-8")
+
+
+@pytest.mark.timeout(180)
+def test_dsh_web_becomes_ready_and_reconnects_without_service_restart(
+    tmp_path, monkeypatch, capsys
+):
+    for variable in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / variable.casefold()))
+    with _local_service(tmp_path, monkeypatch) as (home, discovery):
+        web = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "web"
+        web.mkdir(parents=True)
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        assert cli.main(["portal", "--home", str(home.root)]) == 0
+        browser.bootstrap(capsys.readouterr().out.strip())
+
+        cards = browser.perform("scan")
+        assert cards["dsh", "web"]["status"] == "not_ready"
+        assert cards["dsh", "web"]["issue"] == "client_not_installed"
+        assert not cards["dsh", "web"]["target"]
+
+        agent_launcher(tmp_path, "dsh")
+        cards = browser.perform("scan")
+        assert cards["dsh", "web"]["status"] == "available"
+        cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+        assert cards["dsh", "web"]["status"] == "connected"
+        install_id = cards["dsh", "web"]["target"]
+
+        cards = browser.perform("disconnect", target=install_id)
+        assert cards["dsh", "web"]["status"] == "disconnected"
+        save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+        assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+        capsys.readouterr()
+        record = _load_install(home, install_id)
+        assert record is not None and record.state == "disconnected"
+
+        cards = browser.perform("scan")
+        assert cards["dsh", "web"]["status"] == "disconnected"
+        cards = browser.perform("connect", target=cards["dsh", "web"]["target"])
+        assert cards["dsh", "web"]["status"] == "connected"
+        assert cards["dsh", "web"]["target"] == install_id
+
+        with _local_service(tmp_path, monkeypatch, prefix="other-") as other_service:
+            other_home, other_discovery = other_service
+            other = Browser(f"http://127.0.0.1:{other_discovery.port}")
+            assert cli.main(["portal", "--home", str(other_home.root)]) == 0
+            other.bootstrap(capsys.readouterr().out.strip())
+            key = ("dsh", "web")
+            target = other.perform("scan")[key]["target"]
+            switched = other.perform(
+                "connect", target=target, confirm_replacement=True
+            )[key]
+            assert switched["status"] == "connected" and switched["target"] != install_id
+            patch_path = web / "cordis.patch.yml"
+            switch_patch = yaml.safe_load(patch_path.read_text(encoding="utf-8"))
+            assert len(switch_patch) == 1 and len(switch_patch[0]["insert"]) == 1
+            config = switch_patch[0]["insert"][0]["config"]
+            assert Path(config["env"]["JIUWEN_MEMORY_HOME"]) == other_home.root.resolve()
+
+            current = browser.perform("status")[key]
+            assert current["status"] == "not_connected" and "verify_target" not in current
+            restored = browser.perform(
+                "connect", target=current["target"], confirm_replacement=True
+            )[key]
+            assert restored["status"] == "connected" and restored["target"] == install_id
+            switch_patch = yaml.safe_load(patch_path.read_text(encoding="utf-8"))
+            assert len(switch_patch) == 1 and len(switch_patch[0]["insert"]) == 1
+            config = switch_patch[0]["insert"][0]["config"]
+            assert Path(config["env"]["JIUWEN_MEMORY_HOME"]) == home.root.resolve()
+            assert other.perform("status")[key]["status"] == "not_connected"
+
+
+def test_portal_reconnect_reuses_proven_disconnected_residue(service, tmp_path):
+    agent_launcher(tmp_path, "hermes")
+    home, discovery = service
+    profile = Path(os.environ["JIUWEN_HERMES_HOME"]) / "profiles" / "work"
+    profile.mkdir(parents=True)
+    config = profile / "config.yaml"
+    config.write_text("model: keep\n", encoding="utf-8")
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(operator_url(home))
+
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["hermes", "work"]["target"])
+    install_id = cards["hermes", "work"]["target"]
+    token_path = home.installs_dir / install_id / "token"
+    old_token = token_path.read_bytes()
+    previous = _load_install(home, install_id)
+    assert previous is not None
+    store = LocalTokenStore(str(home.data_dir / "tokens.db"))
+    try:
+        store.revoke(install_id)
+    finally:
+        store.close()
+    _update_record(home, previous, state="disconnected")
+
+    cards = browser.perform("scan")
+    assert cards["hermes", "work"]["status"] == "disconnected"
+    residue = config.read_text(encoding="utf-8")
+    cards = browser.perform("connect", target=cards["hermes", "work"]["target"])
+
+    assert cards["hermes", "work"]["status"] == "connected"
+    assert cards["hermes", "work"]["target"] == install_id
+    assert config.read_text(encoding="utf-8") == residue
+    assert token_path.read_bytes() != old_token
 
 
 # Three real bridge handshakes and resident shutdown share the per-test timeout.

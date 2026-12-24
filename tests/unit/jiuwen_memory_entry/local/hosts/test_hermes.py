@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import yaml
 
@@ -122,3 +124,408 @@ def test_managed_plugin_updates_until_user_edits_it(tmp_path, monkeypatch):
     path.write_text("locally_edited = True")
     writer.merge(install)
     assert writer.rollback(install, entries) and path.read_text() == "locally_edited = True"
+
+
+def test_confirmed_replacement_removes_old_provider_and_managed_plugin(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    path = tmp_path / "profiles/work/config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "memory:\n"
+        "  provider: jiuwen_memory\n"
+        "  install_id: hermes-0000000000000000\n"
+        "  profile: work\n",
+        encoding="utf-8",
+    )
+    plugin = tmp_path / "plugins" / "jiuwen_memory"
+    plugin.mkdir(parents=True)
+    (plugin / ".jiuwen-memory-managed").write_text("0" * 64, encoding="ascii")
+    writer = HermesHookWriter()
+    preview = HostInstall(
+        "",
+        "hermes",
+        "",
+        "",
+        profile="work",
+    )
+    planned = writer.replacement_conflicts(preview)
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "connector",
+        "default",
+        profile="work",
+        hooks_enabled=False,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+
+    writer.merge(install)
+
+    assert "memory" not in yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert not plugin.exists()
+    assert writer.verify(install)
+    assert writer.replacement_conflicts(preview) == ()
+
+
+def test_confirmed_provider_replacement_is_not_restored_on_disconnect(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    path = tmp_path / "profiles/work/config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "memory:\n"
+        "  provider: jiuwen_memory\n"
+        "  install_id: hermes-0000000000000000\n"
+        "  profile: work\n",
+        encoding="utf-8",
+    )
+    writer = HermesHookWriter()
+    planned = writer.replacement_conflicts(
+        HostInstall("", "hermes", "", "", profile="work")
+    )
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "connector",
+        "default",
+        profile="work",
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+
+    entries = writer.merge(install)
+    writer.rollback(install, entries)
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    memory = data.get("memory") or {}
+    assert "provider" not in memory
+    assert "install_id" not in memory and "profile" not in memory
+
+
+@pytest.mark.parametrize("hooks_enabled", [False, True])
+def test_replacement_rollback_restores_old_plugin_bytes(tmp_path, monkeypatch, hooks_enabled):
+    from jiuwen_memory_entry.local.hosts import hermes
+    from jiuwen_memory_entry.local.hosts.transaction import restore_snapshots
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = old", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(home))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall(
+        "hermes-0000000000000000",
+        "hermes",
+        "connector",
+        "default",
+        profile="work",
+    ))
+    source.joinpath("provider.py").write_text("version = new", encoding="utf-8")
+    path = home / "profiles/work/config.yaml"
+    path.write_text(
+        "memory:\n"
+        "  provider: jiuwen_memory\n"
+        "  install_id: hermes-0000000000000000\n"
+        "  profile: work\n",
+        encoding="utf-8",
+    )
+    plugin = home / "plugins/jiuwen_memory"
+    original = {
+        item.relative_to(plugin): item.read_bytes()
+        for item in plugin.rglob("*")
+        if item.is_file()
+    }
+    preview = HostInstall("", "hermes", "", "", profile="work")
+    planned = writer.replacement_conflicts(preview)
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "connector",
+        "default",
+        profile="work",
+        replacements=planned,
+        hooks_enabled=hooks_enabled,
+        require_replacement_confirmation=True,
+    )
+
+    entries = writer.merge(install)
+    snapshots = []
+    for entry in entries:
+        snapshots.extend(entry.snapshots)
+    assert restore_snapshots(snapshots) == ()
+    writer.rollback(install, entries)
+
+    assert {
+        item.relative_to(plugin): item.read_bytes()
+        for item in plugin.rglob("*") if item.is_file()
+    } == original
+    memory = yaml.safe_load(path.read_text(encoding="utf-8"))["memory"]
+    assert memory == {
+        "provider": "jiuwen_memory",
+        "install_id": "hermes-0000000000000000",
+        "profile": "work",
+    }
+
+
+def test_successful_finalize_removes_plugin_backup(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem, hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = new", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    writer = HermesHookWriter()
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        replacements=(
+            ReplacementItem("mcp", str(tmp_path / "config.yaml"), "jiuwen-memory", {}),
+        ),
+    )
+    entries = writer.merge(install)
+    backups = [
+        Path(entry.value["_transaction_backup"])
+        for entry in entries
+        if (entry.value or {}).get("_transaction_backup")
+    ]
+
+    writer.finalize(entries)
+
+    assert backups and not any(path.exists() for path in backups)
+    assert (tmp_path / "plugins/jiuwen_memory/provider.py").read_text() == "version = new"
+
+
+def test_plugin_plan_change_after_confirmation_is_rejected(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostConfigConflict, hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = 1", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall("hermes-0000000000000000", "hermes", "c", "p"))
+    plugin = tmp_path / "plugins/jiuwen_memory"
+    (plugin / "provider.py").write_text("version = confirmed", encoding="utf-8")
+    planned = writer.replacement_conflicts(HostInstall("", "hermes", "", ""))
+    assert any(
+        item.name == "jiuwen_memory"
+        and item.value.get("digest")
+        and item.value.get("receipt")
+        for item in planned
+    )
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        hooks_enabled=False,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+    (plugin / "provider.py").write_text("version = changed", encoding="utf-8")
+
+    with pytest.raises(HostConfigConflict, match="changed"):
+        writer.merge(install)
+
+    assert (plugin / "provider.py").read_text() == "version = changed"
+    assert not list(tmp_path.glob(".jiuwen-memory-plugin-*"))
+
+
+def test_modified_managed_plugin_does_not_gain_recorded_digest(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = 1", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall("hermes-0000000000000000", "hermes", "c", "p"))
+    plugin = tmp_path / "plugins/jiuwen_memory/provider.py"
+    plugin.write_text("version = user edit", encoding="utf-8")
+    planned = writer.replacement_conflicts(HostInstall("", "hermes", "", ""))
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+
+    entries = writer.merge(install)
+
+    recorded = next(
+        entry.value for entry in entries if entry.section == "plugin"
+    )
+    assert recorded["managed"] is True and recorded["preexisting"] is True
+    assert "digest" not in recorded and "receipt" not in recorded
+    assert plugin.read_text() == "version = user edit"
+
+
+def test_confirmed_hook_plan_cannot_disappear_before_writer_runs(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostConfigConflict
+
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall("hermes-0000000000000000", "hermes", "c", "p"))
+    planned = writer.replacement_conflicts(HostInstall("", "hermes", "", ""))
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        hooks_enabled=False,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+    (tmp_path / "config.yaml").unlink()
+    (tmp_path / "plugins/jiuwen_memory").rename(tmp_path / "removed-plugin")
+
+    with pytest.raises(HostConfigConflict, match="changed"):
+        writer.merge(install)
+
+    assert (tmp_path / "removed-plugin").is_dir()
+
+
+@pytest.mark.parametrize("hooks_enabled", [False, True])
+def test_rollback_preserves_plugin_published_by_another_profile(
+    tmp_path, monkeypatch, hooks_enabled
+):
+    from jiuwen_memory_entry.local.hosts import hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = old", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    hermes_home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes_home))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall("hermes-0000000000000000", "hermes", "c", "p"))
+    planned = writer.replacement_conflicts(HostInstall("", "hermes", "", ""))
+    source.joinpath("provider.py").write_text("version = replacement", encoding="utf-8")
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        hooks_enabled=hooks_enabled,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+    entries = writer.merge(install)
+    backups = [
+        Path(entry.value["_transaction_backup"])
+        for entry in entries
+        if (entry.value or {}).get("_transaction_backup")
+    ]
+    assert backups
+    source.joinpath("provider.py").write_text("version = other profile", encoding="utf-8")
+    writer.merge(HostInstall("hermes-2222222222222222", "hermes", "c", "p", profile="other"))
+
+    kept = writer.rollback(install, entries)
+
+    plugin = hermes_home / "plugins/jiuwen_memory"
+    assert any(entry.section == "plugin" for entry in kept)
+    assert (plugin / "provider.py").read_text() == "version = other profile"
+    assert any((backup / "old/provider.py").exists() for backup in backups)
+
+
+def test_rollback_preserves_plugin_reused_by_another_profile(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = old", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    hermes_home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes_home))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall("hermes-0000000000000000", "hermes", "c", "p"))
+    planned = writer.replacement_conflicts(HostInstall("", "hermes", "", ""))
+    source.joinpath("provider.py").write_text("version = shared", encoding="utf-8")
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+    entries = writer.merge(install)
+    plugin = hermes_home / "plugins/jiuwen_memory"
+    writer.merge(HostInstall("hermes-2222222222222222", "hermes", "c", "p", profile="other"))
+    other = yaml.safe_load(
+        (hermes_home / "profiles/other/config.yaml").read_text(encoding="utf-8")
+    )
+    assert other["memory"]["provider"] == "jiuwen_memory"
+    published_inode = plugin.stat().st_ino
+
+    kept = writer.rollback(install, entries)
+
+    assert any(entry.section == "plugin" for entry in kept)
+    assert (plugin / "provider.py").read_text() == "version = shared"
+    assert plugin.stat().st_ino == published_inode
+    assert any(
+        (Path(entry.value["_transaction_backup"]) / "old/provider.py").exists()
+        for entry in entries
+        if (entry.value or {}).get("_transaction_backup")
+    )
+
+
+def test_internal_plugin_restore_failure_retains_old_bytes(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import PartialHostWriteError, hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = old", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    hermes_home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes_home))
+    writer = HermesHookWriter()
+    writer.merge(HostInstall("hermes-0000000000000000", "hermes", "c", "p"))
+    planned = writer.replacement_conflicts(HostInstall("", "hermes", "", ""))
+    source.joinpath("provider.py").write_text("version = replacement", encoding="utf-8")
+    install = HostInstall(
+        "hermes-1111111111111111",
+        "hermes",
+        "c",
+        "p",
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+    original_rename = Path.rename
+    plugin = hermes_home / "plugins/jiuwen_memory"
+
+    def fail_previous_restore(path, target):
+        if path.name == "old" and target == plugin:
+            raise PermissionError("old plugin is still in use")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", fail_previous_restore)
+
+    def fail_provider_write(*_args, **_kwargs):
+        raise PermissionError("provider configuration is read-only")
+
+    monkeypatch.setattr(hermes, "atomic_host_text", fail_provider_write)
+    with pytest.raises(PartialHostWriteError) as caught:
+        writer.merge(install)
+
+    retained = [
+        path
+        for path in hermes_home.glob(".jiuwen-memory-plugin-*/old/provider.py")
+        if path.read_text() == "version = old"
+    ]
+    assert retained, "the old plugin bytes must survive failed restoration"
+    assert any(
+        ".jiuwen-memory-plugin-" in note for note in getattr(caught.value, "__notes__", ())
+    )

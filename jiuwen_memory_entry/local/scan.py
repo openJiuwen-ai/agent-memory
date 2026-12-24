@@ -510,6 +510,7 @@ class ProbeResult:
     importable: tuple[str, ...]
     state: Literal["found", "suspected", "unavailable"]
     reason: str = ""
+    blocker: str = ""
 
 
 @dataclass
@@ -573,7 +574,7 @@ class ConnectOutcome:
     state: str
     message: str = ""
     issue: str = ""
-    preserved_modified_skill: bool = False
+    confirmation: dict | None = None
 
 
 @contextmanager
@@ -878,6 +879,9 @@ def _connect_one(
     allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
     background: bool = False,
+    check_replacements: bool = False,
+    replace_confirmed: bool = False,
+    replacement_token: str = "",
 ) -> ConnectOutcome:
     """Connect one instance unless the probe or the user's earlier decisions rule it out.
 
@@ -888,9 +892,11 @@ def _connect_one(
     from jiuwen_memory_entry.local.install import (
         DEFAULT_CAPTURE,
         STATE_DISCONNECTED,
+        HostConfigConflict,
         InstanceRef,
         connect,
         covered_instances,
+        replacement_check,
     )
 
     key = instance_key(result.host, result.instance)
@@ -920,7 +926,12 @@ def _connect_one(
         reason, install_id, message = _blocking_reason(installs, result, trial_grant)
         if reason == "connected":
             restore_connected = True
-    if restore_connected:
+    check_connected_replacement = (
+        selected and check_replacements and not background
+    )
+    if check_connected_replacement and reason == "connected":
+        reason = ""
+    elif restore_connected:
         try:
             _restore_ignored_state(home, (key,), ignored_before_connect)
         except Exception as exc:  # noqa: BLE001 - the host is already connected
@@ -944,17 +955,59 @@ def _connect_one(
             key, result.host, install_id,
             state, message,
         )
-    preserve_skill = explicit and result.host == "hermes"
+    replacements = ()
+    checked_token = ""
+    if check_replacements and not background:
+        try:
+            ref = InstanceRef(result.host, **result.instance)
+            checked = replacement_check(
+                home,
+                result.host,
+                ref,
+                http_url=getattr(http, "url", ""),
+            )
+        except HostConfigConflict as exc:
+            return ConnectOutcome(
+                key, result.host, "", "incomplete", str(exc), exc.code
+            )
+        except (OSError, ValueError) as exc:
+            return ConnectOutcome(
+                key, result.host, "", "incomplete", f"{type(exc).__name__}: {exc}",
+                "connect_failed",
+            )
+        if checked is not None:
+            if not checked.known_residual and (
+                not replace_confirmed or replacement_token != checked.token
+            ):
+                return ConnectOutcome(
+                    key,
+                    result.host,
+                    "",
+                    "needs_confirmation",
+                    "existing memory access configuration requires confirmation",
+                    "replacement_required",
+                    confirmation={
+                        "items": [item.public() for item in checked.items],
+                        "replacement_token": checked.token,
+                    },
+                )
+            replacements = checked.items
+            checked_token = checked.token
     if http is not None:
         connected = http.connect(
             home,
             result,
-            preserve_modified_skill=preserve_skill,
             restore_scan=explicit,
             ignored_before=ignored_before_connect if explicit else None,
+            replacements=replacements,
+            replacement_token=checked_token,
+            reapply=explicit,
         )
     else:
         options = {}
+        if replacements:
+            options["replacements"] = replacements
+            options["replacement_token"] = checked_token
         if explicit and result.instance.get("config_root"):
             ref = InstanceRef(result.host, **result.instance)
             options["expected_root"] = ref.config_root
@@ -965,8 +1018,6 @@ def _connect_one(
             )
             if previous:
                 options["reconnect_id"] = previous.install_id
-        if preserve_skill:
-            options["preserve_modified_skill"] = True
         resumable = any(_same_instance(install, result) for install in installs)
         connected = connect(
             home,
@@ -994,7 +1045,6 @@ def _connect_one(
         connected.state,
         connected.message,
         connected.issue,
-        getattr(connected, "preserved_modified_skill", False),
     )
     dismissed_now = key in _dismissed_keys(home)
     dismissed_during_connect = (
@@ -1162,6 +1212,10 @@ def connect_results(
     selected: bool = False,
     allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
+    check_replacements: bool = False,
+    replace_confirmed: bool = False,
+    replacement_token: str = "",
+    replace_confirm: Callable[[object], bool] | None = None,
 ) -> list[ConnectOutcome]:
     """Connect scanned instances one by one; one failure never stops the rest.
 
@@ -1182,6 +1236,49 @@ def connect_results(
     outcomes: list[ConnectOutcome] = []
     for result in results:
         key = instance_key(result.host, result.instance)
+        confirmed = replace_confirmed
+        confirmed_token = replacement_token if replace_confirmed else ""
+        manual_check = not background and check_replacements
+        unconfirmed = manual_check and not confirmed
+        if replace_confirm is None:
+            unconfirmed = False
+        if result.state == "found" and unconfirmed:
+            from jiuwen_memory_entry.local.install import (
+                HostConfigConflict,
+                InstanceRef,
+                replacement_check,
+            )
+
+            try:
+                checked = replacement_check(
+                    home,
+                    result.host,
+                    InstanceRef(result.host, **result.instance),
+                    http_url=getattr(http, "url", ""),
+                )
+            except HostConfigConflict as exc:
+                outcomes.append(
+                    ConnectOutcome(key, result.host, "", "incomplete", str(exc), exc.code)
+                )
+                continue
+            except (OSError, ValueError) as exc:
+                outcomes.append(
+                    ConnectOutcome(
+                        key, result.host, "", "incomplete",
+                        f"{type(exc).__name__}: {exc}", "connect_failed",
+                    )
+                )
+                continue
+            if checked is not None:
+                confirmed_token = checked.token
+                if not checked.known_residual and not replace_confirm(checked):
+                    outcomes.append(
+                        ConnectOutcome(key, result.host, "", "skipped",
+                                       "replacement was not confirmed")
+                    )
+                    continue
+                if not checked.known_residual:
+                    confirmed = True
         try:
             with ExitStack() as locks:
                 try:
@@ -1206,6 +1303,9 @@ def connect_results(
                         home, result, installs, grant, confirm,
                         selected=selected, allow_excluded=allow_excluded,
                         http=http, background=background,
+                        check_replacements=check_replacements,
+                        replace_confirmed=confirmed,
+                        replacement_token=confirmed_token,
                     )
                 )
         except Exception as exc:

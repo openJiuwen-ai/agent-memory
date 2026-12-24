@@ -15,8 +15,10 @@ from jiuwen_memory_entry.local.hosts import (
     HostConfigConflict,
     HostInstall,
     LegacyHostConfigConflict,
+    ReplacementItem,
     atomic_host_text,
     configured_host_home,
+    replacement_allowed,
     windows_desktop,
 )
 from jiuwen_memory_entry.local.hosts.transaction import (
@@ -27,6 +29,7 @@ from jiuwen_memory_entry.local.hosts.transaction import (
 from jiuwen_memory_entry.local.locks import file_lock
 
 SERVER_PREFIX = "jiuwen-memory-"
+_MEMORY_SERVER = re.compile(r"jiuwen-memory(?:-[0-9a-f]{8})?")
 PERSONAL_DIR = re.compile(r"user-([a-zA-Z0-9_-]+)-personal")
 
 
@@ -272,6 +275,21 @@ class WorkBuddyMcpWriter:
         return WorkBuddyMcpWriter._server_name_for_id(install.install_id)
 
     @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        edition, _scope, path = workbuddy_mcp_path(install)
+        data = _jsonc(path)
+        servers = data.get("mcpServers")
+        if servers is None:
+            return ()
+        if not isinstance(servers, dict):
+            raise ValueError(f"{path}: 'mcpServers' is not an object")
+        return tuple(
+            ReplacementItem("mcp", str(path), name, value)
+            for name, value in servers.items()
+            if _MEMORY_SERVER.fullmatch(name)
+        )
+
+    @staticmethod
     def _lock_path(path: Path) -> Path:
         return path.parent.parent / f".{path.parent.name}.{path.name}.lock"
 
@@ -283,6 +301,22 @@ class WorkBuddyMcpWriter:
             if stale_id and existing_name == cls._server_name_for_id(stale_id):
                 stale[existing_name] = stale_id
         return stale
+
+    @staticmethod
+    def _replace_servers(
+        text: str, data: dict, name: str, replace_mcp: bool
+    ) -> str:
+        from jiuwen_memory_entry.local.hosts.jsonc import edit_server
+
+        servers = data["mcpServers"]
+        for old_name in tuple(servers):
+            if old_name == name or not _MEMORY_SERVER.fullmatch(old_name):
+                continue
+            if not replace_mcp:
+                raise HostConfigConflict("WorkBuddy already has a different Jiuwen Memory server")
+            text = edit_server(text, data, old_name, None)
+            del servers[old_name]
+        return text
 
     def merge(self, install: HostInstall) -> list[EntryRef]:
         from jiuwen_memory_entry.local.hosts.jsonc import edit_server
@@ -311,22 +345,37 @@ class WorkBuddyMcpWriter:
                     and not install.owned_mcp_server(same_entry)
                     and name not in stale
                 )
-                if same_unowned:
+                current_replacements = tuple(
+                    ReplacementItem("mcp", str(path), old_name, value)
+                    for old_name, value in servers.items()
+                    if _MEMORY_SERVER.fullmatch(old_name)
+                )
+                replace_mcp = replacement_allowed(install, "mcp", current_replacements)
+                if not replace_mcp and "jiuwen-memory" in servers and name != "jiuwen-memory":
+                    raise HostConfigConflict(
+                        "WorkBuddy already has a different Jiuwen Memory server"
+                    )
+                if same_unowned and not replace_mcp:
                     if install.legacy_mcp_without_home(same_entry):
                         raise LegacyHostConfigConflict()
                     raise HostConfigConflict(
                         f"{path}: the existing {name} server was modified"
                     )
-                after = text
-                current_data = data
-                if servers.get(name) != launch:
-                    after = edit_server(after, current_data, name, launch)
-                    current_data = _parse_jsonc(path, after)
+                after = (
+                    self._replace_servers(text, data, name, True)
+                    if replace_mcp
+                    else text
+                )
+                current_data = _parse_jsonc(path, after)
+                current_servers = current_data.get("mcpServers", {})
                 for stale_name in stale:
-                    if stale_name == name:
+                    if stale_name == name or stale_name not in current_servers:
                         continue
                     after = edit_server(after, current_data, stale_name, None)
                     current_data = _parse_jsonc(path, after)
+                    current_servers = current_data.get("mcpServers", {})
+                if current_servers.get(name) != launch:
+                    after = edit_server(after, current_data, name, launch)
                 if after != text:
                     atomic_host_text(path, after)
             snapshot = FileSnapshot(path, before, after, lock_path)
@@ -369,12 +418,15 @@ class WorkBuddyMcpWriter:
 
     def verify(self, install: HostInstall) -> bool:
         try:
-            _edition, _scope, path = workbuddy_mcp_path(install)
+            if install.config_root is not None and install.scope == "user":
+                path = install.config_root / "mcp.json"
+            else:
+                _edition, _scope, path = workbuddy_mcp_path(install)
         except (OSError, ValueError, ValidationError):
             return False
         name = self._server_name(install)
         try:
-            return install.matches_mcp_server(_servers(path).get(name))
+            return path.is_file() and install.matches_mcp_server(_servers(path).get(name))
         except (OSError, ValueError):
             return False
 

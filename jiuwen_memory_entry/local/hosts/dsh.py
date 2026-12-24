@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -26,9 +25,11 @@ from jiuwen_memory_entry.local.hosts import (
     HostInstall,
     LegacyHostConfigConflict,
     PartialHostWriteError,
+    ReplacementItem,
     atomic_host_bytes,
     atomic_host_text,
     configured_host_home,
+    replacement_allowed,
     windows_desktop,
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
@@ -78,7 +79,9 @@ def _path() -> Path:
 
 
 def _run(args: list[str], root: Path, *, timeout: int = 30) -> subprocess.CompletedProcess | None:
-    executable = shutil.which("dsh") or "dsh"
+    from jiuwen_memory_entry.local.hosts.registry import agent_executable
+
+    executable = str(agent_executable("dsh") or "dsh")
     try:
         return subprocess.run(
             [executable, *args], capture_output=True, text=True, timeout=timeout, check=False,
@@ -121,6 +124,10 @@ def _plugin_listed(profile: str, root: Path) -> bool | None:
             if PACKAGE in result.stdout:
                 return True
     return False if answered else None
+
+
+def _profiles(install: HostInstall) -> tuple[str, ...]:
+    return _profile_dirs(install.profile)
 
 
 def _profile_dirs(profile: str = "") -> tuple[str, ...]:
@@ -344,6 +351,31 @@ class DshWriter:
             return _pending_cleanup(path, scope)
 
     @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        path = _path()
+        try:
+            profiles = set(_profiles(install))
+        except ValueError:
+            return ()
+        items: list[ReplacementItem] = []
+        for owner, record in _plugin_records(path).items():
+            if (
+                owner in install.current_install_ids
+                or not profiles.intersection(record.get("profiles", ()))
+            ):
+                continue
+            items.append(
+                ReplacementItem(
+                    "hook",
+                    str(path),
+                    f"{PACKAGE}:{owner}",
+                    {"install_id": owner, "record": record},
+                    action="replace",
+                )
+            )
+        return tuple(items)
+
+    @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _path()
         profiles = _profile_dirs(install.profile)
@@ -359,14 +391,114 @@ class DshWriter:
                 if owner == install.install_id:
                     continue
                 overlap = set(record.get("profiles", PROFILES)) & profile_set
-                if not overlap:
-                    continue
-                if owner not in retired_ids or not _is_local_plugin_record(record):
-                    raise HostConfigConflict(
-                        "another installation already manages this DSH profile"
+                if overlap and owner in retired_ids and _is_local_plugin_record(record):
+                    retired_owners.append(record)
+                    inherited_added.update(
+                        set(record.get("added_profiles", ())) & overlap
                     )
-                retired_owners.append(record)
-                inherited_added.update(set(record.get("added_profiles", ())) & overlap)
+
+            retired_names = {record["install_id"] for record in retired_owners}
+            conflicts = tuple(
+                item
+                for item in DshWriter._replacement_items_from_records(install, records)
+                if item.value["install_id"] not in retired_names
+            )
+            replace_hooks = replacement_allowed(install, "hook", conflicts)
+            if conflicts and not replace_hooks:
+                raise HostConfigConflict(
+                    "another installation already manages this DSH profile"
+                )
+            removed_plugins: list[str] = []
+            explicit_owners = (
+                [records[item.value["install_id"]] for item in conflicts]
+                if replace_hooks
+                else []
+            )
+            if not install.hooks_enabled:
+                cleanup_records = [*retired_owners, *explicit_owners]
+                updated = records.copy()
+                try:
+                    for record in cleanup_records:
+                        owner = record["install_id"]
+                        covered = set(record.get("profiles", PROFILES)).intersection(
+                            profiles
+                        )
+                        added = set(record.get("added_profiles", ()))
+                        for profile in sorted(covered.intersection(added)):
+                            removed = _plugin_removed(profile, path.parent)
+                            if removed:
+                                removed_plugins.append(profile)
+                            elif _plugin_listed(profile, path.parent) is not False:
+                                for removed_profile in removed_plugins:
+                                    if (
+                                        _plugin_listed(removed_profile, path.parent)
+                                        is False
+                                    ):
+                                        _install_profile(removed_profile)
+                                removed_plugins.clear()
+                                raise ValueError(
+                                    f"could not remove {PACKAGE} from DSH profile {profile!r}"
+                                )
+                            added.discard(profile)
+                        record = {**record, "added_profiles": sorted(added)}
+                        remaining = [
+                            profile
+                            for profile in record.get("profiles", PROFILES)
+                            if profile not in covered
+                        ]
+                        if remaining:
+                            updated[owner] = {**record, "profiles": remaining}
+                        else:
+                            updated.pop(owner, None)
+                    _save_plugins(path, updated)
+                except Exception:
+                    for profile in removed_plugins:
+                        if _plugin_listed(profile, path.parent) is False:
+                            _install_profile(profile)
+                    raise
+                return [
+                    EntryRef(
+                        path=path,
+                        section="plugin",
+                        value={
+                            "install_id": record["install_id"],
+                            "record": record,
+                            "replacement_cleanup": True,
+                        },
+                        raw=PACKAGE,
+                        layer="hook",
+                        snapshots=(
+                            FileSnapshot(
+                                path,
+                                before,
+                                read_text(path) or "",
+                                path.with_name(path.name + ".lock"),
+                            ),
+                        ),
+                        record=False,
+                        restore_side_effects=True,
+                    )
+                    for record in cleanup_records
+                ]
+
+            if replace_hooks:
+                for record in explicit_owners:
+                    owner = record.get("install_id")
+                    if not isinstance(owner, str) or not owner:
+                        raise ValueError("invalid DSH plugin installation record")
+                    covered = set(record.get("profiles", PROFILES)).intersection(
+                        profiles
+                    )
+                    remaining = [
+                        profile
+                        for profile in record.get("profiles", PROFILES)
+                        if profile not in covered
+                    ]
+                    if remaining:
+                        records[owner] = {**record, "profiles": remaining}
+                    else:
+                        records.pop(owner, None)
+
             previous = records.get(install.install_id)
 
             def save(added: list[str], *, partial: bool = False) -> EntryRef:
@@ -390,7 +522,11 @@ class DshWriter:
                 snapshot = FileSnapshot(path, before, read_text(path) or "")
                 undo = None
                 if added or updated != records:
-                    retired = () if partial else tuple(retired_owners)
+                    retired = (
+                        ()
+                        if partial
+                        else tuple((*explicit_owners, *retired_owners))
+                    )
                     undo = _PluginUndo(previous, record, added, retired)
                 return EntryRef(
                     path=path, section="plugin", value=record, raw=PACKAGE, layer="hook",
@@ -415,6 +551,9 @@ class DshWriter:
                 return [save(newly_added)]
             except Exception as exc:
                 remaining = [p for p in newly_added if not _plugin_removed(p, path.parent)]
+                for profile in removed_plugins:
+                    if _plugin_listed(profile, path.parent) is False:
+                        _install_profile(profile)
                 if remaining:
                     raise PartialHostWriteError(
                         f"could not roll back DSH profiles {remaining}",
@@ -423,13 +562,45 @@ class DshWriter:
                 raise
 
     @staticmethod
+    def _replacement_items_from_records(
+        install: HostInstall, records: dict[str, dict]
+    ) -> tuple[ReplacementItem, ...]:
+        profiles = set(_profiles(install))
+        found = []
+        for owner, record in records.items():
+            if owner == install.install_id:
+                continue
+            if owner in install.current_install_ids:
+                continue
+            if not profiles.intersection(record.get("profiles", ())):
+                continue
+            found.append(
+                ReplacementItem(
+                    "hook",
+                    str(_path()),
+                    f"{PACKAGE}:{owner}",
+                    {"install_id": owner, "record": record},
+                    action="replace",
+                )
+            )
+        return tuple(found)
+
+    @staticmethod
     def verify(install: HostInstall) -> bool:
         try:
             record = _plugin_records(_path()).get(install.install_id)
+            profiles = _profiles(install)
         except (OSError, ValueError):
             return False
+        if not install.hooks_enabled:
+            for owner, saved in _plugin_records(_path()).items():
+                if owner == install.install_id:
+                    continue
+                if set(profiles).intersection(saved.get("profiles", ())):
+                    return False
+            return True
         return bool(record) and all(
-            _plugin_listed(p, dsh_home()) is True for p in _profile_dirs(install.profile)
+            _plugin_listed(p, dsh_home()) is True for p in profiles
         )
 
     @staticmethod
@@ -451,6 +622,14 @@ class DshWriter:
     ) -> list[EntryRef]:
         path = entry.path
         saved = entry.value
+        if isinstance(saved, dict) and saved.get("replacement_cleanup"):
+            record = saved.get("record")
+            if isinstance(record, dict):
+                for profile in record.get("added_profiles", ()):
+                    if _plugin_listed(profile, path.parent) is False:
+                        _install_profile(profile)
+            return []
+        # Older markers predate added_profiles; their plugin ownership is unknown.
         if not isinstance(saved, dict):
             return [entry]
         if entry.section == "retired_plugin":
@@ -555,6 +734,39 @@ def _memory_plugin(item: object) -> bool:
     )
 
 
+_memory_mcp_plugin = _memory_plugin
+
+
+def _without_plugin(
+    patches, install, expected=None, *, merging=False, replace_mcp=False
+):
+    """Match both the original flat patch and the current insert form."""
+    plugin_id = f"jiuwen-memory-{install.install_id[:8]}"
+
+    def matches(item):
+        if merging and replace_mcp and _memory_mcp_plugin(item):
+            return True
+        if not isinstance(item, dict) or item.get("id") != plugin_id:
+            return False
+        owned = item == expected if expected is not None else _owned_plugin(item, install)
+        if not owned and merging:
+            raise HostConfigConflict(f"the DSH entry {plugin_id} already exists or was edited")
+        return owned
+
+    kept = []
+    for patch in patches:
+        if matches(patch):
+            continue
+        if isinstance(patch, dict) and isinstance(patch.get("insert"), list):
+            remaining = [item for item in patch["insert"] if not matches(item)]
+            if remaining != patch["insert"]:
+                if remaining or set(patch) != {"insert"}:
+                    kept.append({**patch, "insert": remaining})
+                continue
+        kept.append(patch)
+    return kept
+
+
 def _plugin_launch(item: dict) -> dict | None:
     """A generated plugin ID identifies only a prefix of the full installation ID."""
     if not _memory_plugin(item) or set(item) != {"id", "name", "config"}:
@@ -567,6 +779,13 @@ def _plugin_launch(item: dict) -> dict | None:
     if not isinstance(install_id, str) or item["id"] != _plugin_id(install_id):
         return None
     return {k: v for k, v in config.items() if k not in {"serverName", "transport"}}
+
+
+def _owned_plugin(item: object, install: HostInstall) -> bool:
+    if not isinstance(item, dict):
+        return False
+    launch = _plugin_launch(item)
+    return launch is not None and install.owned_mcp_server(launch)
 
 
 def _find_plugin(patches: list, install: HostInstall) -> tuple[dict | None, dict | None]:
@@ -612,18 +831,50 @@ class DshMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def _profile_files(profile: str = "") -> list[tuple[str, Path]]:
-        base = dsh_home() / "profiles"
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        found: list[ReplacementItem] = []
+        try:
+            files = DshMcpWriter._profile_files(install.profile)
+        except ValueError:
+            return ()
+        for _profile, path in files:
+            try:
+                data = yaml.safe_load(path.read_bytes()) or []
+            except FileNotFoundError:
+                continue
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{path}: invalid YAML: {exc}") from exc
+            if not isinstance(data, list):
+                raise ValueError(f"{path}: DSH patch must be a list of plugin entries")
+            items = []
+            for patch in data:
+                if not isinstance(patch, dict):
+                    continue
+                items.append(patch)
+                inserted = patch.get("insert")
+                if isinstance(inserted, list):
+                    items.extend(item for item in inserted if isinstance(item, dict))
+            for item in items:
+                if _memory_mcp_plugin(item):
+                    found.append(
+                        ReplacementItem(
+                            "mcp", str(path), str(item.get("id", "")), item
+                        )
+                    )
+        return tuple(found)
+
+    @staticmethod
+    def _profile_files(profile: str = "", *, root: Path | None = None) -> list[tuple[str, Path]]:
+        base = (root or dsh_home()) / "profiles"
         names = PROFILES if profile in {"", "default"} else (profile,)
         found = [
             (name, base / name / "cordis.patch.yml")
             for name in names
             if (base / name).is_dir()
         ]
-        if not found and profile in {"", "default", "desktop"} and desktop_first_launch(
-            dsh_home()
-        ):
-            return [("desktop", base / "desktop" / "cordis.patch.yml")]
+        if not found and root is None and profile in {"", "default", "desktop"}:
+            if desktop_first_launch(dsh_home()):
+                return [("desktop", base / "desktop" / "cordis.patch.yml")]
         if not found:
             raise ValueError(f"no DSH profiles found under {base}")
         return found
@@ -664,11 +915,15 @@ class DshMcpWriter:
             entries = []
             originals = []
             try:
+                replace_mcp = replacement_allowed(
+                    install, "mcp", self.replacement_conflicts(install)
+                )
                 for profile, path in files:
                     original = path.read_bytes() if path.exists() else None
                     entry = self._merge_profile(
                         install, profile, path, original,
                         lock_path.with_name(lock_path.name + ".lock"),
+                        replace_mcp=replace_mcp,
                     )
                     entries.append(entry)
                     originals.append(original)
@@ -684,7 +939,9 @@ class DshMcpWriter:
                 raise
         return entries
 
-    def _merge_profile(self, install, profile, path, original, lock_path) -> EntryRef:
+    def _merge_profile(
+        self, install, profile, path, original, lock_path, *, replace_mcp=False
+    ) -> EntryRef:
         created = original is None
         try:
             data = yaml.safe_load(original) if original is not None else []
@@ -694,11 +951,16 @@ class DshMcpWriter:
             data = []
         if not isinstance(data, list):
             raise ValueError(f"{path}: DSH patch must be a list of plugin entries")
-        patch, existing = _find_plugin(data, install)
         previous_id = ""
-        if patch is not None:
-            previous_id = self._check_owner(existing, install)
-            _remove_plugin(data, patch, existing)
+        if replace_mcp:
+            data = _without_plugin(
+                data, install, merging=True, replace_mcp=True
+            )
+        else:
+            patch, existing = _find_plugin(data, install)
+            if patch is not None:
+                previous_id = self._check_owner(existing, install)
+                _remove_plugin(data, patch, existing)
         plugin = self._entry(install)
         our_id = plugin["id"]
         # A top-level id only overrides an existing entry. DSH mounts new plugins via insert.
@@ -738,11 +1000,13 @@ class DshMcpWriter:
 
     def verify(self, install: HostInstall) -> bool:
         try:
-            files = self._profile_files(install.profile)
+            files = self._profile_files(install.profile, root=install.config_root)
         except ValueError:
             return False
         for _profile, path in files:
             try:
+                if not path.is_file():
+                    return False
                 data = yaml.safe_load(path.read_bytes())
                 if not isinstance(data, list):
                     return False

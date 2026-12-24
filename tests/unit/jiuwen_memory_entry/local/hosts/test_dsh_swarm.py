@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 
 import pytest
@@ -13,7 +14,7 @@ from jiuwen_memory_entry.local.hosts import (
     HostInstall,
     PartialHostWriteError,
 )
-from jiuwen_memory_entry.local.hosts.dsh import PACKAGE, DshWriter
+from jiuwen_memory_entry.local.hosts.dsh import PACKAGE, DshHookWriter, DshWriter
 from jiuwen_memory_entry.local.hosts.jiuwenswarm import JiuwenSwarmWriter
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, restore_snapshots
 from jiuwen_memory_entry.local.install import _undo_pending_layer
@@ -32,6 +33,25 @@ class Result:
 def _profiles(home, *names):
     for name in names:
         (home / "profiles" / name).mkdir(parents=True, exist_ok=True)
+
+
+def test_dsh_plugin_command_uses_the_currently_resolved_launcher(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import registry
+    from jiuwen_memory_entry.local.hosts.dsh import _run
+
+    launcher = tmp_path / "user-bin" / "dsh.cmd"
+    launcher.parent.mkdir()
+    launcher.touch()
+    calls = []
+    monkeypatch.setattr(registry, "agent_executable", lambda *_: launcher)
+    monkeypatch.setattr(
+        subprocess, "run", lambda args, **kwargs: calls.append(args) or Result()
+    )
+
+    result = _run(["plugin", "list"], tmp_path)
+
+    assert result is not None and result.returncode == 0
+    assert calls == [[str(launcher), "plugin", "list"]]
 
 
 def test_dsh_merge_installs_into_all_supported_profiles_and_verifies(tmp_path, monkeypatch):
@@ -667,3 +687,122 @@ def test_swarm_rollback_keeps_a_user_edited_project(tmp_path, monkeypatch):
     assert block["project"] == "user-edited"
     assert "connection" not in block
     assert "install_id" not in block
+
+
+@pytest.mark.parametrize("hooks_enabled", [True, False])
+def test_confirmed_replacement_takes_over_an_old_dsh_hook_record(
+    tmp_path, monkeypatch, hooks_enabled
+):
+    from jiuwen_memory_entry.local.hosts import dsh as dsh_module
+
+    home = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(home))
+    _profiles(home, "web")
+    record_path = home / "jiuwen-memory.json"
+    old_id = "dsh-0000000000000000"
+    record_path.write_text(
+        json.dumps(
+            {
+                "installations": {
+                    old_id: {
+                        "install_id": old_id,
+                        "package": PACKAGE,
+                        "profiles": ["web"],
+                        "added_profiles": ["web"],
+                        "service": "local",
+                    }
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dsh_module, "_plugin_listed", lambda *_args: True)
+    monkeypatch.setattr(dsh_module, "_plugin_removed", lambda *_args: True)
+    writer = DshHookWriter()
+    preview = HostInstall("", "dsh", "", "", profile="web")
+    planned = writer.replacement_conflicts(preview)
+    install = HostInstall(
+        "dsh-1111111111111111",
+        "dsh",
+        "connector",
+        "default",
+        profile="web",
+        hooks_enabled=hooks_enabled,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+
+    writer.merge(install)
+
+    records = json.loads(record_path.read_text(encoding="utf-8"))["installations"] \
+        if record_path.exists() else {}
+    assert old_id not in records
+    if hooks_enabled:
+        assert set(records) == {install.install_id}
+    else:
+        assert records == {}
+    assert writer.verify(install)
+
+
+def test_confirmed_replacement_keeps_dsh_record_when_plugin_removal_fails(
+    tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import dsh as dsh_module
+
+    home = tmp_path / "dsh"
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(home))
+    _profiles(home, "desktop", "web")
+    record_path = home / "jiuwen-memory.json"
+    old_id = "dsh-0000000000000000"
+    before = (
+        json.dumps(
+            {
+                "installations": {
+                    old_id: {
+                        "install_id": old_id,
+                        "package": PACKAGE,
+                        "profiles": ["desktop", "web"],
+                        "added_profiles": ["desktop", "web"],
+                        "service": "local",
+                    }
+                }
+            }
+        )
+        + "\n"
+    )
+    record_path.write_text(before, encoding="utf-8")
+    installed: list[str] = []
+    monkeypatch.setattr(
+        dsh_module,
+        "_plugin_removed",
+        lambda profile, _root: profile == "desktop",
+    )
+    monkeypatch.setattr(
+        dsh_module,
+        "_plugin_listed",
+        lambda profile, _root: profile == "web",
+    )
+    monkeypatch.setattr(
+        dsh_module,
+        "_install_profile",
+        lambda profile: installed.append(profile) or True,
+    )
+    writer = DshHookWriter()
+    preview = HostInstall("", "dsh", "", "")
+    planned = writer.replacement_conflicts(preview)
+    install = HostInstall(
+        "dsh-1111111111111111",
+        "dsh",
+        "connector",
+        "default",
+        hooks_enabled=False,
+        replacements=planned,
+        require_replacement_confirmation=True,
+    )
+
+    with pytest.raises(ValueError, match="could not remove"):
+        writer.merge(install)
+
+    assert record_path.read_text(encoding="utf-8") == before
+    assert installed == ["desktop"]

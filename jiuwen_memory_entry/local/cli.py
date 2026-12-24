@@ -41,7 +41,13 @@ from jiuwen_memory_entry.local.home import (
     resolve_home,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOOK_HOSTS, HOST_NAMES, HOSTS, SYNC_HOSTS
-from jiuwen_memory_entry.local.install import CAPTURES, connect, disconnect
+from jiuwen_memory_entry.local.install import (
+    CAPTURES,
+    cleanup_dsh_records,
+    connect,
+    disconnect,
+    dsh_record_cleanup_plan,
+)
 
 _BUILDERS: dict[str, Callable[[argparse.ArgumentParser], None]] = {}
 _STATUS_STOP_TIMEOUT = 30.0
@@ -386,7 +392,11 @@ def _dsh_connect_skipped_text(
 
 
 def _connect_one(args, home: MemoryHome, *, update_scan: bool = True) -> int:
-    from jiuwen_memory_entry.local.install import InstanceRef, select_installation
+    from jiuwen_memory_entry.local.install import (
+        InstanceRef,
+        replacement_check,
+        select_installation,
+    )
 
     if args.hooks is True:
         from jiuwen_memory_entry.local.hosts import CAPABILITIES
@@ -398,18 +408,32 @@ def _connect_one(args, home: MemoryHome, *, update_scan: bool = True) -> int:
                 "MCP works without --hooks"
             )
             return 3
+    detected = HOSTS[args.host].instance(
+        profile=args.profile,
+        edition=args.edition,
+        scope=args.scope,
+        project_root=args.project_root,
+    )
     capture = args.capture
     if capture is None:
-        detected = HOSTS[args.host].instance(
-            profile=args.profile,
-            edition=args.edition,
-            scope=args.scope,
-            project_root=args.project_root,
-        )
         existing = select_installation(home, args.host, instance=InstanceRef(args.host, **detected))
         if existing is not None:
             capture = existing.capture
     args.capture = capture
+    try:
+        checked = replacement_check(
+            home, args.host, InstanceRef(args.host, **detected)
+        )
+    except (OSError, ValueError) as exc:
+        _err(str(exc))
+        return 1
+    replacements = checked.items if checked is not None and checked.known_residual else ()
+    checked_token = checked.token if checked is not None else ""
+    if checked is not None and not checked.known_residual:
+        if not _confirm_replacement(args, checked):
+            _out("skipped: replacement was not confirmed")
+            return 1
+        replacements = checked.items
     result = connect(
         home,
         args.host,
@@ -423,10 +447,24 @@ def _connect_one(args, home: MemoryHome, *, update_scan: bool = True) -> int:
         project_root=args.project_root,
         confirm=_connect_confirm(args),
         restore_scan=update_scan,
+        replacements=replacements,
+        replacement_token=checked_token,
     )
     where = f" profile={args.profile}" if args.host == "dsh" else ""
     _out(f"{result.state}: install={result.install_id}{where} {result.message}".strip())
     return 0 if result.state == "complete" else 1
+
+
+def _confirm_replacement(args, checked) -> bool:
+    if args.yes or not sys.stdin.isatty():
+        return False
+    lines = ["Existing memory access configuration will be replaced:"]
+    lines.extend(
+        f"  [{item.layer}] {item.action} {item.name}: {item.path}"
+        for item in checked.items
+    )
+    lines.append("Continue and connect to the current memory service?")
+    return _ask("\n".join(lines), "replace and continue?", default=False)
 
 
 def _connect_confirm(args):
@@ -480,6 +518,44 @@ def _run_disconnect(args) -> int:
         _out(_scan_command_hint(disconnect_command(home, args.install_id)))
         return 1
     return 0
+
+
+def _cleanup_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("install_id")
+    parser.add_argument("--home")
+
+
+def _run_cleanup(args) -> int:
+    home = _home(args)
+    plan = dsh_record_cleanup_plan(home, args.install_id)
+    if plan is None:
+        _out("no old DSH installation records to clean")
+        return 0
+    _out(f"old DSH installation records for {args.install_id}:")
+    for record_id in plan.record_ids:
+        _out(f"  {record_id}")
+    if not sys.stdin.isatty():
+        _out("cancelled: interactive confirmation is required")
+        return 1
+    _out("the current connection and host configuration stay unchanged")
+    if input("remove these records? [y/N] ").strip().lower() not in {"y", "yes"}:
+        _out("cancelled: no records were removed")
+        return 1
+    failed = cleanup_dsh_records(home, args.install_id, plan.record_ids, plan.token)
+    for record_id in failed:
+        _out(f"cleanup incomplete: {record_id}")
+    if failed:
+        _out(_scan_command_hint(_cleanup_command(home, args.install_id)))
+        return 1
+    _out(f"cleaned {len(plan.record_ids)} old DSH installation record(s)")
+    return 0
+
+
+def _cleanup_command(home: MemoryHome, install_id: str) -> str:
+    return (
+        f"jiuwen-memory cleanup {_quote_shell_arg(install_id)} "
+        f"--home {_quote_shell_arg(str(home.root.absolute()))}"
+    )
 
 
 # -- host hooks -------------------------------------------------------------- #
@@ -1287,8 +1363,19 @@ def _scan_run(home: MemoryHome, args) -> int:
                     reconnecting.append(result)
         if not asked and not grant.auto_connect and found:
             _out("auto-connect is off: nothing was connected")
+    replacement_confirm = (
+        (lambda checked: _confirm_replacement(args, checked))
+        if not args.background and not args.yes and sys.stdin.isatty()
+        else None
+    )
+    replacement_options = {"check_replacements": True} if not args.background else {}
+    if replacement_confirm is not None:
+        replacement_options["replace_confirm"] = replacement_confirm
     outcomes = (
-        connect_results(home, chosen, confirm=_auto_confirm, background=args.background)
+        connect_results(
+            home, chosen, confirm=_auto_confirm, background=args.background,
+            **replacement_options,
+        )
         if chosen
         else []
     )
@@ -1298,6 +1385,7 @@ def _scan_run(home: MemoryHome, args) -> int:
             reconnecting,
             confirm=_auto_confirm,
             allow_excluded=True,
+            **replacement_options,
         )
         if reconnecting
         else []
@@ -1310,7 +1398,10 @@ def _scan_run(home: MemoryHome, args) -> int:
         if outcome.message:
             text += f" ({outcome.message})"
         _out(text)
-        failed = failed or outcome.state in {"incomplete", "aborted", "partial"}
+        failed = (
+            failed
+            or outcome.state in {"incomplete", "aborted", "partial", "needs_confirmation"}
+        )
     if not args.background:
         failed = not _scan_sync_prompts(home, [*chosen, *reconnecting], outcomes) or failed
     _scan_notes(report)
@@ -1755,6 +1846,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _connect_parser(connect_parser)
     leave = sub.add_parser("disconnect", help="remove one host installation")
     _disconnect_parser(leave)
+    cleanup = sub.add_parser("cleanup", help="remove verified old DSH installation records")
+    _cleanup_parser(cleanup)
     hook = sub.add_parser("hook", help="host hook entry point (reads JSON on stdin)")
     _hook_parser(hook)
     migrate = sub.add_parser("migrate", help="switch a host from the old Runtime to this service")
@@ -1804,6 +1897,7 @@ def main(argv: list[str] | None = None) -> int:
         "service": _run_service,
         "connect": _run_connect,
         "disconnect": _run_disconnect,
+        "cleanup": _run_cleanup,
         "hook": _run_hook,
         "migrate": _run_migrate,
         "space": _run_space,

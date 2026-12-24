@@ -50,6 +50,12 @@ class HostInstall:
     http_url: str = ""
     previous_install_id: str = ""
     previous_install_ids: tuple[str, ...] = ()
+    replacements: tuple[ReplacementItem, ...] = ()
+    preserve_skill_install_ids: tuple[str, ...] = ()
+    current_install_ids: tuple[str, ...] = ()
+    hooks_enabled: bool = True
+    require_replacement_confirmation: bool = False
+    config_root: Path | None = None
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""
@@ -219,6 +225,48 @@ class SkillConfigConflict(HostConfigConflict):
     """The shared Agent Skill is not owned by this installation."""
 
 
+@dataclass(frozen=True)
+class ReplacementItem:
+    """One existing managed entry that an explicit connect would replace or remove."""
+
+    layer: Literal["mcp", "skill", "hook"]
+    path: str
+    name: str
+    value: object = field(repr=False)
+    action: Literal["replace", "remove", "transfer"] = "replace"
+
+    def public(self) -> dict[str, str]:
+        return {
+            "layer": self.layer,
+            "path": self.path,
+            "name": self.name,
+            "action": self.action,
+        }
+
+
+def replacement_allowed(
+    install: HostInstall, layer: str, current: tuple[ReplacementItem, ...]
+) -> bool:
+    """Allow only the exact layer entries the user was shown before taking a lock."""
+    approved = tuple(item for item in install.replacements if item.layer == layer)
+    if not approved or not current:
+        return False
+    if _replacement_order(current) != _replacement_order(approved):
+        raise HostConfigConflict(
+            f"existing {layer} configuration changed; review the replacement again"
+        )
+    return True
+
+
+def _replacement_order(items: tuple[ReplacementItem, ...]) -> tuple[ReplacementItem, ...]:
+    return tuple(
+        sorted(
+            items,
+            key=lambda item: (item.layer, item.path, item.name, item.action, repr(item.value)),
+        )
+    )
+
+
 def atomic_host_text(path: Path, text: str) -> None:
     """Publish complete UTF-8 host configuration."""
     atomic_host_bytes(path, text.encode("utf-8"))
@@ -263,6 +311,7 @@ class EntryRef:
     snapshots: tuple[FileSnapshot, ...] = field(default=(), repr=False, compare=False)
     restore_side_effects: bool = field(default=False, repr=False, compare=False)
     undo_value: object = field(default=None, repr=False, compare=False)
+    record: bool = field(default=True, repr=False, compare=False)
 
 
 class PartialHostWriteError(ValueError):

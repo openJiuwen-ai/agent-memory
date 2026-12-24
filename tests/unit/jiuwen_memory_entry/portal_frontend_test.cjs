@@ -2177,7 +2177,7 @@ async function profileSummaryUpdateUsesExistingJobs() {
   assert.equal(button.disabled, false);
 }
 
-async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
+async function workBuddyConnectsDirectlyAndShowsClientAuthorization() {
   for (const variant of ['community', 'enterprise']) {
     const client = {host:'workbuddy', variant, status:'available', found:true, target:'probe'};
     const state = {availability:'ready', clients:[client], auto_connect:true,
@@ -2186,7 +2186,11 @@ async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
     const page = setup((verb, body) => {
       assert.equal(verb, 'agent_connections');
       actions.push(body.action);
-      if (body.action === 'connect') Object.assign(client, {status:'connected', target:'install'});
+      if (body.action === 'connect') {
+        assert.equal(body.target, 'probe');
+        Object.assign(client, {status:'connected', target:'install',
+          verify_target:'install', connect_target:'probe'});
+      }
       return response(state);
     });
     await page.run("switchTab('agents')");
@@ -2196,16 +2200,100 @@ async function workBuddyAuthorizationSurvivesAutomaticConnectionRefresh() {
       continue;
     }
     await page.get('agent-cards').children[0].children[1].onclick();
-    assert.equal(page.get('agent-consent-dialog').open, true);
-    assert.equal(page.get('agent-workbuddy-authorization').hidden, false);
-    assert.match(page.get('agent-workbuddy-authorization').textContent, /连接器管理页.*自定义连接器.*授权/);
-    assert.equal(actions.includes('connect'), false);
-    await page.run('loadAgents()');
-    assert.equal(page.get('agent-consent-dialog').open, true, 'status refresh must keep the WorkBuddy reminder open');
-    await page.get('agent-confirm-enable').onclick();
     assert.equal(actions.filter(action => action === 'connect').length, 1);
-    assert.match(page.get('agent-cards').textContent, /自定义连接器/);
+    assert.ok(!page.get('agent-consent-dialog').open);
+    assert.match(page.get('agent-cards').textContent, /连接器管理页.*自定义连接器.*授权/);
+    const buttons = page.get('agent-cards').children[0].children
+      .find(child => child.className === 'agent-actions').children;
+    assert.equal(
+      buttons.some(button => ['接入', '重新接入'].includes(button.textContent)),
+      false,
+      'a connected card must not also offer another connect action'
+    );
+    assert.ok(buttons.some(button => button.textContent === '验证连接'));
+    assert.ok(buttons.some(button => button.textContent === '断开接入'));
   }
+}
+
+async function agentReplacementWaitsForExplicitConfirmation() {
+  const target = 'hermes-probe';
+  const client = {
+    host:'hermes', variant:'default', status:'available', found:true, target,
+  };
+  const state = {
+    availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
+  };
+  const requests = [];
+  let releaseReplacement;
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    requests.push(body);
+    if (body.action !== 'connect') return response(state);
+    if (body.action === 'connect' && !body.replace) {
+      state.issues = ['replacement_required'];
+      state.confirmation = {
+        host:'hermes', target,
+        items:[{
+          layer:'mcp', action:'replace', name:'jiuwen-memory',
+          path:'/tmp/hermes/config.yaml',
+        }],
+        replacement_token:'a'.repeat(64),
+      };
+      return response(state);
+    }
+    assert.equal(body.action, 'connect');
+    assert.equal(body.target, target);
+    assert.equal(body.replace, true);
+    assert.equal(body.replacement_token, 'a'.repeat(64));
+    state.busy = true;
+    return new Promise(resolve => {
+      releaseReplacement = () => {
+        state.busy = false;
+        state.issues = [];
+        delete state.confirmation;
+        Object.assign(client, {
+          status:'connected', target:'hermes-install', verify_target:'hermes-install',
+          connect_target:target,
+        });
+        resolve(response(state));
+      };
+    });
+  });
+  const connectButton = () => page.get('agent-cards').children[0].children
+    .find(child => child.tag === 'button');
+  const connectRequests = () => requests.filter(body => body.action === 'connect');
+
+  await page.run("switchTab('agents')");
+  await connectButton().onclick();
+  assert.equal(page.get('agent-replace-dialog').open, true);
+  assert.match(
+    page.get('agent-replace-entries').textContent,
+    /\[mcp\] replace jiuwen-memory.*\/tmp\/hermes\/config\.yaml/
+  );
+  assert.equal(connectRequests().length, 1);
+
+  page.get('agent-cancel-replace').onclick();
+  assert.equal(page.get('agent-replace-dialog').open, false);
+  assert.equal(connectRequests().length, 1, 'cancel must not submit another connect request');
+
+  await connectButton().onclick();
+  assert.equal(page.get('agent-replace-dialog').open, true);
+  assert.equal(page.run('agentSending'), false);
+  assert.notEqual(page.run('agentReplacement'), null);
+  const pending = page.get('agent-confirm-replace').onclick();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(connectRequests().length, 3);
+  assert.equal(connectRequests()[2].replace, true);
+  assert.equal(connectRequests()[2].replacement_token, 'a'.repeat(64));
+  assert.equal(page.run('agentState.issues.length'), 0);
+  assert.doesNotMatch(
+    page.get('agent-message').textContent,
+    /检测到旧接入配置|同名配置已存在/
+  );
+  releaseReplacement();
+  await pending;
+  assert.match(page.get('agent-cards').textContent, /已接入/);
 }
 
 async function agentConnectionsUseConsentAndInstanceTargets() {
@@ -2354,10 +2442,6 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   await page.run('loadAgents()');
   assert.match(page.get('agent-message').textContent, /timed out/);
   assert.match(page.get('agent-message').textContent, /same name/);
-  assert.match(page.get('agent-message').textContent, /disconnect.*original service/i);
-  state.issues = ['kept_modified_skill'];
-  await page.run('loadAgents()');
-  assert.equal(page.get('agent-message').textContent, 'Connected to Hermes; your modified skill was preserved.');
   state.issues = [];
   assert.match(grid.textContent, /WorkBuddyNot found/);
   assert.doesNotMatch(grid.textContent, /MCP|Hook|automatic recall/i);
@@ -2382,6 +2466,42 @@ async function agentConnectionsUseConsentAndInstanceTargets() {
   assert.equal(page.get('agent-count').textContent, '5 supported clients');
   assert.equal(grid.children.length, 5);
   assert.match(grid.textContent, /DSH Web UIAwaiting scan/);
+}
+
+async function dshConnectOnlyShowsFailureAfterWorkerFinishes(fails) {
+  const target = 'dsh-web-probe';
+  const client = {host:'dsh', variant:'web', status:'available', found:true, target};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[]};
+  const requests = [];
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    requests.push(body.action);
+    if (body.action === 'connect') {
+      assert.equal(body.target, target);
+      state.busy = true;
+      Object.assign(client, {status:'failed', issue:'connect_failed'});
+    }
+    return response(state);
+  });
+  const card = () => page.get('agent-cards').children[0];
+
+  await page.run("switchTab('agents')");
+  await card().children.find(child => child.tag === 'button').onclick();
+  assert.match(card().textContent, /正在接入/);
+  assert.doesNotMatch(card().textContent, /接入异常|接入未完成/);
+  if (!fails) {
+    Object.assign(client, {status:'connected', target:'install', verify_target:'install',
+      connect_target:target});
+    delete client.issue;
+    await page.run('loadAgents()');
+    assert.match(card().textContent, /正在接入/);
+    assert.doesNotMatch(card().textContent, /已接入/);
+  }
+  state.busy = false;
+  await page.run('loadAgents()');
+  assert.doesNotMatch(card().textContent, /正在接入/);
+  assert.match(card().textContent, fails ? /接入未完成/ : /已接入/);
+  assert.equal(requests.filter(action => action === 'connect').length, 1);
 }
 
 async function conflictingDshCardShowsNoActions() {
@@ -2608,6 +2728,7 @@ async function agentHistoryAndConnectShareOneActionBar(status) {
   await page.run("switchTab('agents')");
   const card = page.get('agent-cards').children[0];
   assert.equal(card.children.length, 2, 'the heading and a single action bar occupy the grid');
+  if (status === 'not_connected') assert.match(card.textContent, /未接入此服务/);
   const actions = card.children[1];
   assert.equal(actions.className, 'agent-actions');
   assert.deepEqual(actions.children.map(button => button.textContent),
@@ -3544,14 +3665,19 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await experiencesUseReadOnlyDetailAndBoundSession();
 
   await newLaunchReloadsExpiredDocument();
-  await workBuddyAuthorizationSurvivesAutomaticConnectionRefresh();
+  await workBuddyConnectsDirectlyAndShowsClientAuthorization();
+  await agentReplacementWaitsForExplicitConfirmation();
   await agentConnectionsUseConsentAndInstanceTargets();
+  await dshConnectOnlyShowsFailureAfterWorkerFinishes(false);
+  await dshConnectOnlyShowsFailureAfterWorkerFinishes(true);
   await conflictingDshCardShowsNoActions();
   await disconnectedDshWebImportsSharedHistory();
   await unavailableHistoryDoesNotShowImportButton();
   await agentVerificationShowsTheResultInTheSelectedRow();
   await agentRequestFailuresCanRetryWithoutLosingFeedback();
-  for (const status of ['available', 'disconnected']) await agentHistoryAndConnectShareOneActionBar(status);
+  for (const status of ['available', 'disconnected', 'not_connected']) {
+    await agentHistoryAndConnectShareOneActionBar(status);
+  }
   await agentImportRequiresPreviewBeforeWriting();
   await agentImportRequiresPreviewBeforeWriting(true);
   for (const host of ['codex', 'dsh', 'hermes']) await agentReextractsPreviouslyEmptyConversations(host);

@@ -16,7 +16,11 @@ from jiuwen_memory.api import (
     token_digest,
 )
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private
-from jiuwen_memory_entry.local.hosts import HostConfigConflict, SkillConfigConflict
+from jiuwen_memory_entry.local.hosts import (
+    HostConfigConflict,
+    ReplacementItem,
+    SkillConfigConflict,
+)
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     STATE_DISCONNECTED,
@@ -31,6 +35,8 @@ from jiuwen_memory_entry.local.install import (
     covered_instances,
     finish_disconnect,
     host_directory_matches,
+    replacement_check,
+    retire_replaced_records,
     rollback_incomplete_host_write,
     step_hosts,
     step_install_id,
@@ -140,9 +146,11 @@ class HttpAgentTarget:
         home: MemoryHome,
         result,
         *,
-        preserve_modified_skill: bool = False,
         restore_scan: bool = False,
         ignored_before: ScanIgnoreSnapshot | None = None,
+        replacements: tuple[ReplacementItem, ...] = (),
+        replacement_token: str = "",
+        reapply: bool = False,
     ) -> ConnectResult:
         """Connect to this HTTP runtime while the scanner holds the instance lock."""
         ref = InstanceRef(result.host, **result.instance)
@@ -151,9 +159,11 @@ class HttpAgentTarget:
         return self._connect_locked(
             home,
             ref,
-            preserve_modified_skill=preserve_modified_skill,
             restore_scan=restore_scan,
             ignored_before=ignored_before,
+            replacements=replacements,
+            replacement_token=replacement_token,
+            reapply=reapply,
         )
 
     def _connect_locked(
@@ -161,13 +171,39 @@ class HttpAgentTarget:
         home,
         ref,
         *,
-        preserve_modified_skill: bool = False,
         restore_scan: bool = False,
         ignored_before: ScanIgnoreSnapshot | None = None,
+        replacements: tuple[ReplacementItem, ...] = (),
+        replacement_token: str = "",
+        reapply: bool = False,
     ):
         ignored_snapshot = ignored_before if restore_scan else None
         if restore_scan and ignored_snapshot is None:
             ignored_snapshot = scan_ignore_snapshot(home)
+        if replacements:
+            checked = replacement_check(home, ref.kind, ref, http_url=self.url)
+            if checked is None:
+                return ConnectResult(
+                    "",
+                    "incomplete",
+                    issue="host_config_conflict",
+                    message=(
+                        "existing host configuration changed; "
+                        "review the replacement again"
+                    ),
+                )
+            elif replacement_token != checked.token:
+                return ConnectResult(
+                    "",
+                    "incomplete",
+                    issue="host_config_conflict",
+                    message=(
+                        "existing host configuration changed; "
+                        "review the replacement again"
+                    ),
+                )
+            else:
+                replacements = checked.items
         previous = max(
             (record for record in _installs(home)
              if record.state == STATE_DISCONNECTED and covered_instances(record) == (ref,)),
@@ -179,7 +215,8 @@ class HttpAgentTarget:
             instance=ref, profile=ref.profile, edition=ref.edition,
             reconnect_id=previous.install_id if previous else "",
         )
-        if install.state == STATE_CONNECTED:
+        was_connected = install.state == STATE_CONNECTED
+        if was_connected and not replacements and not reapply:
             return complete_connect_result(
                 home,
                 install,
@@ -187,28 +224,43 @@ class HttpAgentTarget:
             )
         if install.hooks:
             install = _update_record(home, install, hooks=False)
-        token = issue_token()
-        _write_private(_install_dir(home, install.install_id) / "token", token + "\n")
+        token_path = _install_dir(home, install.install_id) / "token"
+        if was_connected and token_path.is_file():
+            token = token_path.read_text(encoding="utf-8").strip()
+        else:
+            token = ""
+        reuse_token = bool(token)
+        if not reuse_token:
+            token = issue_token()
+            _write_private(token_path, token + "\n")
         tokens = LocalTokenStore(str(self._db(home)))
         connected = False
         try:
             tokens.register(install.install_id, token_digest(token), self.owner, Role.USER)
-            host_written = (
-                step_hosts(
-                    home,
-                    install,
-                    http_url=self.url,
-                    preserve_modified_skill=True,
-                )
-                if preserve_modified_skill
-                else step_hosts(home, install, http_url=self.url)
-            )
+            host_options = {}
+            if replacements:
+                host_options["replacements"] = replacements
+
+                def commit_host_write(written):
+                    nonlocal install
+                    install = _update_record(
+                        home,
+                        install,
+                        state=STATE_CONNECTED,
+                        mcp_check=VERIFIED,
+                        entries=[_entry_record(entry) for entry in written],
+                    )
+
+                host_options["commit"] = commit_host_write
+            host_written = step_hosts(home, install, http_url=self.url, **host_options)
             entries = host_written.entries
-            preserved_skill = host_written.preserved_modified_skill
-            install = _update_record(
-                home, install, state=STATE_CONNECTED, mcp_check=VERIFIED,
-                entries=[_entry_record(entry) for entry in entries],
-            )
+            if not replacements:
+                install = _update_record(
+                    home, install, state=STATE_CONNECTED, mcp_check=VERIFIED,
+                    entries=[_entry_record(entry) for entry in entries],
+                )
+            if replacements:
+                retire_replaced_records(home, ref.kind, ref, install.install_id)
             connected = True
         except Exception as exc:
             if isinstance(exc, BridgeCheckError):
@@ -222,13 +274,13 @@ class HttpAgentTarget:
             try:
                 current = (
                     rollback_incomplete_host_write(home, install, http_url=self.url)
-                    if previous is None
+                    if previous is None and not replacements
                     else (_load_install(home, install.install_id) or install)
                 )
                 _update_record(
                     home,
                     current,
-                    state=STATE_INSTALLING,
+                    state=STATE_CONNECTED if was_connected else STATE_INSTALLING,
                     mcp_check=issue,
                 )
             except Exception as cleanup_error:
@@ -238,7 +290,7 @@ class HttpAgentTarget:
             )
         finally:
             try:
-                if not connected:
+                if not connected and not reuse_token:
                     tokens.revoke(install.install_id)
             finally:
                 tokens.close()
@@ -246,7 +298,6 @@ class HttpAgentTarget:
             home,
             install,
             ignored_before=ignored_snapshot,
-            preserved_modified_skill=preserved_skill,
         )
 
     def disconnect(self, home, install_id):

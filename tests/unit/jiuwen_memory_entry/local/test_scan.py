@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import fields, replace
 from itertools import combinations
 from pathlib import Path
@@ -69,6 +70,34 @@ class _Homes:
     @property
     def projects(self) -> Path:
         return self.root / "projects"
+
+
+class _UserPathRegistry:
+    HKEY_CURRENT_USER = 1
+    HKEY_LOCAL_MACHINE = 2
+    KEY_READ = 4
+    REG_SZ = 1
+    REG_EXPAND_SZ = 2
+
+    def __init__(self, value: str):
+        self.value = value
+
+    def open_key(self, parent, name, reserved=0, access=0):
+        if parent == self.HKEY_CURRENT_USER and name == "Environment" and access == self.KEY_READ:
+            return nullcontext({"Path": (self.value, self.REG_SZ)})
+        raise FileNotFoundError(name)
+
+    @staticmethod
+    def query_value_ex(key, field):
+        value = key[field]
+        return value
+
+    def __getattr__(self, name):
+        if name == "OpenKey":
+            return self.open_key
+        if name == "QueryValueEx":
+            return self.query_value_ex
+        raise AttributeError(name)
 
 
 @pytest.fixture
@@ -311,6 +340,72 @@ def test_dsh_web_owns_shared_sessions_when_desktop_is_residual(homes, monkeypatc
     assert source.types == ("session_turn",)
 
 
+def test_scan_rereads_saved_windows_path_and_keeps_instance_identity(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import windows_desktop
+
+    (homes.codex / "config.toml").parent.mkdir(parents=True)
+    (homes.codex / "config.toml").touch()
+    (homes.hermes / "config.yaml").parent.mkdir(parents=True)
+    (homes.hermes / "config.yaml").touch()
+    (homes.dsh / "profiles" / "web").mkdir(parents=True)
+    registry = _UserPathRegistry("")
+    monkeypatch.setattr(windows_desktop, "winreg", registry)
+    monkeypatch.setattr(windows_desktop, "first_launch_executable", lambda *_: None)
+    monkeypatch.setattr(shutil, "which", lambda *_: None)
+
+    def states():
+        report = probe_all(_ALLOWED)
+        return {
+            (result.host, result.instance.get("profile", "")): result
+            for result in report.results
+            if result.host in {"codex", "dsh", "hermes"}
+        }
+
+    before = states()
+    assert {result.state for result in before.values()} == {"suspected"}
+    keys = {name: instance_key(result.host, result.instance) for name, result in before.items()}
+
+    launchers = homes.root / "user-bin"
+    launchers.mkdir()
+    for name in ("codex.exe", "hermes.exe", "dsh.cmd"):
+        (launchers / name).touch()
+    registry.value = str(launchers)
+    after_install = states()
+    assert {result.state for result in after_install.values()} == {"found"}
+    assert {
+        name: instance_key(result.host, result.instance)
+        for name, result in after_install.items()
+    } == keys
+
+    moved = homes.root / "moved-bin"
+    moved.mkdir()
+    (moved / "codex.exe").touch()
+    for launcher in launchers.iterdir():
+        launcher.unlink()
+    registry.value = str(moved)
+    after_upgrade = states()
+    assert after_upgrade[("codex", "")].state == "found"
+    assert after_upgrade[("dsh", "web")].state == "suspected"
+    assert after_upgrade[("hermes", "default")].state == "suspected"
+
+
+def test_dsh_web_created_after_first_scan_keeps_its_readiness_state(homes):
+    homes.dsh.mkdir()
+
+    before = _host(probe_all(_ALLOWED), "dsh")
+    assert len(before) == 1
+    assert before[0].instance["profile"] == "web"
+    assert before[0].state == "suspected"
+    assert before[0].blocker == "client_not_initialized"
+
+    (homes.dsh / "profiles" / "web").mkdir(parents=True)
+    after = _host(probe_all(_ALLOWED), "dsh")
+    assert after[0].state == "found"
+    assert instance_key(after[0].host, after[0].instance) == instance_key(
+        before[0].host, before[0].instance
+    )
+
+
 def test_dsh_shared_sessions_note_keeps_missing_cli_reason(homes, monkeypatch):
     from jiuwen_memory_entry.local.hosts import windows_desktop
 
@@ -417,15 +512,16 @@ def test_dsh_platform_evidence_controls_candidates_and_connected_cards(
     report = probe_all(_ALLOWED)
     desktop, web = _host(report, "dsh")
     found = not windows or desktop_available
+    web_found = cli_available or (windows and desktop_available)
 
     assert desktop.state == ("found" if found else "suspected")
     assert ("DSH desktop executable not found" in desktop.reason) == (not found)
-    assert web.state == ("found" if cli_available else "suspected")
+    assert web.state == ("found" if web_found else "suspected")
     selected = candidates(MemoryHome(homes.root / "memory"), report, _ALLOWED)
     expected_profiles = set()
     if found:
         expected_profiles.add("desktop")
-    if cli_available:
+    if web_found:
         expected_profiles.add("web")
     assert {result.instance["profile"] for result in selected} == expected_profiles
 

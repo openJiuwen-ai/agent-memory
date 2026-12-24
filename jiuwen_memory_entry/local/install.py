@@ -8,9 +8,11 @@ record), so a crash between a side effect and its bookkeeping is repaired by re-
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import secrets
+import shutil
 import time
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -37,6 +39,7 @@ from jiuwen_memory_entry.local.hosts import (
     HostConfigConflict,
     HostInstall,
     PartialHostWriteError,
+    ReplacementItem,
     SkillConfigConflict,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
@@ -102,6 +105,7 @@ class Installation:
     takeover: dict = field(default_factory=dict)
     mcp_check: str = ""
     disconnected_profiles: tuple[str, ...] = ()
+    replacement_record_ids: tuple[str, ...] = ()
 
 
 INSTANCE_FIELDS = ("config_root", "profile", "edition", "scope", "project_root")
@@ -178,6 +182,15 @@ class DshProfileStatus:
         return self.install_ids[0] if len(self.install_ids) == 1 else ""
 
 
+@dataclass(frozen=True)
+class DshRecordCleanup:
+    """One bounded confirmation to remove superseded installation records."""
+
+    install_id: str
+    record_ids: tuple[str, ...]
+    token: str
+
+
 def _all_installs(home: MemoryHome) -> list[Installation]:
     if not home.installs_dir.is_dir():
         return []
@@ -224,13 +237,24 @@ def dsh_profile_ownership(
     active = [
         item for item in matching if item.state in {STATE_CONNECTED, STATE_INSTALLING}
     ]
-    retained = [
-        item for item in matching if item.state == STATE_DISCONNECTED and item.entries
-    ]
+    planned_cleanup = (
+        set(active[0].replacement_record_ids) if len(active) == 1 else set()
+    )
+    retained = []
+    for item in matching:
+        if item.state != STATE_DISCONNECTED or item.install_id in planned_cleanup:
+            continue
+        retained.append(item)
+    shared = []
+    for item in retained:
+        covered = []
+        for recorded_ref in covered_instances(item):
+            covered.append(canonical_instance("dsh", asdict(recorded_ref)))
+        if tuple(covered) != (ref,):
+            shared.append(item)
     disconnected = [item for item in matching if item.state == STATE_DISCONNECTED]
     multiple_active = len(active) > 1
-    multiple_disconnected = not active and len(disconnected) > 1
-    if retained or multiple_active or multiple_disconnected:
+    if multiple_active or (active and shared):
         records = {item.install_id: item for item in (*active, *retained, *disconnected)}
         return DshProfileStatus("conflict", tuple(sorted(records)))
     legacy_active = [item for item in active if _is_legacy_dsh_identity(item)]
@@ -242,7 +266,8 @@ def dsh_profile_ownership(
         state = "connected" if active[0].state == STATE_CONNECTED else "installing"
         return DshProfileStatus(state, (active[0].install_id,))
     if disconnected:
-        return DshProfileStatus("disconnected", (disconnected[0].install_id,))
+        current = max(disconnected, key=lambda item: item.created_at)
+        return DshProfileStatus("disconnected", (current.install_id,))
     return DshProfileStatus("available")
 
 
@@ -287,13 +312,21 @@ class ConnectResult:
     failed_step: int | None = None
     message: str = ""
     issue: str = ""
-    preserved_modified_skill: bool = False
 
 
 @dataclass(frozen=True)
 class HostWriteResult:
     entries: list[EntryRef]
-    preserved_modified_skill: bool = False
+
+
+@dataclass(frozen=True)
+class ReplacementCheck:
+    """Read-only result used before asking for or applying an access replacement."""
+
+    items: tuple[ReplacementItem, ...]
+    known_residual: bool = False
+    token: str = ""
+    record_ids: tuple[str, ...] = ()
 
 
 def _settings(home: MemoryHome) -> dict:
@@ -382,6 +415,7 @@ def _load_install(home: MemoryHome, install_id: str) -> Installation | None:
         takeover=dict(data.get("takeover") or {}),
         mcp_check=str(data.get("mcp_check", "")),
         disconnected_profiles=tuple(data.get("disconnected_profiles") or ()),
+        replacement_record_ids=tuple(data.get("replacement_record_ids") or ()),
     )
 
 
@@ -502,6 +536,7 @@ def step_install_id(
     project_root: str = "",
     instance: InstanceRef | None = None,
     reconnect_id: str = "",
+    replacement_record_ids: tuple[str, ...] = (),
 ) -> Installation:
     """Step 0: stable install id, persisted before any side effect."""
     if host not in HOSTS:
@@ -577,6 +612,7 @@ def step_install_id(
                 profile=profile,
                 edition=edition,
                 disconnected_profiles=(),
+                replacement_record_ids=tuple(sorted(set(replacement_record_ids))),
             )
             _write_record(home, install)
             return install
@@ -887,6 +923,59 @@ def _merge_entries(previous: list[EntryRef], updates: list[EntryRef]) -> list[En
     return list(merged.values())
 
 
+def _entry_replaced(host: str, entry: EntryRef, item: ReplacementItem) -> bool:
+    if entry.layer != item.layer or entry.path != Path(item.path):
+        return False
+    value = entry.value if isinstance(entry.value, dict) else {}
+    if item.layer == "skill":
+        return True
+    if item.layer == "mcp":
+        if "entry" not in value:
+            return False
+        if host == "workbuddy":
+            name = str(value.get("name") or entry.raw)
+        elif host == "dsh":
+            name = str(value.get("id") or "")
+        else:
+            name = "jiuwen-memory"
+        return name == item.name
+    if item.layer != "hook" or not isinstance(item.value, dict):
+        return False
+    if item.name == "memory.provider":
+        return entry.section == "memory.provider"
+    if host == "hermes" and item.name == "jiuwen_memory":
+        return entry.section == "plugin" and value.get("managed") is True
+    if "entry" in item.value:
+        event = str(item.value.get("event") or "")
+        install_id = str(item.value.get("install_id") or "")
+        command = value.get("command") or entry.raw
+        return (
+            entry.section == f"hooks.{event}"
+            and bool(install_id)
+            and install_id in str(command).split()
+        )
+    if "record" in item.value:
+        return (
+            entry.section == "plugin"
+            and value.get("install_id") == item.value.get("install_id")
+        )
+    return False
+
+
+def _without_replaced_entries(
+    host: str,
+    entries: list[EntryRef],
+    replacements: tuple[ReplacementItem, ...],
+) -> list[EntryRef]:
+    if not replacements:
+        return entries
+    return [
+        entry
+        for entry in entries
+        if not any(_entry_replaced(host, entry, item) for item in replacements)
+    ]
+
+
 def _undo_pending_layer(
     host: str, host_install: HostInstall, entries: list[EntryRef]
 ) -> list[EntryRef]:
@@ -921,24 +1010,39 @@ def step_hosts(
     install: Installation,
     *,
     http_url: str = "",
-    preserve_modified_skill: bool = False,
+    replacements: tuple[ReplacementItem, ...] = (),
+    commit: Callable[[list[EntryRef]], None] | None = None,
 ) -> HostWriteResult:
     """Checkpoint host ownership per layer so failure and retry can undo only our changes."""
     host_install = _host_install(home, install, http_url=http_url)
+    host_install = replace(
+        host_install,
+        replacements=replacements,
+        preserve_skill_install_ids=_preserved_skill_install_ids(home, install),
+        hooks_enabled=install.hooks,
+        require_replacement_confirmation=True,
+    )
+    transactional = bool(replacements)
     spec = HOSTS[install.host]
     if spec.probe:
         check_bridge(host_install, home.run_dir)
     previous = [_entry_from_record(item) for item in install.entries]
-    recorded = list(previous)
+    recorded = _without_replaced_entries(install.host, previous, replacements)
     pending: list[EntryRef] = []
-    preserved_modified_skill = False
+    staged: list[EntryRef] = []
 
-    def checkpoint(updates: list[EntryRef]) -> None:
-        nonlocal recorded
-        recorded = _merge_entries(recorded, updates)
+    def persist() -> None:
         with _settings_lock(home):
             current = _load_install(home, install.install_id) or install
             _write_record(home, replace(current, entries=[_entry_record(e) for e in recorded]))
+
+    def checkpoint(updates: list[EntryRef]) -> None:
+        nonlocal recorded
+        if transactional:
+            staged.extend(updates)
+        recorded = _merge_entries(recorded, [entry for entry in updates if entry.record])
+        if not transactional:
+            persist()
 
     try:
         mcp = spec.mcp_writer()
@@ -966,23 +1070,21 @@ def step_hosts(
         pending = []
         if spec.skill_writer is not None:
             skill = spec.skill_writer()
-            if preserve_modified_skill and install.host == "hermes":
-                result = skill.merge_result(host_install, preserve_modified=True)
-                pending = list(result.entries)
-                preserved_modified_skill = result.preserved_modified
-            else:
-                pending = list(skill.merge(host_install))
-            if not preserved_modified_skill and not skill.verify(host_install):
+            pending = list(skill.merge(host_install))
+            if not skill.verify(host_install):
                 raise SkillConfigConflict(
                     f"{install.host} skill installation did not verify"
                 )
             checkpoint(pending)
             pending = []
-        if install.hooks and not spec.native_hooks:
+        hook_replacements = tuple(
+            item for item in replacements if item.layer == "hook"
+        )
+        if (install.hooks or hook_replacements) and not spec.native_hooks:
             if spec.hook_writer is None:
                 raise ValidationError(f"{install.host} has no hook layer")
             hook = spec.hook_writer()
-            if not hook.available():
+            if install.hooks and not hook.available():
                 raise ValidationError(f"{install.host} hook is not available")
             pending = [replace(e, layer="hook") for e in hook.merge(host_install)]
             if not hook.verify(host_install):
@@ -1003,7 +1105,32 @@ def step_hosts(
                     raise ValueError(
                         f"could not remove retired {install.host} hook configuration"
                     )
+        if transactional:
+            if commit is not None:
+                commit(recorded)
+            else:
+                persist()
+            try:
+                hook_writer = spec.hook_writer() if spec.hook_writer else None
+                finalize = getattr(hook_writer, "finalize", None)
+                if callable(finalize):
+                    finalize([entry for entry in staged if _is_hook_entry(entry)])
+            except Exception as cleanup_error:  # noqa: BLE001 - connection is committed
+                logger.warning(
+                    "could not remove host transaction backup for %s: %s",
+                    install.host,
+                    cleanup_error,
+                )
     except Exception as exc:
+        if transactional:
+            updates = exc.entries if isinstance(exc, PartialHostWriteError) else pending
+            try:
+                kept = _undo_pending_layer(install.host, host_install, [*staged, *updates])
+                recorded = _merge_entries(previous, kept)
+                persist()
+            except Exception as cleanup_error:
+                exc.add_note(f"host configuration restoration failed: {cleanup_error!r}")
+            raise
         if isinstance(exc, PartialHostWriteError):
             checkpoint(exc.entries)
             raise
@@ -1029,7 +1156,7 @@ def step_hosts(
             except Exception as cleanup_error:
                 exc.add_note(f"host checkpoint restoration failed: {cleanup_error!r}")
         raise
-    return HostWriteResult(recorded, preserved_modified_skill)
+    return HostWriteResult(recorded)
 
 
 def complete_connect_result(
@@ -1038,7 +1165,6 @@ def complete_connect_result(
     *,
     ignored_before: ScanIgnoreSnapshot | None = None,
     message: str = "",
-    preserved_modified_skill: bool = False,
 ) -> ConnectResult:
     """Build the final result after the host connection succeeded.
 
@@ -1050,7 +1176,6 @@ def complete_connect_result(
             install.install_id,
             "complete",
             message=message,
-            preserved_modified_skill=preserved_modified_skill,
         )
     from jiuwen_memory_entry.local.scan import (
         SCAN_IGNORE_RESTORE_FAILED,
@@ -1071,13 +1196,11 @@ def complete_connect_result(
             "partial",
             message=message,
             issue=SCAN_IGNORE_RESTORE_FAILED,
-            preserved_modified_skill=preserved_modified_skill,
         )
     return ConnectResult(
         install.install_id,
         "complete",
         message=message,
-        preserved_modified_skill=preserved_modified_skill,
     )
 
 
@@ -1099,9 +1222,10 @@ def connect(
     write_host_config: bool = True,
     repair_token: bool = False,
     host_config_lock=None,
-    preserve_modified_skill: bool = False,
     restore_scan: bool = False,
     ignored_before: ScanIgnoreSnapshot | None = None,
+    replacements: tuple[ReplacementItem, ...] = (),
+    replacement_token: str = "",
 ) -> ConnectResult:
     """Run D5 steps 0–6; every step is idempotent and re-runnable."""
     settings = _settings(home)
@@ -1110,6 +1234,7 @@ def connect(
     was_connected = False
     confirmed = False
     takeover_note = ""
+    replacement_record_ids: tuple[str, ...] = ()
     ignored_snapshot = ignored_before if restore_scan else None
     locks = ExitStack()
     try:
@@ -1140,6 +1265,22 @@ def connect(
             canonical_instance(host, {"config_root": expected_root}).config_root
         ):
             raise ValidationError("host configuration directory changed. Scan again.")
+        if replacements:
+            checked = replacement_check(home, host, instance)
+            if checked is None:
+                raise HostConfigConflict(
+                    "existing host configuration changed; review the replacement again"
+                )
+            submitted = replacement_token or replacement_token_value(
+                host, instance, replacements
+            )
+            if submitted != checked.token:
+                raise HostConfigConflict(
+                    "existing host configuration changed; review the replacement again"
+                )
+            else:
+                replacements = checked.items
+                replacement_record_ids = checked.record_ids
         if host == "dsh":
             status = dsh_profile_status(home, instance)
             if status.state == "conflict":
@@ -1186,6 +1327,9 @@ def connect(
             edition=resolved_edition,
             instance=instance,
             reconnect_id=reconnect_id,
+            replacement_record_ids=(
+                replacement_record_ids if replacements else ()
+            ),
         )
         was_connected = install.state == STATE_CONNECTED
         candidate_capture = capture or install.capture
@@ -1274,25 +1418,40 @@ def connect(
         status = {} if reload_deferred else step_status(home, install, token, discovery)
         if write_host_config:
             with host_config_lock() if host_config_lock is not None else nullcontext():
-                host_written = (
-                    step_hosts(home, install, preserve_modified_skill=True)
-                    if preserve_modified_skill
-                    else step_hosts(home, install)
-                )
+                def commit_host_write(written: list[EntryRef]) -> None:
+                    nonlocal install
+                    install = _update_record(
+                        home,
+                        install,
+                        state=STATE_CONNECTED,
+                        mcp_check=VERIFIED if host_spec.probe else "",
+                        entries=[_entry_record(entry) for entry in written],
+                    )
+
+                host_options = {}
+                if replacements:
+                    host_options["replacements"] = replacements
+                    host_options["commit"] = commit_host_write
+                host_written = step_hosts(home, install, **host_options)
             entries = host_written.entries
-            preserved_skill = host_written.preserved_modified_skill
         else:
             entries = ()
-            preserved_skill = False
-        install = _update_record(
-            home, install,
-            state=STATE_CONNECTED,
-            mcp_check=VERIFIED if host_spec.probe else "",
-            entries=(
-                [_entry_record(entry) for entry in entries]
-                if write_host_config else install.entries
-            ),
-        )
+        if not (write_host_config and replacements):
+            install = _update_record(
+                home, install,
+                state=STATE_CONNECTED,
+                mcp_check=VERIFIED if host_spec.probe else "",
+                entries=(
+                    [_entry_record(entry) for entry in entries]
+                    if write_host_config else install.entries
+                ),
+            )
+        if replacements:
+            if write_host_config:
+                retire_replaced_records(home, host, instance, install.install_id)
+            install = _update_record(
+                home, install, replacement_record_ids=()
+            )
         message = f"connected {host}; service on port {status.get('port', discovery.port)}"
         if takeover_note:
             message += f"; {takeover_note}"
@@ -1301,7 +1460,6 @@ def connect(
             install,
             ignored_before=ignored_snapshot,
             message=message,
-            preserved_modified_skill=preserved_skill,
         )
     except Exception as exc:  # noqa: BLE001 - reported as "incomplete, retry"
         issue = exc.code if isinstance(exc, (BridgeCheckError, ProjectSpaceDenied)) else ""
@@ -1317,7 +1475,15 @@ def connect(
                 current = _load_install(home, install.install_id) or install
                 state = STATE_CONNECTED if was_connected else STATE_INSTALLING
                 check = issue or (current.mcp_check if was_connected else "")
-                _write_record(home, replace(current, state=state, mcp_check=check))
+                _write_record(
+                    home,
+                    replace(
+                        current,
+                        state=state,
+                        mcp_check=check,
+                        replacement_record_ids=(),
+                    ),
+                )
         return ConnectResult(
             install_id=install.install_id if install is not None else "",
             state="incomplete",
@@ -1351,10 +1517,23 @@ def _abort_connection(
             store.close()
     except Exception:  # noqa: BLE001 - cleanup is best effort
         pass
-    _write_record(home, replace(install, state=STATE_DISCONNECTED))
+    _write_record(
+        home,
+        replace(
+            install,
+            state=STATE_DISCONNECTED,
+            replacement_record_ids=(),
+        ),
+    )
 
 
 def _entry_record(entry: EntryRef) -> dict:
+    value = entry.value
+    if isinstance(value, dict):
+        value = {
+            name: item for name, item in value.items()
+            if not name.startswith("_transaction_")
+        }
     record = {
         "path": str(entry.path),
         "section": entry.section,
@@ -1362,7 +1541,7 @@ def _entry_record(entry: EntryRef) -> dict:
         "created_file": entry.created_file,
         "created_dirs": [str(path) for path in entry.created_dirs],
         "raw": entry.raw,
-        "value": entry.value,
+        "value": value,
     }
     if entry.cleanup_status != "modified":
         record["cleanup_status"] = entry.cleanup_status
@@ -1468,6 +1647,7 @@ def finish_disconnect(
         disconnected_profiles=tuple(r.profile for r in covered if r.profile),
         takeover=takeover,
         mcp_check="",
+        replacement_record_ids=(),
     )
     from jiuwen_memory_entry.local.scan import dismiss_instance, resolve_pending_sync
 
@@ -1683,7 +1863,370 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         edition=ref.edition,
         scope=ref.scope,
         project_root=ref.project_root,
+        current_install_ids=(
+            (install.install_id,) if install.state == STATE_CONNECTED else ()
+        ),
     )
+
+
+def replacement_check(
+    home: MemoryHome, host: str, instance: InstanceRef, *, http_url: str = ""
+) -> ReplacementCheck | None:
+    """Read every replaceable access layer before asking for one confirmation."""
+    ref = canonical_instance(host, asdict(instance))
+    if not host_directory_matches(ref):
+        raise ValidationError("host configuration directory changed; scan again")
+    try:
+        interpreter = home.interpreter_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        interpreter = ""
+    known: list[Installation] = []
+    for record in _all_installs(home):
+        if record.host != host:
+            continue
+        covered = tuple(
+            canonical_instance(host, asdict(item)) for item in covered_instances(record)
+        )
+        if covered == (ref,):
+            known.append(record)
+    connected = [record for record in known if record.state == STATE_CONNECTED]
+    active = [
+        record for record in known
+        if record.state in {STATE_CONNECTED, STATE_INSTALLING}
+    ]
+    if len(active) > 1:
+        raise HostConfigConflict(
+            "multiple active installations use this host instance: "
+            + ", ".join(sorted(record.install_id for record in active))
+        )
+    previous = [
+        record for record in known
+        if record.state == STATE_DISCONNECTED
+    ]
+    retained_skill_ids = _preserved_skill_install_ids_for_ref(home, host, ref)
+    if not active and len(previous) == 1:
+        retained_skill_ids = tuple(
+            sorted((*retained_skill_ids, previous[0].install_id))
+        )
+    preview = HostInstall(
+        "", host, "", "", interpreter=interpreter,
+        memory_home=str(home.root.resolve()), http_url=http_url,
+        profile=ref.profile, edition=ref.edition, scope=ref.scope,
+        project_root=ref.project_root,
+        current_install_ids=(
+            (connected[0].install_id,) if len(connected) == 1 else ()
+        ),
+        preserve_skill_install_ids=retained_skill_ids,
+    )
+    spec = HOSTS[host]
+    writers = [spec.mcp_writer()]
+    if spec.skill_writer is not None:
+        writers.append(spec.skill_writer())
+    if spec.hook_writer is not None:
+        writers.append(spec.hook_writer())
+    items: list[ReplacementItem] = []
+    for writer in writers:
+        conflicts = getattr(writer, "replacement_conflicts", None)
+        if callable(conflicts):
+            items.extend(conflicts(preview))
+    if not items:
+        return None
+    planned = tuple(sorted(items, key=_replacement_key))
+    if len(connected) == 1 and _items_match_record(planned, connected[0]):
+        return None
+    known_residual = (
+        not active
+        and len(previous) == 1
+        and _items_match_record(planned, previous[0])
+    )
+    record_ids = tuple(sorted(record.install_id for record in previous))
+    return ReplacementCheck(
+        items=planned,
+        known_residual=known_residual,
+        token=replacement_token_value(host, ref, planned, record_ids),
+        record_ids=record_ids,
+    )
+
+
+def _recorded_mcp(install: Installation) -> tuple[ReplacementItem, ...]:
+    recorded: list[ReplacementItem] = []
+    for raw in install.entries:
+        if raw.get("layer", "mcp") != "mcp":
+            continue
+        value = raw.get("value")
+        if isinstance(value, dict) and "entry" in value:
+            if install.host == "workbuddy":
+                name = str(value.get("name") or raw.get("raw") or "")
+            elif install.host == "dsh":
+                name = str(value.get("id") or "")
+            else:
+                name = "jiuwen-memory"
+            recorded.append(
+                ReplacementItem(
+                    "mcp", str(raw.get("path", "")), name, value["entry"]
+                )
+            )
+    return tuple(recorded)
+
+
+def _replacement_key(item: ReplacementItem) -> tuple:
+    return (
+        item.layer,
+        item.path,
+        item.name,
+        item.action,
+        json.dumps(item.value, ensure_ascii=False, sort_keys=True, default=repr),
+    )
+
+
+def _matches_recorded_hermes_plugin(item: ReplacementItem, entry: dict) -> bool:
+    value = item.value
+    recorded = entry.get("value")
+    if not isinstance(value, dict) or not isinstance(recorded, dict):
+        return False
+    if value.get("managed") is not True or entry.get("section") != "plugin":
+        return False
+    digest = value.get("digest")
+    if not digest or digest != recorded.get("digest"):
+        return False
+    receipt = value.get("receipt")
+    return bool(receipt) and receipt == recorded.get("receipt")
+
+
+def _items_match_record(
+    items: tuple[ReplacementItem, ...], record: Installation
+) -> bool:
+    remaining = list(items)
+    for recorded in _recorded_mcp(record):
+        try:
+            remaining.remove(recorded)
+        except ValueError:
+            return False
+    for item in tuple(remaining):
+        matching = []
+        for entry in record.entries:
+            if entry.get("layer") != item.layer:
+                continue
+            if str(entry.get("path", "")) != item.path:
+                continue
+            matching.append(entry)
+        if item.layer == "mcp":
+            return False
+        if item.layer == "skill":
+            if not matching or not isinstance(item.value, dict):
+                return False
+            manifest = item.value.get("manifest")
+            recorded_value = matching[0].get("value")
+            recorded_digest = (
+                recorded_value.get("digest") if isinstance(recorded_value, dict) else None
+            )
+            if not isinstance(manifest, dict):
+                return False
+            if manifest.get("install_ids") != [record.install_id]:
+                return False
+            if manifest.get("content_digest") != recorded_digest:
+                return False
+            if item.value.get("digest") != recorded_digest:
+                return False
+        elif item.layer == "hook":
+            if not matching:
+                return False
+            entry = matching[0]
+            if item.name == "memory.provider":
+                if (
+                    entry.get("section") != "memory.provider"
+                    or not isinstance(item.value, dict)
+                    or item.value.get("install_id") != record.install_id
+                ):
+                    return False
+            elif (
+                isinstance(item.value, dict)
+                and item.value.get("entry") == entry.get("value")
+            ):
+                pass
+            elif (
+                isinstance(item.value, dict)
+                and item.value.get("record") == entry.get("value")
+            ):
+                pass
+            elif _matches_recorded_hermes_plugin(item, entry):
+                pass
+            else:
+                return False
+        remaining.remove(item)
+    return not remaining
+
+
+def _preserved_skill_install_ids(
+    home: MemoryHome, install: Installation
+) -> tuple[str, ...]:
+    return _preserved_skill_install_ids_for_ref(
+        home, install.host, install_instance_ref(install)
+    )
+
+
+def _preserved_skill_install_ids_for_ref(
+    home: MemoryHome, host: str, ref: InstanceRef
+) -> tuple[str, ...]:
+    preserved = []
+    for record in _all_installs(home):
+        if record.host != host:
+            continue
+        if record.state not in {STATE_CONNECTED, STATE_INSTALLING}:
+            continue
+        if install_instance_ref(record) != ref:
+            preserved.append(record.install_id)
+    return tuple(sorted(preserved))
+
+
+def retire_replaced_records(
+    home: MemoryHome, host: str, instance: InstanceRef, keep_install_id: str
+) -> None:
+    """Remove superseded disconnected records after the full replacement commits."""
+    ref = canonical_instance(host, asdict(instance))
+    for record in _all_installs(home):
+        if record.install_id == keep_install_id:
+            continue
+        if record.host != host or record.state != STATE_DISCONNECTED:
+            continue
+        covered = tuple(
+            canonical_instance(host, asdict(item)) for item in covered_instances(record)
+        )
+        if covered != (ref,):
+            continue
+        try:
+            shutil.rmtree(_install_dir(home, record.install_id))
+        except OSError as exc:
+            logger.warning(
+                "could not retire replaced %s install record %s: %s",
+                host,
+                record.install_id,
+                exc,
+            )
+
+
+def dsh_record_cleanup_plan(
+    home: MemoryHome, install_id: str,
+) -> DshRecordCleanup | None:
+    """Describe old records that can be removed without touching the live connect."""
+    install = _load_install(home, install_id)
+    if install is None or install.host != "dsh" or install.state != STATE_CONNECTED:
+        raise ValidationError("a connected DSH installation is required")
+    ref = canonical_instance("dsh", asdict(install_instance_ref(install)))
+    if covered_instances(install) != (ref,):
+        raise ValidationError("DSH installation covers more than one profile")
+    record_ids = []
+    for record in _all_installs(home):
+        if record.install_id == install.install_id or record.host != "dsh":
+            continue
+        if record.state != STATE_DISCONNECTED or not record.entries:
+            continue
+        covered = tuple(
+            canonical_instance("dsh", asdict(item)) for item in covered_instances(record)
+        )
+        if covered == (ref,):
+            record_ids.append(record.install_id)
+    if not record_ids:
+        return None
+    host_install = replace(_host_install(home, install), hooks_enabled=install.hooks)
+    spec = HOSTS["dsh"]
+    verified = spec.mcp_writer().verify(host_install)
+    if spec.skill_writer is not None:
+        verified = verified and spec.skill_writer().verify(host_install)
+    if spec.hook_writer is not None:
+        verified = verified and spec.hook_writer().verify(host_install)
+    if not verified:
+        raise ConflictError(message="current DSH configuration does not match its connection")
+    if replacement_check(home, "dsh", ref) is not None:
+        raise ConflictError(message="DSH still has configuration requiring replacement")
+    ordered = tuple(sorted(record_ids))
+    payload = json.dumps(
+        {"install_id": install_id, "instance": asdict(ref), "records": ordered},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return DshRecordCleanup(
+        install_id=install_id,
+        record_ids=ordered,
+        token=hashlib.sha256(payload.encode()).hexdigest(),
+    )
+
+
+def cleanup_dsh_records(
+    home: MemoryHome,
+    install_id: str,
+    record_ids: tuple[str, ...],
+    token: str,
+) -> tuple[str, ...]:
+    """Delete only the old records in the fresh, confirmed plan."""
+    install = _load_install(home, install_id)
+    if install is None or install.host != "dsh":
+        raise ValidationError("a connected DSH installation is required")
+    ref = install_instance_ref(install)
+    with lock_instances(home, (ref,)):
+        plan = dsh_record_cleanup_plan(home, install_id)
+        if plan is None or plan.record_ids != tuple(sorted(record_ids)) or plan.token != token:
+            raise ConflictError(message="DSH old records changed; review the cleanup again")
+        failed = []
+        for record_id in plan.record_ids:
+            try:
+                shutil.rmtree(_install_dir(home, record_id))
+            except OSError as exc:
+                logger.warning(
+                    "could not clean retired dsh install record %s: %s",
+                    record_id,
+                    exc,
+                )
+                failed.append(record_id)
+        return tuple(failed)
+
+
+def replacement_token_value(
+    host: str,
+    instance: InstanceRef,
+    items: tuple[ReplacementItem, ...],
+    record_ids: tuple[str, ...] = (),
+) -> str:
+    """Opaque identity for the exact replacement list shown to the user."""
+    ref = canonical_instance(host, asdict(instance))
+    ordered = sorted(
+        items,
+        key=_replacement_key,
+    )
+    payload = {
+        "host": host,
+        "instance": asdict(ref),
+        "records": sorted(record_ids),
+        "entries": [
+            {
+                "layer": item.layer,
+                "path": item.path,
+                "name": item.name,
+                "action": item.action,
+                "value": item.value,
+            }
+            for item in ordered
+        ],
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def current_mcp_config_matches(
+    home: MemoryHome, install: Installation, ref: InstanceRef, *, http_url: str = "",
+) -> bool:
+    """Check a discovered instance's MCP config without using worker environment or launching it."""
+    launch = replace(
+        _host_install(home, install, http_url=http_url),
+        profile=ref.profile,
+        config_root=Path(ref.config_root),
+    )
+    try:
+        return HOSTS[install.host].mcp_writer().verify(launch)
+    except (OSError, ValueError, ValidationError):
+        return False
 
 
 def _configured_bridge(home: MemoryHome, install: Installation, *, http_url="") -> HostInstall:

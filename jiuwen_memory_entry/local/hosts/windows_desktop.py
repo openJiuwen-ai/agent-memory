@@ -17,6 +17,7 @@ else:
     winreg = None
 
 _UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+_SYSTEM_ENVIRONMENT = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 _PRODUCTS = {
     "dsh": ("DeepSeek Harness", ("1bf39983-50d0-5fe0-9ef4-cece76f67c5e",)),
     "workbuddy": ("WorkBuddy", (
@@ -76,6 +77,37 @@ def _local_path(path: Path) -> bool:
     # Extended-length local drive names also start with two backslashes.
     drive = path.drive.removeprefix("\\\\?\\").casefold()
     return path.is_absolute() and not drive.startswith(("\\", "unc\\"))
+
+
+def persistent_path_directories() -> tuple[Path, ...]:
+    """Read saved user and machine Path values instead of a long-running process copy."""
+    if winreg is None or not hasattr(winreg, "OpenKey"):
+        return ()
+
+    directories: dict[Path, None] = {}
+    for parent, name in (
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+        (winreg.HKEY_LOCAL_MACHINE, _SYSTEM_ENVIRONMENT),
+    ):
+        try:
+            with winreg.OpenKey(parent, name, 0, winreg.KEY_READ) as key:
+                value = _value(key, "Path")
+        except OSError:
+            continue
+        for entry in value.split(os.pathsep):
+            raw = entry.strip().strip('"')
+            if not raw:
+                continue
+            try:
+                candidate = Path(raw)
+                if not _local_path(candidate):
+                    continue
+                path = candidate.resolve(strict=True)
+                if _local_path(path) and path.is_dir():
+                    directories[path] = None
+            except (OSError, RuntimeError):
+                continue
+    return tuple(directories)
 
 
 def _registered_paths(host: str) -> Iterator[Path]:

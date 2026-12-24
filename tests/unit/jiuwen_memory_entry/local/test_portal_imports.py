@@ -2012,6 +2012,98 @@ def test_dsh_sources_use_one_key_per_root_regardless_of_connections(scenario):
     assert import_sources(key, ScanReport([], [], [])) is None
 
 
+def test_suspected_history_does_not_expose_or_resolve_import(scenario):
+    result = ProbeResult(
+        "hermes",
+        {"config_root": scenario.root, "profile": "default"},
+        (scenario.root,),
+        (scenario.root,),
+        ("fact",),
+        "suspected",
+        blocker="client_not_installed",
+    )
+    report = ScanReport([result], [], [])
+    key = import_target(InstanceRef("hermes", scenario.root, profile="default"))
+
+    card = next(
+        card for card in client_cards(scan_snapshot(report), [])
+        if card["host"] == "hermes"
+    )
+
+    assert not card["history_importable"]
+    assert import_sources(key, report) is None
+
+
+def test_duplicate_import_sources_hide_entry_and_are_rejected(scenario):
+    first = ProbeResult(
+        "hermes",
+        {"config_root": scenario.root, "profile": "default"},
+        (scenario.root,),
+        (scenario.root,),
+        ("fact",),
+        "found",
+    )
+    report = ScanReport([first, replace(first)], [], [])
+    key = import_target(InstanceRef("hermes", scenario.root, profile="default"))
+
+    card = next(
+        card for card in client_cards(scan_snapshot(report), [])
+        if card["host"] == "hermes"
+    )
+
+    assert not card["history_importable"]
+    assert import_sources(key, report) is None
+
+
+def test_legacy_snapshot_without_state_keeps_unique_import_entry(scenario):
+    instance = {"config_root": scenario.root, "profile": "default"}
+    entry = {"host": "hermes", "instance": instance, "importable": True}
+    legacy = {"at": 1, "instances": [entry]}
+
+    cards = client_cards(legacy, [])
+    card = next(item for item in cards if item["host"] == "hermes")
+
+    assert card["history_importable"]
+    duplicate = {"at": 2, "instances": [entry, {**entry, "state": "found"}]}
+    duplicate_cards = client_cards(duplicate, [])
+    assert len([item for item in duplicate_cards if item["host"] == "hermes"]) == 1
+    assert not next(
+        item for item in duplicate_cards if item["host"] == "hermes"
+    )["history_importable"]
+    for state in ("suspected", None, "unknown"):
+        explicit = {"at": 3, "instances": [{**entry, "state": state}]}
+        card = next(item for item in client_cards(explicit, []) if item["host"] == "hermes")
+        assert not card["history_importable"]
+
+
+def test_dsh_not_ready_profile_shares_a_unique_found_history_source(scenario):
+    root = scenario.root
+    found = ProbeResult(
+        "dsh",
+        {"config_root": root, "profile": "desktop"},
+        (root,),
+        (root,),
+        ("session_turn",),
+        "found",
+    )
+    suspect = replace(
+        found,
+        instance={"config_root": root, "profile": "web"},
+        state="suspected",
+        blocker="client_not_installed",
+    )
+    report = ScanReport([found, suspect], [], [])
+    key = import_target(InstanceRef("dsh", root, profile="web"))
+
+    cards = [card for card in client_cards(scan_snapshot(report), []) if card["host"] == "dsh"]
+
+    assert len(cards) == 2
+    assert all(card["history_importable"] for card in cards)
+    assert import_sources(key, report) == ImportSource(
+        key, "dsh", (root,), ("session_turn",),
+    )
+
+
 def test_dsh_import_normalizes_probe_roots_before_key_comparison(tmp_path):
     from jiuwen_memory_entry.local.hosts.dsh import canonical_config_root
 

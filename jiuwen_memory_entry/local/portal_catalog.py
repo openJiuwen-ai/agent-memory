@@ -7,6 +7,7 @@ import hashlib
 import json
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -45,15 +46,22 @@ _SNAPSHOT = "agent-discovery.json"
 
 
 def scan_snapshot(report: ScanReport) -> dict:
-    """Build a snapshot containing the instances a scan found."""
+    """Keep connectable instances and recognizable installations that are not ready yet."""
     instances = []
     for result in report.results:
-        if result.state != "found":
+        if result.state != "found" and not (
+            result.state == "suspected" and result.evidence and result.blocker
+        ):
             continue
         instances.append({
             "host": result.host,
             "instance": result.instance,
-            "importable": bool(result.importable and result.memory_roots),
+            "importable": (
+                result.state == "found"
+                and bool(result.importable and result.memory_roots)
+            ),
+            "state": result.state,
+            "blocker": result.blocker,
         })
     return {
         "at": time.time_ns(),
@@ -118,11 +126,13 @@ def import_target(ref: InstanceRef) -> str:
 
 def _matches_import_source(result: ProbeResult, key: str) -> bool:
     return (
-        result.state == "found"
-        and bool(result.memory_roots)
-        and result.importable
+        _importable_result(result.state, result.memory_roots, result.importable)
         and import_target(InstanceRef(result.host, **result.instance)) == key
     )
+
+
+def _importable_result(state: str, memory_roots: tuple[str, ...], importable: object) -> bool:
+    return state == "found" and bool(memory_roots) and bool(importable)
 
 
 @dataclass(frozen=True)
@@ -158,6 +168,7 @@ def import_sources(
 def client_cards(
     snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None, *,
     scan_current: bool = True, local_home: MemoryHome | None = None,
+    mcp_matches: Callable[[Installation, InstanceRef], bool] | None = None,
 ) -> list[dict]:
     """Combine discovery data and installations into the Portal client list."""
     grant = grant or ScanGrant()
@@ -167,7 +178,23 @@ def client_cards(
             for variant in spec.variants:
                 groups[(host, variant)] = []
     scannable = {host for host, _variant_name in groups}
-    importable_keys: set[str] = set()
+    importable_keys: Counter[str] = Counter()
+    for result in snapshot.get("instances", []):
+        matcher = result if isinstance(result, dict) else {}
+        host = matcher.get("host")
+        raw = matcher.get("instance")
+        if host not in scannable or not isinstance(raw, dict):
+            continue
+        instance = {name: raw.get(name, "") for name in INSTANCE_FIELDS}
+        if not instance["config_root"] or not all(
+            isinstance(value, str) for value in instance.values()
+        ):
+            continue
+        key = import_target(
+            canonical_instance(host, instance) if host == "dsh" else InstanceRef(host, **instance)
+        )
+        if matcher.get("importable") is True and matcher.get("state", "found") == "found":
+            importable_keys[key] += 1
     disconnected = []
     pending_cleanup = set()
     installed = []
@@ -185,8 +212,11 @@ def client_cards(
             failed.append(installation)
     placed: set[tuple[str, InstanceRef]] = set()
 
-    def card(host, variant, *, found=False, status=None, target=None, hooks=None, label=""):
-        return dict(
+    def card(
+        host, variant, *, found=False, status=None, target=None, hooks=None, label="",
+        instance_target=None,
+    ):
+        item = dict(
             host=host,
             variant=variant,
             status=status or ("missing" if snapshot else "unscanned"),
@@ -195,6 +225,9 @@ def client_cards(
             hooks=HOSTS[host].default_hooks if hooks is None else hooks,
             label=label,
         )
+        if instance_target:
+            item["instance_target"] = instance_target
+        return item
 
     def installed_card(install, variant, found, ref: InstanceRef | None = None):
         ref = ref or install_instance_ref(install)
@@ -217,6 +250,12 @@ def client_cards(
             label=Path(ref.project_root or ref.config_root).name,
         )
         result["verify_target"] = install.install_id
+        if found and scan_current and len(covered_instances(install)) == 1:
+            target = probe_target(install.host, asdict(ref))
+            result["connect_target"] = target
+            if result["status"] == "connected" and mcp_matches and not mcp_matches(install, ref):
+                result.update(status="not_connected", target=target)
+                del result["verify_target"]
         result["import_target"] = import_target(ref)
         if install.mcp_check in _INSTALL_ERRORS:
             result.update(status="failed", issue=install.mcp_check)
@@ -242,13 +281,22 @@ def client_cards(
             continue
         rows = groups.setdefault((host, variant), [])
         ref = canonical_instance(host, instance) if host == "dsh" else InstanceRef(host, **instance)
-        if result.get("importable") is True:
-            importable_keys.add(import_target(ref))
+        ready = result.get("state", "found") == "found"
+        blocker = result.get("blocker", "")
+        blocker = blocker if isinstance(blocker, str) and blocker else "client_not_installed"
         matches = [(i, known) for i, known in installed if known.matches(ref)]
         if matches:
             for install, known in matches:
-                rows.append(installed_card(install, variant, True, ref=known))
+                rows.append(installed_card(install, variant, ready, ref=known))
                 placed.add((install.install_id, known))
+        elif not ready:
+            item = card(
+                host, variant, found=False, status="not_ready", target=None,
+                label=Path(ref.config_root).name,
+                instance_target=probe_target(host, asdict(ref)),
+            )
+            item.update(import_target=import_target(ref), issue=blocker)
+            rows.append(item)
         else:
             was_removed = key in grant.dismissed or (
                 key not in grant.included and any(other.matches(ref) for other in disconnected)
@@ -300,6 +348,8 @@ def client_cards(
     for (root, variant), ref in dsh_refs.items():
         status = dsh_profile_ownership(installs, ref)
         found = False
+        matched_probe = False
+        blocker = "client_not_installed"
         for item in snapshot.get("instances", []):
             if not isinstance(item, dict) or item.get("host") != "dsh":
                 continue
@@ -307,8 +357,13 @@ def client_cards(
             if not isinstance(raw_instance, dict):
                 continue
             if canonical_instance("dsh", raw_instance).matches(ref):
-                found = True
-                break
+                matched_probe = True
+                found = item.get("state", "found") == "found"
+                value = item.get("blocker")
+                if isinstance(value, str) and value:
+                    blocker = value
+                if found:
+                    break
         if status.state == "conflict":
             item = card(
                 "dsh", variant, found=found, status="failed",
@@ -328,18 +383,51 @@ def client_cards(
             item["label"] = Path(root).name
         elif status.state == "installing":
             current = next(inst for inst in installs if inst.install_id == status.install_id)
-            item = card(
-                "dsh", variant, found=found, status="failed",
-                target=probe_target("dsh", asdict(ref)), label=Path(root).name,
-            )
-            item["issue"] = current.mcp_check or "connect_failed"
-            item["install_id"] = current.install_id
-        else:
+            unavailable = bool(snapshot) and not found
             item = card(
                 "dsh", variant, found=found,
-                status="disconnected" if status.state == "disconnected" else "available",
-                target=probe_target("dsh", asdict(ref)), label=Path(root).name,
+                status="not_ready" if unavailable else "failed",
+                target=None if unavailable else probe_target("dsh", asdict(ref)),
+                label=Path(root).name,
+                instance_target=(
+                    probe_target("dsh", asdict(ref)) if unavailable else None
+                ),
             )
+            item["issue"] = (
+                blocker
+                if unavailable else current.mcp_check or "connect_failed"
+            )
+            item["install_id"] = current.install_id
+        else:
+            if snapshot and not found:
+                item = card(
+                    "dsh", variant, found=False, status="not_ready",
+                    target=None, label=Path(root).name,
+                    instance_target=probe_target("dsh", asdict(ref)),
+                )
+                item["issue"] = blocker if matched_probe else "client_not_installed"
+            else:
+                item = card(
+                    "dsh", variant, found=found,
+                    status="disconnected" if status.state == "disconnected" else "available",
+                    target=probe_target("dsh", asdict(ref)), label=Path(root).name,
+                )
+        pending_disconnect = (
+            local_home is not None
+            and status.state == "disconnected"
+            and status.install_id in pending_cleanup
+        )
+        if pending_disconnect:
+            disconnected_records = []
+            for install in installs:
+                if install.state != STATE_DISCONNECTED:
+                    continue
+                if covered_instances(install) == (ref,):
+                    disconnected_records.append(install)
+            if len(disconnected_records) == 1:
+                from jiuwen_memory_entry.local.cli import disconnect_command
+
+                item["cleanup_command"] = disconnect_command(local_home, status.install_id)
         if not item.get("conflict"):
             item["import_target"] = import_target(ref)
         dsh_cards.setdefault(variant, []).append(item)
@@ -360,5 +448,5 @@ def client_cards(
         if target and linked[target] > 1:
             # Revoking a shared legacy token would disconnect all of its profiles.
             client["target"] = None
-        client["history_importable"] = client.get("import_target") in importable_keys
+        client["history_importable"] = importable_keys[client.get("import_target")] == 1
     return clients

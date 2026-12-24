@@ -37,6 +37,7 @@ from jiuwen_memory_entry.local.scan import (
     ScanGrant,
     ScanIgnoreSnapshot,
     ScanReport,
+    candidates,
     dismiss_instance,
     instance_key,
     load_scan_grant,
@@ -76,12 +77,49 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
     assert len(client_cards(snapshot, [])) == len(base)
     assert all(c["status"] == "missing" and not c["target"] for c in client_cards(snapshot, []))
     (tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "desktop").mkdir(parents=True)
+    monkeypatch.setattr(
+        "shutil.which",
+        lambda name: str(tmp_path / "programs" / "dsh.exe") if name == "dsh" else None,
+    )
     snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
     desktop, web = [c for c in client_cards(snapshot, []) if c["host"] == "dsh"]
     assert desktop["status"] == "available" and desktop["target"] and not desktop["hooks"]
-    assert web["status"] == "missing" and not web["target"]
+    assert web["status"] == "not_ready" and web["issue"] == "client_not_initialized"
+    assert not web["target"]
     assert not read_snapshot(home) and not (home.root / "scan.json").exists()
     assert not list(home.installs_dir.glob("*/install.json"))
+
+
+def test_not_ready_card_keeps_the_same_instance_target_without_an_action(tmp_path):
+    root = str(tmp_path / "dsh")
+    instance = {"config_root": root, "profile": "web"}
+    snapshot = {"at": 1, "instances": [{
+        "host": "dsh",
+        "instance": instance,
+        "state": "suspected",
+        "blocker": "client_not_installed",
+    }]}
+
+    web = next(
+        card for card in client_cards(snapshot, [])
+        if card["host"] == "dsh" and card["variant"] == "web"
+    )
+    assert web["status"] == "not_ready" and not web.get("target")
+    assert web["instance_target"] == probe_target("dsh", instance)
+    assert web["instance_target"] != probe_target(
+        "dsh", {"config_root": str(tmp_path / "other"), "profile": "web"}
+    )
+    assert web["instance_target"] != probe_target(
+        "dsh", {"config_root": root, "profile": "desktop"}
+    )
+
+    snapshot["instances"][0].update(state="found", blocker="")
+    ready = next(
+        card for card in client_cards(snapshot, [])
+        if card["host"] == "dsh" and card["variant"] == "web"
+    )
+    assert ready["status"] == "available"
+    assert ready["target"] == web["instance_target"]
 
 
 @pytest.mark.parametrize(
@@ -159,6 +197,74 @@ def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, t
         "target_changed"
     ]
     assert len(calls) == 1
+
+
+def test_disconnected_dsh_waits_for_installation_evidence_before_reconnect(
+    home, monkeypatch, tmp_path
+):
+    root = tmp_path / "JIUWEN_DSH_HOME"
+    (root / "profiles" / "web").mkdir(parents=True)
+    ref = InstanceRef("dsh", str(root.resolve()), profile="web")
+    old = Installation(
+        "old-web", "dsh", "old-web", Scope(org="local", agent="old-web"),
+        "default", profile="web", state="disconnected", instance=ref,
+    )
+    _write_record(home, old)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    first = portal_agents.run_action(home, "scan", "")
+    before = next(
+        card for card in client_cards(first["snapshot"], [old])
+        if card["host"] == "dsh" and card["variant"] == "web"
+    )
+    assert before["status"] == "not_ready"
+    assert before["issue"] == "client_not_installed"
+    assert not before["target"]
+
+    stale = probe_target("dsh", {"config_root": str(root.resolve()), "profile": "web"})
+    assert portal_agents.run_action(home, "connect", stale)["issues"] == [
+        "host_not_ready:dsh:client_not_installed",
+    ]
+
+    launcher = tmp_path / "programs" / "dsh.cmd"
+    launcher.parent.mkdir(exist_ok=True)
+    launcher.touch()
+    monkeypatch.setattr(
+        "shutil.which", lambda command: str(launcher) if command == "dsh" else None
+    )
+    installed = portal_agents.run_action(home, "scan", "")
+    report = ScanReport(
+        [
+            ProbeResult(
+                "dsh",
+                {"config_root": str(root.resolve()), "profile": "web"},
+                (str(launcher),),
+                (),
+                (),
+                "found",
+            )
+        ],
+        [],
+        [],
+    )
+    assert not candidates(home, report, load_scan_grant(home))
+    after = next(
+        card for card in client_cards(installed["snapshot"], [old])
+        if card["host"] == "dsh" and card["variant"] == "web"
+    )
+    assert after["status"] == "disconnected" and after["target"]
+
+    fake_connect, calls = connect_double(
+        home,
+        instance={
+            "config_root": str(root.resolve()),
+            "profile": "web",
+        },
+        install_id="old-web",
+        require_snapshot=True,
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
+    assert not portal_agents.run_action(home, "connect", after["target"])["issues"]
+    assert calls[0][1]["reconnect_id"] == "old-web"
 
 
 @pytest.mark.parametrize("state", ["incomplete", "aborted"])
@@ -359,11 +465,15 @@ def test_portal_http_connect_receives_the_pre_connect_snapshot(home, tmp_path):
             home,
             result,
             *,
-            preserve_modified_skill=False,
             restore_scan=False,
             ignored_before=None,
+            replacements=(),
+            replacement_token="",
+            reapply=False,
         ):
-            seen.append((restore_scan, ignored_before, preserve_modified_skill))
+            seen.append((
+                restore_scan, ignored_before, replacements, replacement_token, reapply,
+            ))
             return install.ConnectResult("hermes-1", "complete", message="ok")
 
     result = portal_agents.run_action(
@@ -373,11 +483,194 @@ def test_portal_http_connect_receives_the_pre_connect_snapshot(home, tmp_path):
         FakeHttp(),
     )
 
-    assert result["issues"] == []
-    ((restore_scan, ignored_before, preserve_modified_skill),) = seen
+    assert result["issues"] == [], result
+    (
+        (
+            restore_scan,
+            ignored_before,
+            replacements,
+            replacement_token,
+            reapply,
+        ),
+    ) = seen
     assert restore_scan is True
     assert isinstance(ignored_before, ScanIgnoreSnapshot)
-    assert preserve_modified_skill is True
+    assert replacements == ()
+    assert replacement_token == ""
+    assert reapply is True
+
+
+def test_portal_replacement_requires_confirmation_of_the_current_config(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    config = profile / "config.yaml"
+    config.write_text(
+        "mcp_servers:\n"
+        "  jiuwen-memory: {url: 'http://old.example/mcp'}\n"
+        "  other: {command: keep-this}\n",
+        encoding="utf-8",
+    )
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    target = probe_target("hermes", instance)
+    fake_connect, calls = connect_double(
+        home, instance=instance, install_id="hermes-new", require_snapshot=True
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
+
+    first = portal_agents.run_action(home, "connect", target)
+
+    assert first["issues"] == ["replacement_required"]
+    confirmation = first["confirmation"]
+    assert confirmation["host"] == "hermes" and confirmation["target"] == target
+    assert confirmation["items"] == [{
+        "layer": "mcp",
+        "action": "replace",
+        "name": "jiuwen-memory",
+        "path": str(config),
+    }]
+    assert len(confirmation["replacement_token"]) == 64
+    assert calls == [] and not list(home.installs_dir.glob("*/install.json"))
+
+    config.write_text(
+        "mcp_servers:\n"
+        "  jiuwen-memory: {url: 'http://changed.example/mcp'}\n"
+        "  other: {command: keep-this}\n",
+        encoding="utf-8",
+    )
+    changed = portal_agents.run_action(
+        home,
+        "connect",
+        target,
+        replace_confirmed=True,
+        replacement_token=confirmation["replacement_token"],
+    )
+
+    assert changed["issues"] == ["replacement_required"]
+    assert changed["confirmation"]["replacement_token"] != confirmation["replacement_token"]
+    assert calls == [] and not list(home.installs_dir.glob("*/install.json"))
+
+    complete = portal_agents.run_action(
+        home,
+        "connect",
+        target,
+        replace_confirmed=True,
+        replacement_token=changed["confirmation"]["replacement_token"],
+    )
+
+    assert complete["issues"] == [] and "confirmation" not in complete
+    ((_host, options),) = calls
+    assert [item.name for item in options["replacements"]] == ["jiuwen-memory"]
+    assert options["replacements"][0].value == {"url": "http://changed.example/mcp"}
+
+
+def test_portal_confirmation_contains_mcp_skill_and_hook_items(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    config = profile / "config.yaml"
+    config.write_text(
+        "mcp_servers:\n"
+        "  jiuwen-memory: {url: 'http://old.example/mcp'}\n"
+        "memory:\n"
+        "  provider: jiuwen_memory\n"
+        "  install_id: hermes-old\n",
+        encoding="utf-8",
+    )
+    skill = profile / "skills" / "jiuwen-memory" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("user-owned skill\n", encoding="utf-8")
+    plugin = root / "plugins" / "jiuwen_memory"
+    plugin.mkdir(parents=True)
+    (plugin / ".jiuwen-memory-managed").write_text("digest", encoding="ascii")
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    target = probe_target("hermes", instance)
+    fake_connect, calls = connect_double(
+        home,
+        instance=instance,
+        install_id="hermes-new",
+        require_snapshot=True,
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
+
+    first = portal_agents.run_action(home, "connect", target)
+
+    assert first["issues"] == ["replacement_required"]
+    confirmation = first["confirmation"]
+    assert {item["layer"] for item in confirmation["items"]} == {
+        "mcp", "skill", "hook",
+    }
+    assert calls == []
+
+    completed = portal_agents.run_action(
+        home,
+        "connect",
+        target,
+        replace_confirmed=True,
+        replacement_token=confirmation["replacement_token"],
+    )
+
+    assert completed["issues"] == []
+    ((_host, options),) = calls
+    assert {item.layer for item in options["replacements"]} == {
+        "mcp", "skill", "hook",
+    }
+    assert options["replacement_token"] == confirmation["replacement_token"]
+
+
+def test_portal_reuses_provable_disconnected_residue_without_asking(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "JIUWEN_HERMES_HOME"
+    profile = root / "profiles" / "one"
+    profile.mkdir(parents=True)
+    config = profile / "config.yaml"
+    value = {"url": "http://old.example/mcp"}
+    config.write_text(
+        "mcp_servers:\n"
+        "  jiuwen-memory: {url: 'http://old.example/mcp'}\n",
+        encoding="utf-8",
+    )
+    instance = {"config_root": str(root.resolve()), "profile": "one"}
+    previous = Installation(
+        "hermes-old",
+        "hermes",
+        "hermes-old",
+        Scope(org="local", agent="hermes-old"),
+        "default",
+        state="disconnected",
+        instance=InstanceRef("hermes", **instance),
+        entries=[{
+            "path": str(config),
+            "section": "mcp_servers.jiuwen-memory",
+            "layer": "mcp",
+            "value": {
+                "install_id": "hermes-old",
+                "entry": value,
+            },
+        }],
+    )
+    _write_record(home, previous)
+    fake_connect, calls = connect_double(
+        home,
+        instance=instance,
+        install_id="hermes-old",
+        require_snapshot=True,
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
+
+    result = portal_agents.run_action(
+        home, "connect", probe_target("hermes", instance)
+    )
+
+    assert result["issues"] == [] and "confirmation" not in result
+    ((_host, options),) = calls
+    assert options["reconnect_id"] == "hermes-old"
+    assert [item.value for item in options["replacements"]] == [value]
 
 
 def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
@@ -407,60 +700,6 @@ def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
     stored = _load_install(home, previous.install_id)
     assert stored is not None and stored.mcp_check == "mcp_missing"
     assert stored.hooks is False and stored.capture == "off"
-
-
-def test_http_hermes_reconnect_forwards_preserved_skill_result(tmp_path, monkeypatch):
-    home = MemoryHome(tmp_path / "http-state")
-    http = http_agents.HttpAgentTarget(8137, Scope(org="local", user="tester"))
-    http.prepare_home(home)
-    hermes = tmp_path / "JIUWEN_HERMES_HOME"
-    hermes.mkdir()
-    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes))
-    calls = []
-
-    def preserve_skill(_home, _install, *, http_url="", preserve_modified_skill=False):
-        calls.append((http_url, preserve_modified_skill))
-        return install.HostWriteResult(
-            [], preserved_modified_skill=preserve_modified_skill
-        )
-
-    monkeypatch.setattr(http_agents, "step_hosts", preserve_skill)
-    result = http.connect(
-        home,
-        SimpleNamespace(
-            host="hermes",
-            instance={"config_root": str(hermes.resolve()), "profile": "default"},
-        ),
-        preserve_modified_skill=True,
-    )
-
-    assert result.state == "complete", (result.issue, result.message)
-    assert result.preserved_modified_skill
-    assert calls == [(http.url, True)]
-
-
-def test_connect_reports_preserved_modified_skill_as_information(home, tmp_path, monkeypatch):
-    root = tmp_path / "JIUWEN_HERMES_HOME"
-    root.mkdir()
-    (root / "config.yaml").write_text("model: test\n", encoding="utf-8")
-    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
-    hermes = next(
-        card for card in client_cards(snapshot, [])
-        if card["host"] == "hermes" and card["target"]
-    )
-    monkeypatch.setattr(
-        install,
-        "connect",
-        lambda *_args, **_kwargs: install.ConnectResult(
-            "hermes-0123456789abcdef",
-            "complete",
-            preserved_modified_skill=True,
-        ),
-    )
-
-    result = portal_agents.run_action(home, "connect", hermes["target"])
-
-    assert result["issues"] == ["kept_modified_skill"]
 
 
 def test_catalog_selects_newest_failed_install(tmp_path):
@@ -512,6 +751,20 @@ def test_status_checks_access_before_reading_local_state(home, tmp_path):
             manager.request(payload, None)
     with pytest.raises(ValidationError):
         portal_agents.portal_action({"action": "connect", "target": "anything", "path": "override"})
+    for replacement in (
+        {"replace": True},
+        {"replace": True, "replacement_token": "invalid"},
+        {"replace": False, "replacement_token": "a" * 64},
+    ):
+        with pytest.raises(ValidationError):
+            portal_agents.portal_action(
+                {"action": "connect", "target": "anything", **replacement}
+            )
+    with pytest.raises(ValidationError, match="unknown Agent connections action"):
+        portal_agents.portal_action({
+            "action": "cleanup",
+            "target": "dsh-current",
+        })
 
 
 def test_legacy_shared_dsh_install_is_reported_as_conflict():
@@ -562,6 +815,43 @@ def test_dsh_conflict_is_one_card_without_an_action_target():
     assert desktop[0]["conflict"] is True
     assert desktop[0]["target"] is None and "verify_target" not in desktop[0]
     assert set(desktop[0]["install_ids"]) == {"dsh-one", "dsh-two"}
+
+
+def test_multiple_disconnected_dsh_records_remain_reconnectable(tmp_path):
+    root = str(tmp_path / "dsh")
+    ref = InstanceRef("dsh", root, profile="web")
+    records = [
+        Installation(
+            install_id,
+            "dsh",
+            install_id,
+            Scope(org="local", agent="dsh"),
+            "default",
+            state="disconnected",
+            instance=ref,
+            created_at=created_at,
+        )
+        for install_id, created_at in (("dsh-old", 1.0), ("dsh-current", 2.0))
+    ]
+
+    ownership = install.dsh_profile_ownership(records, ref)
+    assert ownership.state == "disconnected"
+    assert ownership.install_ids == ("dsh-current",)
+
+    snapshot = {
+        "at": 1,
+        "instances": [{
+            "host": "dsh",
+            "instance": {"config_root": root, "profile": "web"},
+        }],
+    }
+    web = next(
+        card for card in client_cards(snapshot, records)
+        if card["host"] == "dsh" and card["variant"] == "web"
+    )
+    assert web["status"] == "disconnected"
+    assert web["target"]
+    assert not web.get("conflict")
 
 
 def test_dsh_cards_keep_different_config_roots_separate():
@@ -797,6 +1087,53 @@ def test_worker_failure_releases_busy_and_disable_wins(home, monkeypatch):
     assert manager.request({}, None)["issues"] == ["worker_failed"]
 
 
+def test_stale_page_connect_reaches_worker_for_a_not_ready_instance(home, monkeypatch):
+    target = "dsh-web-instance"
+    status = {
+        "availability": "ready",
+        "auto_connect": False,
+        "clients": [{
+            "host": "dsh",
+            "variant": "web",
+            "status": "not_ready",
+            "issue": "client_not_installed",
+            "instance_target": target,
+        }],
+        "issues": [],
+    }
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+    monkeypatch.setattr(manager, "_status", lambda: status)
+    seen = []
+
+    def work(*args):
+        seen.append(args)
+
+    monkeypatch.setattr(manager, "_work", work)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    token = "a" * 64
+    manager.request({
+        "action": "connect",
+        "target": target,
+        "replace": True,
+        "replacement_token": token,
+    }, None)
+
+    assert seen == [("connect", target, home.worker_env(), True, token)]
+
+    def denied_manager():
+        denied = portal_agents.PortalAgentConnections(home, lambda *_: True)
+        monkeypatch.setattr(denied, "_status", lambda: status)
+        return denied
+
+    for action in ("verify", "disconnect"):
+        with pytest.raises(ConflictError):
+            denied_manager().request({"action": action, "target": target}, None)
+    with pytest.raises(ConflictError):
+        denied_manager().request(
+            {"action": "connect", "target": "another-instance"}, None
+        )
+
+
 @pytest.mark.parametrize("failure", ["exit", "json", "issue"])
 def test_worker_logs_bounded_stderr_without_returning_it(home, monkeypatch, caplog, failure):
     manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
@@ -931,6 +1268,10 @@ def test_portal_disconnect_reports_cleanup_incomplete_separately_from_user_edits
         record, state=install.STATE_DISCONNECTED, entries=[_entry_record(incomplete_entry)]
     )
     assert all("cleanup_command" not in c for c in client_cards({}, [pending]))
+    one = client_cards({}, [pending], local_home=home)
+    assert next(c for c in one if c["host"] == "dsh")["cleanup_command"].startswith(
+        f"jiuwen-memory disconnect {record.install_id}"
+    )
     other = replace(pending, install_id="dsh-2222222222222222")
     cards = client_cards({}, [pending, other], local_home=home)
     assert all("cleanup_command" not in c for c in cards)

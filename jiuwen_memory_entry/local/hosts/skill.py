@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import re
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostInstall,
+    ReplacementItem,
     SkillConfigConflict,
     atomic_host_bytes,
     atomic_host_text,
@@ -97,16 +98,13 @@ def _read_manifest(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _valid_hermes_install_id(install_id: object) -> bool:
-    if not isinstance(install_id, str) or not install_id.startswith("hermes-"):
-        return False
-    suffix = install_id.removeprefix("hermes-")
-    if len(suffix) != 16:
-        return False
-    return all(char in "0123456789abcdef" for char in suffix)
+def _valid_install_id(install_id: object) -> bool:
+    return isinstance(install_id, str) and bool(
+        re.fullmatch(r"[a-z][a-z0-9_-]*-[0-9a-f]{16}", install_id)
+    )
 
 
-def _valid_hermes_manifest(manifest: dict) -> bool:
+def _valid_manifest(manifest: dict) -> bool:
     schema_version = manifest.get("schema_version")
     if type(schema_version) is not int or schema_version != 1:
         return False
@@ -118,26 +116,64 @@ def _valid_hermes_manifest(manifest: dict) -> bool:
     install_ids = manifest.get("install_ids")
     if not isinstance(install_ids, list) or not install_ids:
         return False
-    return all(_valid_hermes_install_id(install_id) for install_id in install_ids)
-
-
-def _can_preserve_modified_skill(
-    preserve_modified: bool,
-    install: HostInstall,
-    skill: Path,
-    manifest: dict,
-) -> bool:
-    if not preserve_modified or install.host != "hermes":
-        return False
-    if skill.is_symlink():
-        return False
-    return _valid_hermes_manifest(manifest)
-
-
-def _manifest_dirs(manifest: dict) -> tuple[Path, ...]:
-    return tuple(
-        Path(path) for path in manifest.get("created_dirs", []) if isinstance(path, str)
+    created_dirs = manifest.get("created_dirs", [])
+    return (
+        all(_valid_install_id(install_id) for install_id in install_ids)
+        and isinstance(created_dirs, list)
+        and all(isinstance(path, str) for path in created_dirs)
     )
+
+
+def _skill_conflict(
+    install: HostInstall, skill: Path
+) -> ReplacementItem | None:
+    manifest_path = _manifest_path(skill)
+    if skill.is_symlink() or manifest_path.is_symlink():
+        raise SkillConfigConflict(
+            f"{skill}: symbolically linked skill files cannot be replaced safely"
+        )
+    manifest_exists = manifest_path.exists()
+    try:
+        content = skill.read_bytes()
+    except FileNotFoundError:
+        content = None
+    if content is None and not manifest_exists:
+        return None
+    manifest = _read_manifest(manifest_path)
+    digest = _digest(content) if content is not None else ""
+    accepted_owners = set(install.current_install_ids).union(
+        install.preserve_skill_install_ids
+    )
+    valid_content = content is not None and _valid_manifest(manifest)
+    if valid_content:
+        owners = manifest.get("install_ids")
+        same_digest = manifest.get("content_digest") == digest
+        accepted = bool(owners) and set(owners) <= accepted_owners
+        if same_digest and accepted:
+            return None
+    return ReplacementItem(
+        layer="skill",
+        path=str(skill),
+        name=SKILL_NAME,
+        value={
+            "digest": digest,
+            "manifest": manifest,
+            "manifest_exists": manifest_exists,
+        },
+        action="replace",
+    )
+
+
+def _manifest_dirs(manifest: dict, skill: Path) -> tuple[Path, ...]:
+    allowed = {skill.parent, *skill.parent.parents}
+    found = []
+    for raw in manifest.get("created_dirs", []):
+        if not isinstance(raw, str):
+            continue
+        path = Path(raw)
+        if path in allowed:
+            found.append(path)
+    return tuple(found)
 
 
 def _manifest_text(
@@ -165,23 +201,24 @@ def _write_manifest(
     return text
 
 
-@dataclass(frozen=True)
-class SkillWriteResult:
-    entries: list[EntryRef]
-    preserved_modified: bool = False
-
-
 class MemorySkillWriter:
     """Copy one shared Agent Skill and track which installs own it."""
 
     @staticmethod
-    def merge(install: HostInstall) -> list[EntryRef]:
-        return MemorySkillWriter.merge_result(install).entries
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        try:
+            paths = _skill_paths(install)
+        except ValueError:
+            return ()
+        conflicts = []
+        for skill in paths:
+            item = _skill_conflict(install, skill)
+            if item is not None:
+                conflicts.append(item)
+        return tuple(conflicts)
 
     @staticmethod
-    def merge_result(
-        install: HostInstall, *, preserve_modified: bool = False
-    ) -> SkillWriteResult:
+    def merge(install: HostInstall) -> list[EntryRef]:
         source = _source_path()
         if not source.is_file():
             raise SkillConfigConflict(f"Jiuwen Memory skill source not found: {source}")
@@ -189,19 +226,16 @@ class MemorySkillWriter:
         source_digest = _digest(source_bytes)
         written: list[EntryRef] = []
         snapshots: list[FileSnapshot] = []
-        preserved = False
         try:
             for skill in _skill_paths(install):
-                target_entries, target_snapshots, target_preserved = MemorySkillWriter._merge_one(
+                target_entries, target_snapshots = MemorySkillWriter._merge_one(
                     install,
                     skill,
                     source_bytes,
                     source_digest,
-                    preserve_modified=preserve_modified,
                 )
                 written.extend(target_entries)
                 snapshots.extend(target_snapshots)
-                preserved = preserved or target_preserved
         except BaseException as exc:
             try:
                 skipped = restore_snapshots(snapshots)
@@ -216,7 +250,7 @@ class MemorySkillWriter:
             except BaseException as cleanup_error:
                 exc.add_note(f"Jiuwen Memory skill merge cleanup failed: {cleanup_error!r}")
             raise
-        return SkillWriteResult(written, preserved)
+        return written
 
     @staticmethod
     def _merge_one(
@@ -224,11 +258,8 @@ class MemorySkillWriter:
         skill: Path,
         source_bytes: bytes,
         source_digest: str,
-        *,
-        preserve_modified: bool,
-    ) -> tuple[list[EntryRef], list[FileSnapshot], bool]:
+    ) -> tuple[list[EntryRef], list[FileSnapshot]]:
         manifest_path = _manifest_path(skill)
-        created = not skill.exists()
         created_dirs = create_directories(skill.parent)
         snapshots: list[FileSnapshot] = []
         try:
@@ -237,21 +268,34 @@ class MemorySkillWriter:
                 timeout=10.0,
                 conflict_message="another process is modifying the Jiuwen Memory skill",
             ):
+                approved = tuple(
+                    item for item in install.replacements
+                    if item.layer == "skill" and item.path == str(skill)
+                )
+                current = _skill_conflict(install, skill)
+                replace_skill = bool(approved)
+                if approved and approved != ((current,) if current is not None else ()):
+                    raise SkillConfigConflict(
+                        f"{skill}: the existing skill changed; review the replacement again"
+                    )
                 manifest = _read_manifest(manifest_path)
                 skill_before = read_bytes(skill)
-                if skill_before is not None:
+                if skill_before is not None and not replace_skill:
                     if not manifest or _digest(skill_before) != manifest.get("content_digest"):
-                        if _can_preserve_modified_skill(
-                            preserve_modified, install, skill, manifest
-                        ):
-                            return [], [], True
                         raise SkillConfigConflict(
                             f"{skill}: existing skill is not managed by Jiuwen Memory"
                         )
                 manifest_before = read_text(manifest_path)
-                install_ids = [
-                    str(item) for item in manifest.get("install_ids", []) if str(item)
-                ]
+                if replace_skill:
+                    install_ids = [
+                        str(item)
+                        for item in manifest.get("install_ids", [])
+                        if str(item) in install.preserve_skill_install_ids
+                    ]
+                else:
+                    install_ids = [
+                        str(item) for item in manifest.get("install_ids", []) if str(item)
+                    ]
                 retired = set(install.retired_install_ids())
                 if retired:
                     install_ids = [
@@ -259,9 +303,8 @@ class MemorySkillWriter:
                     ]
                 if install.install_id not in install_ids:
                     install_ids.append(install.install_id)
-                manifest_dirs = tuple(
-                    dict.fromkeys((*_manifest_dirs(manifest), *created_dirs))
-                )
+                previous_dirs = _manifest_dirs(manifest, skill)
+                manifest_dirs = tuple(dict.fromkeys((*previous_dirs, *created_dirs)))
                 atomic_host_bytes(skill, source_bytes)
                 snapshots.append(
                     FileSnapshot(
@@ -299,13 +342,12 @@ class MemorySkillWriter:
                     value={"install_id": install.install_id, "digest": source_digest},
                     raw=source_digest,
                     layer="skill",
-                    created_file=created,
+                    created_file=skill_before is None,
                     created_dirs=created_dirs,
                     snapshots=tuple(snapshots),
                 )
             ],
             snapshots,
-            False,
         )
 
     @staticmethod
@@ -357,10 +399,10 @@ class MemorySkillWriter:
                         manifest_path,
                         str(manifest["content_digest"]),
                         install_ids,
-                        _manifest_dirs(manifest),
+                        _manifest_dirs(manifest, skill),
                     )
                     continue
                 skill.unlink(missing_ok=True)
                 manifest_path.unlink(missing_ok=True)
-                remove_empty_directories(_manifest_dirs(manifest))
+                remove_empty_directories(_manifest_dirs(manifest, skill))
         return kept
