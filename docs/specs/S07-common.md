@@ -4,7 +4,7 @@
 
 | 项 | 值           |
 |---|-------------|
-| 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md) |
+| 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | jiuwen_memory/common/ |
 | 最近一次修订日期 | 2026-12-23 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
@@ -309,10 +309,14 @@ HTTP 返回 502。该限制不改变连接、限流、上游 5xx 的原重试分
 
 现有 OpenAI 兼容后端和 DashScope 保留各自的入口。`anthropic` 通过可选的官方 SDK 处理非流式文本消息。Anthropic Messages 仅接受系统、用户和助手文本，至少包含一条非系统消息。只有原始停止原因为 `end_turn` 或 `stop_sequence` 的非空文本才可交付。截断、拒答和缺失结束原因映射为响应错误。装配和扩展边界见 [F14](../features/common/F14-anthropic-messages.md)。
 
-认证凭据只来自当次请求绑定的 `llm_api_key`，由 SDK 生成认证头。
+认证凭据只来自当次请求绑定的 `llm_api_key`。默认沿用 SDK 认证头。实例选择 `x_api_key`
+时，探活、业务调用及重试均只发送单个 `X-Api-Key`，遇到缺失、冲突或不匹配的认证头时拒绝发送。
 SDK 的 `ANTHROPIC_CUSTOM_HEADERS` 禁止认证、协议版本和传输控制字段，拒绝重复及非法头。
 加载 SDK 前和每次调用前都要检查进程级附加头。存在附加头时必须显式配置 HTTPS 网关，
 且不得通过晚绑定切换主机、端口或路径。探活与业务请求走同一客户端创建路径。
+
+实例可通过 `params.llm_headers_env` 配置[附加头](../features/common/F15-llm-gateway-headers.md)。
+实例和进程级附加头遵循相同的保留字段规则，两者不得重名。调用参数不能覆盖实例头，换址须重新装配。
 
 模型请求和健康检查默认校验证书与主机名。实例为受控测试显式跳过校验时，
 必须指定 HTTPS 网关，发出告警，禁止与自定义 CA 同用。地址改变时须重新装配。

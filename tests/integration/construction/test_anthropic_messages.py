@@ -25,7 +25,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def gateway(monkeypatch):
+def gateway(monkeypatch, request):
     sdk = pytest.importorskip("anthropic")
     http = importlib.import_module(
         sdk.DefaultAsyncHttpxClient.__bases__[0].__module__.split(".", 1)[0]
@@ -44,6 +44,9 @@ def gateway(monkeypatch):
 
     async def send(self, request):
         state.requests.append(request)
+        if state.status == "retry_once":
+            state.status = 200
+            return http.Response(503, headers={"retry-after-ms": "1"}, json={})
         if state.status == "timeout":
             raise http.ReadTimeout("slow model", request=request)
         if state.status == "html":
@@ -59,9 +62,13 @@ def gateway(monkeypatch):
     monkeypatch.setattr(http.AsyncHTTPTransport, "handle_async_request", send)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("ANTHROPIC_CUSTOM_HEADERS", raising=False)
+    headers = getattr(request, "param", {})
+    state.expected_headers = headers
+    monkeypatch.setenv("TEST_GATEWAY_HEADERS", json.dumps(headers))
     model = LlmProducer.build(
         "anthropic",
         {
+            **({"llm_headers_env": "TEST_GATEWAY_HEADERS"} if headers else {}),
             "client_provider": "Anthropic",
             "llm_model": "sample",
             "llm_api_key": "dummy",
@@ -167,6 +174,9 @@ def test_invalid_url(gateway, url):
     assert not gateway.requests
 
 
+@pytest.mark.parametrize(
+    "gateway", [{}, {"x-tenant": "team", "session_token": "sample-session"}], indirect=True
+)
 def test_extract_and_merge(gateway):
     fact = "用户偏好每周五收到周报"
     merged = "用户希望周五上午通过邮件收到周报"
@@ -200,6 +210,9 @@ def test_extract_and_merge(gateway):
     assert result.updated_ids == [units[0].id]
     assert [unit.content for unit in index.updated] == [merged]
     assert len(gateway.requests) == 3
+    for sent in gateway.requests:
+        assert sent.headers.get("x-tenant") == gateway.expected_headers.get("x-tenant")
+        assert sent.headers.get("session_token") == gateway.expected_headers.get("session_token")
     text = json.loads(gateway.requests[-1].content)["messages"][-1]["content"][-1]["text"]
     assert fact in text and revised.content in text
 
@@ -372,3 +385,134 @@ def test_invalid_message_is_service_error(gateway, status):
     with pytest.raises(LLMServiceError) as error:
         gateway.model.generate("test")
     assert not error.value.retryable
+
+
+def test_gateway_headers_are_instance_scoped(gateway, monkeypatch, caplog):
+    # 与使用进程令牌的宿主共存。探活和业务请求都只能使用模型实例绑定的凭据。
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "host-only-token")
+    monkeypatch.setenv("TEST_TEAM_A", '{"X-Tenant":"team-a","session_token":"session-a-only"}')
+    monkeypatch.setenv("TEST_TEAM_B", '{"X-Tenant":"team-b"}')
+    ctx = Config.from_dict(
+        {
+            "globals": {
+                "llm_model": "sample",
+                "llm_api_key": "dummy",
+                "llm_base_url": "https://gateway.example/prefix",
+                "llm_headers_env": "TEST_TEAM_A",
+            },
+            "llm": {
+                "a": {"target": "anthropic", "params": {"llm_headers_env": "TEST_TEAM_A"}},
+                "b": {"target": "anthropic", "params": {"llm_headers_env": "TEST_TEAM_B"}},
+                "plain": {"target": "anthropic"},
+            },
+        }
+    ).context()
+    models = [LlmProducer.build_named(name, ctx) for name in ("a", "b", "plain")]
+    a, b, plain = models
+    try:
+        with caplog.at_level("DEBUG", logger="anthropic._base_client"):
+            a.health()
+            b.generate("hi")
+            plain.generate("hi")
+            a.chat([ChatMessage(content="hi")], custom_headers={"X-Tenant": "other"})
+            gateway.status = 401
+            with pytest.raises(LLMServiceError):
+                a.generate("hi")
+        sent = gateway.requests
+        assert [r.headers.get("x-tenant") for r in sent] == [
+            "team-a",
+            "team-b",
+            None,
+            "team-a",
+            "team-a",
+        ]
+        for req in sent:
+            expected = "session-a-only" if req.headers.get("x-tenant") == "team-a" else None
+            assert req.headers.get("session_token") == expected
+            assert (req.headers.get_list("x-api-key"), req.headers.get_list("authorization")) in (
+                (["dummy"], []),
+                ([], ["Bearer dummy"]),
+            )
+        assert "session-a-only" not in caplog.text
+        assert "host-only-token" not in caplog.text
+    finally:
+        for model in models:
+            model.close()
+
+
+@pytest.mark.parametrize("gateway", [{"X-Tenant": "team"}], indirect=True)
+def test_sdk_headers_cannot_duplicate_instance_field(gateway, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-TENANT: other")
+    with pytest.raises(ValidationError, match="Duplicate"):
+        gateway.model.generate("hi")
+    assert not gateway.requests
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Route: sample")
+    gateway.model.health()
+    (request,) = gateway.requests
+    assert request.headers["x-tenant"] == "team"
+    assert request.headers["x-route"] == "sample"
+
+
+@pytest.mark.parametrize("target", ["anthropic", "agent_core"])
+def test_api_key_mode_tracks_credentials_across_retries(gateway, monkeypatch, target, caplog):
+    from jiuwen_memory.config.config_source import ConfigSourceProducer
+    from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
+
+    monkeypatch.setenv("TEST_ROUTE", '{"X-Tenant":"team","session_token":"test-session"}')
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "host-only-token")
+    params = {
+        "llm_model": "sample",
+        "llm_api_key": "initial-key",
+        "llm_base_url": "https://gateway.example/prefix/v1",
+        "llm_headers_env": "TEST_ROUTE",
+        "llm_auth_mode": "x_api_key",
+        "llm_max_retries": 1,
+    }
+    ctx = Config.from_dict({"llm": {"alt": {"target": target, "params": params}}}).context()
+    source = DictConfigSource({})
+    ConfigSourceProducer.put("default", source, ctx=ctx)
+    model = LlmProducer.build_named("alt", ctx)
+    try:
+        with caplog.at_level("DEBUG", logger="anthropic._base_client"):
+            model.health()
+            source.put("llm.alt.api_key", "rotated-key")
+            gateway.status = "retry_once"
+            assert model.generate("hi", llm_auth_mode="sdk") == "OK"
+            gateway.status = 401
+            with pytest.raises(LLMServiceError) as error:
+                model.generate("hi")
+            assert error.value.upstream_status == 401
+    finally:
+        model.close()
+    expected = ["initial-key", "rotated-key", "rotated-key", "rotated-key"]
+    for req, key in zip(gateway.requests, expected, strict=True):
+        assert str(req.url) == "https://gateway.example/prefix/v1/messages"
+        assert req.headers.get_list("x-api-key") == [key]
+        assert "authorization" not in req.headers
+        assert req.headers["x-tenant"] == "team"
+        assert req.headers["session_token"] == "test-session"
+    assert not any(value in caplog.text for value in (*expected, "test-session", "host-only-token"))
+
+
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        [],
+        [("authorization", "Bearer other")],
+        [("X-Api-Key", "other")],
+        [("Authorization", "Bearer sample"), ("X-Api-Key", "sample")],
+        [("Authorization", "Bearer sample"), ("authorization", "Bearer sample")],
+        [("X-Api-Key", "sample"), ("x-api-key", "sample")],
+    ],
+)
+def test_api_key_mode_rejects_unexpected_credentials(pairs):
+    sdk = pytest.importorskip("anthropic")
+    http = importlib.import_module(
+        sdk.DefaultAsyncHttpxClient.__bases__[0].__module__.split(".", 1)[0]
+    )
+    from jiuwen_memory.common.llm.llm_impl._anthropic_messages import _api_key_auth
+
+    with pytest.raises(ValidationError) as error:
+        _api_key_auth("sample")(SimpleNamespace(headers=http.Headers(pairs)))
+    assert "other" not in str(error.value) and "sample" not in str(error.value)

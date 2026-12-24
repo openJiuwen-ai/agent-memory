@@ -22,6 +22,24 @@ def _api_root(url: str | None) -> str:
     return root.removesuffix("/v1")
 
 
+def _api_key_auth(api_key: str):
+    """每次发送（含重试）只接受 SDK 用本次密钥生成的单一认证头。"""
+
+    def apply(request):
+        headers = request.headers
+        keys = headers.get_list("x-api-key")
+        tokens = headers.get_list("authorization")
+        if keys == [api_key] and not tokens:
+            return request
+        if keys or tokens != [f"Bearer {api_key}"]:
+            raise ValidationError("Unexpected Anthropic authentication headers")
+        del headers["authorization"]
+        headers["x-api-key"] = api_key
+        return request
+
+    return apply
+
+
 def _text(reply: anthropic.types.Message) -> str:
     if not isinstance(reply, anthropic.types.Message) or reply.stop_reason not in (
         "end_turn",
@@ -59,7 +77,16 @@ class _ResponseClient(anthropic.DefaultAsyncHttpxClient):
 
 
 class Messages:
-    def __init__(self, policy: OutboundCallPolicy, verify: bool | str):
+    def __init__(
+        self,
+        policy: OutboundCallPolicy,
+        verify: bool | str,
+        *,
+        headers: dict[str, str],
+        use_api_key_header: bool,
+    ):
+        self._use_api_key_header = use_api_key_header
+        self._headers = headers
         self._policy = policy
         self._verify = (
             ssl.create_default_context(cafile=verify) if isinstance(verify, str) else verify
@@ -77,9 +104,14 @@ class Messages:
                 messages.append({"role": turn["role"], "content": [block]})
 
         try:
-            async with _ResponseClient(verify=self._verify, follow_redirects=False) as transport:
+            auth = _api_key_auth(endpoint.api_key) if self._use_api_key_header else None
+            async with _ResponseClient(
+                verify=self._verify, follow_redirects=False, auth=auth
+            ) as transport:
                 client = anthropic.AsyncAnthropic(
                     api_key=endpoint.api_key,
+                    # 不使用 extra_headers，避免会话信息进入 SDK 的请求参数调试日志。
+                    default_headers=self._headers or None,
                     base_url=_api_root(endpoint.base_url),
                     timeout=anthropic.Timeout(
                         self._policy.timeout, connect=OUTBOUND_CONNECT_TIMEOUT_SECONDS
