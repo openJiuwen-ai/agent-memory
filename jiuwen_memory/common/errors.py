@@ -109,6 +109,10 @@ class ValidationError(AgentMemoryError):
     """
 
 
+class VideoAssemblyError(ValidationError):
+    """A video component failed during startup, before any request was accepted."""
+
+
 class MissingShardPlacementError(ValidationError):
     """写入目标没有生效的分片归属（记忆已删除或从未写入分片 KV）。
 

@@ -31,7 +31,7 @@ import json
 import os
 import sqlite3
 import threading
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, closing
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
@@ -2148,9 +2148,21 @@ def _vec_to_blob(vec: list[float]) -> bytes:
 logger = get_logger(__name__)
 
 
+def _has_indexed_documents(path: Path) -> bool:
+    """Read-only startup check, before opening an index with a different embedder."""
+    if not path.exists():
+        return False
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_unit'"
+        ).fetchone()
+        return bool(table and db.execute("SELECT 1 FROM memory_unit LIMIT 1").fetchone())
+
+
 @ShadowIndexProducer.register(
     "sqlite",
     config_inspectors={
+        "document_probe": lambda config: _has_indexed_documents,
         "at_rest_locations": lambda config: {
             "db_path": AtRestLocation(
                 config.get("db_path"), requires_declaration=config.get("db_path") != ":memory:"

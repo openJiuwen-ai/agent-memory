@@ -9,7 +9,13 @@ from .embedding_settings import validate_embedding
 
 
 class VideoModels:
-    def __init__(self, store, authorize, *, embedding_defaults=None, model_updates=None):
+    def __init__(
+        self, store, authorize, *, embedding_defaults=None, model_updates=None,
+        embedding_guard=None, recovery=False,
+    ):
+        self.embedding_guard = embedding_guard
+        self.embedding_rejected = bool(embedding_guard and embedding_guard.rejected)
+        self.recovery = recovery
         self.lock = RLock()
         self.model_updates = model_updates
         self.store = store
@@ -25,7 +31,10 @@ class VideoModels:
     def _items(self, values):
         result = {name: values.get(name, {}) for name in ("vision", "asr")}
         if self.embedding_defaults is not None:
-            result["embedding"] = values.get("embedding", self.embedding_defaults)
+            if self.embedding_rejected:
+                result["embedding"] = self.embedding_defaults
+            else:
+                result["embedding"] = values.get("embedding", self.embedding_defaults)
         return result
 
     def _check(self, security, operation):
@@ -53,8 +62,10 @@ class VideoModels:
         return {
             "available": True,
             "version": snapshot.version,
-            "requires_restart": self._restart_state(snapshot.values),
-            "video_requires_restart": any(
+            "requires_restart": self.recovery or self._restart_state(snapshot.values),
+            **({"recovery": self.recovery, "embedding_rejected": self.embedding_rejected}
+               if self.embedding_guard or self.recovery else {}),
+            "video_requires_restart": self.recovery or any(
                 snapshot.values.get(name, {}) != self._applied_video[name]
                 for name in ("vision", "asr")
             ),
@@ -68,7 +79,7 @@ class VideoModels:
                 name: {
                     "model": item.get("model", ""),
                     "base_url": item.get("base_url", ""),
-                    "key_configured": bool(item.get("key_ref")),
+                    "key_configured": bool(item.get("key_ref") or item.get("key_configured")),
                     "no_auth": item.get("no_auth", False),
                     **({"enabled": item.get("enabled", True)} if name != "embedding" else {}),
                     **({"provider": item.get("provider", "openai_transcription")}
@@ -214,6 +225,8 @@ class VideoModels:
                     "key_ref": reference,
                     "no_auth": item["no_auth"],
                 }
+            if "embedding" in names and self.embedding_guard is not None:
+                self.embedding_guard.validate(values["embedding"])
             video_changed = bool(names & {"vision", "asr"})
             video_complete = all(
                 values.get(name, {}).get("base_url") and values.get(name, {}).get("model")
@@ -231,6 +244,8 @@ class VideoModels:
                     )
                     applying_models = publication is not None
             self.store.commit(body["version"], values)
+            if "embedding" in names:
+                self.embedding_rejected = False
             if publication is not None:
                 publication.publish()
                 if applying_models:

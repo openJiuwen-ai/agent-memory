@@ -392,16 +392,23 @@ class HttpServer(Server):
             self.video_library.close()
         super().close(wait=wait)
 
-    def configure_video_models(self, store, authorize, *, embedding_defaults=None):
-        """Trusted host injection; browser requests never select credential storage."""
+    def configure_video_models(
+        self, store, authorize, *, embedding_defaults=None, embedding_guard=None, recovery=False,
+    ):
+        """Trusted host injection; recovery only publishes settings, never ingestion."""
         from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
 
-        if self.video_library is None:
+        if self.video_library is None and not recovery:
             raise ValidationError("video resources must be configured before model settings")
-        self.video_library.models = VideoModels(
+        models = VideoModels(
             store, authorize, embedding_defaults=embedding_defaults,
             model_updates=getattr(self.video_library, "model_updates", None),
+            embedding_guard=embedding_guard, recovery=recovery,
         )
+        if recovery:
+            self.video_settings_recovery = models
+        else:
+            self.video_library.models = models
 
     @classmethod
     def build(cls, config, spaces=None, *, security_runtime=None):
@@ -543,7 +550,7 @@ class HttpServer(Server):
                 )
                 if not valid or srv.security_runtime is None:
                     raise AuthenticationError("Portal session unavailable")
-                credentials, owner, write_scope, _experience_space, _task_scope = access
+                credentials, owner, write_scope, _experience_space, task_scope = access
                 runtime = srv.security_runtime
                 with authenticated(
                     runtime.authenticator,
@@ -557,6 +564,12 @@ class HttpServer(Server):
                     actor = security.auth.actor
                     if actor != owner or not actor.org or not actor.user:
                         raise AuthenticationError("Portal session identity changed")
+                    # Local Swarm opens an operator session bound to an installation.
+                    # Resolve its current principal just as for ordinary Portal writes.
+                    security, write_scope = srv.browser_memory_context(
+                        "video_resources", security, write_scope, task_scope,
+                    )
+                    actor = security.auth.actor
                     scope = write_scope or actor
                     if (scope.org, scope.user) != (actor.org, actor.user):
                         raise AuthenticationError("Portal video scope mismatch")

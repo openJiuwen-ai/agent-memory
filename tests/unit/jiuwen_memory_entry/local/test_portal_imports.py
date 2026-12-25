@@ -743,6 +743,32 @@ def test_same_scope_installations_use_distinct_job_partitions(scenario):
         assert second.recent_jobs([scenario.source_key]) == []
 
 
+def test_completed_import_has_no_queue_position_before_worker_returns(scenario, monkeypatch):
+    activity = PortalImportActivity()
+    enqueue = activity.enqueue
+    observed = []
+
+    def capture_completion(task):
+        def run():
+            task.run()
+            # The result is committed, but the FIFO still owns its current task.
+            observed.append(scenario.request(imports, "status", job_id=task.plan_id)["job"])
+            latest, recent = imports.job_snapshot([scenario.source_key])
+            observed.extend([latest[scenario.source_key], recent[0]])
+
+        enqueue(replace(task, run=run))
+
+    monkeypatch.setattr(activity, "enqueue", capture_completion)
+    with scenario.endpoint(activity=activity) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        queued = scenario.request(imports, "apply", plan_id=preview["plan_id"])["job"]
+        assert (queued["state"], queued["queue_position"]) == ("queued", 1)
+        scenario.workers.pop()()
+        completed = scenario.request(imports, "status")["job"]
+        assert (completed["state"], completed["queue_position"]) == ("complete", None)
+        assert observed == [completed] * 3
+
+
 def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
     activity = PortalImportActivity()
     queued = [scenario.add_source("hermes-first"), scenario.add_source("hermes-second")]
@@ -1758,8 +1784,7 @@ def test_independent_http_import_keeps_original_storage_handling(scenario, monke
 def test_private_import_does_not_scan_unrelated_lock(private_scenario):
     scenario = private_scenario
     scenario.home.data_dir.mkdir(mode=0o700)
-    source_dir = scenario.home.data_dir / "source-sync"
-    source_dir.mkdir(mode=0o700)
+    source_dir = private_directory(scenario.home.data_dir / "source-sync")
     (source_dir / "other-source.lock").symlink_to("missing-target")
     with scenario.endpoint(shared_scope=Scope(org="local", space="default")) as imports:
         preview = scenario.preview(imports, types=["fact"])
