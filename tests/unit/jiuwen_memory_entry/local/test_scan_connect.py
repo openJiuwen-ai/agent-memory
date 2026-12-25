@@ -104,6 +104,30 @@ def _found(
     )
 
 
+def test_background_scan_does_not_auto_connect_application_evidence_only(
+    home, monkeypatch,
+):
+    result = ProbeResult(
+        host="codex",
+        instance={"config_root": str(home.root.parent / "codex")},
+        evidence=("/Applications/ChatGPT.app",),
+        memory_roots=(),
+        importable=(),
+        state="found",
+        auto_connect_eligible=False,
+    )
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("application evidence alone must not auto-connect")
+
+    monkeypatch.setattr(scan_module, "_connect_one", unexpected)
+
+    (outcome,) = connect_results(home, [result], background=True)
+
+    assert outcome.state == "skipped"
+    assert outcome.message == "installation requires explicit confirmation"
+
+
 def _report(*results: ProbeResult) -> ScanReport:
     return ScanReport(list(results), [], [])
 
@@ -168,6 +192,19 @@ def test_connected_instance_is_skipped(home, connect, tmp_path):
         "connecting an already connected instance reports the existing install"
     )
     assert connect.calls == [], "connect must not run again for a connected instance"
+
+
+def test_background_candidates_exclude_foreground_only_instances(home, tmp_path):
+    foreground = replace(
+        _found("codex", {"config_root": str(tmp_path / "manual-codex")}),
+        auto_connect_eligible=False,
+    )
+    automatic = _found("hermes", {"config_root": str(tmp_path / "hermes")})
+    report = _report(foreground, automatic)
+    grant = ScanGrant(allowed=True)
+
+    assert candidates(home, report, grant) == [foreground, automatic]
+    assert candidates(home, report, grant, background=True) == [automatic]
 
 
 def test_connected_instance_wins_over_an_old_exclusion(home, connect, tmp_path):

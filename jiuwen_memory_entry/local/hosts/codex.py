@@ -34,46 +34,20 @@ def codex_home() -> Path:
     return Path(configured).expanduser() if configured else Path.home() / ".codex"
 
 
-def _mac_applications() -> tuple[Path, ...]:
-    return (Path("/Applications"), Path.home() / "Applications")
-
-
 def desktop_executable() -> Path | None:
-    """Look for a registered Windows package or a verified macOS app bundle."""
+    """Look for a registered Windows desktop package."""
     from jiuwen_memory_entry.local.hosts.windows_desktop import codex_package_roots
 
-    if sys.platform == "win32":
-        try:
-            for root in codex_package_roots():
-                for name in ("Codex.exe", "ChatGPT.exe"):
-                    candidate = root / "app" / name
-                    if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
-                        return candidate
-        except (AttributeError, OSError, RuntimeError):
-            return None
-    elif sys.platform == "darwin":
-        import plistlib
-        from xml.parsers.expat import ExpatError
-
-        for directory in _mac_applications():
-            contents = directory / "Codex.app" / "Contents"
-            try:
-                with (contents / "Info.plist").open("rb") as stream:
-                    info = plistlib.load(stream)
-                if (
-                    not isinstance(info, dict)
-                    or info.get("CFBundleIdentifier") != "com.openai.codex"
-                ):
-                    continue
-                name = info.get("CFBundleExecutable")
-                if not isinstance(name, str) or not name or Path(name).name != name:
-                    continue
-                candidate = contents / "MacOS" / name
-                if (candidate.is_file() and os.access(candidate, os.X_OK)
-                        and candidate.resolve().is_relative_to(contents.resolve())):
+    if sys.platform != "win32":
+        return None
+    try:
+        for root in codex_package_roots():
+            for name in ("Codex.exe", "ChatGPT.exe"):
+                candidate = root / "app" / name
+                if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
                     return candidate
-            except (OSError, ValueError, RuntimeError, ExpatError):
-                continue
+    except (AttributeError, OSError, RuntimeError):
+        return None
     return None
 
 
@@ -444,9 +418,10 @@ class CodexHookWriter:
     """Optional hook layer: only ``hooks.json`` command entries."""
 
     requires_plugin = False
+    unavailable_code = ""
 
     @staticmethod
-    def available() -> bool:
+    def available(install: HostInstall | None = None) -> bool:
         return True
 
     @staticmethod

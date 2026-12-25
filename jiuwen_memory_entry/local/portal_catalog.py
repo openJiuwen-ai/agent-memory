@@ -40,6 +40,7 @@ _INSTALL_ERRORS = {
     "host_config_conflict",
     "legacy_host_config",
     "skill_config_conflict",
+    "launcher_unavailable",
     "connect_failed",
 }
 _SNAPSHOT = "agent-discovery.json"
@@ -62,6 +63,7 @@ def scan_snapshot(report: ScanReport) -> dict:
             ),
             "state": result.state,
             "blocker": result.blocker,
+            "auto_connect_eligible": result.auto_connect_eligible,
         })
     return {
         "at": time.time_ns(),
@@ -179,9 +181,34 @@ def client_cards(
     scan_current: bool = True, local_home: MemoryHome | None = None,
     mcp_matches: Callable[[Installation, InstanceRef], bool] | None = None,
     restored: dict[str, int] | None = None,
+    current_snapshot: dict | None = None,
 ) -> list[dict]:
     """Combine discovery data and installations into the Portal client list."""
     grant = grant or ScanGrant()
+    target_snapshot = (
+        current_snapshot
+        if current_snapshot is not None
+        else snapshot if scan_current else {}
+    )
+    current_targets: dict[InstanceRef, str] = {}
+    for item in target_snapshot.get("instances", []):
+        if not isinstance(item, dict) or item.get("host") not in HOSTS:
+            continue
+        host = item["host"]
+        raw = item.get("instance")
+        if not isinstance(raw, dict) or item.get("state", "found") == "found":
+            continue
+        normalized = {name: raw.get(name, "") for name in INSTANCE_FIELDS}
+        if not normalized["config_root"] or not all(
+            isinstance(value, str) for value in normalized.values()
+        ):
+            continue
+        ref = canonical_instance(host, normalized)
+        current_targets[ref] = probe_target(host, normalized)
+
+    def current_launcher_target(ref: InstanceRef) -> str:
+        return current_targets.get(ref, "")
+
     groups: dict[tuple[str, str], list[dict]] = {}
     for host, spec in HOSTS.items():
         if spec.probe:
@@ -237,13 +264,21 @@ def client_cards(
             found=found,
             target=target,
             hooks=HOSTS[host].default_hooks if hooks is None else hooks,
+            launcher_supported=bool(HOSTS[host].launcher_names),
             label=label,
         )
         if instance_target:
             item["instance_target"] = instance_target
         return item
 
-    def installed_card(install, variant, found, ref: InstanceRef | None = None):
+    def installed_card(
+        install,
+        variant,
+        found,
+        ref: InstanceRef | None = None,
+        *,
+        instance_target: str = "",
+    ):
         ref = ref or install_instance_ref(install)
         if install.swarm_pending == "cleanup":
             # Keep the instance reserved, with no live credential or reconnect action.
@@ -285,6 +320,8 @@ def client_cards(
         result["import_target"] = import_target(ref)
         if install.mcp_check in _INSTALL_ERRORS:
             result.update(status="failed", issue=install.mcp_check)
+        if instance_target and result["status"] in {"unverified", "failed"}:
+            result["instance_target"] = instance_target
         if install.host == "codex" and install.hooks:
             result["capture"] = install.capture
         return result
@@ -313,13 +350,19 @@ def client_cards(
         matches = [(i, known) for i, known in installed if known.matches(ref)]
         if matches:
             for install, known in matches:
-                rows.append(installed_card(install, variant, ready, ref=known))
+                rows.append(installed_card(
+                    install,
+                    variant,
+                    ready,
+                    ref=known,
+                    instance_target=current_launcher_target(known),
+                ))
                 placed.add((install.install_id, known))
         elif not ready:
             item = card(
                 host, variant, found=False, status="not_ready", target=None,
                 label=Path(ref.config_root).name,
-                instance_target=probe_target(host, asdict(ref)),
+                instance_target=current_launcher_target(ref),
             )
             item.update(import_target=import_target(ref), issue=blocker)
             rows.append(item)
@@ -409,7 +452,12 @@ def client_cards(
                 item["cleanup_command"] = disconnect_command(local_home, status.install_id)
         elif status.state == "connected":
             current = next(inst for inst in installs if inst.install_id == status.install_id)
-            item = installed_card(current, variant, found)
+            item = installed_card(
+                current,
+                variant,
+                found,
+                instance_target=current_launcher_target(ref),
+            )
             item["label"] = Path(root).name
         elif status.state == "installing":
             current = next(inst for inst in installs if inst.install_id == status.install_id)
@@ -419,9 +467,7 @@ def client_cards(
                 status="not_ready" if unavailable else "failed",
                 target=None if unavailable else probe_target("dsh", asdict(ref)),
                 label=Path(root).name,
-                instance_target=(
-                    probe_target("dsh", asdict(ref)) if unavailable else None
-                ),
+                instance_target=current_launcher_target(ref),
             )
             item["issue"] = (
                 blocker
@@ -433,7 +479,7 @@ def client_cards(
                 item = card(
                     "dsh", variant, found=False, status="not_ready",
                     target=None, label=Path(root).name,
-                    instance_target=probe_target("dsh", asdict(ref)),
+                    instance_target=current_launcher_target(ref),
                 )
                 item["issue"] = blocker if matched_probe else "client_not_installed"
             else:

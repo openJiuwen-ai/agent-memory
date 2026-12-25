@@ -492,9 +492,10 @@ class WorkBuddyHookWriter:
     """Hook events for WorkBuddy are unverified; enabling must be refused."""
 
     requires_plugin = True
+    unavailable_code = ""
 
     @staticmethod
-    def available() -> bool:
+    def available(install: HostInstall | None = None) -> bool:
         return False
 
     @staticmethod

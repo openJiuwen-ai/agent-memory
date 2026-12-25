@@ -14,6 +14,7 @@ from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import live_discovery
 from jiuwen_memory_entry.local.hosts import _restore_host_home
+from jiuwen_memory_entry.local.hosts.macos_apps import application_roots
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
@@ -129,6 +130,8 @@ def _resume_instance(home, install: Installation, stopping) -> None:
     view = PathView(
         [Path(ref.config_root)], depth=grant.depth, max_entries=grant.max_entries,
         extra_roots=[Path(ref.project_root)] if ref.project_root else [],
+        metadata_roots=application_roots(),
+        launcher_overrides=grant.launcher_overrides,
     )
     probe = HOSTS[install.host].probe
     if not probe or not any(
