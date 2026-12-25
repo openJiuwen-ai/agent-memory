@@ -836,9 +836,69 @@ def test_scan_background_connects_every_candidate_unattended(tmp_path, monkeypat
     assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
 
     assert connects == [
-        ((home, [result]), {"confirm": cli._auto_confirm, "background": True})
+        (
+            (home, [result]),
+            {
+                "confirm": cli._auto_confirm,
+                "background": True,
+                "allow_known_residual_reuse": False,
+                "check_replacements": True,
+            },
+        )
     ]
     assert prompts == [], "a background run asks nothing, not even about sync"
+
+
+def test_scan_background_needs_confirmation_is_not_a_failure(
+    tmp_path, monkeypatch, capsys
+):
+    home = _initialized(tmp_path)
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    result = _codex(tmp_path)
+    _probe(monkeypatch, result)
+    _no_terminal(monkeypatch)
+    checked = SimpleNamespace(items=(), known_residual=True, token="a" * 64)
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+    monkeypatch.setattr(
+        install_module,
+        "connect",
+        lambda *a, **k: pytest.fail("unconfirmed background scan must not connect"),
+    )
+
+    for _ in range(2):
+        assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+        assert "needs_confirmation: codex" in capsys.readouterr().out
+
+    grant = load_scan_grant(home)
+    assert not grant.failures and not grant.manual
+
+
+@pytest.mark.parametrize(
+    "extra_args", [["--yes"], []], ids=["explicit-yes", "without-terminal"],
+)
+def test_foreground_scan_needs_confirmation_is_not_success(
+    tmp_path, monkeypatch, capsys, extra_args
+):
+    home = _initialized(tmp_path)
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    result = _codex(tmp_path)
+    _probe(monkeypatch, result)
+    _no_terminal(monkeypatch)
+    checked = SimpleNamespace(items=(), known_residual=True, token="a" * 64)
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+    monkeypatch.setattr(
+        install_module,
+        "connect",
+        lambda *a, **k: pytest.fail("unconfirmed foreground scan must not connect"),
+    )
+
+    assert cli.main([
+        "scan", "run", *extra_args, "--home", str(home.root),
+    ]) == 1
+
+    assert "needs_confirmation: codex" in capsys.readouterr().out
+    grant = load_scan_grant(home)
+    assert not grant.failures and not grant.manual
 
 
 def test_scan_background_with_auto_connect_off_only_lists(tmp_path, monkeypatch, capsys):
@@ -871,6 +931,7 @@ def test_scan_yes_connects_candidates_without_a_terminal(tmp_path, monkeypatch):
     assert kwargs == {
         "confirm": cli._auto_confirm,
         "background": False,
+        "allow_known_residual_reuse": False,
         "check_replacements": True,
     }, "without a terminal every candidate takes the default answer"
 
@@ -912,6 +973,7 @@ def test_scan_with_auto_connect_off_connects_only_what_is_confirmed(tmp_path, mo
     assert kwargs == {
         "confirm": cli._auto_confirm,
         "background": False,
+        "allow_known_residual_reuse": True,
         "check_replacements": True,
     }
 
@@ -938,7 +1000,12 @@ def test_scan_declined_instance_is_only_skipped_for_this_run(tmp_path, monkeypat
     assert connects == [
         (
             (home, [result]),
-            {"confirm": cli._auto_confirm, "background": True},
+            {
+                "confirm": cli._auto_confirm,
+                "background": True,
+                "allow_known_residual_reuse": False,
+                "check_replacements": True,
+            },
         )
     ], "the confirmed one-run-only semantics leave the instance to background auto-connect"
 
@@ -1048,6 +1115,7 @@ def test_scan_explicitly_reconnects_excluded_instance(tmp_path, monkeypatch, cap
     assert kwargs == {
         "confirm": cli._auto_confirm,
         "allow_excluded": True,
+        "allow_known_residual_reuse": True,
         "check_replacements": True,
     }
     assert "  connection: ignored" in capsys.readouterr().out
@@ -1080,6 +1148,7 @@ def test_scan_prompts_to_retry_failed_restricted_instance(
     assert kwargs == {
         "confirm": cli._auto_confirm,
         "allow_excluded": True,
+        "allow_known_residual_reuse": True,
         "check_replacements": True,
     }
     output = capsys.readouterr().out

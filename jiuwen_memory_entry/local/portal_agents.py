@@ -61,6 +61,8 @@ from jiuwen_memory_entry.local.scan import (
     SCAN_CHECK_EVERY,
     SCAN_FIRST_DELAY,
     SCAN_STATE_FAILED,
+    ProbeResult,
+    ScanReport,
     _installs,
     _same_instance,
     apply_host_homes,
@@ -72,6 +74,8 @@ from jiuwen_memory_entry.local.scan import (
     load_scan_grant,
     probe_all,
     record_scan_start,
+    replacement_confirmation,
+    replacement_needs_confirmation,
     save_scan_grant,
     scan_due,
     scan_grant_lock,
@@ -345,6 +349,65 @@ def _manage_install(home, action, target, http=None):
     return {"issues": ["target_changed"]}
 
 
+def _pending_replacement_state(home, snapshot, grant, http=None):
+    if not grant.allowed or not grant.auto_connect or not snapshot:
+        return None, []
+    from jiuwen_memory_entry.local.install import (
+        HostConfigConflict,
+        InstanceRef,
+        replacement_check,
+    )
+
+    results = []
+    for matcher in snapshot.get("instances", []):
+        if not isinstance(matcher, dict):
+            continue
+        host = matcher.get("host")
+        instance = matcher.get("instance")
+        if not isinstance(host, str) or not isinstance(instance, dict):
+            continue
+        results.append(
+            ProbeResult(
+                host,
+                dict(instance),
+                (),
+                (),
+                (),
+                str(matcher.get("state", "found")),
+                blocker=str(matcher.get("blocker") or ""),
+            )
+        )
+    report = ScanReport(results, [], [])
+    from jiuwen_memory_entry.local.hosts import scoped_host_homes
+
+    issues = []
+    with scoped_host_homes(grant.host_homes):
+        for result in candidates(home, report, grant, persist=False):
+            try:
+                checked = replacement_check(
+                    home,
+                    result.host,
+                    InstanceRef(result.host, **result.instance),
+                    http_url=getattr(http, "url", ""),
+                )
+            except HostConfigConflict as exc:
+                issues.append(f"connect_failed:{result.host}:{exc.code}")
+                continue
+            except ValidationError:
+                continue
+            except (OSError, ValueError):
+                issues.append(f"connect_failed:{result.host}")
+                continue
+            if not replacement_needs_confirmation(
+                checked, allow_known_residual_reuse=False,
+            ):
+                continue
+            return replacement_confirmation(
+                result.host, result.instance, checked,
+            ), issues
+    return None, issues
+
+
 def run_action(
     home: MemoryHome,
     action: str,
@@ -414,9 +477,10 @@ def run_action(
         chosen,
         confirm=lambda _: True,
         background=action == "enable",
+        allow_known_residual_reuse=action == "connect",
         selected=action == "connect",
         http=http,
-        check_replacements=action == "connect",
+        check_replacements=action in {"connect", "enable"},
         replace_confirmed=replace_confirmed,
         replacement_token=replacement_token,
     )
@@ -627,8 +691,13 @@ class PortalAgentConnections:
             with self._lock:
                 if "snapshot" in result:
                     self._snapshot = result["snapshot"]
-                self._issues = result["issues"]
-                self._confirmation = result.get("confirmation")
+                issues = result["issues"]
+                confirmation = result.get("confirmation")
+                if action != "connect":
+                    issues = [issue for issue in issues if issue != "replacement_required"]
+                    confirmation = None
+                self._issues = issues
+                self._confirmation = confirmation
                 self._busy = False
 
     def request(self, payload, security):
@@ -821,6 +890,13 @@ class PortalAgentConnections:
             }
         grant = load_scan_grant(self.home)
         snapshot = max((snapshot, read_snapshot(self.home)), key=lambda s: s.get("at", 0))
+        if confirmation is None and not busy:
+            confirmation, pending_issues = _pending_replacement_state(
+                self.home, snapshot, grant, self.http,
+            )
+            if confirmation is not None:
+                pending_issues = ["replacement_required", *pending_issues]
+            issues = list(dict.fromkeys((*issues, *pending_issues)))
         location = (
             {"service_home": str(self.home.root.resolve())} if self.http is None
             else {"service_url": self.http.origin}
