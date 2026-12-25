@@ -371,8 +371,15 @@ class InProcessIngestJobController(IngestJobController):
                     renewals.submit(self._renew_leases, jobs, now)
                 for job in abandoned:
                     polling = checks.submit(self._end_lease, job)
+                    polling.add_done_callback(self._ownership_work_done)
                 if active is not None:
                     polling = checks.submit(self._poll_jobs, active)
+                    polling.add_done_callback(self._ownership_work_done)
+
+    def _ownership_work_done(self, _future: Future[None]) -> None:
+        # The close budget can be shorter than the next poll interval.
+        with self._admission:
+            self._admission.notify_all()
 
     def _poll_jobs(
         self, active: list[tuple[IngestJob, Future[None], JobLease]],
