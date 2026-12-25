@@ -370,6 +370,8 @@ HTTP adapter 将 `items` 递归构造为 `list[BatchWriteItem]`，将 `scope` �
    同组内仍保序；`continue_on_error=false` 与 `sequential` 编排保持逐条执行。
 2. **幂等存储暂不做**：`idempotency_key` 先进入数据结构；后续需要在 KV 或单独 manifest
    中记录 `(scope, stream_id, idempotency_key) -> outcome`。
+   这是首版的取舍。当前 Python SDK / MCP 的普通批写另有批级进程内回执，与该逐项
+   字段不同；具体适用范围和重放约定见[记忆 API 规约](../../specs/S02-memory-api.md)。
 3. **批量 KV/IndexBuilder 优化暂不做**（已由 control/F10 部分解决：IndexBuilder 声明 `grouped_build` 时直写段一次批量 build，并按 unit 回传提交状态；未声明的实现仍逐条 build）：第一版 engine batch 可以循环调用单条 `write`。
    后续再评估 `insert_many`、`build_many` 或 extractor 批量 prompt。
 4. **跨 item 事务暂不做**：批量写入不是 all-or-nothing 事务。需要事务语义的导入任务应在
