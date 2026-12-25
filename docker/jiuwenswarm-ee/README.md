@@ -32,3 +32,28 @@ AgentServer 使用 `Authorization: Bearer <gateway_key>` 验证服务身份。�
 AgentServer 从已认证的请求绑定组织、Bot、用户，分别发送 `X-Org-Id`、`X-Space-Id` 和
 `X-Principal-Id`，`X-Principal-Type` 固定为 `user`。入口只注册普通用户并绑定对应空间。
 请求体中的 Scope 仍受授权检查。通用 HTTP 入口不使用企业版动态注册逻辑。
+
+## 调整 Work 自动预取条数
+
+首次使用时，先更新 Agent Memory EE 镜像，再升级 AgentServer 中的 JiuwenMemory 依赖。
+新版适配器会给 Work 前台主检索的默认请求添加[策略标记](../../docs/specs/S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)。
+旧版适配器、旧版服务端或丢弃该头的代理都会使默认预取保持在 5 条。
+
+在挂载到 `/tmp/agent-memory-config.yml` 的**完整配置**中保留原有 `memory_api`，
+在同级的 `http` 下加入以下设置。已有 `http` 时合并到原节点中。此片段不能单独作为挂载文件。
+
+```yaml
+http:
+  jiuwenswarm:
+    work:
+      prefetch_top_k: 20
+```
+
+允许 1 至 50 的整数，省略时使用 5。无效值会使服务启动失败。变更后只需重启 Agent Memory 服务，
+确认检索索引就绪，再用新一轮 Work 对话验证。INFO 日志中应出现
+`policy=jiuwenswarm.work.prefetch.default.v1`、`effective_top_k=20` 和对应请求的 `returned_count`。
+恢复默认行为时，移除该配置项或改回 5，重启记忆服务即可。
+
+该值只限制单次主检索。显式指定条数、主动搜索、画像和项目补召、Code、Team 均保持原行为。
+命中不足、去重或超时会减少可用记忆，额外的画像和文档也会影响最终注入条数。
+调大上限时请同时观察检索耗时和模型输入长度。详见[设计与兼容矩阵](../../docs/features/retrieval/F02-retrieval-threshold-topk-design.md#jiuwenswarm-ee-的-work-自动预取)。

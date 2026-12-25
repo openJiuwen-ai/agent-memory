@@ -184,3 +184,31 @@ min_score / min_score_ratio`（`min_score`/`min_score_ratio` 记本次实际生�
   `rerank_requested_without_reranker_records_skip`（降级轨迹可见）、
   `recall_max_below_floor_warns`（矛盾配置装配期告警）。
 - 基线：`pytest tests/unit tests/integration/retrieval` → 371 passed, 1 skipped（redis 无关）；`ruff check` 零告警。
+
+## JiuwenSwarm EE 的 Work 自动预取
+
+Work 前台主检索过去总以 5 条为默认上限。扩大召回候选池或精排预算，最终仍只返回至多
+5 条。部署方可通过 [EE 配置](../../specs/S08-config.md#jiuwenswarm-ee-的-work-预取配置)
+单独调整这次检索的上限。画像、项目补召和文档兜底各有独立预算，最终注入条数可能不同。
+
+显式请求 5 条和使用默认值在请求体中相同。适配器只为后者附加
+[单次请求标记](../../specs/S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)，
+保留请求体的 `top_k: 5`，以兼容旧服务。EE 入口在认证后校验标记及请求值，命中时
+替换上限。适配器消费完整响应，继续排除凭据、合并画像并去重。主动搜索和显式条数
+保持原语义。共享项目检索优先，策略请求失败时沿用预取降级逻辑，不再发起普通检索。
+
+| 适配器 | EE 服务端 | 前台主检索默认上限 |
+|---|---|---|
+| 旧版 | 任意版本 | 5，未发送标记 |
+| 新版 | 旧版 | 5，服务端忽略标记 |
+| 新版 | 新版 | 取 `http.jiuwenswarm.work.prefetch_top_k`，默认 5，范围 1 至 50 |
+
+先升级服务端再升级适配器。任一端回退或代理丢弃标记时，恢复旧默认值。配置按服务实例
+生效，修改后须重启。部署步骤见 [企业版说明](../../../docker/jiuwenswarm-ee/README.md)。
+可按请求 ID 核对 `request_top_k`、`effective_top_k`、`returned_count` 和 `elapsed_ms`，
+调大上限时需关注前台预取超时及模型输入长度。
+
+[适配器单测](../../../tests/unit/jiuwen_memory_adapter/test_work_prefetch_policy.py)验证并发隔离、
+共享范围和失败次数。[入口单测](../../../tests/unit/jiuwen_memory_entry/test_ee_recall_policy.py)
+与[跨端测试](../../../tests/integration/jiuwen_memory_adapter/test_ee_work_prefetch.py)覆盖配置校验、
+旧请求兼容、文档与非文档模式，以及认证和跨空间访问限制。

@@ -3,22 +3,48 @@
 
 from datetime import UTC, datetime, timedelta
 
-from jiuwen_memory.common.time_utils import local_calendar_date
+from jiuwen_memory.common.time_utils import (
+    absolute_date_matches,
+    local_calendar_date,
+    relative_times,
+)
 from jiuwen_memory.common.type_def import MemoryUnit
 from jiuwen_memory.construction.message_role import fence_role_content, message_role_of
 from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS, truncate_unit_content
 
 
-def observation_date(unit: MemoryUnit) -> str:
+def observation_date(unit: MemoryUnit, *, allow_now: bool = True) -> str:
     explicit = str(unit.system_metadata.get("observation_date") or "").strip()
     if explicit:
         return explicit.split("T", 1)[0]
     message_time = unit.temporal.t_message
     if message_time is None or message_time.utcoffset() is None:
+        if not allow_now:
+            return ""
         message_time = datetime.now(UTC)
     if message_time.utcoffset() == timedelta(0):
         return local_calendar_date(message_time).isoformat()
     return message_time.date().isoformat()
+
+
+def evidence_event_date(source: MemoryUnit, quote: str) -> str:
+    """Only one supported date can anchor an event. Never infer the observation date."""
+    anchor = observation_date(source, allow_now=False)
+    try:
+        observed = datetime.fromisoformat(anchor) if anchor else None
+        relative = relative_times(quote)
+        dates = list(absolute_date_matches(quote, observed))
+        if len(relative) + len(dates) != 1:
+            return ""
+        if dates:
+            day, month_only = dates[0]
+            return "" if month_only else day.date().isoformat()
+        period = relative[0]
+        if not observed or (period.unit in {"month", "year"} and period.day is None):
+            return ""
+        return period.start(observed.date()).isoformat()
+    except (ValueError, OverflowError):
+        return ""
 
 
 def observation_content(unit: MemoryUnit) -> str:

@@ -23,9 +23,10 @@ from datetime import UTC, datetime, timedelta
 
 from jiuwen_memory.common.time_utils import (
     YEAR_MONTH_RANGE,
-    YEAR_MONTH_SEPARATORS,
     first_absolute_date_match,
     local_calendar_boundary,
+    next_month,
+    relative_time_window,
 )
 
 TimeWindow = tuple[datetime | None, datetime | None]
@@ -40,121 +41,13 @@ _ATTRIBUTE_QUERY_PATTERN = re.compile(
 )
 
 
-def _day_bounds(d: datetime) -> tuple[datetime, datetime]:
-    start = d.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start, start + timedelta(days=1)
-
-
-def _month_bounds(start: datetime) -> tuple[datetime, datetime]:
-    if start.month == 12:
-        return start, start.replace(year=start.year + 1, month=1)
-    return start, start.replace(month=start.month + 1)
-
-
-def _month_start(d: datetime) -> datetime:
-    return d.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-
-_YEAR_MONTH_PATTERN = re.compile(
-    rf"(?P<year>去年|今年|明年)[{re.escape(YEAR_MONTH_SEPARATORS)}\s]*"
-    r"(?P<month>\d{1,2})\s*月"
-)
-
-
-def _year_month_window(text: str, now: datetime) -> tuple[datetime, datetime] | None:
-    """Resolve "去年12月 / 今年3月 / 明年1月" into a single-month window.
-
-    The year rules below fire on any occurrence of 去年/今年/明年, so without this
-    check "今年3月" collapses into the whole year and the month is dropped.
-    """
-    match = _YEAR_MONTH_PATTERN.search(text)
-    if match is None:
-        return None
-    month = int(match.group("month"))
-    if not 1 <= month <= 12:
-        return None
-    offset = {"去年": -1, "今年": 0, "明年": 1}[match.group("year")]
-    try:
-        start = now.replace(
-            year=now.year + offset,
-            month=month,
-            day=1,
-            hour=0,
-            minute=0,
-            second=0,
-            microsecond=0,
-        )
-    except ValueError:
-        return None
-    return _month_bounds(start)
-
-
-def _calendar_window(text: str, now: datetime) -> tuple[datetime, datetime | None] | None:
-    """Resolve relative calendar periods; an open end denotes the current instant."""
-    if "前天" in text:
-        return _day_bounds(now - timedelta(days=2))
-    if "昨天" in text or "昨日" in text:
-        return _day_bounds(now - timedelta(days=1))
-    if "今天" in text or "今日" in text:
-        return _day_bounds(now)
-
-    week_start = (now - timedelta(days=now.weekday())).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    if "上周" in text or "上星期" in text:
-        return week_start - timedelta(days=7), week_start
-    if "本周" in text or "这周" in text or "这星期" in text:
-        return week_start, None
-
-    month_start = _month_start(now)
-    if "上个月" in text or "上月" in text:
-        prev_end = month_start
-        prev_start = _month_start(month_start - timedelta(days=1))
-        return prev_start, prev_end
-    if "本月" in text or "这个月" in text:
-        return month_start, None
-
-    year_start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-    year_month_window = _year_month_window(text, now)
-    if year_month_window is not None:
-        return year_month_window
-    if "去年" in text:
-        return year_start.replace(year=year_start.year - 1), year_start
-    if "今年" in text:
-        return year_start, None
-
-    return None
-
-
 def _rule_based(text: str, now: datetime, *, local_calendar: bool) -> TimeWindow:
     t = text.strip()
-
-    # 最近/过去 N 天｜周（到 now）
-    m = re.search(r"(最近|过去|近)\s*(\d+)\s*(天|日|周|星期)", t)
-    if m:
-        try:
-            # int 转换须在 try 内：正则 \d+ 可匹配超长数字串，CPython 3.11+ 对
-            # int(str) 有 4300 位上限，超限抛 ValueError（非 OverflowError）。
-            n = int(m.group(2))
-            delta = timedelta(weeks=n) if m.group(3) in ("周", "星期") else timedelta(days=n)
-            return now - delta, now
-        except (OverflowError, ValueError):
-            # N 超出 datetime 可表示范围（如「最近1000000000天」）或超出 int 转换
-            # 上限（≥4300 位数字串）：语义上等价于全部历史，不下推时间窗；
-            # 继续尝试后续规则，最终自然回落 (None, None)。
-            pass
+    relative = relative_time_window(t, now, local_calendar=local_calendar)
+    if relative:
+        return relative[0], relative[1]
 
     calendar_now = now.astimezone().replace(tzinfo=None) if local_calendar else now
-    calendar_window = _calendar_window(t, calendar_now)
-    if calendar_window is not None:
-        start, end = calendar_window
-        if local_calendar:
-            # Resolve each local boundary separately, including when the UTC offsets differ.
-            start = local_calendar_boundary(start)
-            if end is not None:
-                end = local_calendar_boundary(end)
-        return start, end if end is not None else now
-
     # 绝对日期沿用写入侧的起点和粒度；相对词仍优先。
     date_hit = first_absolute_date_match(t, calendar_now)
     if date_hit is not None:
@@ -163,7 +56,7 @@ def _rule_based(text: str, now: datetime, *, local_calendar: bool) -> TimeWindow
             # 保留完整年月范围，交给自动时序检索处理。
             return None, None
         try:
-            start, end = _month_bounds(start) if month_only else _day_bounds(start)
+            end = next_month(start) if month_only else start + timedelta(days=1)
             if local_calendar:
                 return local_calendar_boundary(start), local_calendar_boundary(end)
             return start, end

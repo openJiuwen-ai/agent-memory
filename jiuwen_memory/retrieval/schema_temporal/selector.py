@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import replace
 from threading import local
 
 from jiuwen_memory.common.reranker.base import Reranker
+from jiuwen_memory.common.time_utils import relative_time_markers
 from jiuwen_memory.common.type_def import (
     ChannelError,
     ChannelEvidence,
@@ -371,22 +371,6 @@ def _merge_property_and_source_candidates(
     return _deduplicate_and_sort(merged)[:limit]
 
 
-_RELATIVE_TIME_PATTERNS = (
-    re.compile(r"\b(?:today|yesterday|tomorrow|tonight)\b", re.IGNORECASE),
-    re.compile(
-        r"\b(?:last|next|this)\s+"
-        r"(?:week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:\d+|one|two|three|four|five|six|seven)\s+"
-        r"(?:days?|weeks?|months?|years?)\s+ago\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"(?:今天|昨天|明天|上周|下周|本周|上个月|下个月|本月|去年|明年|今年)"),
-)
-
-
 def _is_source_evidence(unit: MemoryUnit) -> bool:
     metadata = unit.system_metadata
     return bool(
@@ -400,36 +384,12 @@ def _property_covers_source(entry: SchemaPropertyEntry, source: MemoryUnit) -> b
     event_anchor = entry.event_time or entry.event_start
     if event_anchor is None or entry.event_precision is EventTimePrecision.UNKNOWN:
         return False
-    markers = _relative_time_markers(source.content)
-    if not markers:
-        return True
     value = entry.value.casefold()
-    if not all(marker.casefold() in value for marker in markers):
-        return False
-    return _precision_rank(entry.event_precision) >= _required_relative_precision(markers)
-
-
-def _relative_time_markers(text: str) -> list[str]:
-    return list(
-        dict.fromkeys(
-            match.group(0).strip()
-            for pattern in _RELATIVE_TIME_PATTERNS
-            for match in pattern.finditer(text)
-        )
+    rank = _precision_rank(entry.event_precision)
+    return all(
+        phrase.casefold() in value and rank >= _precision_rank(EventTimePrecision(precision))
+        for phrase, precision in relative_time_markers(source.content)
     )
-
-
-def _required_relative_precision(markers: list[str]) -> int:
-    lowered = " ".join(markers).casefold()
-    day_pattern = (
-        r"today|yesterday|tomorrow|tonight|monday|tuesday|wednesday|thursday|"
-        r"friday|saturday|sunday|\bdays?\b|今天|昨天|明天"
-    )
-    if re.search(day_pattern, lowered):
-        return _precision_rank(EventTimePrecision.DAY)
-    if re.search(r"week|month|周|月", lowered):
-        return _precision_rank(EventTimePrecision.MONTH)
-    return _precision_rank(EventTimePrecision.YEAR)
 
 
 def _precision_rank(precision: EventTimePrecision) -> int:

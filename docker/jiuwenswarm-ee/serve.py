@@ -2,9 +2,11 @@
 """Internal JiuwenSwarm endpoint. Only AgentServer Pods may reach this listener."""
 
 import hmac
+import logging
 import os
 import sys
 from dataclasses import replace
+from time import monotonic
 from urllib.parse import quote
 
 from jiuwen_memory.api import (
@@ -14,11 +16,18 @@ from jiuwen_memory.api import (
     new_request_context,
     register_trusted_principal,
 )
-from jiuwen_memory.api.collective import COLLECTIVE_MANAGEMENT_OPERATIONS, normalize_collective_coordinates
+from jiuwen_memory.api.collective import (
+    COLLECTIVE_MANAGEMENT_OPERATIONS,
+    normalize_collective_coordinates,
+)
 from jiuwen_memory.common.errors import AuthenticationError, PermissionDeniedError
 from jiuwen_memory.common.security.types import Credentials, Role
+from jiuwen_memory_adapter.jiuwenswarm.recall_contract import WORK_PREFETCH_POLICY
 from jiuwen_memory_entry.core.api_contract import parse_request
 from jiuwen_memory_entry.http_server.__main__ import OFFLINE, HttpServer, load_config, load_layer
+from jiuwen_memory_entry.http_server.recall_policy import WorkPrefetchPolicy
+
+logger = logging.getLogger("agent_memory.http.recall_policy")
 
 _MEMORY_VERBS = COLLECTIVE_MANAGEMENT_OPERATIONS | {
     "add", "batch_add", "search", "get", "list", "evolve", "read_md_file",
@@ -90,7 +99,9 @@ def _membership_context(security, verb, payload):
         ):
             raise PermissionDeniedError("Member outside user scope")
     # As in Local, only the host can select the restricted roster manager.
-    admin = replace(security.auth, actor=Scope(org=actor.org, user=COLLECTIVE_MANAGER_ID), role=Role.ADMIN)
+    admin = replace(
+        security.auth, actor=Scope(org=actor.org, user=COLLECTIVE_MANAGER_ID), role=Role.ADMIN,
+    )
     return new_request_context(
         admin, surface=Surface.INTERNAL, peer=security.peer, request_id=security.request_id,
     )
@@ -98,6 +109,17 @@ def _membership_context(security, verb, payload):
 
 class EnterpriseHttpServer(HttpServer):
     """Use the standard trusted gateway and keep host policy at the EE boundary."""
+
+    @classmethod
+    def build(cls, config, spaces=None, *, security_runtime=None):
+        policy = WorkPrefetchPolicy.from_http_settings(config.settings.get("http", {}))
+        server = super().build(config, spaces, security_runtime=security_runtime)
+        server.work_prefetch = policy
+        logger.info(
+            "Loaded policy=%s prefetch_top_k=%d source=%s",
+            WORK_PREFETCH_POLICY, policy.top_k, policy.source,
+        )
+        return server
 
     def request_authenticator(self, verb):
         return AgentServerIdentity(self.authenticator, verb, self.gateway_key)
@@ -112,7 +134,24 @@ class EnterpriseHttpServer(HttpServer):
     def invoke_memory_request(self, verb, payload, security, *, headers=None):
         if verb in COLLECTIVE_MANAGEMENT_OPERATIONS:
             security = _membership_context(security, verb, payload)
-        return super().invoke_memory_request(verb, payload, security, headers=headers)
+        if verb != "search" or not self.work_prefetch.matches(headers, payload):
+            return super().invoke_memory_request(verb, payload, security, headers=headers)
+
+        policy = self.work_prefetch
+        started = monotonic()
+        logger.info(
+            "request_id=%s policy=%s request_top_k=%d effective_top_k=%d source=%s",
+            security.request_id, WORK_PREFETCH_POLICY, payload["top_k"],
+            policy.top_k, policy.source,
+        )
+        result = super().invoke_memory_request(
+            verb, {**payload, "top_k": policy.top_k}, security, headers=headers,
+        )
+        logger.info(
+            "request_id=%s effective_top_k=%d returned_count=%d elapsed_ms=%.1f",
+            security.request_id, policy.top_k, len(result["items"]), (monotonic() - started) * 1000,
+        )
+        return result
 
 
 def main(config_path: str) -> None:

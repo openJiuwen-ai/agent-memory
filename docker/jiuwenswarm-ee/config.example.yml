@@ -1,6 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # JiuwenSwarm EE / Agent Memory mem2.0
 # Fixed offline configuration. Only use behind the AgentServer ingress policy.
+# Optional EE limit for implicit Work prefetch (1–50, default 5).
+# http:
+#   jiuwenswarm:
+#     work:
+#       prefetch_top_k: 5
+
 memory_api:
   globals:
     vector_enabled: true

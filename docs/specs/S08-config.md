@@ -6,7 +6,7 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
 
@@ -81,6 +81,19 @@ SDK 的 `Config` 直接接收内核配置。
 固定个人 HTTP Portal 可用绝对路径 `http.local_agent_home` 指定 Agent 安装记录和凭据的存放根目录。默认在操作系统用户的本机数据目录下保存。回环地址、监听端口、启动配置文件路径列表和固定个人身份共同区分各实例的安装记录。没有启动配置文件时使用空路径列表，同一存放根目录、回环地址、端口和固定个人身份重启后复用记录。MCP 访问当前 HTTP 实例的回环地址，写入目标由该 HTTP Runtime 决定。
 
 固定个人 HTTP 服务可通过 `http.agent_write_target` 配置第三方 Agent 的共同写入范围。配置为对象，包含字符串 `space`、`agent` 和 `session`，组织和用户取已认证的固定个人主体。省略配置时使用该主体的默认范围。HTTP MCP 新写入和 Portal 历史导入使用这份范围。配置了 `space` 时，HTTP MCP 检索也使用同一项目空间。宿主显式绑定了其他写入范围的浏览器会话只显示原有接入操作。
+
+### JiuwenSwarm EE 的 Work 预取配置
+
+仅 JiuwenSwarm EE 内部 HTTP 服务读取 `http.jiuwenswarm.work.prefetch_top_k`。
+该值限制 [Work 前台自动预取主检索](S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)
+返回的记忆条数。省略时取 `5`，允许 `1` 至 `50` 的整数，含两端。
+为兼容环境变量展开，也接受上述整数的十进制字符串，限 ASCII 数字，无前导零、符号或空白。
+显式 `null`、布尔值、浮点数和越界值均导致启动校验失败。
+`http.jiuwenswarm` 与其下的 `work` 必须为对象，两个节点内未声明的键会导致启动校验失败。
+
+策略在服务启动时确定，调整 YAML 后需重启 Agent Memory 服务。
+该配置独立于检索候选数量、精排预算和模型上下文预算。
+部署与版本兼容性见 [Work 自动预取设计](../features/retrieval/F02-retrieval-threshold-topk-design.md#jiuwenswarm-ee-的-work-自动预取)。
 
 ## Portal 配置保存与恢复
 

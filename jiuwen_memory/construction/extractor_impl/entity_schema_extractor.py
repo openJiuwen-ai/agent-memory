@@ -19,7 +19,12 @@ from typing import Any
 from jiuwen_memory.common._support import as_bool
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import get_logger
-from jiuwen_memory.common.time_utils import local_calendar_boundary, local_calendar_date
+from jiuwen_memory.common.time_utils import (
+    RelativeTime,
+    local_calendar_boundary,
+    local_calendar_date,
+    relative_times,
+)
 from jiuwen_memory.common.type_def import (
     ChatMessage,
     LifecycleState,
@@ -78,43 +83,6 @@ _PROPERTY_TIME_TOKEN_RE = re.compile(
 _SPEAKER_LABEL_RE = re.compile(
     r"^\s*(?:speaker=(?P<speaker>[^\r\n:]{1,100})|\[(?P<bracket>[^\]\r\n]{1,100})\])\s*:",
     flags=re.IGNORECASE,
-)
-_ENGLISH_WEEKDAY_PATTERN = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
-_RELATIVE_TIME_PATTERNS = (
-    (
-        re.compile(
-            rf"\b(?:last|next) week(?:\s+on)?\s+{_ENGLISH_WEEKDAY_PATTERN}\b",
-            re.IGNORECASE,
-        ),
-        "week_day",
-    ),
-    (re.compile(rf"\blast\s+{_ENGLISH_WEEKDAY_PATTERN}\b", re.IGNORECASE), "last_weekday"),
-    (re.compile(r"(?:上周|上个星期|下周|下个星期)[一二三四五六日天]"), "week_day"),
-    (re.compile(r"\blast weekend\b", re.IGNORECASE), "last_weekend"),
-    (re.compile(r"\bnext weekend\b", re.IGNORECASE), "next_weekend"),
-    (re.compile(r"上周末|上个星期末"), "last_weekend"),
-    (re.compile(r"下周末|下个星期末"), "next_weekend"),
-    (re.compile(r"(?:上个月|下个月)\s*\d{1,2}[号日]"), "month_day"),
-    (re.compile(r"\bjust now\b", re.IGNORECASE), "today"),
-    (re.compile(r"\btoday\b", re.IGNORECASE), "today"),
-    (re.compile(r"\byesterday\b", re.IGNORECASE), "yesterday"),
-    (re.compile(r"\btomorrow\b", re.IGNORECASE), "tomorrow"),
-    (re.compile(r"\blast week\b", re.IGNORECASE), "last_week"),
-    (re.compile(r"\bnext week\b", re.IGNORECASE), "next_week"),
-    (re.compile(r"\blast month\b", re.IGNORECASE), "last_month"),
-    (re.compile(r"\bnext month\b", re.IGNORECASE), "next_month"),
-    (re.compile(r"\blast year\b", re.IGNORECASE), "last_year"),
-    (re.compile(r"\bnext year\b", re.IGNORECASE), "next_year"),
-    (re.compile(r"刚刚|刚才"), "today"),
-    (re.compile(r"今天"), "today"),
-    (re.compile(r"昨天"), "yesterday"),
-    (re.compile(r"明天"), "tomorrow"),
-    (re.compile(r"(?:上周|上个星期)(?![一二三四五六日天末])"), "last_week"),
-    (re.compile(r"(?:下周|下个星期)(?![一二三四五六日天末])"), "next_week"),
-    (re.compile(r"上个月"), "last_month"),
-    (re.compile(r"下个月"), "next_month"),
-    (re.compile(r"去年"), "last_year"),
-    (re.compile(r"明年"), "next_year"),
 )
 _GENERIC_ENTITY_NAMES = {
     "user",
@@ -1062,8 +1030,7 @@ def _normalize_property_time(raw_time: Any, value: str) -> tuple[str, str | None
         return "", f"has time {time_text!r} but value contains no ISO time anchor"
     matches_value_time = any(_property_times_compatible(time_text, item) for item in value_times)
     has_specific_relative_time = any(
-        kind in {"week_day", "last_weekday", "month_day", "last_weekend", "next_weekend"}
-        for _phrase, kind in _relative_time_mentions(value)
+        item.day is not None or item.unit == "weekend" for item in relative_times(value)
     )
     if not matches_value_time and has_specific_relative_time and len(time_text) == 7:
         matches_value_time = any(
@@ -1140,96 +1107,19 @@ def _speaker_for_property(value: str, speakers: list[str]) -> str:
     return mentioned[0] if len(mentioned) == 1 else ""
 
 
-def _relative_time_mentions(value: str) -> list[tuple[str, str]]:
-    matches: list[tuple[int, int, str, str]] = []
-    for pattern, kind in _RELATIVE_TIME_PATTERNS:
-        matches.extend(
-            (match.start(), match.end(), match.group(0), kind)
-            for match in pattern.finditer(value)
-        )
-    matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
-
-    mentions: list[tuple[str, str]] = []
-    occupied: list[tuple[int, int]] = []
-    for start, end, phrase, kind in matches:
-        if any(start < prior_end and prior_start < end for prior_start, prior_end in occupied):
-            continue
-        occupied.append((start, end))
-        mentions.append((phrase, kind))
-    return mentions
-
-
-_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-_CHINESE_WEEKDAYS = {character: index for index, character in enumerate("一二三四五六日")}
-_CHINESE_WEEKDAYS["天"] = 6
-
-
-def _relative_expression_key(phrase: str, kind: str) -> tuple[str, int | None, str]:
-    if kind == "month_day":
-        day_match = re.search(r"(\d{1,2})[号日]$", phrase)
-        direction = "last" if phrase.startswith("上") else "next"
-        return kind, int(day_match.group(1)) if day_match else None, direction
-    if kind in {"week_day", "last_weekday"}:
-        weekday = (
-            _CHINESE_WEEKDAYS[phrase[-1]]
-            if phrase[-1] in _CHINESE_WEEKDAYS
-            else _WEEKDAY_NAMES.index(phrase.split()[-1].casefold())
-        )
-        direction = (
-            "last" if phrase.startswith("上") or phrase.casefold().startswith("last") else "next"
-        )
-        return kind, weekday, direction
-    return kind, None, ""
-
-
-def _relative_time_anchor(kind: str, message_time: datetime, phrase: str = "") -> str | None:
-    message_date = message_time.date()
-    if kind in {"last_weekend", "next_weekend"}:
-        offset = -1 if kind == "last_weekend" else 1
-        weekend_start = message_date - timedelta(days=message_date.weekday())
-        return (weekend_start + timedelta(weeks=offset, days=5)).strftime("%Y-%m")
-    if kind in {"week_day", "last_weekday", "month_day"}:
-        _kind, day, direction = _relative_expression_key(phrase, kind)
-        if day is None:
-            return None
-        if kind == "month_day":
-            try:
-                return _shift_month(message_time, -1 if direction == "last" else 1).replace(
-                    day=day
-                ).date().isoformat()
-            except ValueError:
-                return None
-        if kind == "last_weekday":
-            days_back = (message_date.weekday() - day) % 7 or 7
-            return (message_date - timedelta(days=days_back)).isoformat()
-        week_start = message_date - timedelta(days=message_date.weekday())
-        week_offset = -1 if direction == "last" else 1
-        return (week_start + timedelta(weeks=week_offset, days=day)).isoformat()
-    if kind == "today":
-        return message_date.isoformat()
-    if kind == "yesterday":
-        return (message_date - timedelta(days=1)).isoformat()
-    if kind == "tomorrow":
-        return (message_date + timedelta(days=1)).isoformat()
-    if kind == "last_week":
-        return (message_date - timedelta(days=7)).strftime("%Y-%m")
-    if kind == "next_week":
-        return (message_date + timedelta(days=7)).strftime("%Y-%m")
-    if kind == "last_month":
-        return _shift_month(message_time, -1).strftime("%Y-%m")
-    if kind == "next_month":
-        return _shift_month(message_time, 1).strftime("%Y-%m")
-    if kind == "last_year":
-        return str(message_date.year - 1)
-    if kind == "next_year":
-        return str(message_date.year + 1)
-    return message_date.isoformat()
-
-
-def _shift_month(value: datetime, offset: int) -> datetime:
-    month_index = value.year * 12 + value.month - 1 + offset
-    year, zero_based_month = divmod(month_index, 12)
-    return value.replace(year=year, month=zero_based_month + 1, day=1)
+def _relative_time_anchor(period: RelativeTime, message_time: datetime) -> str | None:
+    """实体属性保留原粒度。未指定星期时，沿用消息日所在星期几来取月份。"""
+    try:
+        start = period.start(message_time.date())
+        if period.precision == "day":
+            return start.isoformat()
+        if period.unit == "week":
+            start += timedelta(days=message_time.weekday())
+        if period.precision == "year":
+            return str(start.year)
+        return start.strftime("%Y-%m")
+    except (ValueError, OverflowError):
+        return None
 
 
 def _validate_relative_property_time(
@@ -1238,7 +1128,7 @@ def _validate_relative_property_time(
     source_units: list[MemoryUnit],
     fallback_timestamp: str,
 ) -> tuple[str | None, str | None]:
-    mentions = _relative_time_mentions(value)
+    mentions = relative_times(value)
     if not mentions:
         return None, None
     if not property_time:
@@ -1250,18 +1140,14 @@ def _validate_relative_property_time(
         )
         if not has_source_time:
             return None, None
-        phrases = [phrase for phrase, _kind in mentions]
+        phrases = [item.phrase for item in mentions]
         return f"has relative time {phrases!r} but an empty event time", None
 
     matching_ids: set[str] | None = None
-    for phrase, kind in mentions:
-        key = _relative_expression_key(phrase, kind)
-        matching = []
-        for source in source_units:
-            for source_phrase, source_kind in _relative_time_mentions(source.content):
-                if _relative_expression_key(source_phrase, source_kind) == key:
-                    matching.append(source)
-                    break
+    sources = [(source, set(relative_times(source.content))) for source in source_units]
+    for period in mentions:
+        phrase = period.phrase
+        matching = [source for source, times in sources if period in times]
         if not matching:
             return f"has relative time {phrase!r} without a matching supporting source", None
         anchors: set[str] = set()
@@ -1269,18 +1155,18 @@ def _validate_relative_property_time(
             message_time = _source_message_datetime(source, fallback_timestamp)
             if message_time is None:
                 continue
-            anchor = _relative_time_anchor(kind, message_time, phrase)
+            anchor = _relative_time_anchor(period, message_time)
             if anchor is None:
                 return f"has invalid relative time {phrase!r} for supporting message date", None
             anchors.add(anchor)
-            if kind in {"week_day", "last_weekday", "month_day"} and len(property_time) == 7:
+            if period.day is not None and len(property_time) == 7:
                 value_dates = [
                     token for token in _property_time_tokens(value)
                     if len(token) == 10 and token.startswith(property_time)
                 ]
                 if value_dates and anchor not in value_dates:
                     return f"has value date {value_dates!r} inconsistent with {phrase!r}", None
-            if not _relative_anchor_compatible(property_time, anchor, kind, source, message_time):
+            if not _relative_anchor_compatible(property_time, anchor, period, source, message_time):
                 return (
                     f"has time {property_time!r} inconsistent with relative time {phrase!r} "
                     f"and supporting message time; expected {anchor!r}", None
@@ -1299,17 +1185,13 @@ def _validate_relative_property_time(
 def _relative_anchor_compatible(
     property_time: str,
     anchor: str,
-    kind: str,
+    period: RelativeTime,
     source: MemoryUnit,
     message_time: datetime,
 ) -> bool:
-    if kind in {"last_week", "next_week", "last_weekend", "next_weekend"}:
-        offset = -1 if kind.startswith("last") else 1
-        week_start = message_time.date() - timedelta(days=message_time.weekday())
-        period_start = week_start + timedelta(weeks=offset)
-        period_end = period_start + timedelta(days=7)
-        if kind.endswith("weekend"):
-            period_start += timedelta(days=5)
+    if period.unit in {"week", "weekend"} and period.day is None:
+        period_start = period.start(message_time.date())
+        period_end = period_start + timedelta(days=2 if period.unit == "weekend" else 7)
         source_dates = []
         for token in _property_time_tokens(source.content):
             if len(token) != 10:
@@ -1321,31 +1203,29 @@ def _relative_anchor_compatible(
             if period_start <= source_date < period_end:
                 source_dates.append(token)
         if len(property_time) == 10:
-            if kind.endswith("week") and property_time not in source_dates:
+            if period.unit == "week" and property_time not in source_dates:
                 return False
-            if kind.endswith("weekend") and source_dates and property_time not in source_dates:
+            if period.unit == "weekend" and source_dates and property_time not in source_dates:
                 return False
             event_date = datetime.fromisoformat(property_time).date()
             return period_start <= event_date < period_end
         if len(property_time) == 7 and source_dates:
             return any(token.startswith(property_time) for token in source_dates)
-        if kind.endswith("weekend") and len(property_time) == 7:
+        if period.unit == "weekend" and len(property_time) == 7:
             saturday_month = period_start.strftime("%Y-%m")
             sunday_month = (period_start + timedelta(days=1)).strftime("%Y-%m")
             return property_time in {saturday_month, sunday_month}
     if _property_times_compatible(property_time, anchor):
         return True
     if len(anchor) == 10 and len(property_time) == 7:
-        return kind in {"week_day", "last_weekday", "month_day"} and anchor.startswith(
-            property_time
-        )
+        return period.day is not None and anchor.startswith(property_time)
     if len(anchor) != 7 or len(property_time) != 10:
         return False
     if not property_time.startswith(anchor):
         return False
     if property_time not in _property_time_tokens(source.content):
         return False
-    return kind in {"last_month", "next_month"}
+    return period.unit == "month"
 
 
 def _primary_source_for_candidate(
@@ -1366,10 +1246,10 @@ def _primary_source_for_candidate(
         message_time = _source_message_datetime(source)
         if message_time is None:
             continue
-        for phrase, kind in _relative_time_mentions(source.content):
-            anchor = _relative_time_anchor(kind, message_time, phrase)
+        for period in relative_times(source.content):
+            anchor = _relative_time_anchor(period, message_time)
             if anchor and _relative_anchor_compatible(
-                candidate.property_time, anchor, kind, source, message_time
+                candidate.property_time, anchor, period, source, message_time
             ):
                 return source
     return source_units[0]
@@ -1399,17 +1279,17 @@ def _self_contained_property_content(
         if message_time is None:
             continue
         reference_date = message_time.date().isoformat()
-        for phrase, kind in _relative_time_mentions(source.content):
-            anchor = _relative_time_anchor(kind, message_time, phrase)
+        for period in relative_times(source.content):
+            anchor = _relative_time_anchor(period, message_time)
             if not anchor or not _relative_anchor_compatible(
-                candidate.property_time, anchor, kind, source, message_time
+                candidate.property_time, anchor, period, source, message_time
             ):
                 continue
-            if reference_date in value and phrase.casefold() in value.casefold():
+            if reference_date in value and period.phrase.casefold() in value.casefold():
                 return value
             return (
                 f"{value} (Source message date: {reference_date}; "
-                f'original relative time: "{phrase}".)'
+                f'original relative time: "{period.phrase}".)'
             )
     return value
 

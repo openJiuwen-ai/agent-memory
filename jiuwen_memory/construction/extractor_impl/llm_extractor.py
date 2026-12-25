@@ -662,7 +662,8 @@ class ExtractorImpl(Extractor):
             end = start + self._extract_batch_size
             sub_batch = accepted[start:end]
             try:
-                batch_candidates = self._llm_extract_batch(sub_batch, context=context)
+                batch_context = self._context_for_batch(context, accepted, start)
+                batch_candidates = self._llm_extract_batch(sub_batch, context=batch_context)
             except (InvalidDialogueAction, IngestCancelled):
                 raise
             except Exception as exc:
@@ -732,16 +733,16 @@ class ExtractorImpl(Extractor):
         return self._preprocess(units)
 
     def build_candidates(
-        self,
-        items: list[dict],
-        units: list[MemoryUnit],
+        self, items: list[dict], units: list[MemoryUnit],
     ) -> list[ExtractionCandidate]:
         """校验已解析的候选，并绑定到本批 source units。"""
-        # 建立 id → unit 索引，用于校验 + 绑定 source
-        unit_map = {u.id: u for u in units}
+        valid = self._validated_items(items, units)
+        return self._make_candidates(valid, units)
 
-        # 过滤 confidence < min_confidence，按 source_id 绑定到对应 unit
-        candidates: list[ExtractionCandidate] = []
+    def _validated_items(self, items: list[dict], units: list[MemoryUnit]) -> list[dict]:
+        """先处理模型协议错误，再由各实现判断通过阈值的候选是否有业务依据。"""
+        unit_map = {u.id for u in units}
+        valid = []
         unmatched = 0
         invalid_reasons: list[str] = []
         for item_index, item in enumerate(items):
@@ -780,6 +781,40 @@ class ExtractorImpl(Extractor):
                 invalid_reasons.append(f"item {item_index} has empty content")
                 continue
 
+            evidence = item.get("evidence", "")
+            if not isinstance(evidence, str):
+                invalid_reasons.append(f"item {item_index} has non-string evidence")
+                continue
+            if confidence >= self._min_confidence:
+                valid.append({**item, "confidence": confidence})
+
+        if invalid_reasons:
+            details = "; ".join(invalid_reasons[:8])
+            if len(invalid_reasons) > 8:
+                details += f"; +{len(invalid_reasons) - 8} more"
+            if not valid:
+                raise InvalidExtractionCandidateError(details)
+            logger.warning(
+                "Extractor: skipped %d invalid candidates while preserving %d valid candidates: %s",
+                len(invalid_reasons),
+                len(valid),
+                details,
+            )
+
+        if unmatched:
+            logger.info("Extractor: unmatched sources=%d", unmatched)
+        return valid
+
+    def _make_candidates(
+        self, items: list[dict], units: list[MemoryUnit],
+    ) -> list[ExtractionCandidate]:
+        unit_map = {u.id: u for u in units}
+        candidates = []
+        for item in items:
+            source_id = item["source_id"]
+            content = item["content"]
+            confidence = item["confidence"]
+            evidence = item.get("evidence", "")
             target_str = item.get("target", "fact")
             try:
                 target = ExtractionTarget(target_str)
@@ -802,13 +837,6 @@ class ExtractorImpl(Extractor):
 
             # tags 由 LLM 抽，清洗 + 去重 + 截断到 ≤3
             tags = parse_tags(item.get("tags"))
-
-            evidence = item.get("evidence", "")
-            if not isinstance(evidence, str):
-                invalid_reasons.append(f"item {item_index} has non-string evidence")
-                continue
-            if confidence < self._min_confidence:
-                continue
 
             event_date = str(item.get("event_date", "") or "").strip()
             # memory_class（归属类别）由 LLM 判定（F09 agent_llm）；基类只透传不校验值域，
@@ -853,26 +881,9 @@ class ExtractorImpl(Extractor):
                 ),
             )
 
-        if invalid_reasons:
-            details = "; ".join(invalid_reasons[:8])
-            if len(invalid_reasons) > 8:
-                details += f"; +{len(invalid_reasons) - 8} more"
-            if not candidates:
-                raise InvalidExtractionCandidateError(details)
-            logger.warning(
-                "Extractor: skipped %d invalid candidates while preserving %d valid candidates: %s",
-                len(invalid_reasons),
-                len(candidates),
-                details,
-            )
-
         logger.info(
-            "Extractor: from batch of %d units extracted %d candidates "
-            "(validation input=%d, unmatched=%d)",
-            len(units),
-            len(candidates),
-            len(items),
-            unmatched,
+            "Extractor: from batch of %d units extracted %d candidates (validation input=%d)",
+            len(units), len(candidates), len(items),
         )
         return candidates
 
@@ -1089,6 +1100,18 @@ class ExtractorImpl(Extractor):
     # Phase 2: LLM 提取（批量）
     # ------------------------------------------------------------------
 
+    def _context_for_batch(
+        self, context: ExtractContext | None, units: list[MemoryUnit], start: int,
+    ) -> ExtractContext | None:
+        """Override for batch-local context without changing _llm_extract_batch callers."""
+        return context
+
+    def _build_batch_candidates(
+        self, items: list[dict], units: list[MemoryUnit], context: ExtractContext | None,
+    ) -> list[ExtractionCandidate]:
+        """Keep the two-argument extension point for existing extractors."""
+        return self.build_candidates(items, units)
+
     def _llm_extract_batch(
         self,
         units: list[MemoryUnit],
@@ -1098,7 +1121,7 @@ class ExtractorImpl(Extractor):
         """内容型完整消费：≤ 上限的 unit 合并单批调用；超限 unit 无损分批逐批调用。
 
         候选经 ``source_id`` 回指原 unit（分片副本保留 id），跨批天然可加合并；
-        中段截断会静默漏事实（检视 P2），故超限内容一律分批而不截断。
+        中段截断会静默漏事实，故超限内容一律分批而不截断。
         """
         candidates: list[ExtractionCandidate] = []
         normal = [u for u in units if len(u.content) <= CONTENT_MAX_UNIT_CHARS]
@@ -1193,7 +1216,7 @@ class ExtractorImpl(Extractor):
         if dialogue:
             items = dialogue.separate(items, references)
         items = _resolve_batch_source_ids(items, prompt_to_id)
-        candidates = self.build_candidates(items, units)
+        candidates = self._build_batch_candidates(items, units, context)
         trace_event(
             type(self).__name__,
             "extract",

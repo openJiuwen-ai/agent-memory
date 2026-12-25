@@ -739,6 +739,32 @@ def test_source_first_evidence_is_omitted_when_direct_property_fully_covers_it()
     assert [candidate.unit_id for candidate in selected] == [property_unit.id]
 
 
+@pytest.mark.parametrize(("source_time", "property_time", "precision", "retain"), [
+    ("上周五", "上周五", "month", True),
+    ("上周五", "上周五", "day", False),
+    ("上周末", "上周", "month", True),
+    ("two days ago", "two days ago", "month", True),
+    ("tonight", "tonight", "day", False),
+])
+def test_source_fallback_keeps_missing_relative_time_or_precision(
+    source_time, property_time, precision, retain,
+):
+    source = _source("source-relative", "entity-alice")
+    source.segments = [Segment(content=f"Alice travelled {source_time}")]
+    prop = _property(
+        "property", value=f"Alice travelled {property_time}", provenance=[source.id],
+        event_start="2023-09-01", precision=precision,
+    )
+    selector = TemporalEntitySelector(
+        _FakeDomain([source, prop], recalled_ids=[prop.id]), source_fallback_enabled=True,
+    )
+    selected, _ = selector.select(
+        _SCOPE, _parsed("When did Alice travel?"),
+        [ScoredMemoryUnit(source, 1.0, RecallChannel.KEYWORD)], limit=2,
+    )
+    assert {item.unit_id for item in selected} == ({source.id, prop.id} if retain else {prop.id})
+
+
 def test_pipeline_temporal_extension_returns_one_formal_entity_item() -> None:
     source = _source("source", "entity-alice")
     property_unit = _property(
@@ -1965,3 +1991,17 @@ def test_auto_year_month_range_converts_both_midnights(monkeypatch, offset):
     assert plan.precision is EventTimePrecision.MONTH
     assert plan.query.event_from == datetime(2025, 8, 1, tzinfo=zone).astimezone(UTC)
     assert plan.query.event_to == datetime(2025, 10, 1, tzinfo=zone).astimezone(UTC)
+
+
+@pytest.mark.parametrize(("text", "start", "end"), [
+    ("上上周五", "2025-12-15", "2025-12-22"),
+    ("上周末", "2025-12-22", "2025-12-29"),
+    ("去年的12月", "2025-12-01", "2026-01-01"),
+])
+def test_queries_share_period_boundaries_across_new_year(text, start, end):
+    now = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    result = SchemaTimeExtractor(now=lambda: now).extract(text)
+    assert (result.start, result.end) == parse_time(text, now=now) == (
+        datetime.fromisoformat(start).replace(tzinfo=UTC),
+        datetime.fromisoformat(end).replace(tzinfo=UTC),
+    )

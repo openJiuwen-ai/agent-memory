@@ -405,9 +405,8 @@ class LLMReranker(Reranker):
             ChatMessage(role="system", content=_RERANK_SYSTEM_PROMPT),
             ChatMessage(role="user", content="\n".join(parts)),
         ]
-        response = self._llm.chat(
-            messages, temperature=0, max_tokens=max(256, len(units) * 8)
-        )
+        # 推理和评分共用输出预算，沿用模型配置。
+        response = self._llm.chat(messages, temperature=0)
         return _parse_scores(response, len(units))
 
     def _identify_relations(
