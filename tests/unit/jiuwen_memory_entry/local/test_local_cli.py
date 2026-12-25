@@ -836,7 +836,10 @@ def test_scan_background_connects_every_candidate_unattended(tmp_path, monkeypat
     assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
 
     assert connects == [
-        ((home, [result]), {"confirm": cli._auto_confirm, "background": True})
+        (
+            (home, [result]),
+            {"confirm": cli._auto_confirm, "background": True, "check_replacements": True},
+        )
     ]
     assert prompts == [], "a background run asks nothing, not even about sync"
 
@@ -938,7 +941,11 @@ def test_scan_declined_instance_is_only_skipped_for_this_run(tmp_path, monkeypat
     assert connects == [
         (
             (home, [result]),
-            {"confirm": cli._auto_confirm, "background": True},
+            {
+                "confirm": cli._auto_confirm,
+                "background": True,
+                "check_replacements": True,
+            },
         )
     ], "the confirmed one-run-only semantics leave the instance to background auto-connect"
 

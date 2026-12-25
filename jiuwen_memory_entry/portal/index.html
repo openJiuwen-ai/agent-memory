@@ -3087,7 +3087,7 @@ async function loadAgents(
     // Disabling the schedule does not replace the worker currently being polled.
     if (action !== 'disable') agentPending = {action, row: rowKey, target, restore};
     if (agentState && action !== 'disable') agentState.issues = [];
-    if (action === 'connect') agentReplacementSeen = '';
+    if (action === 'connect' || action === 'enable') agentReplacementSeen = '';
     if (action === 'scan' || action === 'enable') agentVerifications.clear();
     else if (rowKey && action !== 'verify') agentVerifications.delete(rowKey);
     if ($('agent-consent-dialog').open) $('agent-consent-dialog').close();

@@ -2364,6 +2364,62 @@ async function agentReplacementWaitsForExplicitConfirmation() {
   assert.match(page.get('agent-cards').textContent, /已接入/);
 }
 
+async function autoConnectReplacementUsesExplicitConfirmation() {
+  const target = 'codex-probe';
+  const client = {
+    host:'codex', variant:'', status:'available', found:true, target,
+  };
+  const state = {
+    availability:'ready', clients:[client], auto_connect:false,
+    service_home:'/tmp/memory', scanned:true, busy:false, issues:[], confirmation:null,
+  };
+  const requests = [];
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    requests.push(body);
+    if (body.action === 'status') return response(state);
+    if (body.action === 'enable') {
+      state.auto_connect = true;
+      state.issues = ['replacement_required'];
+      state.confirmation = {
+        host:'codex', target, replacement_token:'b'.repeat(64),
+        items:[{
+          layer:'mcp', action:'replace', name:'jiuwen-memory',
+          path:'/tmp/codex/config.toml',
+        }],
+      };
+      return response(state);
+    }
+    assert.equal(body.action, 'connect');
+    assert.equal(body.target, target);
+    assert.equal(body.replace, true);
+    assert.equal(body.replacement_token, 'b'.repeat(64));
+    state.issues = [];
+    state.confirmation = null;
+    Object.assign(client, {
+      status:'connected', target:'codex-install',
+      verify_target:'codex-install', connect_target:target,
+    });
+    return response(state);
+  });
+
+  await page.run("switchTab('agents')");
+  await page.get('agent-enable').onclick();
+  await page.get('agent-confirm-enable').onclick();
+
+  assert.equal(requests.filter(body => body.action === 'enable').length, 1);
+  assert.equal(requests.filter(body => body.action === 'connect').length, 0);
+  assert.equal(page.get('agent-replace-dialog').open, true);
+  assert.match(page.get('agent-replace-entries').textContent, /jiuwen-memory/);
+
+  await page.get('agent-confirm-replace').onclick();
+
+  assert.equal(requests.filter(body => body.action === 'connect').length, 1);
+  assert.equal(page.get('agent-replace-dialog').open, false);
+  assert.equal(page.run('agentState.auto_connect'), true);
+  assert.match(page.get('agent-cards').textContent, /已接入/);
+}
+
 async function agentConnectionsUseConsentAndInstanceTargets() {
   const catalog = [
     ['codex',''], ['dsh','desktop'], ['dsh','web'],
@@ -3735,6 +3791,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await newLaunchReloadsExpiredDocument();
   await workBuddyConnectsDirectlyAndShowsClientAuthorization();
   await agentReplacementWaitsForExplicitConfirmation();
+  await autoConnectReplacementUsesExplicitConfirmation();
   await swarmConnectionsRequireExplicitRestoreConsent();
   await agentConnectionsUseConsentAndInstanceTargets();
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(false);

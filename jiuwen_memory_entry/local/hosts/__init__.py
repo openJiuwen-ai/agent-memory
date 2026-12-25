@@ -29,6 +29,9 @@ NATIVE_HOST_HOMES = {
     "JIUWEN_WORKBUDDY_HOME": "WORKBUDDY_CONFIG_DIR",
 }
 _RESTORE_HOME: ContextVar[tuple[str, str]] = ContextVar("restore_home", default=("", ""))
+_SCOPED_HOST_HOMES: ContextVar[Mapping[str, str]] = ContextVar(
+    "scoped_host_homes", default={}
+)
 
 
 @contextmanager
@@ -41,6 +44,16 @@ def _restore_host_home(name: str, root: str):
         _RESTORE_HOME.reset(token)
 
 
+@contextmanager
+def scoped_host_homes(homes: Mapping[str, str]):
+    """Provide saved host homes to read-only checks without changing os.environ."""
+    token = _SCOPED_HOST_HOMES.set(homes)
+    try:
+        yield
+    finally:
+        _SCOPED_HOST_HOMES.reset(token)
+
+
 def configured_host_home(name: str, env: Mapping[str, str] | None = None) -> str:
     source = os.environ if env is None else env
     native = NATIVE_HOST_HOMES.get(name, name)
@@ -48,7 +61,10 @@ def configured_host_home(name: str, env: Mapping[str, str] | None = None) -> str
     if configured or env is not None:
         return configured
     variable, root = _RESTORE_HOME.get()
-    return root if name == variable else ""
+    if name == variable:
+        return root
+    scoped = _SCOPED_HOST_HOMES.get()
+    return scoped.get(name, "").strip() or scoped.get(native, "").strip()
 
 
 @dataclass(frozen=True)

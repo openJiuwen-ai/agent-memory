@@ -1419,7 +1419,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         if not args.background and not args.yes and sys.stdin.isatty()
         else None
     )
-    replacement_options = {"check_replacements": True} if not args.background else {}
+    replacement_options = {"check_replacements": True}
     if replacement_confirm is not None:
         replacement_options["replace_confirm"] = replacement_confirm
     outcomes = (
