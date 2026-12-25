@@ -1901,7 +1901,6 @@ async function openDreamingRecord(value, kind, follow=false) {
     notice(errorText(error), true);
   }
 }
-function summaryOf(item){const text=(item.content||'').trim();if(!text)return '';const title=titleOf(item);return text.startsWith(title+' ')||text.startsWith(title+'\n')?text.slice(title.length).trim():text;}
 const dateFormats=Object.fromEntries(['zh-CN','en'].map(locale=>[
   locale,new Intl.DateTimeFormat(locale,{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}),
 ]));
@@ -2170,7 +2169,7 @@ function cards(target,items){
     const heading=node('span',undefined,'row');heading.append(node('span',title,'memory-title'),memoryStatusBadge(item,'memory',true));
     if(item.category)heading.append(node('span',item.category,'badge'));
     if(item.has_skills)heading.append(node('span',msg('hasSkills'),'badge blue'));
-    open.append(heading,node('span',summaryOf(item),'memory-preview'));
+    open.append(heading, node('span', item.content || '', 'memory-preview'));
     const meta=node('div',undefined,'memory-meta');
     appendCollectiveBadges(meta,item);
     if(item.source||!item.destination)meta.append(node('span',msg('memoryMetadata',msg('app'),item.source||msg('sourceUnknown'))));
