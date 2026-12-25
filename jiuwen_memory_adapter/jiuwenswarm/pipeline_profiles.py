@@ -61,3 +61,90 @@ def _configure_components(config: dict, baseline: dict) -> None:
     config.setdefault("extractor", {}).setdefault(DOCUMENT_FACT, extractor)
     params.update(extractor=DOCUMENT_FACT, dedup="project_team")
     config.setdefault("evolver", {}).setdefault(DOCUMENT_FACT, evolver)
+
+
+def _normalizer_reference(config):
+    ingestor = config.get("ingestor", {}).get("default", {})
+    if isinstance(ingestor, dict):
+        return ingestor.get("params", {}).get("normalizer", "default")
+    return "default"
+
+
+def video_profile_conflict(config: dict) -> str:
+    """Only extend an unclaimed video profile and a plain passthrough normalizer."""
+    slots = {
+        "asr": "video", "llm": "video_vision", "extractor": "video",
+        "kv_store": "video_messages", "evolver": "video",
+    }
+    for group, name in slots.items():
+        if name in config.get(group, {}):
+            return f"{group}.{name}"
+    pipeline = config.get("pipeline", {}).get("default", {})
+    if not isinstance(pipeline, dict) or pipeline.get("target", "metadata") != "metadata":
+        return "pipeline.default"
+    params = pipeline.get("params", {})
+    for field in ("routes", "profiles"):
+        if "video" in params.get(field, {}):
+            return f"pipeline.default.params.{field}.video"
+    normalizers = config.get("normalizer", {})
+    reference = _normalizer_reference(config)
+    if not isinstance(reference, str):
+        return "ingestor.default.params.normalizer"
+    if reference != "default" and "swarm_video" in normalizers:
+        return "normalizer.swarm_video"
+    spec = normalizers.get(reference, "passthrough" if reference == "default" else None)
+    if spec == "passthrough" or spec in (
+        {"target": "passthrough"}, {"target": "passthrough", "params": {}},
+    ):
+        return ""
+    return "normalizer.default"
+
+
+def configure_video_pipeline(
+    config: dict[str, Any], bindings: list[dict], values: dict, *,
+    asr_provider: str = "openai_transcription",
+) -> None:
+    """Attach the Swarm video profile using only host-resolved inputs."""
+    conflict = video_profile_conflict(config)
+    if conflict:
+        return
+    config.setdefault("asr", {})["video"] = {"target": asr_provider, "params": {
+        "asr_base_url": values.get("asr_base_url", ""),
+        "asr_model": values.get("asr_model", ""),
+        "asr_api_key": values.get("asr_api_key", ""),
+    }}
+    config["llm"]["video_vision"] = {"target": "openai", "params": {
+        "llm_base_url": values.get("video_base_url", ""),
+        "llm_model": values.get("video_model", ""),
+        "llm_api_key": values.get("video_api_key", ""), "llm_temperature": 0.0,
+    }}
+    name = "default"
+    if _normalizer_reference(config) != "default":
+        name = "swarm_video"
+        config["ingestor"]["default"]["params"]["normalizer"] = name
+    config.setdefault("normalizer", {})[name] = {"target": "routing", "params": {
+        "routes": {"video": {"target": "video", "params": {
+            "asr_port": "video", "llm_port": "default", "vlm_port": "video_vision",
+            "local_media_roots": bindings,
+        }}},
+    }}
+    config["kv_store"]["video_messages"] = "memory"
+    config["extractor"]["video"] = "video_memory"
+    config["evolver"]["video"] = {"target": "orchestrating", "params": {
+        **config["evolver"]["default"]["params"],
+        "extractor": "video", "message_store": "video_messages",
+        "layer_annotator": None, "dedup_extract": False,
+    }}
+    pipeline = config.setdefault("pipeline", {}).setdefault("default", {"target": "metadata"})
+    params = pipeline.setdefault("params", {})
+    params.setdefault("route_key", "pipeline")
+    params.setdefault("fallback", "default")
+    params.setdefault("routes", {})["video"] = "video"
+    profiles = params.setdefault("profiles", {})
+    profiles.setdefault(params["fallback"], {
+        "index_builder": "default", "retriever": "default", "evolver": "default",
+        "classifier": "default",
+    })
+    profiles["video"] = {
+        "index_builder": "default", "retriever": "default", "evolver": "video",
+    }

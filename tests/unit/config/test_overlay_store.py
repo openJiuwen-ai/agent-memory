@@ -1,6 +1,7 @@
 """验证配置覆盖的版本化事务及重启恢复。"""
 
 import hashlib
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -122,7 +123,6 @@ def test_database_failure_rolls_back_previous_state(tmp_path):
 
 
 def test_new_database_is_private(tmp_path):
-    import os
     import stat
 
     path = tmp_path / "config.db"
@@ -132,8 +132,6 @@ def test_new_database_is_private(tmp_path):
 
 
 def test_existing_unsafe_file_and_symlink_are_rejected(tmp_path):
-    import os
-
     path = tmp_path / "unsafe.db"
     path.touch(mode=0o644)
     if os.name == "posix":
@@ -146,3 +144,36 @@ def test_existing_unsafe_file_and_symlink_are_rejected(tmp_path):
     link.symlink_to(target)
     with pytest.raises(ValidationError):
         SQLiteOverlayStore(link)
+
+
+def test_explicit_instance_overlay_isolates_settings_and_credentials(tmp_path):
+    from jiuwen_memory.api import open_instance_overlay
+
+    path = tmp_path / "video.db"
+    first = open_instance_overlay(path, instance_id="first")
+    second = open_instance_overlay(path, instance_id="second")
+    first.commit(0, {"vision": {"model": "alpha"}})
+    reference = first.credential_store().put("first-model-key")
+    assert second.read().values == {}
+    with pytest.raises(BackendError):
+        second.credential_store().get(reference)
+    reopened = open_instance_overlay(path, instance_id="first")
+    assert reopened.read().values["vision"]["model"] == "alpha"
+    assert reopened.credential_store().get(reference) == "first-model-key"
+
+
+def test_explicit_instance_overlay_rejects_bad_paths_and_damaged_data(tmp_path):
+    from jiuwen_memory.api import open_instance_overlay
+
+    with pytest.raises(ValidationError):
+        open_instance_overlay("relative.db", instance_id="first")
+    path = tmp_path / "video.db"
+    path.write_bytes(b"invalid database")
+    if os.name == "posix":
+        path.chmod(0o644)
+        with pytest.raises(ValidationError):
+            open_instance_overlay(path, instance_id="first")
+        path.chmod(0o600)
+    with pytest.raises(BackendError):
+        open_instance_overlay(path, instance_id="first")
+    assert path.read_bytes() == b"invalid database"

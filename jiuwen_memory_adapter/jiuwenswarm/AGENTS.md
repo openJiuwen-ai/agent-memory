@@ -116,6 +116,7 @@ Work 给定项目时，自动召回与搜索工具使用 project 等值过滤；
 进程内和 HTTP Provider 经整文档 Markdown API 预读 Dreaming 画像和当前项目或可信团队的长期摘要，各段独立限时。Team 预取画像、项目和团队文档及语义召回并行且分别限时。项目和团队独立采用召回或有界文档兜底，单段异常保留其他结果。仅当 `scope.agent == "main_agent"`、`not scope.session` 且 `project` 非空时，`TeamMemoryScene` 经 `ordinary_request()` 双向补召单 Agent 普通项目记忆（预取排除凭据、不做跨模式 `MEMORY.md` 兜底；`team_memory_search` 在 `target` 为空或 `"project"` 时合并去重），固定专家身份与隔离会话保持严格隔离。
 
 普通文档自动同步（`sync_turn` 对 `user` 剥壳并校验双方非空白后按 `message_role="user"`/`"assistant"` 走 `batch_add`）和显式写入工具统一调用场景 write_route；pipeline/infer 不暴露为工具参数。
+SDK 与 Swarm 托管的 Local 服务复用 configure_video_pipeline，调用方提供已解析的模型和目录。Local 不从 SDK 的环境变量补充凭据或目录。同名视频组件、路由、profile 或自定义规约器存在时保留宿主拓扑。
 SDK 加载配置并应用场景覆盖后，仅当 write_document 归一为 true 时，通过
 configure_document_pipelines 装配文档场景流程，保留具名覆盖及 default/video；
 非文档 Work 保留原 Pipeline，不注入 Shadow 去重依赖。共享 Runtime 不保存当前场景。

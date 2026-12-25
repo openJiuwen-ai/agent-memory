@@ -65,7 +65,8 @@ def handle_video_request(handler, server):
         with handler.portal_video_context(request_id, writing=writing) as (security, scope):
             library = server.video_library
             route = parts.path.removeprefix(PREFIX).split("/")[1:]
-            if library is None:
+            recovery = getattr(server, "video_settings_recovery", None)
+            if library is None and not (route == ["settings"] and recovery is not None):
                 if handler.command == "GET" and route == ["capabilities"]:
                     response_started = True
                     handler.send(200, {"available": False}, request_id=request_id)
@@ -78,12 +79,13 @@ def handle_video_request(handler, server):
             if method == "GET" and route == ["capabilities"]:
                 result = library.capabilities(server.api)
             elif route == ["settings"]:
-                if library.models is None:
+                models = recovery or library.models
+                if models is None:
                     raise VideoError(404, "video model settings are not configured by the host")
                 if method == "GET":
-                    result = library.models.read(security)
+                    result = models.read(security)
                 elif method == "POST":
-                    result = library.models.save(_json(handler), security)
+                    result = models.save(_json(handler), security)
                 else:
                     raise VideoError(405, "method not allowed")
             elif method == "POST" and route == ["resources"]:

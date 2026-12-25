@@ -13,7 +13,7 @@ import re
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -75,6 +75,9 @@ class HostInstall:
     require_replacement_confirmation: bool = False
     config_root: Path | None = None
     previous_interpreter: str = ""
+    checkpoint_skill: Callable[[EntryRef], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""

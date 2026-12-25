@@ -24,6 +24,7 @@ from jiuwen_memory.common.errors import (
     TaskMemoryBudgetError,
     UnsupportedCapabilityError,
     ValidationError,
+    VideoAssemblyError,
     WriteIncompleteError,
     safe_error_message,
 )
@@ -125,6 +126,7 @@ from jiuwen_memory.config.auto_overlay import (
     open_config_overlay,
     open_document_overlay,
     open_file_overlay,
+    open_instance_overlay,
 )
 
 # Private config normalization for the bundled adapter; not a public API export.
@@ -211,6 +213,9 @@ from .memory_api_impl import (
 )
 from .memory_api_impl.agent_view_ops import CredentialUse
 from .memory_api_impl.assembly import (
+    _document_index_probe as _document_index_probe,
+)
+from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
 from .memory_api_impl.assembly import create_video_resources
@@ -263,6 +268,7 @@ __all__ = [
     "open_config_overlay",
     "open_document_overlay",
     "open_file_overlay",
+    "open_instance_overlay",
     "document_llm_instances",
     "fixed_personal_owner",
     "ManagedConfiguration",
@@ -389,6 +395,7 @@ __all__ = [
     "TaskMemoryBudgetError",
     "UnsupportedCapabilityError",
     "ValidationError",
+    "VideoAssemblyError",
     "safe_error_message",
     # Access 本地视频导入预检（最终文件读取仍由内核执行）
     "LocalMediaImports",

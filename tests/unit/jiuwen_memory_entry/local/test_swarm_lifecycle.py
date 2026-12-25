@@ -21,6 +21,7 @@ from jiuwen_memory_entry.local import (
     cli,
     discovery,
     install,
+    locks,
     portal_agents,
     portal_imports,
     scan,
@@ -60,6 +61,8 @@ from jiuwen_memory_entry.local.home import (
     init_home,
 )
 from jiuwen_memory_entry.local.hosts import NATIVE_HOST_HOMES, configured_host_home
+from jiuwen_memory_entry.local.hosts import codex as codex_module
+from jiuwen_memory_entry.local.hosts import skill as skill_module
 from jiuwen_memory_entry.local.install import (
     _configured_bridge,
     _entry_record,
@@ -70,7 +73,7 @@ from jiuwen_memory_entry.local.install import (
     _token_db,
     _update_record,
 )
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _cleanup_window, file_lock
 from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, portal_action
 from jiuwen_memory_entry.local.portal_catalog import client_cards
 from jiuwen_memory_entry.local.scan import _blocking_reason
@@ -306,6 +309,7 @@ def test_result_read_retries_a_real_windows_sharing_violation(home, monkeypatch)
 
 def test_exception_after_ready_publishes_failure_and_pending_cleanup(home, running, monkeypatch):
     monkeypatch.setenv(_SWARM_GENERATION, "first")
+    monkeypatch.setattr(service_module, "_AGENT_CLEANUP_RETRY_SECONDS", 0)
     record, _ = _install(home)
     service = LocalService(home)
 
@@ -709,6 +713,316 @@ def test_only_successful_selected_connection_saves_consent(
     monkeypatch.setattr(portal_agents, "connect_results", lambda *a, **kw: [outcome])
     portal_agents.run_action(home, "connect", target, swarm_restore=consented)
     assert _load_install(home, record.install_id).swarm_restore is saved
+
+
+def _codex_before_stop(home):
+    root = home.root.parent / "codex"
+    (root / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
+    record, _ = _install(home)
+    launch = _host_install(home, record)
+    spec = install.HOSTS.get("codex")
+    assert spec is not None
+    entries = spec.mcp_writer().merge(launch) + spec.skill_writer().merge(launch)
+    entries.extend(spec.hook_writer().merge(launch))
+    return _update_record(home, record, hooks=True, entries=[_entry_record(e) for e in entries])
+
+
+@pytest.mark.parametrize("action", ["disconnect", "exit_with_restore", "exit_without_restore"])
+def test_codex_releases_skill_with_disconnected_legacy_owner(home, action):
+    record = _codex_before_stop(home)
+    root = home.root.parent / "codex"
+    directory = root / "skills" / "jiuwen-memory"
+    marker = directory / ".jiuwen-memory.json"
+    old_id = "codex-1111111111111111"
+    _update_record(
+        home, replace(record, install_id=old_id),
+        state=install.STATE_DISCONNECTED, entries=[], worker_scoped=False,
+    )
+    manifest = json.loads(marker.read_bytes())
+    manifest.get("install_ids").append(old_id)
+    marker.write_text(json.dumps(manifest), encoding="utf-8")
+    restore = action == "exit_with_restore"
+    _set_restore(home, record.install_id, restore)
+
+    if action == "disconnect":
+        assert not install.disconnect(home, record.install_id)
+    else:
+        assert not _suspend_clients(home)
+
+    assert not directory.exists()
+    assert (root / "config.toml").read_text(encoding="utf-8").strip() == 'model = "keep"'
+    current = _load_install(home, record.install_id)
+    assert current.swarm_restore == restore
+    assert current.swarm_pending == ("" if action == "disconnect" else "paused")
+
+
+@pytest.mark.parametrize("blocked", ["instance", "sync", "config"])
+def test_shutdown_waits_for_temporary_lock_and_releases_it(home, runtime, monkeypatch, blocked):
+    local, server = runtime
+    waiting = ExitStack()
+    sleeps = []
+
+    def stop():
+        record = _codex_before_stop(home)
+        server.key = record.install_id
+        _set_restore(home, record.install_id, True)
+        if blocked == "instance":
+            with install.lock_instances(home, (record.instance,)):
+                pass
+            path = next(home.run_dir.glob("agent-*.lock"))
+        elif blocked == "sync":
+            path = home.installs_dir / record.install_id / "sync.lock"
+        else:
+            path = home.root.parent / "codex" / "config.toml.lock"
+        waiting.enter_context(file_lock(path))
+        local.request_stop()
+
+    def release(interval):
+        sleeps.append(interval)
+        waiting.close()
+
+    monkeypatch.setattr(locks, "time", SimpleNamespace(monotonic=time.monotonic, sleep=release))
+    server.start.side_effect = stop
+    with waiting:
+        assert local.serve() == 0
+    assert len(sleeps) == 1
+    assert _read(home, "swarm-result.json").get("pending") == []
+    paused = _load_install(home, server.key)
+    assert paused.swarm_pending == "paused" and paused.swarm_restore and not paused.entries
+
+
+@pytest.mark.parametrize("blocked", ["read", "replace", "skill", "manifest", "hooks", "edited"])
+def test_shutdown_rechecks_codex_ownership_after_sharing_violation(home, monkeypatch, blocked):
+    record = _codex_before_stop(home)
+    root = home.root.parent / "codex"
+    config = root / "config.toml"
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    marker = skill.with_name(".jiuwen-memory.json")
+    hooks = root / "hooks.json"
+    targets = {
+        "read": (Path, "read_bytes", config), "replace": (os, "replace", config),
+        "skill": (Path, "unlink", skill), "manifest": (Path, "unlink", marker),
+        "hooks": (Path, "read_text", hooks), "edited": (os, "replace", config),
+    }
+    owner, name, target = targets.get(blocked)
+    original = getattr(owner, name)
+    waits = []
+    edited = config.read_text(encoding="utf-8").replace("command =", 'extra = "custom"\ncommand =')
+
+    def once(*args, **kwargs):
+        if args[-1] == target and not waits:
+            error = PermissionError("sharing violation")
+            error.winerror = 32
+            raise error
+        return original(*args, **kwargs)
+
+    def release(interval):
+        waits.append(interval)
+        if blocked == "edited":
+            config.write_text(edited, encoding="utf-8")
+
+    monkeypatch.setattr(owner, name, once)
+    monkeypatch.setattr(locks, "time", SimpleNamespace(monotonic=time.monotonic, sleep=release))
+    with _cleanup_window(time.monotonic() + 2):
+        pending = _suspend_clients(home)
+    assert len(waits) == 1
+    assert not skill.exists() and not marker.exists() and not hooks.exists()
+    current = _load_install(home, record.install_id)
+    if blocked == "edited":
+        assert pending == [record.install_id] and current.swarm_pending == "cleanup"
+        assert config.read_text(encoding="utf-8") == edited
+    else:
+        assert not pending and current.swarm_pending == "paused" and not current.swarm_restore
+        assert config.read_text(encoding="utf-8").strip() == 'model = "keep"'
+
+
+def _share_codex_skill(home, record):
+    peer = replace(_host_install(home, record), install_id="codex-2222222222222222")
+    return peer, skill_module.MemorySkillWriter.merge(peer)
+
+
+@pytest.mark.parametrize("scenario", ["original", "updated", "changed_digest", "changed_owners"])
+def test_startup_finishes_interrupted_skill_removal(home, monkeypatch, scenario):
+    record = _codex_before_stop(home)
+    _set_restore(home, record.install_id, True)
+    directory = home.root.parent / "codex" / "skills" / "jiuwen-memory"
+    marker = directory / ".jiuwen-memory.json"
+    if scenario in {"updated", "changed_owners"}:
+        source = home.root.parent / "updated.md"
+        source.write_text("new shared Skill version", encoding="utf-8")
+        with monkeypatch.context() as patch:
+            patch.setattr(skill_module, "_source_path", lambda: source)
+            peer, entries = _share_codex_skill(home, record)
+        assert not skill_module.MemorySkillWriter.rollback(peer, entries)
+        assert (directory / "SKILL.md").read_bytes() == source.read_bytes()
+    original = Path.unlink
+
+    def blocked(path, **kwargs):
+        if path == marker:
+            raise PermissionError("manifest in use")
+        return original(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", blocked)
+        assert _suspend_clients(home) == [record.install_id]
+    assert not (directory / "SKILL.md").exists() and marker.is_file()
+    changed = scenario.startswith("changed")
+    if changed:
+        manifest = json.loads(marker.read_bytes())
+        if scenario == "changed_digest":
+            manifest["content_digest"] = "0" * 64
+        else:
+            manifest.get("install_ids").append("codex-3333333333333333")
+        marker.write_text(json.dumps(manifest), encoding="utf-8")
+    before = marker.read_bytes()
+    pending = _suspend_clients(home, before_start=True)
+    assert pending == ([record.install_id] if changed else [])
+    assert marker.exists() == directory.exists() == changed
+    if changed:
+        assert marker.read_bytes() == before
+    else:
+        paused = _load_install(home, record.install_id)
+        assert paused.swarm_restore and paused.swarm_pending == "paused" and not paused.entries
+
+
+@pytest.mark.parametrize("peer_stays", [True, False])
+def test_cleanup_rechecks_shared_version_after_busy_body(home, monkeypatch, peer_stays):
+    record = _codex_before_stop(home)
+    body = home.root.parent / "codex" / "skills" / "jiuwen-memory" / "SKILL.md"
+    marker = body.with_name(".jiuwen-memory.json")
+    original = Path.unlink
+
+    def blocked(path, **kwargs):
+        if path == target:
+            raise PermissionError("busy")
+        return original(path, **kwargs)
+
+    target = body
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", blocked)
+        assert _suspend_clients(home) == [record.install_id]
+    assert body.is_file()
+    source = home.root.parent / "updated.md"
+    source.write_text("updated by peer", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_module, "_source_path", lambda: source)
+        peer, entries = _share_codex_skill(home, record)
+    if not peer_stays:
+        assert not skill_module.MemorySkillWriter.rollback(peer, entries)
+        target = marker
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", blocked)
+            assert _suspend_clients(home, before_start=True) == [record.install_id]
+        assert not body.exists() and marker.exists()
+    assert not _suspend_clients(home, before_start=True)
+    assert _load_install(home, record.install_id).swarm_pending == "paused"
+    if peer_stays:
+        assert json.loads(marker.read_bytes()).get("install_ids") == [peer.install_id]
+        assert body.read_bytes() == source.read_bytes()
+    else:
+        assert not marker.exists()
+
+
+def test_cleanup_checkpoint_failure_keeps_body_until_retry(home, monkeypatch):
+    record = _codex_before_stop(home)
+    body = home.root.parent / "codex" / "skills" / "jiuwen-memory" / "SKILL.md"
+    marker = body.with_name(".jiuwen-memory.json")
+    before = body.read_bytes(), marker.read_bytes()
+
+    def fail_checkpoint(directory, item, **changes):
+        if "entries" in changes:
+            raise PermissionError("install record busy")
+        return _update_record(directory, item, **changes)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(install, "_update_record", fail_checkpoint)
+        assert _suspend_clients(home) == [record.install_id]
+    assert (body.read_bytes(), marker.read_bytes()) == before
+    assert not _suspend_clients(home, before_start=True)
+    assert not body.parent.exists()
+
+
+@pytest.mark.parametrize("change", ["none", "body", "bad_manifest", "missing_body"])
+def test_shared_skill_release_survives_mcp_write_failure(home, monkeypatch, change):
+    record = _codex_before_stop(home)
+    _set_restore(home, record.install_id, True)
+    peer, entries = _share_codex_skill(home, record)
+    body = entries[0].path
+    marker = body.with_name(".jiuwen-memory.json")
+    config = home.root.parent / "codex" / "config.toml"
+    with monkeypatch.context() as patch:
+        patch.setattr(codex_module, "_save_config", Mock(side_effect=PermissionError("MCP busy")))
+        assert _suspend_clients(home) == [record.install_id]
+    assert json.loads(marker.read_bytes()).get("install_ids") == [peer.install_id]
+    assert "jiuwen-memory" in config.read_text(encoding="utf-8")
+    if change == "body":
+        body.write_text("user edits", encoding="utf-8")
+    elif change == "bad_manifest":
+        marker.write_text("{}", encoding="utf-8")
+    elif change == "missing_body":
+        body.unlink()
+    before = marker.read_bytes(), body.read_bytes() if body.exists() else None
+
+    pending = _suspend_clients(home, before_start=True)
+    assert config.read_text(encoding="utf-8").strip() == 'model = "keep"'
+    assert before == (marker.read_bytes(), body.read_bytes() if body.exists() else None)
+    current = _load_install(home, record.install_id)
+    if change == "none":
+        assert not pending and current.swarm_pending == "paused" and not current.entries
+        assert skill_module.MemorySkillWriter.verify(peer)
+        resume = Mock()
+        monkeypatch.setattr(_swarm_connections, "_resume", resume)
+        _restore_clients(home, threading.Event())
+        resume.assert_called_once()
+    else:
+        assert pending == [record.install_id] and current.swarm_pending == "cleanup"
+
+
+def test_permanent_lock_uses_one_budget_and_cleanup_resumes_at_start(home, monkeypatch):
+    record = _codex_before_stop(home)
+    other, _ = _install(home, "hermes")
+    now = 0.0
+
+    def advance(interval):
+        nonlocal now
+        now += interval
+
+    monkeypatch.setattr(locks, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    with file_lock(home.installs_dir / record.install_id / "sync.lock"):
+        with file_lock(home.installs_dir / other.install_id / "sync.lock"):
+            with _cleanup_window(0.06):
+                assert set(_suspend_clients(home)) == {record.install_id, other.install_id}
+    assert now == pytest.approx(0.06)
+    assert _load_install(home, record.install_id).swarm_pending == "cleanup"
+    assert not _suspend_clients(home, before_start=True)
+    assert _load_install(home, record.install_id).swarm_pending == "paused"
+
+
+def test_shutdown_retry_uses_time_left_after_drain(home, runtime, monkeypatch):
+    local, server = runtime
+    now = 100.0
+    waiting = ExitStack()
+
+    def advance(interval):
+        nonlocal now
+        now += interval
+
+    def stop():
+        record, _ = _install(home)
+        server.key = record.install_id
+        waiting.enter_context(file_lock(home.installs_dir / server.key / "sync.lock"))
+        local.request_stop()
+        # Simulate a slow drain before the cleanup phase requests stop again.
+        advance(28.95)
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance, time=time.time)
+    monkeypatch.setattr(locks, "time", clock)
+    monkeypatch.setattr(service_module, "time", clock)
+    server.start.side_effect = stop
+    with waiting:
+        assert local.serve() == 0
+    assert now == pytest.approx(129.0)
+    assert _read(home, "swarm-result.json").get("pending") == [server.key]
 
 
 def test_locked_client_is_revoked_and_can_be_retried_by_operator(home, running):

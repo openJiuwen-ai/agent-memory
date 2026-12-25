@@ -100,7 +100,11 @@ from jiuwen_memory_entry.local.install import (  # noqa: E402
     covered_instances,
     effective_capture,
 )
-from jiuwen_memory_entry.local.locks import file_lock, source_sync_lock_path  # noqa: E402
+from jiuwen_memory_entry.local.locks import (  # noqa: E402
+    _cleanup_window,
+    file_lock,
+    source_sync_lock_path,
+)
 from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
@@ -122,6 +126,7 @@ IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
 SCAN_LOG_FILE = "scan.log"
 _AGENT_DRAIN_SECONDS = 10.0
+_AGENT_CLEANUP_RETRY_SECONDS = 2.0
 _SWARM_SHUTDOWN_SECONDS = 30.0
 OPERATOR_MEMORY_VERBS = frozenset({"delete", "get", "list", "search", "update"})
 
@@ -336,6 +341,8 @@ class _LocalHttpServer(HttpServer):
                 ) else scoped.auth.actor
             return scoped, write_scope
         if destination is not None:
+            if verb == "video_resources":
+                return security, replace(write_scope, agent=write_scope.agent or "main_agent")
             return destination
 
         if verb not in OPERATOR_MEMORY_VERBS:
@@ -2031,6 +2038,7 @@ class LocalService:
         self._worker_check_failed = False
         self._listener = None
         self._swarm_suspended = False
+        self._shutdown_deadline = 0.0
         self._worker_monitor: threading.Thread | None = None
         self._shutdown_stage = ""
         self._swarm_pending: list[str] = []
@@ -2428,6 +2436,8 @@ class LocalService:
         return target
 
     def request_stop(self) -> None:
+        if self._swarm_generation and not self._shutdown_deadline:
+            self._shutdown_deadline = time.monotonic() + _SWARM_SHUTDOWN_SECONDS
         self._stop.set()
 
     def egress_report(self) -> list[dict]:
@@ -2622,8 +2632,40 @@ class LocalService:
                 if spec.document_pipelines is not None:
                     memory = spec.document_pipelines(memory)
             settings = {**settings, "memory_api": memory}
+            return self._assemble_document_server(settings)
+        return self._build_server(settings)
+
+    def _assemble_document_server(self, settings):
+        from jiuwen_memory.api import VideoAssemblyError
+        from jiuwen_memory_entry.local.swarm_video import prepare_video
+
+        memory = settings["memory_api"]
+        try:
+            video = prepare_video(self.home, memory)
+        except VideoAssemblyError as exc:
+            logger.warning("Local video unavailable at configuration: %s", exc)
+            return self._build_server(settings)
+        if video is not None and not video.degraded:
+            try:
+                video.validate_candidate(memory)
+                return self._build_server({**settings, "memory_api": video.memory}, video)
+            except VideoAssemblyError as exc:
+                logger.warning(
+                    "Local video unavailable at runtime: %s (%s)",
+                    exc, type(exc.__cause__).__name__,
+                )
+                video.degraded = True
+        return self._build_server(settings, video)
+
+    def _build_server(self, settings, video=None) -> HttpServer:
+        from functools import partial
+
+        from jiuwen_memory.api import VideoAssemblyError
+
         config = HttpServer.resident_config(load_config([settings]))
-        runtime = self._assemble_runtime(config)
+        managed = video is not None and not video.degraded
+        runtime = self._assemble_runtime(config, managed_video=managed)
+        server = None
         try:
             server = _LocalHttpServer(
                 config,
@@ -2633,8 +2675,25 @@ class LocalService:
                 portal_sessions=self._portal_sessions,
                 stopping=self._stop,
             )
+            if video is not None:
+                try:
+                    server.configure_video_models(
+                        video.store, partial(video.authorize, self),
+                        embedding_defaults=video.embedding_defaults,
+                        embedding_guard=video.guard, recovery=video.degraded,
+                    )
+                except Exception as exc:
+                    if managed:
+                        raise VideoAssemblyError("video settings initialization failed") from exc
+                    logger.warning(
+                        "Local video unavailable at settings (%s); restore video-models.db "
+                        "and its key from backup", type(exc).__name__,
+                    )
         except BaseException:
-            runtime.close(wait=True)
+            if server is None:
+                runtime.close(wait=True)
+            else:
+                server.close(wait=True)
             raise
         self._space_maintenance = runtime.space_maintenance
         server.portal_enabled = True
@@ -2689,7 +2748,7 @@ class LocalService:
         api = self.api
         return api is not None and api.supports_project_shared_memory()
 
-    def _assemble_runtime(self, config):
+    def _assemble_runtime(self, config, *, managed_video=False):
         memory = config.settings.get("memory_api")
         from jiuwen_memory.api import (
             assemble_managed_server_runtime,
@@ -2705,10 +2764,13 @@ class LocalService:
                 "service config has no persistent overlay"
             )
             return assemble_server_runtime(config=memory)
+        instances = document_llm_instances(memory)
+        if managed_video:
+            instances = [name for name in instances if name != "video_vision"]
         return assemble_managed_server_runtime(
             config=memory,
             store=store,
-            llm_instances=document_llm_instances(memory),
+            llm_instances=instances,
             authorize=self._authorize_model_configuration,
         )
 
@@ -2820,7 +2882,7 @@ class LocalService:
                 return
             if not self._can_serve():
                 break
-        if not finished.wait(_SWARM_SHUTDOWN_SECONDS):
+        if not finished.wait(max(0.0, self._shutdown_deadline - time.monotonic())):
             self._shutdown_timeout()
 
     @contextmanager
@@ -2882,7 +2944,12 @@ class LocalService:
                     logger.error("Could not stop Agent subprocess (%s)", type(exc).__name__)
                     self._swarm_pending.append("agent_subprocess")
         try:
-            self._swarm_pending.extend(_suspend_clients(self.home))
+            # Leave time to close the runtime and publish the shutdown result.
+            retry_until = min(
+                time.monotonic() + _AGENT_CLEANUP_RETRY_SECONDS, self._shutdown_deadline - 1.0,
+            )
+            with _cleanup_window(retry_until):
+                self._swarm_pending.extend(_suspend_clients(self.home))
         except Exception as exc:  # noqa: BLE001 - still release storage and the listening port
             logger.error("Swarm client cleanup incomplete (%s)", type(exc).__name__)
             self._swarm_pending.append("client_cleanup")
@@ -2961,7 +3028,7 @@ class LocalService:
                     return
                 if self.should_exit_idle():
                     logger.info("local service idle for %.0fs, exiting", IDLE_EXIT_SECONDS)
-                    self._stop.set()
+                    self.request_stop()
                     return
                 time.sleep(0.1)
         finally:
@@ -3368,7 +3435,7 @@ class LocalService:
                 continue
 
     def _on_signal(self, _signum, _frame) -> None:
-        self._stop.set()
+        self.request_stop()
 
 
 def main(argv: list[str] | None = None) -> int:

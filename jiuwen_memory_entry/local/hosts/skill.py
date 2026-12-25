@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts import (
@@ -24,7 +26,7 @@ from jiuwen_memory_entry.local.hosts.transaction import (
     remove_empty_directories,
     restore_snapshots,
 )
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
 
 SKILL_NAME = "jiuwen-memory"
 MANIFEST_NAME = ".jiuwen-memory.json"
@@ -90,10 +92,15 @@ def _lock_path(skill_path: Path) -> Path:
     return skill_path.parents[3] / f".{skill_path.parents[2].name}.{SKILL_NAME}.lock"
 
 
-def _read_manifest(path: Path) -> dict:
+def _read_manifest(path: Path) -> dict | None:
+    """Only a missing marker returns None. Invalid or unreadable markers return {}."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        if _retryable_contention(exc):
+            raise
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -139,7 +146,7 @@ def _skill_conflict(
         content = None
     if content is None and not manifest_exists:
         return None
-    manifest = _read_manifest(manifest_path)
+    manifest = _read_manifest(manifest_path) or {}
     digest = _digest(content) if content is not None else ""
     accepted_owners = set(install.current_install_ids).union(
         install.preserve_skill_install_ids
@@ -176,29 +183,116 @@ def _manifest_dirs(manifest: dict, skill: Path) -> tuple[Path, ...]:
     return tuple(found)
 
 
-def _manifest_text(
-    digest: str, install_ids: list[str], created_dirs: tuple[Path, ...]
-) -> str:
+def _home_key(install: HostInstall) -> str:
+    """Identify a Local memory directory without publishing its path to other hosts."""
+    if install.http_url or not Path(install.memory_home).is_absolute():
+        return ""
+    return _digest(os.fsencode(os.path.normcase(install.memory_home)))
+
+
+def _owner_homes(manifest: dict) -> dict:
+    homes = manifest.get("owner_homes")
+    return homes if isinstance(homes, dict) else {}
+
+
+def _registered_homes(manifest: dict, install: HostInstall) -> dict:
+    homes = _owner_homes(manifest).copy()
+    key = _home_key(install)
+    if key and _valid_install_id(install.install_id):
+        record = Path(install.memory_home) / "installs" / install.install_id / "install.json"
+        if record.is_file():
+            homes[install.install_id] = key
+    return homes
+
+
+def _released_owner(install: HostInstall, owner: str, manifest: dict) -> bool:
+    if not _valid_install_id(owner) or not owner.startswith(f"{install.host}-"):
+        return False
+    home_key = _home_key(install)
+    recorded = _owner_homes(manifest).get(owner)
+    if not home_key or recorded not in (None, home_key):
+        return False
+    # Legacy manifests are shared across services. Absence here alone proves nothing.
+    if install.orphaned_local_install(owner):
+        return recorded == home_key or owner in install.retired_install_ids()
+    path = Path(install.memory_home) / "installs" / owner / "install.json"
+    try:
+        if path.resolve(strict=True) != path:
+            return False
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not isinstance(record, dict) or record.get("install_id") != owner:
+        return False
     return (
-        json.dumps(
-            {
-                "schema_version": 1,
-                "install_ids": sorted(set(install_ids)),
-                "content_digest": digest,
-                "created_dirs": list(dict.fromkeys(str(path) for path in created_dirs)),
-            },
-            indent=2,
-        )
-        + "\n"
+        record.get("host") == install.host
+        and record.get("state") == "disconnected"
+        and record.get("swarm_pending", "") in ("", "paused", "restore_failed")
     )
 
 
 def _write_manifest(
-    path: Path, digest: str, install_ids: list[str], created_dirs: tuple[Path, ...]
+    path: Path,
+    digest: str,
+    install_ids: list[str],
+    created_dirs: tuple[Path, ...],
+    owner_homes: dict,
 ) -> str:
-    text = _manifest_text(digest, install_ids, created_dirs)
+    owners = sorted(set(install_ids))
+    homes = {owner: key for owner, key in owner_homes.items() if owner in owners}
+    data = {
+        "schema_version": 1,
+        "install_ids": owners,
+        "content_digest": digest,
+        "created_dirs": list(dict.fromkeys(str(path) for path in created_dirs)),
+    }
+    if homes:
+        data["owner_homes"] = homes
+    text = json.dumps(data, indent=2) + "\n"
     atomic_host_text(path, text)
     return text
+
+
+def _manifest_digest(manifest: dict) -> str:
+    return _digest(json.dumps(manifest, sort_keys=True).encode("utf-8"))
+
+
+def _already_released(install: HostInstall, manifest: dict, current: str | None) -> bool:
+    """A later layer can fail after a shared owner was successfully removed."""
+    if not _valid_manifest(manifest) or current != manifest.get("content_digest"):
+        return False
+    owners = manifest.get("install_ids", [])
+    homes = manifest.get("owner_homes", {})
+    if not isinstance(homes, dict) or not set(homes).issubset(owners):
+        return False
+    return all(owner.startswith(f"{install.host}-") for owner in owners)
+
+
+def _matches_cleanup(entry: EntryRef, manifest: dict, current: str | None) -> bool:
+    """If only the marker remains, require the version verified before unlink."""
+    value = entry.value if isinstance(entry.value, dict) else {}
+    checkpoint = value.get("cleanup_manifest")
+    if current is not None:
+        # A peer may have joined or updated the shared body after a failed unlink.
+        if checkpoint and not _valid_manifest(manifest):
+            return False
+        return current == manifest.get("content_digest")
+    if checkpoint:
+        return checkpoint == _manifest_digest(manifest)
+    # Pending cleanups from older releases only recorded the original body digest.
+    return bool(entry.raw) and entry.raw == manifest.get("content_digest")
+
+
+@_retry_busy_file
+def _remove_manifest(path: Path, expected: dict) -> bool:
+    # SKILL.md is already gone. Retry this last step under the same skill lock.
+    current = _read_manifest(path)
+    if current is None:
+        return True
+    if current != expected:
+        return False
+    path.unlink(missing_ok=True)
+    return True
 
 
 class MemorySkillWriter:
@@ -278,7 +372,7 @@ class MemorySkillWriter:
                     raise SkillConfigConflict(
                         f"{skill}: the existing skill changed; review the replacement again"
                     )
-                manifest = _read_manifest(manifest_path)
+                manifest = _read_manifest(manifest_path) or {}
                 skill_before = read_bytes(skill)
                 if skill_before is not None and not replace_skill:
                     if not manifest or _digest(skill_before) != manifest.get("content_digest"):
@@ -312,7 +406,8 @@ class MemorySkillWriter:
                     )
                 )
                 manifest_after = _write_manifest(
-                    manifest_path, source_digest, install_ids, manifest_dirs
+                    manifest_path, source_digest, install_ids, manifest_dirs,
+                    _registered_homes(manifest, install),
                 )
                 snapshots.append(
                     FileSnapshot(
@@ -354,7 +449,7 @@ class MemorySkillWriter:
     def verify(install: HostInstall) -> bool:
         for skill in _skill_paths(install):
             try:
-                manifest = _read_manifest(_manifest_path(skill))
+                manifest = _read_manifest(_manifest_path(skill)) or {}
                 current = skill.read_bytes()
             except (OSError, ValueError):
                 return False
@@ -366,6 +461,7 @@ class MemorySkillWriter:
         return True
 
     @staticmethod
+    @_retry_busy_file
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         kept: list[EntryRef] = []
         for entry in entries:
@@ -378,31 +474,55 @@ class MemorySkillWriter:
                 timeout=10.0,
                 conflict_message="another process is modifying the Jiuwen Memory skill",
             ):
-                manifest = _read_manifest(manifest_path)
-                install_ids = [
-                    str(item) for item in manifest.get("install_ids", []) if str(item)
-                ]
-                if install.install_id not in install_ids:
+                manifest = _read_manifest(manifest_path) or {}
+                install_ids = manifest.get("install_ids")
+                home = _owner_homes(manifest).get(install.install_id)
+                if not isinstance(install_ids, list) or home not in (None, _home_key(install)):
+                    kept.append(entry)
+                    continue
+                if not all(isinstance(owner, str) and owner for owner in install_ids):
                     kept.append(entry)
                     continue
                 try:
-                    current = skill.read_bytes()
-                except OSError:
+                    current = _digest(skill.read_bytes())
+                except FileNotFoundError:
+                    # A previous stop may have deleted the body before hitting a busy marker.
+                    current = None
+                except OSError as exc:
+                    if _retryable_contention(exc):
+                        raise
                     kept.append(entry)
                     continue
-                if _digest(current) != manifest.get("content_digest"):
+                if install.install_id not in install_ids:
+                    if not _already_released(install, manifest, current):
+                        kept.append(entry)
+                    continue
+                if not _matches_cleanup(entry, manifest, current):
                     kept.append(entry)
                     continue
-                install_ids.remove(install.install_id)
+                install_ids = [
+                    owner for owner in install_ids
+                    if owner != install.install_id and not _released_owner(install, owner, manifest)
+                ]
                 if install_ids:
                     _write_manifest(
                         manifest_path,
-                        str(manifest["content_digest"]),
+                        str(manifest.get("content_digest")),
                         install_ids,
                         _manifest_dirs(manifest, skill),
+                        _owner_homes(manifest),
                     )
                     continue
-                skill.unlink(missing_ok=True)
-                manifest_path.unlink(missing_ok=True)
+                if current is not None:
+                    value = entry.value if isinstance(entry.value, dict) else {}
+                    if install.checkpoint_skill:
+                        digest = _manifest_digest(manifest)
+                        if digest != value.get("cleanup_manifest"):
+                            entry = replace(entry, value={**value, "cleanup_manifest": digest})
+                            install.checkpoint_skill(entry)
+                    skill.unlink(missing_ok=True)
+                if not _remove_manifest(manifest_path, manifest):
+                    kept.append(entry)
+                    continue
                 remove_empty_directories(_manifest_dirs(manifest, skill))
         return kept

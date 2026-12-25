@@ -592,11 +592,7 @@ class PortalAgentImports:
                 ).fetchall()
                 jobs = {}
                 for row in rows:
-                    job = self._job_result(row)
-                    job["queue_position"] = self._activity.queue_position(
-                        job["job_id"], self._target,
-                    )
-                    jobs[row["id"]] = job
+                    jobs[row["id"]] = self._job_view(self._job_result(row))
                 latest = {
                     row["install_id"]: dict(jobs[row["id"]])
                     for row in rows if row["latest_position"] == 1
@@ -858,10 +854,11 @@ class PortalAgentImports:
     def _job_view(self, job):
         if job is None:
             return None
-        return {
-            **job,
-            "queue_position": self._activity.queue_position(job["job_id"], self._target),
-        }
+        # A terminal result can be committed before the worker releases its FIFO slot.
+        position = None
+        if job["state"] in {"queued", "running"}:
+            position = self._activity.queue_position(job["job_id"], self._target)
+        return {**job, "queue_position": position}
 
     def _start_import(self, install, preview, security):
         install_id = install.install_id

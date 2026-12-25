@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-24 |
+| 日期 | 2026-12-25 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 原有 9 项，增加禁止自行启动服务的用例后共 10 项。完整真机矩阵见「验证」 |
@@ -28,6 +28,23 @@ MCP 层将旧安装 ID 存为恢复元数据，供后续重试继承。Codex 开
 共享 Skill 的归属清单也沿用该恢复元数据，在内容摘要核验和文件锁内移除这一失效旧 ID 并登记
 当前安装。其他安装归属继续保留，合并或验证失败仍按原有快照恢复清单。仅增加新 ID 会使已移除
 安装永久占用 Skill，导致最后一个有效安装断开后无法卸载；因此不采用只追加归属的恢复方式。
+
+手动断开和 Swarm 退出时，AM 在 Skill 文件锁内核对内容摘要和安装清单。
+本机安装在清单的 `owner_homes` 中按安装 ID 记录记忆目录的摘要，不写入目录原文。
+清理当前 ID 时，一并移除同一目录中已断开且无需继续清理的旧 ID。若安装目录已经删除，
+须有匹配的目录摘要或同目录 MCP 恢复记录为证。旧清单中来源不明的 ID、其他服务的安装、
+仍在接入或待清理的安装都保留。自动恢复开关只决定下次启动是否重新接入。
+最后一个有效安装断开后，删除受管的 `SKILL.md` 和 `.jiuwen-memory.json`，
+只移除接入时新建且已空的目录。保留用户修改的正文和其他文件。
+Swarm 停服清理最后一个归属时，先在安装记录中保存本次核验通过的完整清单摘要，再删除正文。
+若正文删除失败，其他安装可能在重试前加入或更新共享 Skill。重试时按当前清单核对归属与正文，
+保留仍被共享的文件。若仍需删除正文，先更新已变化的清单摘要。归属列表含非法类型时保留文件。
+若只剩清单，则核对安装归属和已保存的清单摘要，旧记录没有清理摘要时沿用原安装摘要。
+清单已被外部删除时视为该步完成，清单被改写或无法读取时保留待清理状态。
+
+若已从共享清单移除当前安装，随后 Hook 或 MCP 清理异常，下次清理会核对剩余归属、
+清单格式和正文摘要。三者有效时，视为本次 Skill 归属已经释放，不改写其他安装的文件，
+继续清理未完成的配置。无需为每一层单独记录进度，也能处理写入宿主文件后进程中断的情况。
 
 DSH 的插件 ID 仅包含安装 ID 的前八个字符。两个安装可能使用相同的插件 ID，因此重连还要
 核对启动环境中的完整安装 ID 和服务目录。恢复只替换当前 profile 中确认失效的那一项。
@@ -266,6 +283,10 @@ Worker 退出后，匹配的本机 MCP 桥退出，独立 Python 桥继续运行
 Worker 持有系统文件锁和本次启动产生的子进程句柄，服务同时匹配本次随机标识。Worker 主动释放锁和进程消失触发相同收尾，
 避免只按 PID 判断误认新进程。服务停止接收请求，排空在途操作，暂停后台调度，
 仅对本次新增或按授权恢复的第三方接入（`worker_scoped`）撤销令牌、回滚配置。历史已连接的安装保留。
+退出时先撤销各临时接入的令牌，再清理宿主文件。各客户端等待实例锁和同步锁时，
+与文件占用重试共用最多 2 秒，预留最后 1 秒用于收尾和记录结果。文件占用重试覆盖
+Codex 的 MCP、Hook 和各宿主的共享 Skill。重试前重新核对归属。其他设置照常保留，
+受管条目已被改写时不覆盖该条目。仍未清理完的安装保留待清理状态，下次启动再检查。
 独立服务留下的未完成安装若没有宿主配置条目，可在用户确认后沿用原安装身份、换发令牌，
 由本次 Worker 管理。如已有部分条目，提示用户先在独立服务中完成接入或断开，避免误删旧配置。
 用户取消新建的临时接入时先登记清理意图，撤权失败保留待清理记录，停服或下次启动重试。
@@ -986,7 +1007,7 @@ jiuwen-memory scan revoke
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
 - DSH 的 `dsh` 命令只影响代码 hook 插件安装。命令缺失时，已发现的 MCP 配置仍可接入，并提示 hook 暂不可用。
-- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选，无需匹配发行版本号。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
+- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。安装登记指向根目录的 `WorkBuddy.exe` 且该目录缺少清单时，按登记中的 `DisplayVersion` 在 `versions/<版本>` 查找 `WorkBuddy-app.exe` 和清单。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
 - 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`web` 在首次使用 Web UI 后可由下一次扫描单独发现。
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
@@ -1040,6 +1061,14 @@ jiuwen-memory scan revoke
 - Local 服务通过 `assemble_managed_server_runtime` 装配现有版本化模型配置接口；覆盖库存放在 `service.yaml` 旁的私有 SQLite 文件中，保存后由服务 Runtime 热应用。Swarm 全局默认模型写入 `service.yaml`，API Key 保存在加密凭据库，YAML 只保留引用。选择可解析的单一会话模型时，Swarm 随 capture 传递端点，本机服务用请求作用域隔离模型，不修改其它会话或全局默认。无法确定单一端点时沿用服务默认。
 - 模型配置接口只允许 `portal-operator` 与仍处于 `connected` 状态的 JiuwenSwarm 本机安装令牌。其它宿主令牌不能管理服务模型；授权仅限本机模型管理，不提升项目空间权限。
 - 配置页仍使用同一 `read_config` / `save_config` API、字段白名单、版本冲突检查和模型凭据存储，不为 Local 模式增加第二套配置格式或写入流程。
+
+### Swarm 托管的 Local 视频记忆（#506）
+
+- 默认文档服务在 Portal 展示视频理解、音频处理和共享 Embedding。配置视频和音频后重启即可加载。已显式配置视频组件、同名路由或自定义规约器时保留原流程。多个安装无法唯一定位时跳过自动装配并记录原因。
+- 视频模型覆盖库 `data/video-models.db` 按安装 ID、连接器、项目和完整作用域隔离。每次读写复核安装和令牌。未绑定安装的本机 Operator 保留管理权。媒体仍使用原作用域目录，默认 Agent 是 `main_agent`。旧试用版本仅按作用域保存的密钥不能证明安装归属，升级后需重新填写，旧记录保留。
+- 共享 Embedding 先于视频装配。默认文档索引首次以当前服务配置为基线。已确认的编码空间和共享连接单独保存在 `data/embedding-space.db`，密钥加密。已有记忆时拒绝直接更换编码空间，避免用新模型查询旧向量。更换密钥不需要重建。旧版本曾替换过模型且索引非空时，先把 service.yaml 的模型、地址和维度恢复到生成原向量时的配置。无法确认时保留原库，在独立目录按目标模型重新导入文档并核对召回，本次不自动迁移。
+- 视频组件故障时保留普通记忆和已授权的设置入口。修正后重启。配置库损坏时停用视频并记录诊断，停服后先备份，再从同一备份恢复 `video-models.db` 和 `video-models.model-key`。共享模型库或其密钥不可读时明确报告基础配置错误，禁止自动改用其他模型。
+- 集成测试 `tests/integration/jiuwen_memory_entry/local/test_swarm_video.py` 使用本地 HTTP 会话、真实有声 MP4 和离线模型响应，覆盖配置、重启、上传、摄入、读取、故障恢复及安装隔离。
 
 ## 本版交付与上线条件
 

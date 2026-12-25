@@ -366,13 +366,24 @@ def _time_range(item: dict[str, Any], key: str, label: str) -> tuple[float, floa
 
 @NormalizerProducer.register("video")
 def _build(config):
+    from jiuwen_memory.common.errors import VideoAssemblyError
+
+    # Resolve the shared text dependency outside the optional plugin boundary.
+    text = LlmProducer.dep(config, "llm_port")
+    try:
+        return _build_video(config, text)
+    except Exception as exc:
+        raise VideoAssemblyError("video normalizer or model initialization failed") from exc
+
+
+def _build_video(config, text):
     return VideoNormalizer(
         chunk_seconds=int(config.get("chunk_seconds", 30)),
         vlm_concurrency=config.get("vlm_concurrency", 2),
         asr_port=VideoAsrProducer.dep(config, "asr_port"),
         asr_language=str(config.get("asr_language", "")),
         asr_chunk_seconds=int(config.get("asr_chunk_seconds", 600)),
-        llm_port=LlmProducer.dep(config, "llm_port"),
+        llm_port=text,
         vlm_port=LlmProducer.dep(config, "vlm_port"),
         vlm_max_inline_video_bytes=int(
             config.get("vlm_max_inline_video_bytes", DEFAULT_MAX_INLINE_VIDEO_BYTES)

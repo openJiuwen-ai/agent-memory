@@ -1165,6 +1165,12 @@ Pre-flight WRITE 鉴权，不落盘。用于长耗时摄入任务入队前拒绝
 `UnsupportedCapabilityError`。这一步只做准入，不提交任务、不写入记忆。
 调用方可用规范化 URI 计算幂等键，再调用 `submit_ingest`。后台写入仍独立鉴权并验证文件。
 
+可信宿主通过 `open_instance_overlay(path, *, instance_id)` 打开私有配置覆盖库，使用版本化读写和加密凭据能力。路径和实例身份仅由宿主提供。打开失败显式报错，不回退到临时存储。
+
+Local 的视频插件或模型初始化失败时，仅 `VideoAssemblyError` 触发普通记忆降级。视频配置库可用时仍支持经授权的 settings 读写，返回 `recovery=true`，提示修复并重启。此时 capabilities 返回 `available=false`，不能上传或提交。基础存储、鉴权和普通模型错误直接传播。
+
+Local Portal 视频请求与普通记忆写入使用相同的安装身份解析。绑定安装的 Operator 会话必须在每次请求时校验目标安装、凭据及项目，撤权后原会话不得继续访问目标视频。
+
 HTTP 和 Local 的 `GET /healthz` 仅在视频摄入可用时返回 `video_ingest: true`。
 Work 客户端在初始化后发现视频工具，旧服务省略该字段时保持关闭。
 `POST /v1/submit_ingest` 的 `source=video`、`content=file:///…` 指向服务端文件。

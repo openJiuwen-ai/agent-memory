@@ -35,7 +35,7 @@ from jiuwen_memory_entry.local.install import (
     step_hosts,
     step_token,
 )
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _cleanup_wait, file_lock
 from jiuwen_memory_entry.local.mcp_check import VERIFIED
 from jiuwen_memory_entry.local.scan import PathView, _same_instance, instance_key, load_scan_grant
 
@@ -66,11 +66,11 @@ def _set_restore(home, install_id: str, enabled: bool) -> None:
 
 
 def _cleanup(home, install: Installation):
-    with lock_instances(home, covered_instances(install), timeout=0):
+    with lock_instances(home, covered_instances(install), timeout=_cleanup_wait()):
         fresh = _load_install(home, install.install_id)
         if not fresh or fresh.swarm_pending != "cleanup":
             return
-        with file_lock(home.installs_dir / fresh.install_id / "sync.lock"):
+        with file_lock(home.installs_dir / fresh.install_id / "sync.lock", timeout=_cleanup_wait()):
             kept = finish_disconnect(home, fresh, suspend=True)
             if kept:
                 raise ConflictError(message="changed host configuration was preserved")

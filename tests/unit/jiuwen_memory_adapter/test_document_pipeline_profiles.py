@@ -3,9 +3,13 @@
 from copy import deepcopy
 from pathlib import Path
 
+import pytest
 import yaml
 
-from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
+from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+    configure_document_pipelines,
+    configure_video_pipeline,
+)
 
 
 def test_profiles_preserve_existing_routes_and_component_parameters():
@@ -51,3 +55,62 @@ def test_http_sample_matches_sdk_document_profiles():
         for name in names:
             baseline[section].pop(name)
     assert configure_document_pipelines(baseline) == expected
+
+
+@pytest.fixture
+def profiles():
+    return {
+        "ingestor": {"default": {"target": "simple", "params": {"normalizer": "default"}}},
+        "normalizer": {"default": "passthrough"},
+        "llm": {}, "kv_store": {}, "extractor": {},
+        "evolver": {"default": {"params": {}}},
+        "pipeline": {"default": {"target": "metadata", "params": {
+            "fallback": "custom", "routes": {"doc": "custom"},
+            "profiles": {"custom": {"evolver": "text"}, "default": {"evolver": "doc"}},
+        }}},
+    }
+
+
+@pytest.mark.parametrize("slot", [
+    "asr.video", "extractor.video", "kv_store.video_messages",
+    "llm.video_vision", "evolver.video", "pipeline.default.params.routes.video",
+    "pipeline.default.params.profiles.video", "normalizer.default",
+])
+def test_explicit_component_prevents_any_video_injection(profiles, slot):
+    group = profiles
+    *path, name = slot.split(".")
+    for key in path:
+        group = group.setdefault(key, {})
+    group[name] = {"target": "custom"}
+    original = deepcopy(profiles)
+    configure_video_pipeline(profiles, [], {})
+    assert profiles == original
+
+
+def test_explicit_routing_preserves_other_modalities(profiles):
+    profiles["normalizer"]["default"] = {
+        "target": "routing", "params": {"routes": {"image": "gallery"}},
+    }
+    original = deepcopy(profiles)
+    configure_video_pipeline(profiles, [], {})
+    assert profiles == original
+
+
+@pytest.mark.parametrize("spec", [
+    "passthrough", {"target": "passthrough"}, {"target": "passthrough", "params": {}},
+])
+@pytest.mark.parametrize("reference", ["default", "plain"])
+def test_equivalent_passthrough_and_named_profiles(profiles, spec, reference):
+    profiles["normalizer"][reference] = spec
+    profiles["ingestor"]["default"]["params"]["normalizer"] = reference
+    configure_video_pipeline(profiles, [], {})
+    params = profiles["pipeline"]["default"]["params"]
+    assert params["routes"] == {"doc": "custom", "video": "video"}
+    assert params["fallback"] == "custom"
+    assert params["profiles"]["default"] == {"evolver": "doc"}
+    assert params["profiles"]["custom"] == {"evolver": "text"}
+    active = profiles["ingestor"]["default"]["params"]["normalizer"]
+    assert "video" in profiles["normalizer"][active]["params"]["routes"]
+    original = deepcopy(profiles)
+    configure_video_pipeline(profiles, [], {"video_model": "different"})
+    assert profiles == original
