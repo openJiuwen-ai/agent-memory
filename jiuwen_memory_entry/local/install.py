@@ -1738,6 +1738,17 @@ def finish_disconnect(
     takeover, pending, _note = (
         _restore_takeover(install, host_install) if install.takeover else ({}, None, "")
     )
+
+    def checkpoint_skill(verified: EntryRef) -> None:
+        # Keep the individual installation's original digest and all unfinished layers.
+        nonlocal entries
+        updated = _merge_entries(entries, [verified])
+        if updated != entries:
+            _update_record(home, install, entries=[_entry_record(item) for item in updated])
+            entries = updated
+
+    if suspend:
+        host_install = replace(host_install, checkpoint_skill=checkpoint_skill)
     kept = _rollback_layers(install.host, host_install, entries)
     spec = HOSTS.get(install.host)
     if spec is not None and spec.retired_cleaner is not None:

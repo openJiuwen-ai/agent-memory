@@ -100,7 +100,11 @@ from jiuwen_memory_entry.local.install import (  # noqa: E402
     covered_instances,
     effective_capture,
 )
-from jiuwen_memory_entry.local.locks import file_lock, source_sync_lock_path  # noqa: E402
+from jiuwen_memory_entry.local.locks import (  # noqa: E402
+    _cleanup_window,
+    file_lock,
+    source_sync_lock_path,
+)
 from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
 from jiuwen_memory_entry.local.profile import project_profile_context  # noqa: E402
 from jiuwen_memory_entry.local.scan import (  # noqa: E402
@@ -122,6 +126,7 @@ IDLE_EXIT_SECONDS = 600.0
 MAX_LOCAL_BODY_BYTES = 1024 * 1024
 SCAN_LOG_FILE = "scan.log"
 _AGENT_DRAIN_SECONDS = 10.0
+_AGENT_CLEANUP_RETRY_SECONDS = 2.0
 _SWARM_SHUTDOWN_SECONDS = 30.0
 OPERATOR_MEMORY_VERBS = frozenset({"delete", "get", "list", "search", "update"})
 
@@ -2031,6 +2036,7 @@ class LocalService:
         self._worker_check_failed = False
         self._listener = None
         self._swarm_suspended = False
+        self._shutdown_deadline = 0.0
         self._worker_monitor: threading.Thread | None = None
         self._shutdown_stage = ""
         self._swarm_pending: list[str] = []
@@ -2428,6 +2434,8 @@ class LocalService:
         return target
 
     def request_stop(self) -> None:
+        if self._swarm_generation and not self._shutdown_deadline:
+            self._shutdown_deadline = time.monotonic() + _SWARM_SHUTDOWN_SECONDS
         self._stop.set()
 
     def egress_report(self) -> list[dict]:
@@ -2820,7 +2828,7 @@ class LocalService:
                 return
             if not self._can_serve():
                 break
-        if not finished.wait(_SWARM_SHUTDOWN_SECONDS):
+        if not finished.wait(max(0.0, self._shutdown_deadline - time.monotonic())):
             self._shutdown_timeout()
 
     @contextmanager
@@ -2882,7 +2890,12 @@ class LocalService:
                     logger.error("Could not stop Agent subprocess (%s)", type(exc).__name__)
                     self._swarm_pending.append("agent_subprocess")
         try:
-            self._swarm_pending.extend(_suspend_clients(self.home))
+            # Leave time to close the runtime and publish the shutdown result.
+            retry_until = min(
+                time.monotonic() + _AGENT_CLEANUP_RETRY_SECONDS, self._shutdown_deadline - 1.0,
+            )
+            with _cleanup_window(retry_until):
+                self._swarm_pending.extend(_suspend_clients(self.home))
         except Exception as exc:  # noqa: BLE001 - still release storage and the listening port
             logger.error("Swarm client cleanup incomplete (%s)", type(exc).__name__)
             self._swarm_pending.append("client_cleanup")
@@ -2961,7 +2974,7 @@ class LocalService:
                     return
                 if self.should_exit_idle():
                     logger.info("local service idle for %.0fs, exiting", IDLE_EXIT_SECONDS)
-                    self._stop.set()
+                    self.request_stop()
                     return
                 time.sleep(0.1)
         finally:
@@ -3368,7 +3381,7 @@ class LocalService:
                 continue
 
     def _on_signal(self, _signum, _frame) -> None:
-        self._stop.set()
+        self.request_stop()
 
 
 def main(argv: list[str] | None = None) -> int:

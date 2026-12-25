@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-24 |
+| 日期 | 2026-12-25 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 原有 9 项，增加禁止自行启动服务的用例后共 10 项。完整真机矩阵见「验证」 |
@@ -28,6 +28,23 @@ MCP 层将旧安装 ID 存为恢复元数据，供后续重试继承。Codex 开
 共享 Skill 的归属清单也沿用该恢复元数据，在内容摘要核验和文件锁内移除这一失效旧 ID 并登记
 当前安装。其他安装归属继续保留，合并或验证失败仍按原有快照恢复清单。仅增加新 ID 会使已移除
 安装永久占用 Skill，导致最后一个有效安装断开后无法卸载；因此不采用只追加归属的恢复方式。
+
+手动断开和 Swarm 退出时，AM 在 Skill 文件锁内核对内容摘要和安装清单。
+本机安装在清单的 `owner_homes` 中按安装 ID 记录记忆目录的摘要，不写入目录原文。
+清理当前 ID 时，一并移除同一目录中已断开且无需继续清理的旧 ID。若安装目录已经删除，
+须有匹配的目录摘要或同目录 MCP 恢复记录为证。旧清单中来源不明的 ID、其他服务的安装、
+仍在接入或待清理的安装都保留。自动恢复开关只决定下次启动是否重新接入。
+最后一个有效安装断开后，删除受管的 `SKILL.md` 和 `.jiuwen-memory.json`，
+只移除接入时新建且已空的目录。保留用户修改的正文和其他文件。
+Swarm 停服清理最后一个归属时，先在安装记录中保存本次核验通过的完整清单摘要，再删除正文。
+若正文删除失败，其他安装可能在重试前加入或更新共享 Skill。重试时按当前清单核对归属与正文，
+保留仍被共享的文件。若仍需删除正文，先更新已变化的清单摘要。归属列表含非法类型时保留文件。
+若只剩清单，则核对安装归属和已保存的清单摘要，旧记录没有清理摘要时沿用原安装摘要。
+清单已被外部删除时视为该步完成，清单被改写或无法读取时保留待清理状态。
+
+若已从共享清单移除当前安装，随后 Hook 或 MCP 清理异常，下次清理会核对剩余归属、
+清单格式和正文摘要。三者有效时，视为本次 Skill 归属已经释放，不改写其他安装的文件，
+继续清理未完成的配置。无需为每一层单独记录进度，也能处理写入宿主文件后进程中断的情况。
 
 DSH 的插件 ID 仅包含安装 ID 的前八个字符。两个安装可能使用相同的插件 ID，因此重连还要
 核对启动环境中的完整安装 ID 和服务目录。恢复只替换当前 profile 中确认失效的那一项。
@@ -266,6 +283,10 @@ Worker 退出后，匹配的本机 MCP 桥退出，独立 Python 桥继续运行
 Worker 持有系统文件锁和本次启动产生的子进程句柄，服务同时匹配本次随机标识。Worker 主动释放锁和进程消失触发相同收尾，
 避免只按 PID 判断误认新进程。服务停止接收请求，排空在途操作，暂停后台调度，
 仅对本次新增或按授权恢复的第三方接入（`worker_scoped`）撤销令牌、回滚配置。历史已连接的安装保留。
+退出时先撤销各临时接入的令牌，再清理宿主文件。各客户端等待实例锁和同步锁时，
+与文件占用重试共用最多 2 秒，预留最后 1 秒用于收尾和记录结果。文件占用重试覆盖
+Codex 的 MCP、Hook 和各宿主的共享 Skill。重试前重新核对归属。其他设置照常保留，
+受管条目已被改写时不覆盖该条目。仍未清理完的安装保留待清理状态，下次启动再检查。
 独立服务留下的未完成安装若没有宿主配置条目，可在用户确认后沿用原安装身份、换发令牌，
 由本次 Worker 管理。如已有部分条目，提示用户先在独立服务中完成接入或断开，避免误删旧配置。
 用户取消新建的临时接入时先登记清理意图，撤权失败保留待清理记录，停服或下次启动重试。

@@ -10,17 +10,61 @@ helpers reject calls on other platforms before delegating.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 
 if sys.platform == "win32":
     from jiuwen_memory_entry.portal import _windows_ipc as _ipc
 else:
     from jiuwen_memory_entry.portal import _posix_ipc as _ipc
+
+
+_CLEANUP_DEADLINE: ContextVar[float | None] = ContextVar("cleanup_deadline", default=None)
+
+
+@contextmanager
+def _cleanup_window(deadline: float) -> Iterator[None]:
+    """Limit waits in nested host writers to one Swarm shutdown budget."""
+    token = _CLEANUP_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _CLEANUP_DEADLINE.reset(token)
+
+
+def _cleanup_wait() -> float:
+    deadline = _CLEANUP_DEADLINE.get()
+    return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
+
+
+def _retryable_contention(error: Exception) -> bool:
+    if not isinstance(error, OSError) or not _cleanup_wait():
+        return False
+    return error.errno in {errno.EBUSY, errno.EAGAIN} or getattr(error, "winerror", None) in {
+        5, 32, 33,
+    }
+
+
+def _retry_busy_file(operation):
+    """Re-read ownership under the file lock before retrying a failed write."""
+    @wraps(operation)
+    def attempt(*args, **kwargs):
+        while True:
+            try:
+                return operation(*args, **kwargs)
+            except OSError as exc:
+                if not _retryable_contention(exc):
+                    raise
+                time.sleep(min(0.05, _cleanup_wait()))
+
+    return attempt
 
 
 def private_directory(path: Path) -> Path:
@@ -58,18 +102,22 @@ def acquire_file_lock(path: Path, *, timeout: float, conflict_message: str) -> i
     descriptor = _ipc.open_lock(path)
     try:
         deadline = time.monotonic() + timeout
+        cleanup_deadline = _CLEANUP_DEADLINE.get()
+        if cleanup_deadline is not None:
+            deadline = min(deadline, cleanup_deadline)
         while True:
             try:
                 _ipc.lock(descriptor)
                 return descriptor
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     # Lazy import keeps this helper importable from short-lived host
                     # hooks without pulling the kernel; only the conflict path pays.
                     from jiuwen_memory.api import ConflictError
 
                     raise ConflictError(message=conflict_message) from None
-                time.sleep(0.025)
+                time.sleep(min(0.025, remaining))
     except BaseException:
         os.close(descriptor)
         raise

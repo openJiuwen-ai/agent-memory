@@ -473,6 +473,7 @@ def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_con
     # Check startup with the live bridge held open through shutdown, then verify real recovery.
     monkeypatch.setattr(install, "check_bridge", check_launch)
     config = codex_config
+    skill = config.parent / "skills" / "jiuwen-memory"
     with ExitStack() as worker:
         service = discovery.ensure_service(home, swarm_worker=worker)
         assert isinstance(service, discovery.Discovery)
@@ -485,6 +486,7 @@ def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_con
         key = connected.install_id
         record = _load_install(home, key)
         assert not record.swarm_restore
+        assert (skill / "SKILL.md").is_file() and (skill / ".jiuwen-memory.json").is_file()
         browser = Browser(f"http://127.0.0.1:{service.port}")
         browser.bootstrap(operator_url(home))
         assert browser.agents()["swarm_managed"]
@@ -517,6 +519,7 @@ def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_con
     assert not home.discovery_file.exists()
     assert _load_install(home, key).swarm_pending == "paused"
     assert config.read_text(encoding="utf-8").strip() == 'model = "user-choice"'
+    assert not skill.exists()
     assert not (home.run_dir / _SWARM_SESSION).exists()
 
     with ExitStack() as next_worker:
@@ -533,6 +536,7 @@ def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_con
                 break
             time.sleep(0.1)
         assert current.state == "connected" and current.actor == record.actor
+        assert (skill / "SKILL.md").is_file() and (skill / ".jiuwen-memory.json").is_file()
         assert not other_home.exists()
         assert "mcp_servers" in config.read_text(encoding="utf-8")
         assert not ServiceClient(restarted, token).authenticates_installation(key)
@@ -562,6 +566,7 @@ def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_con
         status, result = fresh.post("/v1/list", {"scope": scope})
         assert status == 200 and content in str(result), result
         install.disconnect(home, key)
+        assert not skill.exists()
         assert not _load_install(home, key).swarm_restore
     assert not _wait_closed(home, restarted)
     assert not home.discovery_file.exists()
