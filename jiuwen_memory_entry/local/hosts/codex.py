@@ -20,7 +20,7 @@ from jiuwen_memory_entry.local.hosts import (
     replacement_allowed,
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text, restore_snapshots
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
 
 EVENTS = ("UserPromptSubmit", "Stop")
 
@@ -205,6 +205,7 @@ class CodexWriter:
         return CodexHookWriter.rollback(install, hooks) + self.rollback_mcp(install, entries)
 
     @staticmethod
+    @_retry_busy_file
     def rollback_mcp(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         ours = [entry for entry in entries if entry.section == MCP_SECTION]
         if not ours:
@@ -219,7 +220,9 @@ class CodexWriter:
         ):
             try:
                 doc = _config_document(path)
-            except (ValueError, OSError):
+            except (ValueError, OSError) as exc:
+                if _retryable_contention(exc):
+                    raise
                 return ours
             servers = doc.get("mcp_servers")
             if not isinstance(servers, dict) or "jiuwen-memory" not in servers:
@@ -450,6 +453,7 @@ class CodexHookWriter:
         return True
 
     @staticmethod
+    @_retry_busy_file
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         if not entries:
             return []
@@ -464,7 +468,9 @@ class CodexHookWriter:
         ):
             try:
                 data = _read(path)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                if _retryable_contention(exc):
+                    raise
                 return list(entries)
             hooks = data.get("hooks")
             if not isinstance(hooks, dict):

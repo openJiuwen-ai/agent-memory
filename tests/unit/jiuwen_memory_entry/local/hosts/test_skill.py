@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -106,6 +107,124 @@ def test_shared_skill_is_kept_until_the_last_install_is_removed(tmp_path, monkey
     assert not (home / "skills" / "jiuwen-memory").exists()
     assert not (home / "skills").exists()
     assert home.exists()
+
+
+@pytest.mark.parametrize(
+    ("owner_state", "keep"),
+    [
+        ("connected", True), ("installing", True), ("cleanup", True), ("unreadable", True),
+        ("foreign", True), ("legacy_unknown", True), ("legacy_disconnected", False),
+        ("removed", False), ("paused", False),
+    ],
+)
+def test_skill_release_checks_other_installations(tmp_path, monkeypatch, owner_state, keep):
+    home = (tmp_path / "memory").resolve()
+    other_home = (tmp_path / "different").resolve() if owner_state == "foreign" else home
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    first = _install("codex-1111111111111111", "codex", memory_home=str(other_home))
+    second = _install("codex-2222222222222222", "codex", memory_home=str(home))
+    record = other_home / "installs" / first.install_id / "install.json"
+    record.parent.mkdir(parents=True)
+    home.mkdir(exist_ok=True)
+    data = {"install_id": first.install_id, "host": "codex", "state": "connected"}
+    record.write_text(json.dumps(data), encoding="utf-8")
+    writer = MemorySkillWriter()
+    skill = writer.merge(first)[0].path
+    marker = skill.with_name(".jiuwen-memory.json")
+    if owner_state.startswith("legacy"):
+        manifest = json.loads(marker.read_bytes())
+        manifest.pop("owner_homes", None)
+        marker.write_text(json.dumps(manifest), encoding="utf-8")
+    entries = writer.merge(second)
+    if owner_state in {"removed", "legacy_unknown"}:
+        record.unlink()
+        record.parent.rmdir()
+    elif owner_state == "unreadable":
+        record.write_text("invalid json", encoding="utf-8")
+    elif owner_state != "foreign":
+        state = owner_state if owner_state in {"connected", "installing"} else "disconnected"
+        pending = owner_state if owner_state in {"paused", "cleanup"} else ""
+        data.update(state=state, swarm_pending=pending)
+        record.write_text(json.dumps(data), encoding="utf-8")
+    assert not writer.rollback(second, entries)
+    assert skill.exists() == marker.exists() == skill.parent.exists() == keep
+    if keep:
+        assert writer.verify(first)
+        assert json.loads(marker.read_bytes()).get("install_ids") == [first.install_id]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_legacy_missing_body_checks_original_digest(tmp_path, monkeypatch, changed):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    owner = _install("codex-1111111111111111", "codex")
+    writer = MemorySkillWriter()
+    entries = writer.merge(owner)
+    body = entries[0].path
+    marker = body.with_name(".jiuwen-memory.json")
+    body.unlink()
+    if changed:
+        manifest = json.loads(marker.read_bytes())
+        manifest["content_digest"] = "0" * 64
+        marker.write_text(json.dumps(manifest), encoding="utf-8")
+    assert writer.rollback(owner, entries) == (entries if changed else [])
+    assert marker.exists() == changed
+
+
+@pytest.mark.parametrize("bad_owner", [123, {"invalid": True}, None])
+def test_skill_rollback_preserves_invalid_owners(tmp_path, monkeypatch, bad_owner):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    owner = _install("codex-1111111111111111", "codex")
+    writer = MemorySkillWriter()
+    entries = writer.merge(owner)
+    body = entries[0].path
+    marker = body.with_name(".jiuwen-memory.json")
+    data = json.loads(marker.read_bytes())
+    data.get("install_ids").append(bad_owner)
+    marker.write_text(json.dumps(data), encoding="utf-8")
+    before = body.read_bytes(), marker.read_bytes()
+    assert writer.rollback(owner, entries) == entries
+    assert (body.read_bytes(), marker.read_bytes()) == before
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_skill_rollback_distinguishes_missing_and_unreadable_marker(tmp_path, monkeypatch, missing):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    owner = _install("codex-1111111111111111", "codex")
+    writer = MemorySkillWriter()
+    entries = writer.merge(owner)
+    body = entries[0].path
+    marker = body.with_name(".jiuwen-memory.json")
+    original = Path.unlink
+
+    def remove_body(path, **kwargs):
+        original(path, **kwargs)
+        if path == body and missing:
+            original(marker)
+
+    read = Path.read_text
+
+    def read_marker(path, **kwargs):
+        if path == marker and not body.exists() and not missing:
+            raise PermissionError("marker unreadable")
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", remove_body)
+    monkeypatch.setattr(Path, "read_text", read_marker)
+    assert writer.rollback(owner, entries) == ([] if missing else entries)
+    assert marker.exists() == body.parent.exists() == (not missing)
+
+
+def test_skill_release_keeps_unrelated_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    writer = MemorySkillWriter()
+    owner = _install("codex-1111111111111111", "codex")
+    entries = writer.merge(owner)
+    skill = entries[0].path
+    notes = skill.with_name("notes.md")
+    notes.write_text("keep", encoding="utf-8")
+    assert not writer.rollback(owner, entries)
+    assert not skill.exists() and not skill.with_name(".jiuwen-memory.json").exists()
+    assert notes.read_text(encoding="utf-8") == "keep"
 
 
 def test_shared_skill_keeps_a_preexisting_parent_directory(tmp_path, monkeypatch):
