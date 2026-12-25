@@ -10,7 +10,7 @@
 - `task_memory.py` / `task_memory.js` / `task_memory.css`：任务记忆只读查询、页面及样式。
 - `hosting.py` / `shared.py` / `_windows_ipc.py` / `_posix_ipc.py`：SDK 页面宿主与本机共享传输。
 - `video_impl/video_http.py`：独立媒体传输路由，复用 HTTP 宿主提供的认证上下文。
-- `video_impl/video_models.py`：宿主注入的视频及可选 Embedding 模型配置存储，使用现有凭据加密能力。
+- `video_impl/video_models.py`：宿主注入的视频及可选 Embedding 模型配置存储，使用现有凭据加密能力。Local 的设置修复入口独立于摄入能力，沿用同一安装授权。
 - `video_impl/embedding_settings.py`：Embedding 提供方、固定向量维度及容器模型目录校验。
 - `video-preview.js`：卡片悬停擦洗、时间定位、按需加载及页面内有界缓存。
 - `video.js` / `video.css`：HTTP Portal 视频卡片、上传、图文幻灯片及视频模型配置界面。

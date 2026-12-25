@@ -262,6 +262,14 @@ def _config_overlay_candidates(
         yield path, partial(_open_overlay, path)
 
 
+def open_instance_overlay(path: str | Path, *, instance_id: str) -> SQLiteOverlayStore:
+    """Open an explicit trusted instance. Never substitute an ephemeral store."""
+    store = _open_overlay(Path(path), instance_id)
+    if store is None:
+        raise BackendError("cannot create the instance configuration overlay")
+    return store
+
+
 def open_config_overlay(
     config: Mapping[str, Any] | Config | None,
     config_paths: Sequence[str] = (),

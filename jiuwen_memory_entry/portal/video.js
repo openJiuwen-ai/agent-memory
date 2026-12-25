@@ -628,6 +628,12 @@
   function restoreModel(name) {
     const card = cards[name], item = modelData.models[name];
     if (!item) return;
+    if (name === 'embedding' && ![...card.inputs.provider.options].some(o => o.value === item.provider)) {
+      const option = el('option', item.provider);
+      option.value = item.provider;
+      option.disabled = true;
+      card.inputs.provider.append(option);
+    }
     for (const [key, input] of Object.entries(card.inputs)) {
       if (key === 'api_key') {
         input.value = '';
@@ -646,13 +652,15 @@
       if (!item) continue;
       const {inputs, toggle, badge, status} = card;
       const local = name === 'embedding' && inputs.provider.value === 'bge_m3';
+      const hashing = name === 'embedding' && inputs.provider.value === 'hashing';
       if (name === 'embedding') {
         inputs.local_path.parentElement.hidden = !local;
-        for (const key of ['model', 'base_url', 'api_key']) inputs[key].parentElement.hidden = local;
+        for (const key of ['model', 'base_url', 'api_key']) inputs[key].parentElement.hidden = local || hashing;
       }
       for (const input of Object.values(inputs)) input.disabled = modelBusy;
       inputs.api_key.disabled = modelBusy || inputs.no_auth.checked;
-      const complete = !!(item.model && (item.provider === 'bge_m3' ? item.local_path : item.base_url));
+      const complete = item.provider === 'hashing' ||
+        !!(item.model && (item.provider === 'bge_m3' ? item.local_path : item.base_url));
       const enabled = complete && item.enabled !== false;
       const restart = name === 'embedding' ? modelData.embedding_requires_restart : modelData.video_requires_restart;
       badge.textContent = !complete ? ui('未配置', 'Not configured') :
@@ -664,6 +672,12 @@
         toggle.title = modelData.video_hot_update ? ui('关闭后暂停新视频解析', 'Disable to pause new videos') :
           ui('配齐视频和音频模型并重启后可启停', 'Configure both models and restart first');
         toggle.setAttribute('aria-checked', String(enabled));
+      }
+      if (name === 'embedding' && modelData.embedding_rejected && !card.dirty) {
+        status.textContent = ui('索引已有记忆，未切换向量模型。请重建索引后再切换。', 'Rebuild the index before switching models.');
+      }
+      if (modelData.recovery && toggle && !card.dirty && !status.textContent) {
+        status.textContent = ui('视频暂不可用，请修正配置并重启服务。', 'Video unavailable. Correct settings and restart.');
       }
       card.save.disabled = modelBusy || modelConflict || !card.dirty;
       card.discard.hidden = !card.dirty;

@@ -1911,3 +1911,22 @@ def create_video_resources(
         params={"video_resources": ctx.globals.get("video_resources", "default")}, ctx=ctx,
     ))
     return factory.build(settings=settings)
+
+
+def _document_index_probe(config):
+    """Resolve the same fixed local paths as Portal; never guess a dynamic store's location."""
+    from functools import partial
+
+    from jiuwen_memory.config.auto_overlay import _document_portal_paths, _local_document_context
+    from jiuwen_memory.storage.shadow import ShadowIndexProducer
+
+    context = _local_document_context(config)
+    paths = _document_portal_paths(context)
+    if paths is None:
+        return None
+    spec = context.lookup("shadow_index", "default")
+    if spec.params.get("embedder") != "default":
+        return None
+    register_backends()
+    probe = ShadowIndexProducer.inspect_config(spec.target, "document_probe", spec)
+    return paths[1], partial(probe, Path(paths[1]))

@@ -396,3 +396,5 @@ LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资
 视频支持查询和导入预检同时复核已装配视频资源服务的运行时启停状态；不从浏览器字段自述推断实际状态。
 
 视频资源宿主工厂与原生 Runtime 均经 VideoResourceProducer 配置装配；API 不直接构造 VideoLibrary。
+
+可信宿主使用 open_instance_overlay 打开独立模型覆盖库，借用 _document_index_probe 检查固定文档索引是否已有记忆。接入层不直接构造存储后端。

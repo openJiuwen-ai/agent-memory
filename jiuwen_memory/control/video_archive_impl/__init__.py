@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Register local video resource composition without exposing its implementation."""
 
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import ValidationError, VideoAssemblyError
 from jiuwen_memory.common.security.protection.local_media import LocalMediaImports
 from jiuwen_memory.config.context import ComponentConfig
 from jiuwen_memory.control.video_resources import (
@@ -25,9 +25,14 @@ class LocalVideoResourceAssembly:
 
     def prepare(self) -> bool:
         """Prepare local scope bindings before normalizers consume their import roots."""
-        self.settings, self.roots = prepare_archive_settings(
-            self.context.globals, self.context.namespaces.get("normalizer", {}),
-        )
+        try:
+            self.settings, self.roots = prepare_archive_settings(
+                self.context.globals, self.context.namespaces.get("normalizer", {}),
+            )
+        except Exception as exc:
+            if not self.context.globals.get("video_archive"):
+                raise
+            raise VideoAssemblyError("video archive configuration failed") from exc
         return self.settings is not None
 
     def build(
@@ -39,9 +44,16 @@ class LocalVideoResourceAssembly:
             raise ValidationError("local video archive settings are not prepared")
         imports = (LocalMediaImports([*self.roots, *selected["bindings"]])
                    if updates is not None else None)
-        service = VideoLibrary(selected)
-        if updates is not None:
-            service.bind_native(imports, updates)
+        try:
+            service = VideoLibrary(selected)
+            try:
+                if updates is not None:
+                    service.bind_native(imports, updates)
+            except BaseException:
+                service.close()
+                raise
+        except Exception as exc:
+            raise VideoAssemblyError("video archive initialization failed") from exc
         return service
 
 

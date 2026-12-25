@@ -22,7 +22,7 @@ RoutingDomainStore 的文档读取保留授权的 `collective_path`、团队坐�
 | `defaults.py` | 内置默认装配拓扑与 `ROOT_PARAMS` |
 | `encryption.py` | PR1-1 的 AtRestLocation / EncryptionPolicy / deployment_bindings / EncryptionBoundConfigSource：严格装配期开关、消费插件自注册的 at_rest_locations 核查部署声明及受保护位置变更拒绝 |
 | `config_source.py` | `ConfigSource` ABC + `ConfigSourceProducer` |
-| `auto_overlay.py` | `open_config_overlay` 是 HTTP 和 SDK 共用的定位规则，优先使用文档根，其次使用启动器实际加载的配置文件路径。无可用位置时返回不可用。`document_llm_instances` 列出配置声明的具名模型 |
+| `auto_overlay.py` | `open_instance_overlay` 使用可信绝对路径与实例 ID 打开私有覆盖库。 `open_config_overlay` 是 HTTP 和 SDK 共用的定位规则，优先使用文档根，其次使用启动器实际加载的配置文件路径。无可用位置时返回不可用。`document_llm_instances` 列出配置声明的具名模型 |
 | `managed_service.py` | 模型配置的完整候选校验、恢复覆盖、持久化和运行应用状态协调；不落盘、不应用的候选连接测试 |
 | `managed_fields.py` | 根据可信装配提供的 LLM 实例建立可编辑字段列表，校验修改并将覆盖值合成到装配配置，保留其他参数 |
 | `overlay_store.py` | 版本化覆盖持久化及受保护模型凭据引用存储，由托管装配绑定，宿主负责实例位置与授权 |

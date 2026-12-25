@@ -122,7 +122,10 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.memory_scenes import create_memory_scene
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import MAX_TOP_K as _MAX_TOP_K
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
-from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import configure_document_pipelines
+from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+    configure_document_pipelines,
+    configure_video_pipeline,
+)
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     AgentMemoryClientError as AgentMemoryClientError,
 )
@@ -252,39 +255,7 @@ def _configure_default_video(config: dict[str, Any], settings: dict[str, Any]) -
 
     # Validate before changing defaults so an invalid import binding only skips video assembly.
     LocalMediaImports(bindings)
-    config["asr"] = {"video": {"target": "openai_transcription", "params": {
-        "asr_base_url": values.get("asr_base_url", ""),
-        "asr_model": values.get("asr_model", ""),
-        "asr_api_key": values.get("asr_api_key", ""),
-    }}}
-    config["llm"]["video_vision"] = {"target": "openai", "params": {
-        "llm_base_url": values.get("video_base_url", ""),
-        "llm_model": values.get("video_model", ""),
-        "llm_api_key": values.get("video_api_key", ""), "llm_temperature": 0.0,
-    }}
-    config["normalizer"]["default"] = {"target": "routing", "params": {
-        "routes": {"video": {"target": "video", "params": {
-            "asr_port": "video", "llm_port": "default", "vlm_port": "video_vision",
-            "local_media_roots": bindings,
-        }}},
-    }}
-    config["kv_store"]["video_messages"] = "memory"
-    config["extractor"]["video"] = "video_memory"
-    config["evolver"]["video"] = {"target": "orchestrating", "params": {
-        **config["evolver"]["default"]["params"],
-        "extractor": "video", "message_store": "video_messages",
-        "layer_annotator": None, "dedup_extract": False,
-    }}
-    existing_pipeline = config.get("pipeline", {}).get("default", {}).get("params", {})
-    config["pipeline"] = {"default": {"target": "metadata", "params": {
-        "route_key": "pipeline", "fallback": "default", "routes": {"video": "video"},
-        "profiles": {
-            **existing_pipeline.get("profiles", {}),
-            "default": {"index_builder": "default", "retriever": "default",
-                        "evolver": "default", "classifier": "default"},
-            "video": {"index_builder": "default", "retriever": "default", "evolver": "video"},
-        },
-    }}}
+    configure_video_pipeline(config, bindings, values)
     job_db = os.getenv("JIUWEN_MEMORY_VIDEO_JOB_DB", "").strip()
     if job_db:
         config["kv_store"]["video_jobs"] = {"target": "sqlite", "params": {"db_path": job_db}}
