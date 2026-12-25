@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import zstandard
@@ -61,9 +61,22 @@ def _text(payload: dict) -> str:
     return ""
 
 
-def _turns(raw: bytes) -> Iterator[str]:
+def _event_time(event: dict) -> datetime | None:
+    """Read the epoch-millisecond time used by DSH v4 session events."""
+    value = event.get("time")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(value / 1000, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _turns(raw: bytes) -> Iterator[tuple[str, datetime | None]]:
     user = ""
     assistant = ""
+    user_at = None
+    assistant_at = None
     for line in raw.decode("utf-8", errors="replace").splitlines():
         try:
             event = json.loads(line)
@@ -83,15 +96,22 @@ def _turns(raw: bytes) -> Iterator[str]:
             if isinstance(source, str) and source.lower() in {"user", "human", "external"}:
                 user = _text(payload)
                 assistant = ""
+                user_at = _event_time(event)
+                assistant_at = None
         elif kind in ("assistant/message", "assistant/final", "assistant"):
-            assistant = _text(payload) or assistant
+            text = _text(payload)
+            if text:
+                assistant = text
+                assistant_at = _event_time(event) or assistant_at
         elif kind == "turn/end":
             if user and assistant:
-                yield f"user: {user}\nassistant: {assistant}"
+                yield f"user: {user}\nassistant: {assistant}", assistant_at or user_at
             user = ""
             assistant = ""
+            user_at = None
+            assistant_at = None
     if user and assistant:
-        yield f"user: {user}\nassistant: {assistant}"
+        yield f"user: {user}\nassistant: {assistant}", assistant_at or user_at
 
 
 class DshReader:
@@ -126,8 +146,9 @@ class DshReader:
                 text=text,
                 source_key=f"dsh:{collection}#turn:{turn}",
                 locator=f"{collection}#{turn + 1}",
+                occurred_at=occurred_at,
             )
-            for turn, text in enumerate(_turns(raw))
+            for turn, (text, occurred_at) in enumerate(_turns(raw))
         ]
 
     @staticmethod
@@ -186,7 +207,7 @@ def _scan_dsh(access, *, types, since, limit):
             # wrong turns. ``collection`` keeps same-named files in other session
             # directories apart.
             collection = path.relative_to(root).as_posix()
-            for turn, text in enumerate(_turns(raw)):
+            for turn, (text, occurred_at) in enumerate(_turns(raw)):
                 if limit is not None and count >= limit:
                     result.complete[key] = False
                     break
@@ -194,6 +215,7 @@ def _scan_dsh(access, *, types, since, limit):
                     ImportItem(
                         item_id=ItemId("session_turn", collection, f"turn:{turn}"),
                         text=text,
+                        occurred_at=occurred_at,
                         locator=f"{collection}#{turn + 1}",
                         root=str(root),
                     )
