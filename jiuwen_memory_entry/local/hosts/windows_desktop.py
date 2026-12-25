@@ -18,6 +18,7 @@ else:
 
 _UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
 _SYSTEM_ENVIRONMENT = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+_WORKBUDDY_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)+(?:[-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
 _PRODUCTS = {
     "dsh": ("DeepSeek Harness", ("1bf39983-50d0-5fe0-9ef4-cece76f67c5e",)),
     "workbuddy": ("WorkBuddy", (
@@ -53,7 +54,7 @@ def _key_names(uninstall, known: tuple[str, ...]) -> Iterator[tuple[str, bool]]:
             yield name, False
 
 
-def _registrations(host: str) -> Iterator[tuple[str, str]]:
+def _registrations(host: str) -> Iterator[tuple[str, str, str]]:
     product, known = _PRODUCTS[host]
     # Installed Apps names may include a release or architecture after the product name.
     label = re.compile(rf"^{re.escape(product)}(?:$|[\s(（-])", re.IGNORECASE)
@@ -66,7 +67,11 @@ def _registrations(host: str) -> Iterator[tuple[str, str]]:
                             with winreg.OpenKey(uninstall, name, 0, winreg.KEY_READ | view) as key:
                                 if not known_key and not label.match(_value(key, "DisplayName")):
                                     continue
-                                yield _value(key, "InstallLocation"), _value(key, "DisplayIcon")
+                                yield (
+                                    _value(key, "InstallLocation"),
+                                    _value(key, "DisplayIcon"),
+                                    _value(key, "DisplayVersion"),
+                                )
                         except OSError:
                             continue
             except OSError:
@@ -110,10 +115,10 @@ def persistent_path_directories() -> tuple[Path, ...]:
     return tuple(directories)
 
 
-def _registered_paths(host: str) -> Iterator[Path]:
+def _registered_paths(host: str) -> Iterator[tuple[Path, str]]:
     product, _ = _PRODUCTS[host]
     name = f"{product}.exe"
-    for directory, icon in _registrations(host):
+    for directory, icon, version in _registrations(host):
         paths = [Path(directory.strip('"')) / name] if directory else []
         icon = re.sub(r",\s*-?\d+$", "", icon.strip().strip('"')).strip().strip('"')
         if icon and Path(icon).name.casefold() == name.casefold():
@@ -123,7 +128,7 @@ def _registered_paths(host: str) -> Iterator[Path]:
                 if _local_path(path):
                     real = path.resolve()
                     if _local_path(real) and real.is_file():
-                        yield real
+                        yield real, version
             except (OSError, RuntimeError):
                 continue
 
@@ -138,6 +143,22 @@ def _edition_package(directory: Path, expected: str) -> bool:
     return isinstance(folder, str) and folder.casefold() == expected
 
 
+def _workbuddy_package(directory: Path, version: str) -> bool:
+    try:
+        return _edition_package(directory, ".workbuddy")
+    except FileNotFoundError:
+        pass
+
+    # New installers register the launcher in the root and keep the app under versions/.
+    if not _WORKBUDDY_VERSION.fullmatch(version):
+        return False
+    package = directory / "versions" / version
+    if package.resolve() != package:
+        return False
+    app = (package / "WorkBuddy-app.exe").resolve()
+    return app.is_relative_to(package) and app.is_file() and _edition_package(package, ".workbuddy")
+
+
 def first_launch_executable(host: str, directory: Path) -> Path | None:
     """Return a registered executable that can use this first-launch configuration."""
     if winreg is None:
@@ -148,10 +169,11 @@ def first_launch_executable(host: str, directory: Path) -> Path | None:
     )
     if parent is None or not parent.is_dir():
         return None
-    for exe in _registered_paths(host):
+    for exe, version in _registered_paths(host):
         try:
-            expected = {"workbuddy": ".workbuddy", "codebuddy": ".codebuddy"}.get(host)
-            if expected and not _edition_package(exe.parent, expected):
+            if host == "workbuddy" and not _workbuddy_package(exe.parent, version):
+                continue
+            if host == "codebuddy" and not _edition_package(exe.parent, ".codebuddy"):
                 continue
             return exe
         except (OSError, ValueError, RuntimeError):

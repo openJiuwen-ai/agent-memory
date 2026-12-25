@@ -191,6 +191,40 @@ def test_upgrade_and_missing_version_do_not_hide_clients(tmp_path, desktop_relea
     assert any(r.host == "dsh" for r in probe_all(ScanGrant(allowed=True)).results)
 
 
+@pytest.mark.parametrize(("registered_version", "with_app", "data_folder", "found"), [
+    ("5.13.2", True, ".workbuddy", True),
+    ("5.13.2", True, ".codebuddy", False),
+    ("5.13.2", False, ".workbuddy", False),
+    ("5.13.3", True, ".workbuddy", False),
+    (r"..\versions\5.13.2", True, ".workbuddy", False),
+])
+def test_workbuddy_versioned_install(
+    tmp_path, monkeypatch, registered_version, with_app, data_folder, found,
+):
+    directory = tmp_path / "WorkBuddy"
+    launcher = directory / "WorkBuddy.exe"
+    package = directory / "versions" / "5.13.2"
+    manifest = package / WB_MANIFEST
+    manifest.parent.mkdir(parents=True)
+    launcher.touch()
+    if with_app:
+        (package / "WorkBuddy-app.exe").touch()
+    manifest.write_text(json.dumps({"dataFolderName": data_folder}), encoding="utf-8")
+    monkeypatch.setattr(windows_desktop, "winreg", InstalledApps({
+        "BFD312E9-1019-4F57-9F44-F86246833B50": {
+            "DisplayName": "WorkBuddy 5.13.2",
+            "DisplayIcon": f"{launcher},0",
+            "DisplayVersion": registered_version,
+        },
+    }, {}))
+
+    home = tmp_path / ".workbuddy"
+    assert windows_desktop.first_launch_executable("workbuddy", home) == (
+        launcher.resolve() if found else None
+    )
+    assert not home.exists()
+
+
 @pytest.mark.parametrize(("path", "local"), [
     (r"C:\Apps\WorkBuddy.exe", True), (r"\\?\C:\Apps\WorkBuddy.exe", True),
     (r"\\server\share\WorkBuddy.exe", False), (r"\\?\UNC\server\share\WorkBuddy.exe", False),
