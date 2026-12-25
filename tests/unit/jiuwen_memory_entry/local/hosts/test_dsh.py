@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import threading
 from dataclasses import replace
 
@@ -15,10 +17,109 @@ from jiuwen_memory_entry.local.hosts import (
     LegacyHostConfigConflict,
 )
 from jiuwen_memory_entry.local.hosts import dsh as dsh_module
-from jiuwen_memory_entry.local.hosts.dsh import MCP_PLUGIN, DshMcpWriter, DshWriter, dsh_home
+from jiuwen_memory_entry.local.hosts.dsh import (
+    MCP_PLUGIN,
+    DshHookWriter,
+    DshMcpWriter,
+    DshWriter,
+    dsh_home,
+)
 from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
 
 pytestmark = pytest.mark.unit
+
+
+def test_hook_layer_reports_missing_launcher(monkeypatch):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    monkeypatch.setattr(registry, "agent_executable", lambda *_names: None)
+
+    assert DshHookWriter.available() is False
+
+
+def test_hook_writer_uses_launcher_bound_to_the_install(
+    tmp_path, monkeypatch,
+):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    home = tmp_path / "dsh"
+    (home / "profiles" / "desktop").mkdir(parents=True)
+    launcher = tmp_path / "bin" / "dsh"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    bound = launcher.resolve()
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(home))
+    monkeypatch.setattr(
+        registry,
+        "agent_executable",
+        lambda *_names: (_ for _ in ()).throw(
+            AssertionError("a bound launcher must not be resolved from PATH")
+        ),
+    )
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=dsh_module.PACKAGE, stderr="")
+
+    monkeypatch.setattr(dsh_module.subprocess, "run", run)
+    install = HostInstall(
+        "dsh-1111111111111111",
+        "dsh",
+        "connector",
+        "project",
+        profile="desktop",
+        launcher_override=str(launcher),
+    )
+
+    assert DshHookWriter.available(install)
+    DshWriter.merge(install)
+
+    assert calls and all(call[0] == str(bound) for call in calls)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="file symlink behavior")
+def test_bound_launcher_symlink_keeps_its_public_name_and_executes_the_target(
+    tmp_path, monkeypatch,
+):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    home = tmp_path / "dsh"
+    (home / "profiles" / "desktop").mkdir(parents=True)
+    target = tmp_path / "lib" / "dsh-runtime"
+    target.parent.mkdir()
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o755)
+    launcher = tmp_path / "bin" / "dsh"
+    launcher.parent.mkdir()
+    launcher.symlink_to(target)
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(home))
+    monkeypatch.setattr(
+        registry,
+        "agent_executable",
+        lambda *_names: (_ for _ in ()).throw(AssertionError("PATH must not be used")),
+    )
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=dsh_module.PACKAGE, stderr="")
+
+    monkeypatch.setattr(dsh_module.subprocess, "run", run)
+    install = HostInstall(
+        "dsh-2222222222222222",
+        "dsh",
+        "connector",
+        "project",
+        profile="desktop",
+        launcher_override=str(launcher),
+    )
+
+    assert DshHookWriter.available(install)
+    DshWriter.merge(install)
+
+    assert calls and all(call[0] == str(target.resolve()) for call in calls)
 
 
 def test_dsh_home_uses_native_environment(tmp_path, monkeypatch):

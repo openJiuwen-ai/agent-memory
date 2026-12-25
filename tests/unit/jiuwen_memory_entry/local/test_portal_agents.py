@@ -3,7 +3,7 @@
 import json
 import os
 import subprocess
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 import pytest
@@ -121,6 +121,7 @@ def test_not_ready_card_keeps_the_same_instance_target_without_an_action(tmp_pat
     )
     assert ready["status"] == "available"
     assert ready["target"] == web["instance_target"]
+    assert web["launcher_supported"] is True
 
 
 @pytest.mark.parametrize(
@@ -149,6 +150,46 @@ def test_workbuddy_user_data_enables_only_its_edition(home, tmp_path, edition, e
     other = "enterprise" if edition == "community" else "community"
     assert cards[other]["status"] == "missing" and not cards[other]["target"]
     assert not (community / "mcp.json").exists() and not (enterprise / "mcp.json").exists()
+
+
+def test_single_scan_can_save_launcher_and_rescan_without_authorizing_background(
+    home, tmp_path, monkeypatch,
+):
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    (root / "config.toml").touch()
+    ref = InstanceRef("codex", str(root.resolve()))
+    target = probe_target("codex", asdict(ref))
+    save_snapshot(home, {"at": 1, "instances": [{
+        "host": "codex",
+        "instance": asdict(ref),
+        "state": "suspected",
+        "blocker": "installation_unverified",
+    }]})
+    launcher = tmp_path / "bin" / "codex"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    starts = []
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+    monkeypatch.setattr(manager, "_start", lambda *args, **_kwargs: starts.append(args))
+
+    manager.request({
+        "action": "set_launcher",
+        "target": target,
+        "path": str(launcher),
+    }, None)
+
+    grant = load_scan_grant(home)
+    assert grant.allowed is False
+    assert grant.launcher_overrides == {
+        instance_key("codex", asdict(ref)): str(launcher)
+    }
+    assert starts == [("scan", "", False)]
+    snapshot = portal_agents.run_action(home, "scan", "")["snapshot"]
+    codex = next(card for card in client_cards(snapshot, []) if card["host"] == "codex")
+    assert codex["status"] == "available" and codex["target"]
 
 
 def test_disconnection_reconnects_only_the_selected_profile(home, monkeypatch, tmp_path):
@@ -218,12 +259,12 @@ def test_disconnected_dsh_waits_for_installation_evidence_before_reconnect(
         if card["host"] == "dsh" and card["variant"] == "web"
     )
     assert before["status"] == "not_ready"
-    assert before["issue"] == "client_not_installed"
+    assert before["issue"] == "installation_unverified"
     assert not before["target"]
 
     stale = probe_target("dsh", {"config_root": str(root.resolve()), "profile": "web"})
     assert portal_agents.run_action(home, "connect", stale)["issues"] == [
-        "host_not_ready:dsh:client_not_installed",
+        "host_not_ready:dsh:installation_unverified",
     ]
 
     launcher = tmp_path / "programs" / "dsh.cmd"
@@ -767,6 +808,80 @@ def test_status_checks_access_before_reading_local_state(home, tmp_path):
             "action": "cleanup",
             "target": "dsh-current",
         })
+
+
+def test_disable_auto_connect_preserves_incompatible_grant(home):
+    path = home.root / "scan.json"
+    text = '{"allowed": true, "extra_dirs": ["/legacy/project"]}\n'
+    path.write_text(text, encoding="utf-8")
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    status = manager.request({"action": "disable"}, None)
+
+    assert status["auto_connect"] is False
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_set_launcher_updates_only_the_scanned_instance(home, tmp_path, monkeypatch):
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    (root / "config.toml").write_text("", encoding="utf-8")
+    save_scan_grant(home, ScanGrant(allowed=True))
+    save_snapshot(home, {
+        "at": 1,
+        "instances": [{
+            "host": "codex",
+            "instance": {"config_root": str(root.resolve())},
+            "state": "suspected",
+            "blocker": "installation_unverified",
+        }],
+    })
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    target = probe_target("codex", {"config_root": str(root.resolve())})
+    launcher = tmp_path / "bin" / "codex"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+    rescans = []
+
+    def start(action, target, initialize, **_kwargs):
+        rescans.append((action, target, initialize))
+        save_snapshot(home, {
+            "at": 2,
+            "instances": [{
+                "host": "codex",
+                "instance": {"config_root": str(root.resolve())},
+                "state": "found",
+                "blocker": "",
+            }],
+        })
+
+    monkeypatch.setattr(manager, "_start", start)
+
+    status = manager.request({
+        "action": "set_launcher",
+        "target": target,
+        "path": str(launcher),
+    }, None)
+
+    key = instance_key("codex", {"config_root": str(root.resolve())})
+    assert load_scan_grant(home).launcher_overrides == {key: str(launcher.absolute())}
+    assert rescans == [("scan", "", False)]
+    card = next(
+        client for client in status["clients"]
+        if client["host"] == "codex"
+    )
+    assert card["status"] == "available"
+    assert card["target"] == target
+    with pytest.raises(ValidationError):
+        portal_agents.portal_action({"action": "set_launcher", "target": target})
+    with pytest.raises(ValidationError):
+        manager.request({
+            "action": "set_launcher",
+            "target": target,
+            "path": str(tmp_path / "not-codex"),
+        }, None)
 
 
 def test_legacy_shared_dsh_install_is_reported_as_conflict():

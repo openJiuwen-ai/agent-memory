@@ -24,6 +24,17 @@ pytestmark = pytest.mark.unit
 INSTALL = HostInstall("dsh-1", "dsh", "dsh-1", "default")
 
 
+@pytest.fixture(autouse=True)
+def _resolved_dsh_launcher(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    launcher = tmp_path / "bin" / "dsh"
+    launcher.parent.mkdir()
+    launcher.touch()
+    launcher.chmod(0o755)
+    monkeypatch.setattr(registry, "agent_executable", lambda *_names: launcher)
+
+
 class Result:
     def __init__(self, returncode=0, stdout=""):
         self.returncode = returncode

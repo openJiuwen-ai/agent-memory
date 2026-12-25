@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from jiuwen_memory_entry.local.install import Installation
 
 GRANT_FILE = "scan.json"
+SCAN_SCHEMA_VERSION = 2
 SCAN_LAST_FILE = "scan.last"
 SCAN_FIRST_DELAY = 5.0
 SCAN_CHECK_EVERY = 60.0
@@ -58,6 +59,12 @@ EXCLUDED_DIRS = frozenset(
 INSTANCE_FIELDS = ("config_root", "profile", "edition", "scope", "project_root")
 
 
+class ScanGrantReauthorizationRequired(ConflictError):
+    """An incompatible scan grant may only be replaced by explicit reauthorization."""
+
+    code = "scan_grant_reauthorization_required"
+
+
 def _anchor(path: Path | str) -> Path:
     """Real path (symlinks resolved); falls back to the absolute path when it cannot."""
     candidate = Path(path).expanduser()
@@ -77,6 +84,7 @@ class ScanGrant:
     extra_dirs: tuple[str, ...] = ()      # 用户追加的项目目录，存 resolve() 后的真实路径
     # 前台确认过的宿主目录：变量名 -> resolve 后的绝对路径，后台扫描复用
     host_homes: dict[str, str] = field(default_factory=dict)
+    launcher_overrides: dict[str, str] = field(default_factory=dict)
     depth: int = 4
     max_entries: int = 20000
     auto_connect: bool = True
@@ -89,6 +97,9 @@ class ScanGrant:
     def __post_init__(self) -> None:
         object.__setattr__(self, "extra_dirs", _anchor_dirs(self.extra_dirs))
         object.__setattr__(self, "host_homes", _host_homes(self.host_homes))
+        object.__setattr__(
+            self, "launcher_overrides", _launcher_overrides(self.launcher_overrides)
+        )
         for name in ("dismissed", "manual", "included"):
             object.__setattr__(self, name, _decision_keys(getattr(self, name)))
         object.__setattr__(
@@ -103,6 +114,8 @@ class ScanGrant:
             "allowed": self.allowed,
             "extra_dirs": list(self.extra_dirs),
             "host_homes": dict(self.host_homes),
+            "schema_version": SCAN_SCHEMA_VERSION,
+            "launcher_overrides": dict(self.launcher_overrides),
             "depth": self.depth,
             "max_entries": self.max_entries,
             "auto_connect": self.auto_connect,
@@ -153,6 +166,23 @@ def _host_homes(value: object) -> dict[str, str]:
     return homes
 
 
+def _launcher_overrides(value: object) -> dict[str, str]:
+    """Normalize operator-selected absolute launchers keyed by canonical instance."""
+    if not isinstance(value, Mapping):
+        return {}
+    overrides: dict[str, str] = {}
+    for raw_key, raw_path in value.items():
+        key = str(raw_key).strip()
+        text = str(raw_path).strip() if isinstance(raw_path, (str, os.PathLike)) else ""
+        if not key or "|" not in key or not text:
+            continue
+        path = Path(text).expanduser()
+        if not path.is_absolute():
+            continue
+        overrides[_canonical_decision_key(key)] = os.path.abspath(path)
+    return overrides
+
+
 def capture_host_homes(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Host home variables set in this environment, as their anchored paths."""
     return _host_homes({name: configured_host_home(name, env) for name in HOST_HOME_VARIABLES})
@@ -185,6 +215,8 @@ def _flag(value: object, default: bool) -> bool:
 def _grant_from_dict(data: object) -> ScanGrant:
     if not isinstance(data, dict):
         return ScanGrant()
+    if data.get("schema_version") != SCAN_SCHEMA_VERSION:
+        return ScanGrant()
     defaults = ScanGrant()
     failures = data.get("failures")
     counts = failures if isinstance(failures, dict) else {}
@@ -193,6 +225,7 @@ def _grant_from_dict(data: object) -> ScanGrant:
         allowed=_flag(data.get("allowed"), defaults.allowed),
         extra_dirs=_strings(data.get("extra_dirs")),
         host_homes=_host_homes(data.get("host_homes")),
+        launcher_overrides=_launcher_overrides(data.get("launcher_overrides")),
         depth=_count(data.get("depth"), defaults.depth),
         max_entries=_count(data.get("max_entries"), defaults.max_entries),
         auto_connect=_flag(data.get("auto_connect"), defaults.auto_connect),
@@ -212,14 +245,25 @@ def instance_key(host: str, instance: dict) -> str:
     return "|".join((host, *(getattr(normalized, name) for name in INSTANCE_FIELDS)))
 
 
+def parse_instance_key(key: str) -> tuple[str, dict[str, str]] | None:
+    """Parse a canonical key without splitting separators inside its configuration root."""
+    host, separator, remainder = key.partition("|")
+    if not separator or not host:
+        return None
+    fields = remainder.rsplit("|", len(INSTANCE_FIELDS) - 1)
+    if len(fields) != len(INSTANCE_FIELDS):
+        return None
+    return host, dict(zip(INSTANCE_FIELDS, fields, strict=True))
+
+
 def _canonical_decision_key(key: str) -> str:
     """Normalize historical DSH instance keys without changing other bookkeeping."""
     if not key.startswith("dsh|"):
         return key
-    fields = key.removeprefix("dsh|").rsplit("|", len(INSTANCE_FIELDS) - 1)
-    if len(fields) != len(INSTANCE_FIELDS):
+    parsed = parse_instance_key(key)
+    if parsed is None or parsed[0] != "dsh":
         return key
-    return instance_key("dsh", dict(zip(INSTANCE_FIELDS, fields, strict=True)))
+    return instance_key("dsh", parsed[1])
 
 
 def _decision_keys(keys: Iterable[str]) -> tuple[str, ...]:
@@ -260,13 +304,20 @@ def scan_grant_lock(home: MemoryHome) -> Iterator[None]:
             del depths[key]
 
 
-def _read_grant(path: Path) -> ScanGrant:
-    data: object = None
+def _read_grant_file(path: Path) -> tuple[ScanGrant, bool]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        data = None
-    return _grant_from_dict(data)
+        return ScanGrant(), False
+    compatible = (
+        isinstance(data, dict)
+        and data.get("schema_version") == SCAN_SCHEMA_VERSION
+    )
+    return _grant_from_dict(data), compatible
+
+
+def _read_grant(path: Path) -> ScanGrant:
+    return _read_grant_file(path)[0]
 
 
 def load_scan_grant(home: MemoryHome) -> ScanGrant:
@@ -282,24 +333,57 @@ def load_scan_grant(home: MemoryHome) -> ScanGrant:
         return _read_grant(path)
 
 
-def save_scan_grant(home: MemoryHome, grant: ScanGrant) -> None:
-    """Atomically write the grant with owner-only permission."""
+def scan_grant_incompatible(home: MemoryHome) -> bool:
+    """Whether an existing scan file exists but uses an unsupported schema."""
+    path = _grant_path(home)
+    try:
+        present = path.is_file()
+    except OSError:
+        return False
+    if not present:
+        return False
+    with scan_grant_lock(home):
+        if not path.is_file():
+            return False
+        return not _read_grant_file(path)[1]
+
+
+def save_scan_grant(
+    home: MemoryHome,
+    grant: ScanGrant,
+    *,
+    replace_incompatible: bool = False,
+) -> None:
+    """Atomically write the grant, preserving incompatible files by default."""
     path = _grant_path(home)
     home.root.mkdir(parents=True, exist_ok=True)
     text = json.dumps(grant.as_dict(), indent=2) + "\n"
     with scan_grant_lock(home):
+        if path.is_file() and not replace_incompatible:
+            if not _read_grant_file(path)[1]:
+                raise ScanGrantReauthorizationRequired(
+                    "the existing scan settings use an incompatible format; "
+                    "run a complete scan authorization to replace them"
+                )
         _write_private(path, text)
 
 
 def update_scan_grant(
-    home: MemoryHome, update: Callable[[ScanGrant], ScanGrant]
+    home: MemoryHome,
+    update: Callable[[ScanGrant], ScanGrant],
+    *,
+    replace_incompatible: bool = False,
 ) -> ScanGrant:
     """Apply one complete command update to the latest scan grant."""
     with scan_grant_lock(home):
         current = load_scan_grant(home)
         updated = update(current)
         if updated != current:
-            save_scan_grant(home, updated)
+            save_scan_grant(
+                home,
+                updated,
+                replace_incompatible=replace_incompatible,
+            )
         return updated
 
 
@@ -348,6 +432,8 @@ class PathView:
         depth: int,
         max_entries: int,
         extra_roots: Sequence[Path | str] = (),
+        metadata_roots: Sequence[Path | str] = (),
+        launcher_overrides: Mapping[str, str] | None = None,
     ) -> None:
         """``roots`` are everywhere the view may look; ``extra_roots`` are added to them.
 
@@ -363,11 +449,27 @@ class PathView:
         self.skipped: list[str] = []
         self._extra_roots = tuple(_anchor(path) for path in extra_roots)
         self._roots = _unique((*map(_anchor, roots), *self._extra_roots))
+        self._metadata_roots = _unique(map(_anchor, metadata_roots))
+        self._launcher_overrides = dict(launcher_overrides or {})
 
     @property
     def extra_roots(self) -> tuple[Path, ...]:
         """User-added project directories, always part of the roots."""
         return self._extra_roots
+
+    @property
+    def metadata_roots(self) -> tuple[Path, ...]:
+        """Authorized platform metadata directories, never host content roots."""
+        return self._metadata_roots
+
+    def launcher_override(self, host: str, instance: Mapping[str, str]) -> Path | None:
+        """Operator-selected launcher for this exact canonical instance, if any."""
+        from jiuwen_memory_entry.local.hosts.discovery import validated_launcher
+
+        raw = self._launcher_overrides.get(instance_key(host, dict(instance)))
+        if not raw:
+            return None
+        return validated_launcher(host, raw)
 
     def within_roots(self, path: Path | str) -> bool:
         """Whether ``path`` resolves inside the roots. Nothing is recorded."""
@@ -398,10 +500,33 @@ class PathView:
         real = self._admit(path)
         if real is None:
             return []
+        return self._list_children(real, path)
+
+    def list_metadata_dir(self, path: Path | str) -> list[Path]:
+        """Sorted top-level children of an authorized metadata root.
+
+        Metadata roots expose directory entries only. They are deliberately not
+        added to the regular roots, so host probes cannot read arbitrary content
+        beneath them through this view.
+        """
+        if not self._metadata_roots:
+            return []
+        candidate = Path(path).expanduser()
+        try:
+            real = candidate.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            self._skip(f"{path}: {exc}")
+            return []
+        if candidate.absolute() != real or real not in self._metadata_roots:
+            self._skip(f"{path}: outside metadata roots")
+            return []
+        return self._list_children(real, path)
+
+    def _list_children(self, real: Path, display: Path | str) -> list[Path]:
         left = self._max_entries - self._seen
         if left <= 0:
             self._exhausted = True
-            self._truncated(f"{path}: entry limit reached")
+            self._truncated(f"{display}: entry limit reached")
             return []
         children: list[Path] = []
         truncated = False
@@ -413,13 +538,17 @@ class PathView:
                     break
                 children.append(child)
         except OSError as exc:
-            self._skip(f"{path}: {exc}")
+            self._skip(f"{display}: {exc}")
             return []
         self._seen += len(children)
         if truncated:
             self._exhausted = True
-            self._truncated(f"{path}: entry limit reached")
+            self._truncated(f"{display}: entry limit reached")
         return sorted(children)
+
+    def record_skip(self, message: str) -> None:
+        """Record a bounded metadata-read failure reported by a host helper."""
+        self._skip(message)
 
     def walk_for(self, root: Path | str, marker: str) -> list[Path]:
         """Directories from ``root`` down to the depth limit holding ``marker``.
@@ -511,6 +640,7 @@ class ProbeResult:
     state: Literal["found", "suspected", "unavailable"]
     reason: str = ""
     blocker: str = ""
+    auto_connect_eligible: bool = True
 
 
 @dataclass
@@ -541,12 +671,16 @@ def probe_all(grant: ScanGrant) -> ScanReport:
 
     if not grant.allowed:
         return ScanReport([], [], [])
+    from jiuwen_memory_entry.local.hosts.macos_apps import application_roots
+
     extra = [Path(item) for item in grant.extra_dirs]
     view = PathView(
         default_locations(),
         extra_roots=extra,
         depth=grant.depth,
         max_entries=grant.max_entries,
+        metadata_roots=application_roots(),
+        launcher_overrides=grant.launcher_overrides,
     )
     results: list[ProbeResult] = []
     for spec in HOSTS.values():
@@ -1316,6 +1450,17 @@ def connect_results(
                 if not (grant.allowed or selected) or (background and not grant.auto_connect):
                     reason = "scan is not allowed" if not grant.allowed else "auto-connect is off"
                     outcomes.append(ConnectOutcome(key, result.host, "", "skipped", reason))
+                    continue
+                if background and not result.auto_connect_eligible:
+                    outcomes.append(
+                        ConnectOutcome(
+                            key,
+                            result.host,
+                            "",
+                            "skipped",
+                            "installation requires explicit confirmation",
+                        )
+                    )
                     continue
                 installs = _installs(home)
                 if allow_excluded and result.state == "found":

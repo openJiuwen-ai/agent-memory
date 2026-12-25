@@ -5,6 +5,7 @@ from __future__ import annotations
 # pylint: disable=protected-access  # 测试直取内部装配与状态以断言接线行为
 import argparse
 import json
+import os
 import plistlib
 import shlex
 import sys
@@ -875,6 +876,22 @@ def test_scan_yes_connects_candidates_without_a_terminal(tmp_path, monkeypatch):
     }, "without a terminal every candidate takes the default answer"
 
 
+def test_scan_without_terminal_skips_candidates_that_need_confirmation(
+    tmp_path, monkeypatch, capsys,
+):
+    home = _initialized(tmp_path)
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    result = replace(_codex(tmp_path), auto_connect_eligible=False)
+    _probe(monkeypatch, result)
+    _no_terminal(monkeypatch)
+    connects = _record_connects(monkeypatch)
+
+    assert cli.main(["scan", "run", "--home", str(home.root)]) == 0
+
+    assert connects == [], "a non-interactive scan cannot confirm a manual launcher candidate"
+    assert "explicit confirmation is required" in capsys.readouterr().out
+
+
 def test_scan_without_terminal_and_auto_connect_off_dismisses_nothing(
     tmp_path, monkeypatch, capsys
 ):
@@ -896,7 +913,7 @@ def test_scan_without_terminal_and_auto_connect_off_dismisses_nothing(
 def test_scan_with_auto_connect_off_connects_only_what_is_confirmed(tmp_path, monkeypatch):
     home = _initialized(tmp_path)
     save_scan_grant(home, ScanGrant(allowed=True, auto_connect=False))
-    result = _codex(tmp_path)
+    result = replace(_codex(tmp_path), auto_connect_eligible=False)
     _probe(monkeypatch, result)
     connects = _record_connects(monkeypatch)
     prompts = _terminal(monkeypatch, ["y"])
@@ -1478,6 +1495,136 @@ def test_scan_include_restores_only_a_known_instance(tmp_path, capsys):
     stored = load_scan_grant(home)
     assert stored.dismissed == ("hermes|/homes/me/.hermes|work|||",), "only the named one is back"
     assert stored.version == grant.version + 1
+
+
+def test_scan_launcher_binds_and_clears_one_instance(tmp_path, capsys):
+    home = _initialized(tmp_path)
+    key = instance_key("codex", {"config_root": str(tmp_path / "codex")})
+    launcher = tmp_path / "bin" / "codex"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+
+    assert cli.main([
+        "scan", "launcher", key, str(launcher), "--home", str(home.root),
+    ]) == 0
+
+    stored = load_scan_grant(home)
+    assert stored.launcher_overrides == {key: str(launcher.absolute())}
+    capsys.readouterr()
+
+    assert cli.main([
+        "scan", "launcher", "codex|relative||||", str(launcher), "--home", str(home.root),
+    ]) == 2
+    assert cli.main([
+        "scan", "launcher", key, str(tmp_path / "not-codex"), "--home", str(home.root),
+    ]) == 2
+    assert cli.main(["scan", "launcher", key, "--clear", "--home", str(home.root)]) == 0
+    assert load_scan_grant(home).launcher_overrides == {}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX paths may contain a pipe")
+def test_scan_launcher_accepts_config_root_with_pipe(tmp_path):
+    home = _initialized(tmp_path)
+    root = tmp_path / "codex|work"
+    root.mkdir()
+    key = instance_key("codex", {"config_root": str(root.resolve())})
+    launcher = tmp_path / "bin" / "codex"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+
+    assert cli.main([
+        "scan", "launcher", key, str(launcher), "--home", str(home.root),
+    ]) == 0
+
+    assert load_scan_grant(home).launcher_overrides == {
+        key: str(launcher.absolute()),
+    }
+
+
+def test_scan_launcher_rejects_workbuddy(tmp_path, capsys):
+    home = _initialized(tmp_path)
+    key = instance_key("workbuddy", {
+        "config_root": str(tmp_path / "workbuddy"),
+        "edition": "community",
+        "scope": "user",
+    })
+    launcher = tmp_path / "bin" / "workbuddy.exe"
+    launcher.parent.mkdir()
+    launcher.write_bytes(b"")
+
+    assert cli.main([
+        "scan", "launcher", key, str(launcher), "--home", str(home.root),
+    ]) == 2
+
+    assert load_scan_grant(home).launcher_overrides == {}
+    assert "not a valid absolute workbuddy executable" in capsys.readouterr().err
+
+
+def test_scan_revoke_preserves_incompatible_grant(tmp_path, capsys):
+    home = _initialized(tmp_path)
+    path = home.root / "scan.json"
+    text = '{"allowed": true, "extra_dirs": ["/legacy/project"]}\n'
+    path.write_text(text, encoding="utf-8")
+
+    assert cli.main(["scan", "revoke", "--home", str(home.root)]) == 0
+
+    assert path.read_text(encoding="utf-8") == text
+    assert "incompatible settings were left unchanged" in capsys.readouterr().out
+
+
+def test_scan_auto_connect_requires_reauthorization_for_incompatible_grant(tmp_path, capsys):
+    home = _initialized(tmp_path)
+    path = home.root / "scan.json"
+    text = '{"allowed": false, "extra_dirs": ["/legacy/project"]}\n'
+    path.write_text(text, encoding="utf-8")
+
+    assert cli.main(["scan", "auto-connect", "on", "--home", str(home.root)]) == 1
+
+    assert path.read_text(encoding="utf-8") == text
+    assert "incompatible format" in capsys.readouterr().err
+
+
+def test_scan_status_explains_incompatible_grant(tmp_path, capsys):
+    home = _initialized(tmp_path)
+    path = home.root / "scan.json"
+    path.write_text('{"allowed": true, "extra_dirs": ["/legacy/project"]}\n', encoding="utf-8")
+
+    assert cli.main(["scan", "status", "--home", str(home.root)]) == 0
+
+    output = capsys.readouterr().out
+    assert "scan settings: incompatible format" in output
+    assert 'jiuwen-memory scan --yes' in output
+
+
+def test_background_scan_explains_incompatible_grant_without_rewriting(tmp_path, capsys):
+    home = _initialized(tmp_path)
+    path = home.root / "scan.json"
+    text = '{"allowed": true, "extra_dirs": ["/legacy/project"]}\n'
+    path.write_text(text, encoding="utf-8")
+
+    assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+
+    assert path.read_text(encoding="utf-8") == text
+    output = capsys.readouterr().out
+    assert "scan settings are incompatible" in output
+    assert 'jiuwen-memory scan --yes' in output
+
+
+def test_scan_explicit_authorization_replaces_incompatible_grant(tmp_path, monkeypatch):
+    home = _initialized(tmp_path)
+    path = home.root / "scan.json"
+    path.write_text('{"allowed": true, "extra_dirs": ["/legacy/project"]}\n', encoding="utf-8")
+    _probe(monkeypatch)
+    _no_terminal(monkeypatch)
+
+    assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+    stored = load_scan_grant(home)
+    assert stored.allowed is True
+    assert stored.as_dict()["schema_version"] == 2
+    assert stored.extra_dirs == ()
 
 
 def test_scan_revoke_stops_the_scan_and_keeps_the_rest(tmp_path):
