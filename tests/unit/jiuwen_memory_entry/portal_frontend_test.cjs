@@ -1188,6 +1188,22 @@ async function stalePreview() {
   assert.equal(page.run('drafts.size'), 0, 'saving clears the submitted draft');
 }
 
+async function memoryPreviewsKeepTitlePrefixes() {
+  const plan = unit('用户计划于 2026-12-26 出发。');
+  const note = unit('安排 周六上午出发。');
+  note.id = 'note';
+  note.system_metadata.md_title = '安排';
+  const page = setup(undefined, async () => response({items: [plan, note], count: 2, snapshot: 's'}));
+  await page.run("switchTab('memories')");
+  const [planRow, noteRow] = page.get('memory-list').children;
+  for (const [row, title, record] of [[planRow, '用户计划于', plan], [noteRow, '安排', note]]) {
+    const card = row.children.find(el => el.className === 'card-open');
+    const [heading, preview] = card.children;
+    assert.equal(heading.children[0].textContent, title);
+    assert.equal(preview.textContent, record.segments[0].content);
+  }
+}
+
 async function detailContent() {
   let record = unit('fresh detail content');
   const page = setup(async action => {
@@ -1844,8 +1860,10 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   await page.run("switchTab('experience')");
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('memories').hidden,false);
-  assert.match(page.get('memory-list').textContent,/Review CI.*dev.*Read the failure output/);
-  const heading=page.get('memory-list').children[0].children[1].children[0];
+  const [heading, preview] = page.get('memory-list').children[0].children[1].children;
+  assert.equal(heading.children[0].textContent, 'Review CI');
+  assert.equal(heading.children[2].textContent, item.category);
+  assert.equal(preview.textContent, item.content);
   assert.equal(heading.children[1].textContent,'有效');
   assert.equal(heading.children[1].className,'badge green');
   const meta=page.get('memory-list').children[0].children.at(-1);
@@ -3800,6 +3818,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await settingsTestConnectionClearsStaleResultsAndShowsErrors();
   await sharedPageTestConnectionTargetsSelectedInstance();
   await settingsTestConnectionOnlySendsRequestedModelDrafts();
+  await memoryPreviewsKeepTitlePrefixes();
   await detailContent();
   await rowActionsUseFreshLifecycleAndContent();
   await expiredReferenceOffersListRefresh();
