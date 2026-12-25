@@ -986,7 +986,7 @@ jiuwen-memory scan revoke
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
 - DSH 的 `dsh` 命令只影响代码 hook 插件安装。命令缺失时，已发现的 MCP 配置仍可接入，并提示 hook 暂不可用。
-- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选，无需匹配发行版本号。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
+- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。安装登记指向根目录的 `WorkBuddy.exe` 且该目录缺少清单时，按登记中的 `DisplayVersion` 在 `versions/<版本>` 查找 `WorkBuddy-app.exe` 和清单。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
 - 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`web` 在首次使用 Web UI 后可由下一次扫描单独发现。
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 

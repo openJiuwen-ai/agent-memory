@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
-from threading import Event, RLock
+from threading import Condition, Event, RLock, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +17,7 @@ from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.ingest_cancellation import ingest_cancel_signal
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.ingest_job import IngestJob, begin_ingest_write
-from jiuwen_memory.control.job_impl import ingest_store
+from jiuwen_memory.control.job_impl import ingest_job, ingest_store
 from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
 from jiuwen_memory.control.job_impl.ingest_leases import IngestLeases, JobLease
 from jiuwen_memory.storage.kv import LeaseRenewal
@@ -516,6 +516,68 @@ def test_expired_publisher_returns_capacity_before_its_reply(monkeypatch):
             resume.set()
         with pytest.raises(BackendError, match="lost"):
             delayed.result(timeout=2)
+
+
+def test_monitor_wakes_when_last_ownership_check_finishes(monkeypatch):
+    finish_task, poll_started, finish_poll, monitor_waiting = (Event() for _ in range(4))
+    lease_ended = Event()
+    admissions = []
+
+    class ObservedAdmission(Condition):
+        monitor = None
+
+        def wait(self, timeout=None):
+            thread = current_thread()
+            if thread.name == "ingest-monitor" and lease_ended.is_set() and self.monitor is None:
+                # Require a notification after the last lease is gone.
+                self.monitor = thread
+                monitor_waiting.set()
+                return super().wait()
+            return super().wait(timeout)
+
+    class PausedPollController(_LeaseController):
+        def _poll_jobs(self, active):
+            poll_started.set()
+            assert finish_poll.wait(4)
+
+    def observe_admission(lock):
+        admission = ObservedAdmission(lock)
+        admissions.append(admission)
+        return admission
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest_job, "Condition", observe_admission)
+        owner = PausedPollController(kv=InMemoryKVStore())
+    admission, = admissions
+    end = owner.store.end_lease
+
+    def task():
+        assert finish_task.wait(4)
+        return []
+
+    def observe_end(scope, job_id):
+        end(scope, job_id)
+        with admission:
+            lease_ended.set()
+            admission.notify_all()
+
+    monkeypatch.setattr(owner.store, "end_lease", observe_end)
+    with closing(owner):
+        try:
+            _submit(owner, "active", task)
+            assert poll_started.wait(2)
+            finish_task.set()
+            assert monitor_waiting.wait(2)
+            monitor = admission.monitor
+            assert monitor is not None
+            finish_poll.set()
+            monitor.join(timeout=2)
+            assert not monitor.is_alive(), "the last ownership check must wake the monitor"
+        finally:
+            finish_task.set()
+            finish_poll.set()
+            with admission:
+                admission.notify_all()
 
 
 def test_late_mixed_reply_latches_stops_but_retries_unconfirmed_success():
