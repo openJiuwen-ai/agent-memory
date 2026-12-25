@@ -631,7 +631,7 @@ remove_member(org: str, space: str, member: Scope) -> None
 | `BatchWriteItem.occurred_at` | `datetime \| None` | `None` | 事件发生时间 |
 | `BatchWriteItem.stream_id` | `str` | `""` | 调用方数据流标识 |
 | `BatchWriteItem.sequence` | `int \| None` | `None` | 数据流内序号 |
-| `BatchWriteItem.idempotency_key` | `str` | `""` | 调用方幂等标识 |
+| `BatchWriteItem.idempotency_key` | `str` | `""` | 普通批写不据此跨请求去重；接续项传入时须与该接续事件的幂等键一致 |
 | `BatchWriteOutcome.index` | `int` | 必填 | 原输入下标 |
 | `BatchWriteOutcome.item` | `BatchWriteItem` | 必填 | 原输入项 |
 | `BatchWriteOutcome.units` | `list[MemoryUnit]` | `[]` | 该项成功产出的单元 |
@@ -641,6 +641,18 @@ remove_member(org: str, space: str, member: Scope) -> None
 
 `batch_write(..., continue_on_error=False)` 不把第一个错误重新抛出；它会返回该错误 outcome，
 并将后续未执行项标记为 `error_type="Skipped"`。
+
+#### 批量写入超时后怎么重试
+
+- **普通 HTTP / CLI 批写**：逐项 `idempotency_key` 不会把重送变成幂等操作。收到响应后按
+  `outcomes[].index` 核对结果，不要重送已确认成功的条目。响应丢失时不能把超时当作写入失败；
+  先通过业务侧的对账方式确认写入结果，不能盲目重送整批。
+- **Python SDK / MCP 普通批写**：可以在首次调用前确定批级 `operation_id`。在进程内回执仍可用时，
+  用同一 ID 重送正文及顺序均相同的批次会返回首次结果，不会重新尝试首次失败的条目。
+  已确认失败的条目如需重新写入，应另起一个操作。HTTP / CLI 不接受这个批级参数，
+  进程内回执也不提供跨重启保证。
+- **任务接续批写**：按项处理 `continuity_status`；它和普通批写的批级回执是两套机制，不能混用。
+  参见 [记忆 API 规约](../../specs/S02-memory-api.md)中的批量写入与接续写入约定。
 
 ### 19.2 更新、删除与权限
 
