@@ -6,14 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from jiuwen_memory_entry.local.hosts import codex, windows_desktop
+from jiuwen_memory_entry.local.hosts import macos_apps, windows_desktop
 
 
 @pytest.fixture(autouse=True)
 def no_registered_desktop_installs(monkeypatch):
     monkeypatch.setattr(windows_desktop, "winreg", None)
     monkeypatch.setattr(windows_desktop, "codex_package_roots", lambda: ())
-    monkeypatch.setattr(codex, "_mac_applications", lambda: ())
+    monkeypatch.setattr(macos_apps, "application_roots", lambda: ())
 
 
 @pytest.fixture
@@ -38,8 +38,16 @@ def link_directory(request):
 @pytest.fixture
 def dsh(tmp_path, monkeypatch):
     """Exercise the real writer and CLI arguments against a per-profile DSH double."""
+    from jiuwen_memory_entry.local.hosts import registry
     from jiuwen_memory_entry.local.hosts.dsh import PACKAGE
 
+    launcher = tmp_path / "dsh.exe"
+    launcher.touch()
+    monkeypatch.setattr(
+        registry,
+        "agent_executable",
+        lambda *names, **_kwargs: launcher if "dsh" in names else None,
+    )
     root = tmp_path / "dsh"
     (root / "profiles" / "desktop").mkdir(parents=True)
     monkeypatch.setenv("JIUWEN_DSH_HOME", str(root))

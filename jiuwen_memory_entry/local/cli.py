@@ -1075,7 +1075,9 @@ def _poll_sync_task(
 
 # -- scan -------------------------------------------------------------------- #
 
-_SCAN_ACTIONS = frozenset({"run", "status", "include", "auto-connect", "revoke"})
+_SCAN_ACTIONS = frozenset({
+    "run", "status", "include", "launcher", "auto-connect", "revoke",
+})
 
 
 def _scan_depth(text: str) -> int:
@@ -1117,6 +1119,13 @@ def _scan_parser(parser: argparse.ArgumentParser) -> None:
     )
     include.add_argument("key", help="instance key as listed by `scan status`")
     include.add_argument("--home")
+    launcher = actions.add_parser(
+        "launcher", help="bind an explicit local launcher to one scanned instance"
+    )
+    launcher.add_argument("key", help="instance key as listed by `scan status`")
+    launcher.add_argument("path", nargs="?", help="absolute local launcher path")
+    launcher.add_argument("--clear", action="store_true", help="remove the override")
+    launcher.add_argument("--home")
     auto = actions.add_parser(
         "auto-connect", help="turn automatic connecting of new instances on or off"
     )
@@ -1261,6 +1270,10 @@ def _scan_consent(extra_dirs: Sequence[str], depth: int) -> str:
     lines.append("in user directories only paths are checked, including names of files and folders")
     if sys.platform == "win32":
         lines.append("Windows also checks desktop install registrations and product manifests")
+    elif sys.platform == "darwin":
+        lines.append(
+            "macOS also checks application metadata in /Applications and ~/Applications"
+        )
     lines.append(
         "when the service runs, it automatically connects discovered agents "
         "and instances that appear later"
@@ -1293,6 +1306,7 @@ def _scan_run(home: MemoryHome, args) -> int:
         connect_results,
         load_scan_grant,
         probe_all,
+        scan_grant_incompatible,
         update_scan_grant,
     )
 
@@ -1304,7 +1318,13 @@ def _scan_run(home: MemoryHome, args) -> int:
         changes["depth"] = args.depth
     if not grant.allowed:
         if args.background:
-            _out("scan is not allowed: nothing was looked at")
+            if scan_grant_incompatible(home):
+                _out(
+                    "scan settings are incompatible; run "
+                    '"jiuwen-memory scan --yes" to reauthorize'
+                )
+            else:
+                _out("scan is not allowed: nothing was looked at")
             return 0
         if not args.yes:
             if not sys.stdin.isatty():
@@ -1352,7 +1372,11 @@ def _scan_run(home: MemoryHome, args) -> int:
                     }
                 return change_scan_grant(current, **updates)
 
-            grant = update_scan_grant(home, apply_latest)
+            grant = update_scan_grant(
+                home,
+                apply_latest,
+                replace_incompatible="allowed" in changes,
+            )
     if args.background:
         apply_host_homes(grant)
     report = probe_all(grant)
@@ -1372,7 +1396,9 @@ def _scan_run(home: MemoryHome, args) -> int:
         from jiuwen_memory_entry.local.portal_catalog import save_snapshot, scan_snapshot
 
         save_snapshot(home, scan_snapshot(report))
-    classification = classify_and_select(home, report, grant, persist=not args.dry_run)
+    classification = classify_and_select(
+        home, report, grant, persist=not args.dry_run, background=args.background,
+    )
     connections = classification.connections
     found = classification.candidates
     total = len(report.results)
@@ -1397,6 +1423,13 @@ def _scan_run(home: MemoryHome, args) -> int:
         asked = sys.stdin.isatty()
         for result in found:
             label = f"{result.host} {_instance_label(result.instance)}"
+            if not asked and not args.yes and not result.auto_connect_eligible:
+                if grant.auto_connect:
+                    _out(
+                        f"skipped: {label} "
+                        "(explicit confirmation is required; nothing was connected)"
+                    )
+                continue
             if _ask("", f"connect {label}?", default=grant.auto_connect):
                 chosen.append(result)
                 continue
@@ -1550,9 +1583,14 @@ def _scan_sync_prompts(home: MemoryHome, chosen, outcomes) -> bool:
 
 def _scan_status(home: MemoryHome, grant) -> None:
     from jiuwen_memory_entry.local.install import _load_install
-    from jiuwen_memory_entry.local.scan import default_locations
+    from jiuwen_memory_entry.local.scan import default_locations, scan_grant_incompatible
 
     _out(f"scan: {'allowed' if grant.allowed else 'not allowed'} (v{grant.version})")
+    if not grant.allowed and scan_grant_incompatible(home):
+        _out(
+            "scan settings: incompatible format; run "
+            '"jiuwen-memory scan --yes" to reauthorize'
+        )
     _out("locations:")
     for path in default_locations():
         _out(f"  {path}")
@@ -1560,6 +1598,11 @@ def _scan_status(home: MemoryHome, grant) -> None:
         _out(f"  {path} (user-added)")
     _out(f"depth: {grant.depth}")
     _out(f"auto-connect: {'on' if grant.auto_connect else 'off'}")
+    _out("launcher overrides:")
+    if not grant.launcher_overrides:
+        _out("  none")
+    for key, path in grant.launcher_overrides.items():
+        _out(f"  {key} -> {path}")
     _out(f"dismissed: {', '.join(grant.dismissed) or 'none'}")
     _out(f"included again: {', '.join(grant.included) or 'none'}")
     _out(f"needs manual action: {', '.join(grant.manual) or 'none'}")
@@ -1574,6 +1617,7 @@ def _scan_status(home: MemoryHome, grant) -> None:
 
 def _run_scan(args) -> int:
     from jiuwen_memory_entry.local.scan import (
+        ScanGrantReauthorizationRequired,
         change_scan_grant,
         include_instance,
         load_scan_grant,
@@ -1597,6 +1641,54 @@ def _run_scan(args) -> int:
             return 1
         _out(f"included: {args.key}")
         return 0
+    if args.scan_action == "launcher":
+        from jiuwen_memory_entry.local.hosts.discovery import validated_launcher
+        from jiuwen_memory_entry.local.scan import instance_key, parse_instance_key
+
+        if args.clear == bool(args.path):
+            _err("provide exactly one launcher path, or use --clear")
+            return 2
+        host = args.key.split("|", 1)[0]
+        if host not in HOSTS:
+            _err(f"unknown host in instance key: {args.key}")
+            return 2
+        if args.clear:
+            def clear(current):
+                overrides = dict(current.launcher_overrides)
+                overrides.pop(args.key, None)
+                return change_scan_grant(current, launcher_overrides=overrides)
+
+            update_scan_grant(home, clear)
+            _out(f"launcher cleared: {args.key}")
+            return 0
+        parsed = parse_instance_key(args.key)
+        if (
+            parsed is None
+            or parsed[0] != host
+            or not Path(parsed[1]["config_root"]).is_absolute()
+        ):
+            _err(f"not a canonical instance key: {args.key}")
+            return 2
+        canonical = instance_key(host, parsed[1])
+        if canonical != args.key:
+            _err(f"not a canonical instance key: {args.key}")
+            return 2
+        launcher = validated_launcher(host, args.path)
+        if launcher is None:
+            _err(f"launcher is not a valid absolute {host} executable: {args.path}")
+            return 2
+        update_scan_grant(
+            home,
+            lambda current: change_scan_grant(
+                current,
+                launcher_overrides={
+                    **current.launcher_overrides,
+                    args.key: str(launcher),
+                },
+            ),
+        )
+        _out(f"launcher set: {args.key} -> {launcher}")
+        return 0
     if args.scan_action == "auto-connect":
         update_scan_grant(
             home, lambda current: change_scan_grant(
@@ -1606,7 +1698,14 @@ def _run_scan(args) -> int:
         _out(f"auto-connect: {args.state}")
         return 0
     if args.scan_action == "revoke":
-        update_scan_grant(home, lambda current: change_scan_grant(current, allowed=False))
+        try:
+            update_scan_grant(
+                home,
+                lambda current: change_scan_grant(current, allowed=False),
+            )
+        except ScanGrantReauthorizationRequired:
+            _out("scan already revoked: incompatible settings were left unchanged")
+            return 0
         _out(
             "scan revoked: no more scanning or auto-connecting; "
             "existing installs and sync grants are unchanged"

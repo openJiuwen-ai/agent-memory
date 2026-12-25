@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import json
 import os
 import re
@@ -56,7 +57,7 @@ from jiuwen_memory_entry.local.install import (
     step_token,
 )
 from jiuwen_memory_entry.local.portal_agents import operator_url
-from jiuwen_memory_entry.local.portal_catalog import save_snapshot
+from jiuwen_memory_entry.local.portal_catalog import save_snapshot, scan_snapshot
 from jiuwen_memory_entry.local.scan import (
     HOST_HOME_VARIABLES,
     SCAN_INTERVAL,
@@ -141,6 +142,7 @@ def _exclude_desktop_apps(tmp_path, *, allow_dsh=False):
 
 def _prepare_home(tmp_path, monkeypatch, *, prefix=""):
     home = MemoryHome(tmp_path / f"{prefix}memory")
+    monkeypatch.setenv("JIUWEN_MACOS_APP_SCAN", "0")
     for variable in HOST_HOME_VARIABLES:
         monkeypatch.setenv(variable, str(tmp_path / variable))
     monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(tmp_path / "workbuddy-project"))
@@ -440,6 +442,214 @@ def test_operator_portal_manages_memories_from_all_agents(service):
     assert status == 200, page
     assert page["count"] == 1
     assert memory_content(page["items"][0]) == "operator updated agent memory"
+
+
+def test_portal_set_launcher_rescans_without_authorizing_background(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with _local_service(tmp_path, monkeypatch, prefix="launcher-") as service:
+        home, discovery = service
+        codex = Path(os.environ["JIUWEN_CODEX_HOME"])
+        codex.mkdir()
+        (codex / "config.toml").write_text("", encoding="utf-8")
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+
+        scanned = browser.perform("scan")
+        codex_card = scanned[("codex", "")]
+        assert codex_card["status"] == "not_ready"
+        assert codex_card["launcher_supported"] is True
+
+        launcher = Path(os.environ["PATH"]) / "manual" / "codex"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        result = browser.perform(
+            "set_launcher",
+            target=codex_card["instance_target"],
+            path=str(launcher),
+        )
+
+        assert result[("codex", "")]["status"] == "available"
+        grant = load_scan_grant(home)
+        assert grant.allowed is False
+        assert grant.launcher_overrides == {
+            instance_key("codex", {"config_root": str(codex.resolve())}): str(launcher)
+        }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink loop")
+def test_portal_rejects_launcher_symlink_loop_as_validation_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with _local_service(tmp_path, monkeypatch, prefix="launcher-loop-") as (
+        home, discovery,
+    ):
+        codex = Path(os.environ["JIUWEN_CODEX_HOME"])
+        codex.mkdir()
+        (codex / "config.toml").write_text("", encoding="utf-8")
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        card = browser.perform("scan")[("codex", "")]
+        assert card["status"] == "not_ready"
+        directory = tmp_path / "launcher-loop"
+        directory.mkdir()
+        first = directory / "codex"
+        second = directory / "codex-other"
+        first.symlink_to(second)
+        second.symlink_to(first)
+
+        status, error = browser.call("agent_connections", {
+            "action": "set_launcher",
+            "target": card["instance_target"],
+            "path": str(first),
+        })
+
+        assert status == 400, error
+        assert not (home.root / "scan.json").exists()
+        assert browser.call("agent_connections", {"action": "status"})[0] == 200
+
+
+def test_existing_dsh_connection_can_rebind_launcher_after_narrow_path_restart(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    home = _prepare_home(tmp_path, monkeypatch, prefix="existing-launcher-")
+    launcher = agent_launcher(tmp_path, "dsh")
+    web = Path(os.environ["JIUWEN_DSH_HOME"]) / "profiles" / "web"
+    web.mkdir(parents=True)
+    (web / "cordis.yml").write_text("[]\n", encoding="utf-8")
+
+    with _run_workflow(
+        home, tmp_path / "existing-launcher-first.log", monkeypatch,
+    ) as (home, discovery):
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        old_target = browser.perform("scan")[("dsh", "web")]["target"]
+        connected = browser.perform("connect", target=old_target)
+        assert connected[("dsh", "web")]["status"] == "connected"
+        launcher.unlink()
+        save_snapshot(
+            home,
+            scan_snapshot(probe_all(ScanGrant(allowed=True))),
+        )
+
+    with _run_workflow(
+        home, tmp_path / "existing-launcher-second.log", monkeypatch,
+    ) as (home, discovery):
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+        historical = next(
+            card for card in browser.agents()["clients"]
+            if card["host"] == "dsh" and card["variant"] == "web"
+        )
+        assert historical["status"] == "unverified"
+        assert "instance_target" not in historical
+        launcher = tmp_path / "manual-launcher" / "dsh"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        state_path = home.root / "scan.json"
+        before = state_path.read_bytes() if state_path.is_file() else None
+
+        status, error = browser.call("agent_connections", {
+            "action": "set_launcher",
+            "target": old_target,
+            "path": str(launcher),
+        })
+
+        assert status == 400, error
+        assert (
+            state_path.read_bytes() if state_path.is_file() else None
+        ) == before
+        unverified = browser.perform("scan")[("dsh", "web")]
+
+        assert unverified["status"] == "unverified"
+        assert unverified["instance_target"] == old_target
+        assert unverified["launcher_supported"] is True
+
+        rebound = browser.perform(
+            "set_launcher",
+            target=unverified["instance_target"],
+            path=str(launcher),
+        )[("dsh", "web")]
+
+        assert rebound["status"] == "connected"
+        grant = load_scan_grant(home)
+        assert grant.allowed is False
+        assert grant.launcher_overrides == {
+            instance_key("dsh", {
+                "config_root": str(Path(os.environ["JIUWEN_DSH_HOME"]).resolve()),
+                "profile": "web",
+            }): str(launcher.absolute())
+        }
+
+
+def test_cli_scan_yes_connects_manual_candidate_without_a_terminal(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    with _local_service(tmp_path, monkeypatch, prefix="scan-yes-") as (home, _discovery):
+        codex = Path(os.environ["JIUWEN_CODEX_HOME"])
+        codex.mkdir()
+        (codex / "config.toml").write_text("", encoding="utf-8")
+        launcher = Path(os.environ["PATH"]) / "manual" / "codex"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        save_scan_grant(home, ScanGrant(
+            allowed=True,
+            auto_connect=True,
+            launcher_overrides={
+                instance_key("codex", {"config_root": str(codex.resolve())}): str(launcher)
+            },
+        ))
+
+        assert cli.main(["scan", "run", "--yes", "--home", str(home.root)]) == 0
+
+        records = []
+        for directory in home.installs_dir.iterdir():
+            record = _load_install(home, directory.name)
+            if record is not None and record.host == "codex":
+                records.append(record)
+        assert len(records) == 1 and records[0].state == STATE_CONNECTED
+
+
+def test_snapshot_keeps_foreground_only_instance_out_of_background_preflight(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with _local_service(tmp_path, monkeypatch, prefix="snapshot-auto-") as (
+        home, discovery,
+    ):
+        codex = Path(os.environ["JIUWEN_CODEX_HOME"])
+        codex.mkdir()
+        config = codex / "config.toml"
+        config.write_text(
+            '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+            encoding="utf-8",
+        )
+        before = config.read_bytes()
+        launcher = Path(os.environ["PATH"]) / "manual" / "codex"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        save_scan_grant(home, ScanGrant(
+            allowed=True,
+            auto_connect=True,
+            launcher_overrides={
+                instance_key("codex", {"config_root": str(codex.resolve())}): str(launcher)
+            },
+        ))
+        browser = Browser(f"http://127.0.0.1:{discovery.port}")
+        browser.bootstrap(operator_url(home))
+
+        cards = browser.perform("scan")
+        assert cards[("codex", "")]["status"] == "available"
+        status = browser.agents()
+
+        assert status["confirmation"] is None
+        assert "replacement_required" not in status["issues"]
+        assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+        assert config.read_bytes() == before
+        assert not list(home.installs_dir.glob("*/install.json"))
 
 
 class Browser:
@@ -2528,7 +2738,7 @@ def test_dsh_web_becomes_ready_and_reconnects_without_service_restart(
 
         cards = browser.perform("scan")
         assert cards["dsh", "web"]["status"] == "not_ready"
-        assert cards["dsh", "web"]["issue"] == "client_not_installed"
+        assert cards["dsh", "web"]["issue"] == "installation_unverified"
         assert not cards["dsh", "web"]["target"]
 
         agent_launcher(tmp_path, "dsh")
