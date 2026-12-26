@@ -151,7 +151,7 @@ class AnthropicLLM(LLM):
 
 
 @LlmProducer.register("agent_core")  # 兼容已使用预览版配置的实例，走同一个 SDK 实现。
-@LlmProducer.register("anthropic")
+@LlmProducer.register("anthropic", config_inspectors={"host_managed_model": lambda _: True})
 def _build(config: ComponentConfig) -> LLM:
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 

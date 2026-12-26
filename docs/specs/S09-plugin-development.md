@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/` |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联规约 | S02-memory-api.md、S03-control.md、S04-retrieval.md、S05-construction.md、S06-storage.md、S07-common.md、S08-config.md |
 
 ## 范围 / 边界
@@ -83,6 +83,16 @@
 
 能力集合在实例生命周期内保持稳定。临时故障通过 health 和操作错误表达，不得通过动态增删
 能力掩盖故障。
+
+受管宿主通过 `Factory.inspect_config()` 读取插件随注册声明的能力。重新注册同名
+target 时一并替换声明。检查器接收 `ComponentConfig`，探测阶段不构建模型或创建索引。
+
+| 声明 | 返回值与用途 |
+|---|---|
+| LLM 的 `host_managed_model`、`requires_host_llm_binding` | 分别声明可接收宿主模板、默认群体抽取需要另行绑定模型 |
+| Extractor 的 `host_switchable` | 允许在部署抽取器和已绑定的 LLM 抽取器间切换 |
+| Embedder 的 `vector_identity` | 返回实际模型名与维度二元组，提供方取该实例的 target |
+| ShadowIndex 的 `vector_index_probe` | 返回只读探测函数。存在、确认为空、无法判断分别返回 True、False、None |
 
 ### 7. 组合插件的子能力必须可替换
 

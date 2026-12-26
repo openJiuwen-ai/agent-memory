@@ -55,7 +55,7 @@
 | `experience.py` | 经验记忆的效用域共用部件（mem2.0，F08）：效用/统计/复现作者/类别计数/基线/清除标记的键构造与 `UtilityStore` 读写、`AttributionEvent`/`ReproductionEvent`/`StatsRecord`、策略取值常量（证据权重、质量与排序参数、隔离期 7 天、复现上限 2）、质量分四函数（`weighted_count`/`validity`/`freshness`/`quality_score`）、`usage_ref` 编解码、效用事件聚合（`aggregate_utility` 从事件全量重算，`prior` 只带过聚合不产生的字段）。构建侧（写入）与检索侧（选取）共用——分家线是读者：效用域记录的读取方横跨两层，轨迹/判定记录等构建侧专用部件留在 `construction/experience.py` |
 | `factory/factory.py` | Factory 基类：`TOP_NAME` 注册 + 三接口 `build`/`build_named`/`dep`；`registration_key` 提供不暴露注册表的 builder 身份比较；注册表属 Producer，InstanceCache 属 AssemblyContext；builder 内继承缓存上下文，根注入/查询显式传 ctx（配置数据结构在 `config/context.py`） |
 | `loop_runner.py` | 实例持有的后台事件循环线程；惰性启动，`close` 停止循环并回收异步生成器、默认线程池和线程，关闭后不可重启 |
-| `embedder/` | Embedder 插件目录（接口 + 实现）。http_json_embedder.py 注册 http_json，装配及每批调用前核对声明的完整 HTTPS 地址，逐条按总时限发送，保持输入顺序并校验维度。实例复用有并发上限的线程池，通过 register_close 注册关闭回调。装配时校验并复制 request_template，逐条填充 text、model 和 request_id，禁止执行表达式。此实现允许通过实例参数 `params.skip_tls_verify: true` 开启测试例外，默认校验证书与主机名 |
+| `embedder/` | Embedder 插件目录（接口 + 实现）。OpenAI 模型名优先读取 ConfigSource，未配置时回退到装配参数和 `OpenAIEmbedder.DEFAULT_MODEL`。http_json_embedder.py 注册 http_json，装配及每批调用前核对声明的完整 HTTPS 地址，逐条按总时限发送，保持输入顺序并校验维度。实例复用有并发上限的线程池，通过 register_close 注册关闭回调。装配时校验并复制 request_template，逐条填充 text、model 和 request_id，禁止执行表达式。此实现允许通过实例参数 `params.skip_tls_verify: true` 开启测试例外，默认校验证书与主机名 |
 | `chunker/` | Chunker 插件目录 |
 | `tokenizer/` | Tokenizer 插件目录 |
 | `normalizer/` | Normalizer 插件目录（passthrough / routing / video）；passthrough 只接已是 UTF-8 文本的 TEXT/CODE，DOCUMENT 需专用解析器；`ensure_normalizer_supports` 是共用模态能力门禁；`structured_modalities()` 声明哪些模态的规约结果是结构化中间产物（video 声明 VIDEO，routing 按分派汇总，其余缺省空集），接入层据此跳过预切分；视频 ASR 支持 OpenAI transcription 与 DashScope filetrans；内置视频文件读取统一经过 LocalMediaImports 准入及私有副本 |
@@ -392,3 +392,12 @@ RawPayload.event_time 是可选的 keyword-only 显式事件时间（含时区�
 媒体抽帧、FFmpeg 工具定位和图片发布位于 `media/media_impl/`；`media/categories.py` 仅定义共享分类。视频模型生命周期及热更新装配位于 `normalizer/normalizer_impl/video_model_runtime.py`，不作为公共模型契约导出。
 
 首次配置尚无视频实例时，设置保存可显式延后到重启生效；不创建脱离实际摄入的规约实例。关闭、瞬时实例或多个视频目标仍拒绝热更新。
+
+LLM 插件通过检查器声明宿主模板绑定能力。Embedder 的 `vector_identity` 必须遵守实际请求的模型解析规则。
+`ModelDisabled` 和 `AutoExtractionDisabled` 由公共错误模块定义，避免不同路径产生不同的 HTTP 错误码。
+受管宿主复用已装配的 `SemaphoreWorkloadGuard`，缩容不回收在途名额，停机等待已准入请求归还名额。
+没有在途请求时误调用 `release()` 只记录错误，保持计数为零，避免覆盖请求原异常。
+`TokenBucketLimiter` 原地调整容量和速率，先按旧速率结算，再按新容量封顶，保留 `max_tracked`。
+令牌桶重配与宿主快照共用有限浮点数检查，拒绝超出范围的容量和补充速率，保留已有额度。
+后台任务通过 `TraceRuntime.job_scope` 独立固定配置并计入排空范围。
+见[Pod 级配置下发](../../docs/features/config/F03-pod-level-config-delivery.md)。

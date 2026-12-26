@@ -7,9 +7,36 @@ from dataclasses import replace
 
 from jiuwen_memory.common._support import as_bool
 from jiuwen_memory.common.errors import ConflictError, ValidationError
-from jiuwen_memory.config.managed_fields import ManagedFields
+from jiuwen_memory.config.managed_fields import ManagedFields, supports_host_feature
 from jiuwen_memory.config.managed_service import ManagedConfigService
 from jiuwen_memory.config.model_runtime import ModelRuntimeSource
+from jiuwen_memory.config.routing import ActiveRouter
+from jiuwen_memory.construction.extractor import Extractor, ExtractorProducer
+
+
+class _HostExtractor(Extractor):
+    """Keep managed host extraction on the same pinned snapshot as the model lease."""
+
+    def __init__(self, ctx, source):
+        self.router = ActiveRouter(
+            namespace="host.extractor", config_source=source, default_name="deployment",
+            instances={
+                "deployment": ExtractorProducer.build_named("default", ctx),
+                "llm": ExtractorProducer.build("llm", {"llm": "default"}, ctx),
+            },
+        )
+
+    def operator_type(self):
+        return self.router.get().operator_type()
+
+    def health(self):
+        self.router.get().health()
+
+    def supports_dialogue(self, units):
+        return self.router.get().supports_dialogue(units)
+
+    def extract(self, units, *, context=None):
+        return self.router.get().extract(units, context=context)
 
 
 class ManagedAssemblyPlan:
@@ -23,6 +50,7 @@ class ManagedAssemblyPlan:
         ):
             raise ValidationError("managed LLM instances must be named")
         self.store, self.names = store, tuple(llm_instances)
+        self.host_managed = getattr(store, "host_managed", False)
         self.authorize, self.url_allowed, self.locked_keys = authorize, url_allowed, locked_keys
         self.service = self.source = self.configuration = None
         self.snapshot = self.prepared = None
@@ -55,7 +83,9 @@ class ManagedAssemblyPlan:
                     params[parameter] = overrides[f"{namespace}.{short}"]
             namespaces["llm"][name] = replace(spec, params=params)
         base = AssemblyContext(globals=dict(base.globals), namespaces=namespaces)
-        fields = ManagedFields(base, self.names, url_allowed=self.url_allowed)
+        fields = ManagedFields(
+            base, self.names, url_allowed=self.url_allowed, host_managed=self.host_managed,
+        )
         self.service = ManagedConfigService(base, fields, self.store, locked_keys=self.locked_keys)
         self.snapshot = self.store.read()
         self.prepared = self.service.assembly_context(self.snapshot, warn=True)
@@ -69,10 +99,17 @@ class ManagedAssemblyPlan:
         from jiuwen_memory.api.managed_configuration import ManagedConfiguration
 
         self.validate_version()
-        self.source = ModelRuntimeSource(fallback, self.prepared, self.snapshot.version)
+        self.source = ModelRuntimeSource(
+            fallback, self.prepared, self.snapshot.version,
+            host_managed=self.host_managed,
+        )
         self.service.bind_runtime(self.source)
         self.configuration = ManagedConfiguration(self.service, self.authorize)
         return self.source
+
+    def bind_host_extractor(self, ctx):
+        if self.source.host_managed and supports_host_feature(ctx, "extractor", "host_switchable"):
+            ExtractorProducer.put("default", _HostExtractor(ctx, self.source), ctx=ctx)
 
     def finalize(self, ctx):
         from jiuwen_memory.common.llm.base import LlmProducer

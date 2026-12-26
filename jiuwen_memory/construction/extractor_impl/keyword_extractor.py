@@ -173,7 +173,7 @@ class KeywordExtractor(Extractor):
 # -- 注册到 ExtractorProducer（实现自注册，新增无需改 producer/build_kernel） -------- #
 
 
-@ExtractorProducer.register("keyword")
+@ExtractorProducer.register("keyword", config_inspectors={"host_switchable": lambda _: True})
 def _build(config):
     return KeywordExtractor(
         ChunkerProducer.dep(config, default="fixed_window"),

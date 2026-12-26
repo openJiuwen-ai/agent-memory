@@ -62,7 +62,9 @@ class HashingEmbedder(Embedder):
 
 
 
-@EmbedderProducer.register("hashing")
+@EmbedderProducer.register("hashing", config_inspectors={
+    "vector_identity": lambda config: ("hashing", config.get("embedder_dim", 64)),
+})
 def _build(config):
     # Tokenizer 经 TokenizerProducer 自取（缺省 whitespace），与索引/查询侧共享同一实例 → 同词表。
     tokenizer = TokenizerProducer.dep(config, default="whitespace")

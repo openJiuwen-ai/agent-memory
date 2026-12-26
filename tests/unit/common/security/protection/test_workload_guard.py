@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import ExitStack
 
 import pytest
 
@@ -62,10 +63,13 @@ def test_acquire_never_blocks() -> None:
     assert result == [False]
 
 
-def test_over_release_does_not_inflate_the_budget() -> None:
-    """acquire 失败后误 release 不能凭空造出槽位，否则预算上限被悄悄突破。"""
+def test_over_release_does_not_inflate_the_budget(caplog) -> None:
+    """越界归还须记录错误，保留原异常和并发上限。"""
     guard = SemaphoreWorkloadGuard(1)
-    guard.release()  # 越界 release：记录但不抛
+    with pytest.raises(RuntimeError, match="request failed"), ExitStack() as stack:
+        stack.callback(guard.release)
+        raise RuntimeError("request failed")
+    assert "WorkloadGuard release 越界" in caplog.text
     assert guard.acquire() is True
     assert guard.acquire() is False
 

@@ -24,6 +24,7 @@ import sqlite3
 import struct
 from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -55,7 +56,8 @@ from jiuwen_memory.common.type_def import (
     Temporal,
 )
 from jiuwen_memory.common.type_def.filter import and_merge
-from jiuwen_memory.storage.shadow import DocumentShadowIndex
+from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
+from jiuwen_memory.storage.shadow import DocumentShadowIndex, ShadowIndexProducer
 from jiuwen_memory.storage.shadow_impl import sqlite_shadow_index
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import (
     SqliteDocumentShadowIndex,
@@ -276,6 +278,26 @@ def test_compile_system_filters_or_with_unconstrained_child_is_abandoned() -> No
 
 
 # -- 建表 DDL 与向量编码 ----------------------------------------------------- #
+
+
+def test_vector_probe_distinguishes_missing_directories_from_file_parent(tmp_path, monkeypatch):
+    root = tmp_path / "memory"
+    db = root / ".shadow" / "shadow.db"
+    config = ComponentConfig({"db_path": str(db)}, AssemblyContext(), "sqlite", "default")
+    probe = ShadowIndexProducer.inspect_config("sqlite", "vector_index_probe", config)
+    original_stat = Path.stat
+
+    def windows_stat(path, *, follow_symlinks=True):
+        # Windows reports ERROR_PATH_NOT_FOUND for both cases below.
+        if root in path.parents:
+            raise FileNotFoundError(path)
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", windows_stat)
+    assert probe() is False
+    assert not root.exists()
+    root.touch()
+    assert probe() is None
 
 
 def test_build_schema_skips_vec_table_in_degraded_mode() -> None:

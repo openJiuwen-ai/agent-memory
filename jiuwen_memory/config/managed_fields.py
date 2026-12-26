@@ -7,11 +7,12 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import urlsplit
 
 from jiuwen_memory.common.bootstrap import register_plugins
 from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.config.binding import valid_model_url
 from jiuwen_memory.config.context import AssemblyContext, ComponentConfig
 from jiuwen_memory.config.keys import resolve_instance_namespace
 
@@ -66,6 +67,17 @@ def apply_assembly_overrides(
     return AssemblyContext(globals=globals_, namespaces=namespaces)
 
 
+def supports_host_feature(context, namespace, feature, instance="default"):
+    """Only plugins that declare the requested host capability may opt in."""
+    spec = context.lookup(namespace, instance)
+    component = ComponentConfig(dict(spec.params), context, spec.target, instance)
+    try:
+        producer = Factory.for_namespace(namespace)
+        return producer.inspect_config(spec.target, feature, component) is True
+    except ValidationError:
+        return False
+
+
 class ManagedFields:
     """可信装配方显式提供实际引用，未知插件和凭据不会成为可写字段。"""
 
@@ -75,6 +87,7 @@ class ManagedFields:
         llm_instances: Sequence[str],
         *,
         url_allowed: Callable[[str], bool] | None = None,
+        host_managed: bool = False,
     ) -> None:
         register_plugins()
         self._context = context
@@ -92,7 +105,14 @@ class ManagedFields:
         self._shared_names = frozenset(shared_names)
         for instance in dict.fromkeys(llm_instances):
             spec = context.lookup("llm", instance)
-            if not self._supports_target(spec.target, instance):
+            if host_managed:
+                supported = (
+                    supports_host_feature(context, "llm", "host_managed_model", instance)
+                    or supports_host_feature(context, "llm", "requires_host_llm_binding", instance)
+                )
+            else:
+                supported = self._supports_target(spec.target, instance)
+            if not supported:
                 continue
             self._targets[instance] = spec.target
             self.fields[f"llm.{instance}.target"] = AssemblyField("llm", instance, "target")
@@ -164,22 +184,9 @@ class ManagedFields:
             elif parameter == "llm_base_url":
                 if not isinstance(value, str):
                     raise ValidationError("model URL must be a string")
-                try:
-                    parsed = urlsplit(value)
-                    hostname = parsed.hostname
-                    parsed.port  # 非法端口应视为校验失败
-                except ValueError as exc:
-                    raise ValidationError("model URL is invalid") from exc
-                has_extra_parts = any((
-                    parsed.username is not None, parsed.password is not None,
-                    parsed.query, parsed.fragment,
-                ))
-                valid_url = (
-                    parsed.scheme in {"http", "https"} and bool(hostname) and not has_extra_parts
-                )
-                if not valid_url or (
-                    self._url_allowed is not None and not self._url_allowed(value)
-                ):
+                if not valid_model_url(value):
+                    raise ValidationError("model URL is invalid")
+                if self._url_allowed is not None and not self._url_allowed(value):
                     raise ValidationError("model URL is not permitted by the host")
             elif parameter in {"llm_temperature", "llm_timeout"}:
                 is_number = isinstance(value, int | float) and not isinstance(value, bool)

@@ -579,6 +579,25 @@ def _ensure_private_scope_index(conn: sqlite3.Connection) -> None:
         raise
 
 
+def resolve_shadow_db_path(
+    config_source, db_path: str | None, markdown_root: str | None, namespace: str = "shadow_index",
+) -> str:
+    """索引连接与只读探测共用路径。显式数据库路径优先，否则跟随 Markdown 根目录。"""
+    from jiuwen_memory.config.binding import resolve_connection_url
+
+    live = resolve_connection_url(
+        config_source, namespace=namespace, field="db_path", fallback=db_path,
+    )
+    if live:
+        return live
+    root = resolve_connection_url(
+        config_source, namespace="markdown_store", field="root", fallback=markdown_root,
+    )
+    if root:
+        return os.path.join(root, "memory", ".shadow", "shadow.db")
+    return db_path or "memory/.shadow/shadow.db"
+
+
 class SqliteDocumentShadowIndex(DocumentShadowIndex):
     """文档场景影子索引的 SQLite + sqlite-vec 实现（支持降级）。
 
@@ -662,43 +681,10 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         return resource_path_key("sqlite", path)
 
     def _resolved_db_path(self) -> str:
-        """解析 db_path：
-
-        1. ``shadow_index.db_path`` 显式配置（最高优先级，覆盖一切）
-        2. ``markdown_store.root`` 派生：``{markdown_root}/memory/.shadow/shadow.db``
-           （md 与影子索引同根伴生，影子索引是 md 的机器索引，物理位置应跟随 md 根目录下
-           的 memory/ 子目录——root 顶层只留 USER.md，其余结构含 .shadow 整体收进 memory/）
-        3. 构造期 fallback（兜底，当 markdown root 也未配置时）
-
-        优先级 2 让 db 自动跟随 markdown 根目录移动而无需重复配置——
-        用户只配 ``markdown_store.root`` 一处，shadow db 自动落其 ``memory/.shadow/`` 子目录。
-        """
-        from jiuwen_memory.config.binding import resolve_connection_url
-
-        # 1. 显式 db_path：优先 config_source 晚绑定，回退构造期 build params 的 db_path。
-        #    构造期 fallback 为 None 时表示未显式配（_build 用 cfg_get 读不到 db_path 传 None），
-        #    走第 2 级 markdown_root 派生。
-        live = resolve_connection_url(
-            self._config_source,
-            namespace=self._config_namespace,
-            field="db_path",
-            fallback=self._fallback_db_path,
+        return resolve_shadow_db_path(
+            self._config_source, self._fallback_db_path, self._fallback_markdown_root,
+            self._config_namespace,
         )
-        if live:
-            return live
-        # 2. 未显式配 db_path → 从 markdown_store.root 派生
-        # 优先 config_source 晚绑定的 markdown root（生产环境 root 可能来自外部配置中心），
-        # 查不到回退装配期从 build params 跨 namespace 读到的 root
-        markdown_root = resolve_connection_url(
-            self._config_source,
-            namespace="markdown_store",
-            field="root",
-            fallback=self._fallback_markdown_root,
-        )
-        if markdown_root:
-            return os.path.join(markdown_root, "memory", ".shadow", "shadow.db")
-        # markdown root 也未配 → cwd 下 memory/.shadow/shadow.db 兜底（极少见：未配 markdown_store）
-        return self._fallback_db_path or "memory/.shadow/shadow.db"
 
     def _ensure_conn(self) -> sqlite3.Connection:
         """按当前 ``db_path`` 惰性打开连接；路径变化则重建。调用方须已持 ``_lock``。
@@ -2159,18 +2145,7 @@ def _has_indexed_documents(path: Path) -> bool:
         return bool(table and db.execute("SELECT 1 FROM memory_unit LIMIT 1").fetchone())
 
 
-@ShadowIndexProducer.register(
-    "sqlite",
-    config_inspectors={
-        "document_probe": lambda config: _has_indexed_documents,
-        "at_rest_locations": lambda config: {
-            "db_path": AtRestLocation(
-                config.get("db_path"), requires_declaration=config.get("db_path") != ":memory:"
-            )
-        }
-    },
-)
-def _build(config):
+def _shadow_settings(config):
     from jiuwen_memory.common.security.privacy.base import privacy_enabled
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 
@@ -2189,20 +2164,72 @@ def _build(config):
             "exception msg: %s",
             e,
         )
-    # embedder 可选（降级）：config 显式配了 embedder 才注入，否则传 None → 降级模式。
-    # 不用 dep(default=...) 是因为 default=None 会抛 ValidationError（dep 无 default 报错），
-    # 这里要的是"未配就 None"而非"未配就报错"。
-    embedder = None
-    if "embedder" in config.params:
-        embedder = EmbedderProducer.dep(config)
     db_path = Factory.cfg_get(config, "db_path", None)
-    config_source = ConfigSourceProducer.get_cached("default")
+    config_source = ConfigSourceProducer.get_cached("default", ctx=config.ctx)
     if privacy_enabled(config):
         config_source = None
         if db_path and db_path != ":memory:":
             db_path = os.path.abspath(db_path)
         if markdown_root:
             markdown_root = os.path.abspath(markdown_root)
+    return db_path, markdown_root, config_source
+
+
+def _shadow_db_exists(path: Path) -> bool | None:
+    try:
+        path.stat()
+        return True
+    except FileNotFoundError:
+        # Windows 在父路径为普通文件时也报路径不存在。用 lstat 避免跳过悬空链接。
+        for entry in (path, *path.parents):
+            try:
+                entry.lstat()
+            except FileNotFoundError:
+                continue
+            return False if entry != path and entry.is_dir() else None
+        return None
+
+
+def _vector_index_probe(config):
+    db_path, root, source = _shadow_settings(config)
+    path = Path(resolve_shadow_db_path(source, db_path, root))
+
+    def probe():
+        try:
+            exists = _shadow_db_exists(path)
+            if exists is not True:
+                return exists
+            uri = path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+                return db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+                ).fetchone() is not None
+        except (sqlite3.Error, OSError, ValueError):
+            return None
+
+    return probe
+
+
+@ShadowIndexProducer.register(
+    "sqlite",
+    config_inspectors={
+        "document_probe": lambda config: _has_indexed_documents,
+        "vector_index_probe": _vector_index_probe,
+        "at_rest_locations": lambda config: {
+            "db_path": AtRestLocation(
+                config.get("db_path"), requires_declaration=config.get("db_path") != ":memory:"
+            )
+        }
+    },
+)
+def _build(config):
+    db_path, markdown_root, config_source = _shadow_settings(config)
+    # embedder 可选（降级）：config 显式配了 embedder 才注入，否则传 None → 降级模式。
+    # 不用 dep(default=...) 是因为 default=None 会抛 ValidationError（dep 无 default 报错），
+    # 这里要的是"未配就 None"而非"未配就报错"。
+    embedder = None
+    if "embedder" in config.params:
+        embedder = EmbedderProducer.dep(config)
     return SqliteDocumentShadowIndex(
         db_path,
         embedder=embedder,

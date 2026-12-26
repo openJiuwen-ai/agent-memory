@@ -59,7 +59,7 @@
 | `store_manager_impl/` | 管理面实现目录；`CompositeStoreManager` 以 `composite` target 自注册。双入口：`__init__` 收已构造的 Store 实例（手工/测试），`from_config` 从配置内部构造九类 Store 与全部命名数据面（装配路径，`_build` 即其一行封装）。含 `_AuthorizedStoreProxy` + ENTITY 专用的 `_AuthorizedEntityStoreProxy` 授权代理、九类端口全量聚合、分片装配校验 `_validate_shard_support`、拓扑登记 `_register_shard_topology`、定位器装配期绑定 `_bind_shard_locators`、连接预算汇总 `_validate_connection_budget`、`_build_domain_stores`（`domain_stores` 段逐套装配，`default` 必建且是命名实例的 overlay base）。**manager 段 params 不承载数据面配置**：端口来自命名空间聚合，数据面参数全在 `domain_stores.<name>` |
 | `domain_store_impl/` | 数据面实现目录；`CompositeDomainStore`（`recallers` property + `bind_recallers` 手工接线口 + `for_manager(manager, config)` 供 manager 装配期直接构造——profile 派生、召回路组装与绑定一次完成；真源 KV 端口名由装配期指名，非硬编码 default）、`_assemble_recallers`（F06 内收设计）与**召回路全家**：契约 `recaller.py`（`Recaller` + `RecallerProducer`，`TOP_NAME=recaller`）+ 实现 `keyword_recaller.py` / `vector_recaller.py` / `graph_recaller.py` + 共用的 `unit_aggregation.py`（chunk→unit MaxP 归并）。Recaller 是数据面内部件而非检索层算子，不继承 `RetrievalOperator`（F07） |
 | `markdown.py` / `shadow.py` | 文档视图与机器真源接口及 Producer；local Markdown 与 SQLite shadow 可选装配并成对声明 `PROJECT_SHARED_MEMORY`，装配器仅在两端都声明且文档写入开启时开放项目共享写入与召回。群体长期文档及项目日记的可逆目录映射在 `markdown_impl/_md_path.py` |
-| `shadow_impl/sqlite_shadow_index.py` | SQLite 文档影子索引，保存记忆类别与 Markdown 相对路径 |
+| `shadow_impl/sqlite_shadow_index.py` | SQLite 文档影子索引，保存记忆类别与 Markdown 相对路径。实际连接和只读探测共用 `resolve_shadow_db_path`，显式数据库路径优先于 Markdown 根目录派生路径 |
 | `sync_gate.py` | 同进程根目录与索引资源锁、资源写窗口计数；完整文档修改/补偿与对账共用，独立资源可并行 |
 | `watchdog.py` / `watchdog_impl/` | 文件监听公共生命周期；LocalWatchdog 停止准入后通过线程条件等待已进入 shadow 的工作，排队旧代不再访问依赖；不等待调用方 loop 恢复协程 |
 | `bootstrap.py` | 统一触发普通 Store、独立 PrivacyStore、watchdog 与 Storage 实现注册 |
@@ -84,6 +84,10 @@
 保留至结果确认。真源删除成功后才 discard，失败不提前撤销，索引层不重复维护关联。
 
 ## 行为铁律
+
+- SQLite 影子索引通过 `vector_index_probe` 返回只读探测函数，复用写入侧路径解析。
+  仅在确认文件或向量表不存在时报告空索引。文件缺失时须确认最近的已存在祖先是目录，
+  父路径为普通文件、链接悬空、路径无法核实或数据库读取失败时报告未知。
 
 - 本地 Markdown 按 `memory_class` 选文件。仅可信的个人文档日志导入使用 `t_message` 的日历日期，缺失时回落写入日，不从正文、`source_key` 或 `t_event` 推测日志路径。
 

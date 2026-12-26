@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -494,6 +494,16 @@ samples 的每项为上述 Proof 字段；返回体不含事件正文、密钥�
 `InMemoryKeyStore.restore_user_key(actor, api_key)` 仅供受信宿主在启动时恢复已核对的本地用户凭据。它校验单一组织内的用户身份和密钥格式，复用签发时的 Argon2id 注册路径，固定角色为 USER。重复指纹（含已撤销记录）、角色冲突、agent 身份或包含资源维度的身份均拒绝。该方法不对远程调用开放，不修改 `PrincipalKeyStore` 抽象契约。
 
 ## 企业版 HTTP 记忆
+
+受管 Pod 的 8137 仅供 AgentServer 使用。配置控制面独立监听 8138，只允许 Runtime 访问。
+部署通过 NetworkPolicy 隔离来源。控制请求与对账使用独立的 Bearer 令牌
+`AGENT_MEMORY_CONTROL_TOKEN`，受管模式缺少令牌或与 `JIUWEN_MEMORY_API_KEY` 相同时拒绝启动。
+控制面凭据不授予数据访问权。状态和错误响应不得包含模型密钥或完整连接。PVC 上的期望与
+已验证快照以 Pod 名称绑定加密上下文。版本与恢复语义见 [S08](S08-config.md#受管宿主快照)。
+
+受管宿主复用已装配的 `WorkloadGuard`，通过 `active`、`reconfigure()`、`drain()` 统计在途、
+调整预算与等待排空。`RateLimiter.bucket_defaults()` 返回可原地调整的桶参数，缺省为 None。
+只有 `allows_bucket_override()` 明确允许时才可临时替换限流策略。限流参数与配置撤销规则见 S08。
 
 受隔离的企业版入口使用 `trusted` 和部署级 `gateway_key`。先校验 Bearer 凭据，再登记用户。
 密钥只验证上游服务，轮换不改变数据归属。缺少密钥时拒绝启动，缺少或错误的请求凭据返回 401。

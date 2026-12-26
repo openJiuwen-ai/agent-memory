@@ -60,6 +60,19 @@ class WorkloadGuard(ABC):
     def max_concurrent(self) -> int:
         """预算上限，供诊断与启动期日志展示。"""
 
+    @property
+    def active(self) -> int:
+        """Managed hosts require a count of outstanding admissions."""
+        raise NotImplementedError
+
+    def reconfigure(self, limit: int) -> None:
+        """Change the budget without revoking admissions already granted."""
+        raise NotImplementedError
+
+    def drain(self) -> None:
+        """Wait for all admitted work after the host stops admitting requests."""
+        raise NotImplementedError
+
     def supports_distributed_budget(self) -> bool:
         """本实现的预算是否**跨副本共享**（安全能力 F04 §Protection §分布式部署）。
 

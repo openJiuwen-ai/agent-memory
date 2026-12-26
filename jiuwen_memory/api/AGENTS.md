@@ -115,7 +115,8 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
   一个用户归属主体时，该用户本人可 `get` 本空间的系统经验。此例外仅适用于点读。
 
 - **内核配置装配**：默认 AgentEngine 的依赖继承和运行模式选择由内核装配入口处理，
-  规则见 S08。独立安全 Runtime 和纯配置读取沿用通用数据合并。
+  JiuwenSwarm EE 镜像通过 `_merge_kernel_config` 复用同一规则解析部署依赖，见 S08。
+  独立安全 Runtime 和纯配置读取沿用通用数据合并。
 
 - **明文拒绝边界**：加密读取遇到明文沿原 BackendError 异常契约失败，跨空间部分失败不能吞掉专用拒绝信号。MemoryAPI 签名、返回类型与公共导出不增加迁移或错误结果类型；维护工具独立位于 deploy/migration，不在 API、启动或后台读取中执行。
 
@@ -398,3 +399,11 @@ LocalMemoryAPI 的 add/add_async 与 batch_add 路径在鉴权后调用视频资
 视频资源宿主工厂与原生 Runtime 均经 VideoResourceProducer 配置装配；API 不直接构造 VideoLibrary。
 
 可信宿主使用 open_instance_overlay 打开独立模型覆盖库，借用 _document_index_probe 检查固定文档索引是否已有记忆。接入层不直接构造存储后端。
+
+`resolve_deployment_context()` 对外提供与装配根一致的依赖合并结果。
+`validate_collective_input()` 统一校验群体来源与正文、附件、模态、接续参数的互斥规则。
+`ManagedAssemblyPlan` 根据宿主的 `host_managed` 标记配置源。装配根将同一源绑定到宿主、
+调度器及摄入任务的 `job_scope`。声明 `host_switchable` 的部署抽取器按固定的请求视图
+与 LLM 抽取器切换。内置群体抽取器在缺少真实模型时明确拒绝，显式日记不调用抽取器。
+受管宿主允许以 Anthropic 为部署基线热绑定模型。普通 Portal 保持原有模型列表，不启用宿主快照下发。
+见[Pod 级配置下发](../../docs/features/config/F03-pod-level-config-delivery.md)。

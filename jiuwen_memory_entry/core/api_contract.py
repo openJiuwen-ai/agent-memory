@@ -17,7 +17,7 @@ import inspect
 import json
 import types
 import typing
-from collections.abc import Awaitable, Mapping, Sequence, Set
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
 from datetime import datetime
 from enum import Enum
 from functools import cache
@@ -213,7 +213,8 @@ async def _await_api_result(result: Awaitable[Any]) -> Any:
 
 
 def invoke_api(
-    api: Any, verb: str, payload: Any, security: Any, *, allow_internal: bool = False
+    api: Any, verb: str, payload: Any, security: Any, *, allow_internal: bool = False,
+    check_request: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> Any:
     """Call the same-named MemoryAPI method and serialize its original result.
 
@@ -232,6 +233,8 @@ def invoke_api(
             "method": verb, "fields": sorted(payload) if isinstance(payload, dict) else [],
         }, level=TraceLevel.DEBUG)
         arguments = parse_request(verb, payload, allow_internal=allow_internal)
+        if check_request is not None:
+            check_request(verb, arguments)
         if verb == "submit_ingest" and arguments["source"] == "video":
             _prepare_work_video(api, arguments, security)
         result = getattr(api, verb)(**arguments, security=security)

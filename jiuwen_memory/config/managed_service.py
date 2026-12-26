@@ -22,7 +22,7 @@ from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.types import SecretValue, reveal_secret
 from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.config.context import ComponentConfig
-from jiuwen_memory.config.managed_fields import apply_assembly_overrides
+from jiuwen_memory.config.managed_fields import apply_assembly_overrides, supports_host_feature
 from jiuwen_memory.config.overlay_store import OverlaySaveResult
 
 _LOG = get_logger(__name__)
@@ -370,6 +370,27 @@ class ManagedConfigService:
             )
             self._validate_context(context)
             return self._source.use_request_model(context, "default")
+
+    def publish_host(self, model, values, persist, *, retired=None):
+        """Publish a managed host's complete connection independently of Portal overrides."""
+        with self._lock:
+            context = self._base
+            if model and model["enabled"]:
+                changes = {
+                    "llm.default.params.llm_" + name: model[name]
+                    for name in ("model", "base_url", "api_key")
+                }
+                self._fields.validate(changes)
+                changes["llm.default.target"] = model["target"]
+                context = apply_assembly_overrides(context, changes, self._fields.fields)
+                if not supports_host_feature(context, "llm", "host_managed_model"):
+                    raise ValidationError("unsupported LLM target")
+                self._validate_context(context)
+            if not self._source.apply(
+                context, self._source.version + 1, persist=persist, values=values,
+                retired_out=retired,
+            ):
+                raise ValidationError("configuration not applied")
 
     def update_defaults(self, changes: Mapping[str, Any], *, persist=None):
         """更新宿主提供的完整模型连接；用户覆盖保留，默认凭据不另行落库。"""

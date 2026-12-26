@@ -27,7 +27,8 @@ bash "$dir/smoke.sh" "$image"
 
 镜像内置 [config.example.yml](config.example.yml)，使用 `trusted`。启动时从环境绑定 `gateway_key`，未提供密钥则拒绝启动。
 非空的 `/tmp/agent-memory-config.yml` 原样覆盖默认配置，须选用 `trusted`，网关密钥由部署环境提供，不写入配置文件。配置为空时使用内置的
-`echo`、`keyword` 和 64 维 `hashing`，可验证显式写入和检索。自动抽取需要返回结构化结果的模型。
+`echo`、`keyword` 和 64 维 `hashing`。普通写入的自动抽取默认使用 `keyword`。受管模式绑定
+LLM 后切换为模型抽取，解绑后恢复默认。群体自动抽取需要返回结构化结果的模型。
 数据卷挂载在 `/app/agent-memory/data`。旧版用户哈希名下的数据不会自动迁移。
 
 AgentServer 使用 `Authorization: Bearer <gateway_key>` 验证服务身份。密钥不参与数据分区。
@@ -59,3 +60,44 @@ http:
 该值只限制单次主检索。显式指定条数、主动搜索、画像和项目补召、Code、Team 均保持原行为。
 命中不足、去重或超时会减少可用记忆，额外的画像和文档也会影响最终注入条数。
 调大上限时请同时观察检索耗时和模型输入长度。详见[设计与兼容矩阵](../../docs/features/retrieval/F02-retrieval-threshold-topk-design.md#jiuwenswarm-ee-的-work-自动预取)。
+
+## 受管 Pod 的启动与更新
+
+企业版 full 部署通过独立 Secret 向 Runtime 和 Memory 注入 `AGENT_MEMORY_CONTROL_TOKEN`。该值必须与 `JIUWEN_MEMORY_API_KEY` 不同。设置 `AGENT_RUNTIME_URL`、`POD_NAME`、`POD_UID` 和 `AGENT_MEMORY_PVC=true|false` 后启用受管模式。受管模板使用内置装配配置，取消节点文件挂载。共享存储 Deployment 须使用已配置共享存储的镜像，默认本地存储镜像应配合 StatefulSet 和 PVC 使用。
+
+仅允许 Runtime 访问 Pod 的 8138 端口。三个接口均使用 `AGENT_MEMORY_CONTROL_TOKEN` 作为 Bearer 令牌。
+
+| 接口 | 用途 |
+|---|---|
+| `GET /internal/v1/config/schema` | 读取镜像支持的受管字段与默认段，首次装配前即可用 |
+| `GET /internal/v1/config/status` | 查询 `schema_hash`、向量基线、版本、待重启字段和在途计数 |
+| `POST /internal/v1/config/apply` | 应用 Runtime 合并后的整份快照 |
+
+首次安装后在管理台「记忆管理」发布集群默认配置，装配成功后 8137 的 `/healthz` 才会就绪。运行中每 30 秒与 Runtime 对账。重启前应确认在途请求及活跃后台任务均为零，K8s 终止宽限期为 330 秒。详见[配置规约](../../docs/specs/S08-config.md)。
+
+冷启首先向 `AGENT_RUNTIME_URL` 下的 `/api/v1/config-plane/reconcile` 上报状态。PVC 模式在
+`/app/agent-memory/data/.host` 保存加密快照，断链 15 秒后可用上次完整启动成功的配置恢复。
+待重启版本已接受的热更设置一并恢复，状态仍为 `restart_required`。
+新配置启动失败时回退保留模型禁用限制，检查 `apply_state=apply_failed` 和实际生效版本。
+无 PVC 的实例断链时保持未就绪，等待 Runtime 下发。
+
+绑定向量模板前，确认写入索引、查询解析器和去重组件均配置 `params.embedder: default`。
+文档模式检查 `shadow_index.default`。设置 `write_document: false` 时检查引擎和演进组件
+引用的 `constructor`，无需声明影子索引。模板沿用部署的 TLS、CA 证书、超时和重试设置。
+引用其他实例、内联向量模型或缺少该引用时，受管装配会拒绝绑定。未绑定时可沿用具名模型。
+撤销并发或限流设置时，每个 Pod 恢复本地安全组件的部署策略。令牌桶沿用部署的 `max_tracked`。
+部署为 `unlimited` 时，下发容量或补充速率可临时启用令牌桶，未提供的另一项取 Schema 默认值。
+使用自定义限流器时请省略这两个字段，否则整份快照会被拒绝。检索器局部的
+`rerank_enabled` 优先于全局部署值，显式下发的开关在重启后生效。
+省略 `auto_extract` 和 `memory_types` 时，分别沿用部署的 `globals.auto_extract` 和检索器
+`params.memory_types`。显式下发 `memory_types: []` 可清除这项白名单。
+
+受管 Pod 使用 `http_json` 时，即使网关请求体不传模型名，也须通过 `embedder_model` 或
+对应 ConfigSource 的 `model` 声明稳定模型名。默认实例读取 `embedder.model`，具名实例读取
+`embedder.<实例名>.model`，显式设置 `config_namespace` 时读取该命名空间的 `model`。
+无法确定向量身份时，受管数据入口保持未就绪。
+
+本地 SQLite 按 `memory_vec` 表是否存在上报索引状态。外部存储在接管前核实索引和部署的
+Embedder 身份，设置 `AGENT_MEMORY_VECTOR_INDEX=true|false`。未提供时上报未知，管理端会阻止
+无法核实的首次接管。切换向量模型或维度需先完成历史索引迁移。旧快照未记录部署默认
+向量身份时，首次升级须保持原提供方、模型和维度，在线装配成功后再变更部署配置。

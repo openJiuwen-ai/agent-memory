@@ -321,8 +321,8 @@ def runtime_at(path):
     )
 
 
-@pytest.fixture
-def clients(monkeypatch):
+@pytest.fixture(name="clients")
+def fake_clients(monkeypatch):
     import openai
 
     created = []
@@ -511,3 +511,74 @@ def test_host_default_updates_preserve_explicit_endpoint_and_restore(
         assert reply() == "fourth"
     finally:
         runtime.close()
+
+
+def test_retired_model_close_does_not_block_new_requests():
+    from jiuwen_memory.common.bootstrap import register_plugins
+    from jiuwen_memory.config.context import AssemblyContext
+    from jiuwen_memory.config.model_runtime import ManagedLLM, ModelRuntimeSource
+
+    register_plugins()
+    context = AssemblyContext.from_dict({"llm": {"default": "echo"}})
+    source = ModelRuntimeSource(None, context, 1, host_managed=True)
+    closing, release = Event(), Event()
+
+    def slow_close():
+        closing.set()
+        assert release.wait(5)
+
+    source.models["default"] = [ManagedLLM(source, SimpleNamespace(close=slow_close))]
+
+    def replace_model():
+        with source.pin(background=True):
+            assert source.apply(context, 2)
+
+    def new_request():
+        with source.pin():
+            return source.version
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        job = pool.submit(replace_model)
+        try:
+            assert closing.wait(2)
+            assert pool.submit(new_request).result(timeout=2) == 2
+            assert source.tasks == 1
+        finally:
+            release.set()
+            job.result(timeout=2)
+            source.close()
+    assert source.tasks == 0
+
+
+def test_pinned_request_includes_late_handles_and_isolates_background(clients):
+    from jiuwen_memory.common.bootstrap import register_plugins
+    from jiuwen_memory.config.context import AssemblyContext
+    from jiuwen_memory.config.model_runtime import ModelRuntimeSource
+
+    def context(model):
+        params = dict(llm_model=model, llm_api_key="test-key", llm_base_url="https://test.invalid")
+        spec = {"target": "openai", "params": params}
+        return AssemblyContext.from_dict({"llm": {"default": spec}})
+
+    register_plugins()
+    source = ModelRuntimeSource(None, context("old"), 1, host_managed=True)
+    try:
+        with source.pin():
+            handle = source.build_model("default")
+            assert handle.chat([]) == "old"
+            first = clients[0][-1]
+            assert source.apply(context("new"), 2, values={"host.recall_max": "11"})
+            late = source.build_model("default")
+            assert source.fetch("host.recall_max") is None
+            assert source.fetch("llm.model") == "old"
+            assert handle.chat([]) == late.chat([]) == "old"
+            with source.pin(background=True):
+                assert source.tasks == 1
+                assert source.fetch("host.recall_max") == "11"
+                assert handle.chat([]) == late.chat([]) == "new"
+            assert not source.tasks and not first.closed
+            assert handle.chat([]) == "old"
+        assert first.closed and late.chat([]) == "new"
+    finally:
+        source.close()
+    assert all(client.closed for client in clients[0])

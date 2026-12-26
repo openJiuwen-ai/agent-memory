@@ -21,7 +21,7 @@ RUN UV_HTTP_TIMEOUT=300 uv pip install --system --no-cache \
     ${PIP_EXTRA_ARGS}
 
 COPY docker/jiuwenswarm-ee/start.sh docker/jiuwenswarm-ee/update_conf.py \
-     docker/jiuwenswarm-ee/config.example.yml docker/jiuwenswarm-ee/serve.py docker/jiuwenswarm-ee/
+     jiuwen_memory/config/config.example.yml docker/jiuwenswarm-ee/serve.py docker/jiuwenswarm-ee/
 RUN chmod 0755 docker/jiuwenswarm-ee/start.sh
 
 ENV HOME=/home/app \
@@ -32,6 +32,6 @@ ENV HOME=/home/app \
 USER 1000:1000
 # Check optional backends with the interpreter and user that start the service.
 RUN /usr/local/bin/python3 -B -c "from anthropic import AsyncAnthropic; from pymysql import connect"
-EXPOSE 8137
-STOPSIGNAL SIGINT
+EXPOSE 8137 8138
+STOPSIGNAL SIGTERM
 CMD ["/app/agent-memory/docker/jiuwenswarm-ee/start.sh"]
