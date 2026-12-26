@@ -412,7 +412,10 @@ class _Registry:
             candidates.sort(key=lambda source: source.instance_id != access.preferred_instance)
         if not candidates:
             return _OFFLINE
-        if verb in CONFIG_VERBS:
+        video_settings = (
+            verb == "video_resources" and payload.get("path") == "/v1/portal-videos/settings"
+        )
+        if verb in CONFIG_VERBS or video_settings:
             eligible = {}
             for source in candidates:
                 eligible.setdefault(source.instance_id, []).append(source)

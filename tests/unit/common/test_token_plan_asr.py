@@ -85,6 +85,25 @@ def test_token_plan_does_not_silently_accept_malformed_results(payload):
         module.parse_segments(payload, 0)
 
 
+@pytest.mark.parametrize("status, reason", [
+    (401, "auth"), (403, "auth"), (404, "endpoint"), (408, "timeout"),
+    (429, "limit"), (500, "failed"),
+])
+def test_asr_http_error_is_a_public_code(tmp_path, monkeypatch, status, reason):
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"synthetic")
+    monkeypatch.setattr(module, "_split_audio_to_chunks", lambda *a, **kw: [(audio, 0)])
+    transport = httpx.MockTransport(lambda request: httpx.Response(status, text="private"))
+    client = httpx.Client(transport=transport)
+    monkeypatch.setattr(module.httpx, "Client", lambda **kwargs: client)
+    asr = module.TokenPlanVideoAsr(
+        model_name="test-asr", base_url="https://example.test/api/v1", api_key="test-secret",
+    )
+    with pytest.raises(BackendError) as error:
+        asr.transcribe(audio, language=None, chunk_seconds=15)
+    assert str(error.value) == f"video_asr_{reason}"
+
+
 @pytest.mark.parametrize("silence", [True, False])
 def test_token_plan_skips_only_explicit_no_words_chunks(tmp_path, monkeypatch, silence):
     audio = tmp_path / "audio.wav"

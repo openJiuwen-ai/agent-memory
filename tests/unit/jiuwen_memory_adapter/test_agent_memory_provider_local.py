@@ -54,6 +54,7 @@ def test_local_close_tool_passes_completion_to_the_current_host_turn(monkeypatch
 class FakeService:
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
+        self.last_options: dict | None = None
         self.leases = set()
         self.response = [200, {"view": {"items": [{"unit_id": "u1"}]}}]
 
@@ -61,6 +62,7 @@ class FakeService:
         self.response[:] = (status, body)
 
     def post(self, path, payload, **kwargs):
+        self.last_options = kwargs
         self.calls.append((path, payload))
         return tuple(self.response)
 
@@ -358,13 +360,17 @@ def test_prefetch_sends_project_duty_and_top_k():
 
 
 def test_generated_turn_id_is_reused_by_sync_turn():
+    from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT
+
     client = _client()
     asyncio.run(
         client.prefetch_local("q", project="p", duty="general", top_k=10, session_id="s1")
     )
     turn_id = client._turn_id
     assert turn_id
+    assert client._service.last_options == {}
     asyncio.run(client.sync_turn_local("user", "assistant", session_id="s1"))
+    assert client._service.last_options == {"timeout": SYNC_REQUEST_TIMEOUT}
     path, payload = client._service.calls[-1]
     assert path == "/local/hook/capture"
     assert payload["turn_id"] == turn_id
@@ -635,7 +641,7 @@ def test_local_service_call_does_not_retry_a_read_timeout():
 
     class TimedOutService:
         @staticmethod
-        def post(path, payload):
+        def post(path, payload, **kwargs):
             raise ServiceUnavailable("memory service timed out") from TimeoutError(
                 "read timed out"
             )
@@ -655,7 +661,7 @@ def test_local_service_call_does_not_retry_a_malformed_response():
 
     class MalformedService:
         @staticmethod
-        def post(path, payload):
+        def post(path, payload, **kwargs):
             try:
                 raise ValueError("invalid response JSON")
             except ValueError as exc:

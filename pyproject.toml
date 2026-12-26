@@ -159,7 +159,8 @@ exclude = [
 "jiuwen_memory.construction" = ["prompts.yaml"]
 "jiuwen_memory_adapter.continuity" = ["skills/*/SKILL.md"]
 "jiuwen_memory_entry.portal" = [
-    "index.html", "video.js", "video.css", "video-preview.js", "assets/agent-*.png", "assets/agent-logos-NOTICE.txt",
+    "index.html", "video.js", "video.css", "video-preview.js", "video-select.js",
+    "assets/provider-*.svg", "assets/agent-*.png", "assets/agent-logos-NOTICE.txt",
     "assets/overview-emblem.png", "assets/memory-empty.svg",
     "task_memory.js", "task_memory.css",
 ]

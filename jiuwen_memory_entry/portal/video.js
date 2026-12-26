@@ -42,12 +42,50 @@
   const textAdd = el('button', '＋ 添加视频');
   textAdd.hidden = true;
   $('refresh').insertAdjacentElement('afterend', textAdd);
+  const uploadHint = el('small', '', 'video-hint');
+  uploadHint.hidden = true;
+  uploadHint.id = 'video-upload-requirements';
+  $('browse-results').insertAdjacentElement('beforebegin', uploadHint);
+  textAdd.setAttribute('aria-describedby', uploadHint.id);
+  add.disabled = textAdd.disabled = true;
+
+  function uploadRequirement(caps) {
+    if (!caps?.available) return ui('当前宿主尚未启用视频资源。', 'Video is unavailable.');
+    const missing = caps.missing || [];
+    const models = [];
+    if (missing.includes('vision_disabled')) models.push(ui('视频理解', 'video understanding'));
+    if (missing.includes('asr_disabled')) models.push(ui('音频处理', 'audio transcription'));
+    if (models.length) return ui(
+      `请在「记忆 → 配置」中设置并启用${models.join('和')}模型，再添加视频。`,
+      `Configure and enable ${models.join(' and ')} in Memory settings before adding a video.`);
+    if (missing.includes('embedding')) return ui(
+      '请先配置 Embedding 模型并重启记忆服务，再添加视频。', 'Configure Embedding and restart Memory.');
+    if (caps.sdk_ingest) return ui('请通过 SDK 添加视频，当前页面可查看视频记忆。', 'Add videos through the SDK.');
+    if (!caps.upload_enabled) return ui('视频上传需要服务端安装 FFmpeg 和 ffprobe。', 'Install FFmpeg and ffprobe.');
+    if (!caps.parse_enabled) return ui(
+      '请在「记忆 → 配置」检查视频理解和音频处理模型是否已启用。', 'Check both media models in Memory settings.');
+    return '';
+  }
+
+  function syncUpload(caps) {
+    const reason = uploadRequirement(caps);
+    add.disabled = textAdd.disabled = !!reason;
+    add.title = textAdd.title = reason;
+    uploadHint.textContent = reason;
+    uploadHint.hidden = !caps?.available || !reason || viewMode === 'video';
+    hint.textContent = reason || '解析后保留片段图片与记忆，完整原视频在归档验证后释放。';
+    return !reason;
+  }
 
   async function call(path, method = 'GET', body) {
+    const instance = activeInstance;
     await browserReady;
     if (sessionExpired) throw new Error(ui('访问会话已失效，请重新打开 Portal。', 'Portal session expired.'));
     const headers = {'X-Memory-Portal-Browser': '1'};
     if(typeof portalSession!=='undefined'&&portalSession)headers['X-Memory-Portal-Session']=portalSession;
+    if (path === '/settings' && instance) {
+      headers['X-Memory-Portal-Instance'] = encodeURIComponent(instance);
+    }
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const response = await fetch(base + path, {method, headers,
       credentials: 'same-origin', ...(body !== undefined ? {body: JSON.stringify(body)} : {})});
@@ -66,12 +104,51 @@
     if(!capabilitiesPromise)capabilitiesPromise=call('/capabilities').then(value=>capabilities=value).finally(()=>{capabilitiesPromise=null;});
     return capabilitiesPromise;
   }
+  async function refreshUploadAvailability() {
+    capabilities = null;
+    try { syncUpload(await getCapabilities()); }
+    catch { syncUpload(null); }
+  }
   const statusName = value => ({uploading:'上传未完成', failed:'处理失败', pending:'等待解析',
     running:'正在解析', succeeded:'解析完成', cancelled:'已取消', not_submitted:'尚未解析'})[value] || value;
+  const videoFailures = new Map([
+    ['upload_interrupted', '上传中断，请重新添加视频。'],
+    ['upload_reservation_expired', '上传已超时，请重新添加视频。'],
+    ['upload_or_media_validation_failed', '上传或校验失败，请检查文件是否为 H.264 MP4 或 VP8/VP9 WebM。'],
+    ['native_write_interrupted_reconcile_required', '记忆写入中断。'],
+    ['video_media_tools', '未找到 FFmpeg 或 FFprobe，请检查安装和运行环境。'],
+    ['video_media_failed', '无法读取或提取视频片段，请检查文件和编码格式。'],
+    ['video_clip_too_large', '视频片段过大，请降低视频码率后重新添加。'],
+    ['video_embedding_required', '请先在记忆配置中设置 Embedding 向量模型。'],
+  ]);
+  function videoFailureMessage(item) {
+    if (item.upload_state !== 'failed' && item.parse_state !== 'failed') return '';
+    const model = /^video_(vision|asr|main)_(auth|limit|timeout|endpoint|request|response|failed)$/.exec(item.error);
+    let message = videoFailures.get(item.error);
+    if (model) {
+      const stage = {vision:'视频理解模型', asr:'音频处理模型', main:'主模型（对白分章）'}[model[1]];
+      const reason = {
+        auth: '认证或授权失败，请检查 API Key 和模型访问权限。',
+        limit: '请求受限，请检查配额或稍后再试。',
+        timeout: '请求超时，请检查网络或稍后再试。',
+        endpoint: '接口或模型未找到，请检查服务地址和模型名称。',
+        request: '请求被拒绝，请检查模型名称和输入格式。',
+        response: '返回内容不符合要求，请检查模型是否支持该任务。',
+        failed: '调用失败，请检查模型配置和服务状态。',
+      }[model[2]];
+      message = stage + reason;
+    }
+    if (!message) message = '请查看记忆服务日志以确认失败原因。';
+    if (item.retry_requires_reconciliation || item.partial_write) {
+      message += '部分记忆可能已写入，请先核对已有记忆。';
+    }
+    return message;
+  }
   const seconds = value => `${Math.floor((value || 0)/60)}:${String(Math.floor((value || 0)%60)).padStart(2,'0')}`;
   function syncMemoryContext(context) {
     const filters = context.filters || {};
     const eligible = context.view === 'video' && context.mode === 'text';
+    uploadHint.hidden = eligible || !capabilities?.available || !textAdd.disabled;
     if (!eligible || capabilities?.available === false) {
       viewMode = 'hidden'; ++loadSequence; ++contextSequence; section.hidden = true; allVideos.hidden = true;
       clearTimeout(poll); previews.clear();
@@ -94,7 +171,10 @@
   }
   window.addEventListener('portal-memory-reset',resetCategoryFilter);
   window.addEventListener('portal-memory-view', event => syncMemoryContext(event.detail));
-  refresh.onclick = () => void load();
+  refresh.onclick = () => {
+    capabilities = null;
+    void load();
+  };
   const resourcePageSize = () => 6;
   prev.onclick = () => { offset = Math.max(0,offset-resourcePageSize()); void load(); };
   next.onclick = () => { offset += resourcePageSize(); void load(); };
@@ -239,6 +319,8 @@
       let item = await call('/resources/' + id);
       if (sequence !== detailSequence) return;
       detailTitle.textContent = item.name; detailBody.replaceChildren();
+      const detailFailure = el('p', '', 'video-error');
+      detailFailure.setAttribute('role', 'status');
       const gallery = el('section', undefined, 'video-slideshow'); gallery.tabIndex = 0;
       gallery.setAttribute('aria-label','视频片段图片浏览');
       const imageArea = el('div', undefined, 'video-slide-image');
@@ -270,6 +352,9 @@
       gallery.addEventListener('pointercancel',()=>{drag=null;});
       const renderSlide = () => {
         imageArea.replaceChildren(); caption.replaceChildren();
+        const failure = videoFailureMessage(item);
+        detailFailure.hidden = !failure;
+        detailFailure.textContent = failure;
         previous.disabled = nextSlide.disabled = !slides.length;
         if (slides.length) {
           const slide = slides[index], memory = item.memories.find(value => value.id === slide.memory_id);
@@ -296,7 +381,7 @@
             : item.storyboard_state === 'failed' ? '图片生成未完成，可返回卡片重试；原视频会保留至图片成功生成。'
             : item.parse_state === 'succeeded' ? '正在根据片段记忆整理图片，请稍候。'
             : '解析完成后将生成片段图片；原视频仅作临时处理，不提供完整播放。';
-          caption.append(el('p',message,'video-hint'));
+          if (!failure) caption.append(el('p',message,'video-hint'));
           for (const memory of item.memories.filter(value=>value.level==='clm')) caption.append(el('pre',memory.content));
         }
       };
@@ -344,8 +429,13 @@
       }
       const saveDetailTags=async(tags,edit)=>{const updated=await saveVideoTags(item,tags,edit);renderResult(updated);return updated;};
       let editor=tagEditor(item,saveDetailTags);
-      detailBody.append(gallery,categoryEditor,editor,caption,events);renderResult(item);
+      detailBody.append(detailFailure,gallery,categoryEditor,editor,caption,events);renderResult(item);
       if(!detail.open)detail.showModal();detail.scrollTop=0;
+      function needsRefresh(resource) {
+        return ['pending','running'].includes(resource.parse_state) ||
+          (resource.storyboard_mode && resource.parse_state === 'succeeded' &&
+           ['not_requested','running'].includes(resource.storyboard_state));
+      }
       async function refreshPictures(){
         if(sequence!==detailSequence||!detail.open)return;
         const version=detailUpdateVersion;
@@ -353,10 +443,10 @@
           if(version!==detailUpdateVersion||categoryBusy){detailPoll=setTimeout(refreshPictures,3000);return;}
           const wasEditable=item.tags_editable;renderResult(updated);
           if(wasEditable!==updated.tags_editable&&!tagDrafts.has(id)){const replacement=tagEditor(updated,saveDetailTags);editor.replaceWith(replacement);editor=replacement;}
-          if((updated.storyboard_mode&&['not_requested','running'].includes(updated.storyboard_state))||['pending','running'].includes(updated.parse_state))detailPoll=setTimeout(refreshPictures,3000);
+          if(needsRefresh(updated))detailPoll=setTimeout(refreshPictures,3000);
         }catch(e){if(sequence===detailSequence)caption.append(el('p',e.message,'video-error'));}
       }
-      if((item.storyboard_mode&&['not_requested','running'].includes(item.storyboard_state))||['pending','running'].includes(item.parse_state))detailPoll=setTimeout(refreshPictures,3000);
+      if(needsRefresh(item))detailPoll=setTimeout(refreshPictures,3000);
     }catch(e){if(sequence===detailSequence)error.textContent=e.message;}
   }
   const renderedCards = new Map();
@@ -404,14 +494,8 @@
     try {
       capabilities = await getCapabilities();
       if (sequence !== loadSequence) return;
-      const enabled = capabilities.available && capabilities.upload_enabled;
-      add.disabled = textAdd.disabled = !enabled;
-      if (!capabilities.available) { hint.textContent = '当前宿主尚未启用视频资源。'; return; }
-      hint.textContent = capabilities.parse_enabled
-        ? '解析后保留片段图片与记忆，完整原视频在归档验证后释放。'
-        : '可以上传并生成封面。生成片段图片前，请在「模型设置」配置视频理解模型及 ASR。';
-      if (!enabled) hint.textContent = capabilities.missing?.includes('embedding')?'请先配置 Embedding 模型并重启服务，再添加视频记忆。':'视频上传需要服务端安装 FFmpeg 和 ffprobe。';
-      add.title=textAdd.title=capabilities.missing?.includes('embedding')?'请先配置 Embedding 模型':'';
+      const enabled = syncUpload(capabilities);
+      if (!capabilities.available) return;
       const query = new URLSearchParams({offset:String(offset),limit:String(resourcePageSize()),...resourceFilters,...(categoryFilter?{category:categoryFilter}:{})});
       const data = await call('/resources?' + query);
       if (sequence !== loadSequence) return;
@@ -424,7 +508,10 @@
         record.active=false; record.card.remove(); renderedCards.delete(id);
       }
       if (!renderedCards.size) grid.replaceChildren();
-      if (!data.items.length) grid.append(el('p',categoryFilter?'当前分类下没有匹配的视频记忆。':'还没有视频记忆。点击「＋ 添加视频」从电脑选择文件。','video-hint'));
+      if (!data.items.length) {
+        const empty = enabled ? '还没有视频记忆。点击「＋ 添加视频」从电脑选择文件。' : '还没有视频记忆。';
+        grid.append(el('p', categoryFilter ? '当前分类下没有匹配的视频记忆。' : empty, 'video-hint'));
+      }
       for (const [index,item] of data.items.entries()) {
         let record = renderedCards.get(item.id);
         if (!record) {
@@ -443,6 +530,8 @@
         caption.append(el('span',categories[item.category]||categories.other,'video-category-badge'));
         if(Number.isFinite(item.duration)&&item.duration>0)caption.append(el('div',`总时长 ${seconds(item.duration)}`,'video-meta'));
         if(item.parse_state!=='succeeded' && item.original_state!=='released')caption.append(el('div',statusName(item.upload_state==='uploaded'?item.parse_state:item.upload_state),'video-meta'));
+        const failure = videoFailureMessage(item);
+        if (failure) caption.append(el('div', failure, 'video-error'));
         const tags = compactTags(item.tags || []);
         caption.append(tags);
         open.onclick=()=>void showDetail(item.id, previews.position(item.id));
@@ -503,7 +592,7 @@
     const checkActive=()=>{if(generation!==uploadGeneration)throw new Error('上传已取消。');};
     try{
       capabilities=await call('/capabilities');checkActive();
-      if(!capabilities.upload_enabled)throw new Error('服务端尚未启用视频上传。');
+      if (!syncUpload(capabilities)) throw new Error(uploadRequirement(capabilities));
       if(selectedFile.size>capabilities.max_bytes)throw new Error(`视频超过大小限制（${Math.floor(capabilities.max_bytes/1024/1024)} MB）。`);
       resource=await call('/resources','POST',{name:selectedFile.name,size:selectedFile.size,project:project.value.trim(),tags:tags.value.split(/[,，]/).map(x=>x.trim()).filter(Boolean)});
       checkActive();uploadStatus.textContent='正在上传…';
@@ -529,15 +618,92 @@
     asr: ui('音频处理', 'Audio transcription'),
     embedding: ui('Embedding 向量模型', 'Embedding model'),
   };
-  const modelProviders = {
-    vision: [['openai', ui('OpenAI 兼容服务', 'OpenAI compatible')], ['token_plan', 'DashScope Token Plan']],
-    asr: [['openai_transcription', ui('OpenAI 兼容转写接口', 'OpenAI compatible transcription')], ['token_plan', 'DashScope Token Plan']],
-    embedding: [['openai', ui('OpenAI 兼容接口', 'OpenAI compatible')], ['bge_m3', ui('本地 BGE-M3（Docker 模型目录）', 'Local BGE-M3 (Docker)')]],
+  const modelHints = {
+    vision: ui('请配置视觉理解模型，如 qwen3.8-flash。', 'Use a vision model such as qwen3.8-flash.'),
+    asr: ui('请配置语音识别（ASR）模型，如 qwen-audio-3.1-asr-flash。',
+      'Use a speech recognition (ASR) model such as qwen-audio-3.1-asr-flash.'),
   };
+  // Offline connection presets from Swarm's vendor registry. The wire adapter is
+  // determined by the capability, never by the display name or a substring of a URL.
+  const providers = {
+    dashscope: [ui('阿里云百炼', 'Alibaba Cloud'), 'qwen', 'dashscope alibaba qwen'],
+    openai: ['OpenAI', 'openai'],
+    baidu: [ui('百度智能云', 'Baidu Cloud'), 'baidu', 'qianfan baidu'],
+    volcengine: [ui('火山引擎', 'Volcengine'), 'doubao', 'ark doubao volcengine'],
+    zhipu: [ui('智谱 GLM', 'Zhipu GLM'), 'zhipu', 'zhipu bigmodel'],
+    openrouter: ['OpenRouter', 'openrouter'],
+    hashing: [ui('本地 Hashing', 'Local Hashing')],
+    bge_m3: [ui('本地 BGE-M3', 'Local BGE-M3')],
+    custom: [ui('自定义', 'Custom')],
+  };
+  function providerOptions(name) {
+    const options = [];
+    function add(group, vendor, url = '') {
+      const [label, icon, keywords = vendor] = providers[vendor];
+      const value = group === 'Token Plan' ? 'token_plan:' + vendor :
+        group === 'Coding Plan' ? 'coding_plan:' + vendor : vendor;
+      const protocol = name === 'asr' && vendor === 'dashscope' ? 'dashscope' : 'openai';
+      options.push({value, group, label, icon, keywords, url, protocol});
+    }
+    const dashscopePath = name === 'asr' ? '/api/v1' : '/compatible-mode/v1';
+    if (name !== 'embedding') {
+      add('Token Plan', 'dashscope', 'https://token-plan.cn-beijing.maas.aliyuncs.com' + dashscopePath);
+    }
+    if (name === 'vision') {
+      add('Token Plan', 'baidu', 'https://qianfan.baidubce.com/v2/tokenplan/personal');
+      add('Coding Plan', 'dashscope', 'https://coding.dashscope.aliyuncs.com/v1');
+      add('Coding Plan', 'zhipu', 'https://open.bigmodel.cn/api/coding/paas/v4');
+      add('Coding Plan', 'volcengine', 'https://ark.cn-beijing.volces.com/api/coding/v3');
+      add('Coding Plan', 'baidu', 'https://qianfan.baidubce.com/v2/coding');
+    }
+    add('API', 'openai', 'https://api.openai.com/v1');
+    add('API', 'dashscope', 'https://dashscope.aliyuncs.com' + dashscopePath);
+    if (name !== 'asr') {
+      add('API', 'zhipu', 'https://open.bigmodel.cn/api/paas/v4');
+      add('API', 'baidu', 'https://qianfan.baidubce.com/v2');
+      add('API', 'openrouter', 'https://openrouter.ai/api/v1');
+    }
+    if (name === 'vision') add('API', 'volcengine', 'https://ark.cn-beijing.volces.com/api/v3');
+    if (name === 'embedding') {
+      add(ui('本地', 'Local'), 'hashing');
+      add(ui('本地', 'Local'), 'bge_m3');
+    }
+    add(ui('其他', 'Other'), 'custom');
+    return options;
+  }
+  function savedPreset(card, item, protocol) {
+    if (['hashing', 'bge_m3'].includes(item.provider)) return item.provider;
+    if (!item.base_url) return item.provider === 'token_plan' ? 'token_plan:dashscope' : 'openai';
+    const url = item.base_url.replace(/\/+$/, '');
+    const match = card.presets.find(option => option.url && option.protocol === protocol &&
+      (option.url === url || (protocol === 'dashscope' &&
+        option.url + '/services/aigc/multimodal-generation/generation' === url)));
+    return match?.value || 'custom';
+  }
+  function wireProvider(name, provider, protocol) {
+    if (name === 'asr') return protocol === 'dashscope' ? 'token_plan' : 'openai_transcription';
+    if (name === 'vision' && provider === 'token_plan:dashscope') return 'token_plan';
+    return ['hashing', 'bge_m3'].includes(provider) ? provider : 'openai';
+  }
   const modelPanel = el('div', undefined, 'media-model-panel');
   modelPanel.hidden = true;
   $('settings-list').insertAdjacentElement('afterend', modelPanel);
   const cards = {};
+  let activeInstance = null;
+  window.addEventListener('portal-settings-instance', event => {
+    if (event.detail === activeInstance) return;
+    activeInstance = event.detail;
+    ++modelReadSequence;
+    modelPanel.hidden = true;
+    modelData = null;
+    modelConflict = false;
+    for (const card of Object.values(cards)) {
+      if (card.dialog.open) card.dialog.close();
+      card.dirty = false;
+      card.inputs.api_key.value = '';
+    }
+    void loadModels();
+  });
   let modelData = null, modelBusy = false, modelReadSequence = 0, modelConflict = false;
 
   function createModelCard(name) {
@@ -545,7 +711,19 @@
     const row = el('section', undefined, 'settings-group');
     const heading = el('div', undefined, 'row settings-group-heading');
     const badge = el('span', '', 'badge');
-    heading.append(el('h2', title), badge);
+    const summary = el('div', '', 'media-model-summary');
+    const configure = el('button', ui('配置模型', 'Configure'), 'media-configure');
+    configure.setAttribute('aria-label', ui('配置', 'Configure ') + title);
+    configure.setAttribute('aria-haspopup', 'dialog');
+    heading.append(el('h2', title), badge, configure);
+    const dialog = el('dialog', undefined, 'media-model-dialog');
+    const dialogTitle = el('h2', ui('配置', 'Configure ') + title);
+    dialogTitle.id = 'media-' + name + '-title';
+    dialog.setAttribute('aria-labelledby', dialogTitle.id);
+    const close = el('button', '×', 'quiet');
+    close.setAttribute('aria-label', ui('关闭', 'Close'));
+    const top = el('div', undefined, 'row');
+    top.append(dialogTitle, close);
     const fields = el('div', undefined, 'settings-fields');
     const inputs = {};
     let toggle;
@@ -558,15 +736,30 @@
       heading.append(toggle);
     }
     const actions = el('div', undefined, 'row settings-test');
-    const save = el('button', ui('保存配置', 'Save settings'), 'pill-button');
+    const save = el('button', ui('保存配置', 'Save settings'), 'primary');
     save.setAttribute('aria-label', ui('保存', 'Save ') + title);
     const discard = el('button', ui('放弃更改', 'Discard changes'), 'link');
     const status = el('span', '', 'test-status');
     status.setAttribute('role', 'status');
-    actions.append(save, discard, status);
-    row.append(heading, fields, actions);
+    actions.append(discard, save);
+    row.append(heading, summary, status, dialog);
+    dialog.append(top, fields);
+    if (toggle) dialog.append(el('small', ui(
+      '开启多模态视频记忆需同时启用视频理解和音频处理。主模型用于按对白分章。',
+      'Enable both video and audio models. The main model segments the transcript.'
+    ), 'video-hint'));
+    dialog.append(actions);
+    configure.onclick = () => {
+      dialog.insertBefore(status, actions);
+      if (!dialog.open) dialog.showModal();
+    };
+    close.onclick = () => dialog.close();
+    dialog.addEventListener('close', () => {
+      row.insertBefore(status, dialog);
+      if (card.dirty && !status.textContent) status.textContent = ui('有未保存的更改', 'Unsaved changes');
+    });
     modelPanel.append(row);
-    const card = {row, badge, inputs, toggle, save, discard, status, dirty: false};
+    const card = {row, badge, inputs, toggle, save, discard, status, summary, configure, dialog, dirty: false};
     function field(key, label, type) {
       const box = el('div', undefined, 'setting-field');
       const header = el('div', undefined, 'setting-field-heading');
@@ -585,13 +778,36 @@
       inputs[key] = input;
       return header;
     }
-    field('provider', ui('模型提供方', 'Provider'), 'select');
-    for (const [value, label] of modelProviders[name]) {
-      const option = el('option', label);
-      option.value = value;
-      inputs.provider.append(option);
+    field('provider', ui('模型提供商', 'Provider'), 'select');
+    card.presets = providerOptions(name);
+    field('protocol', ui('协议', 'Protocol'), 'select');
+    card.protocols = [
+      {value: 'openai', label: name === 'asr' ? ui('OpenAI 语音转写', 'OpenAI Transcriptions') :
+        name === 'vision' ? 'OpenAI' : 'OpenAI Embeddings'},
+    ];
+    if (name === 'asr') card.protocols.push({value:'dashscope', label:'DashScope ASR'});
+    card.selectors = [];
+    for (const [select, items] of [[inputs.provider, card.presets], [inputs.protocol, card.protocols]]) {
+      for (const item of items) {
+        const title = item.group && item.url ? item.group + ' · ' + item.label : item.label;
+        item.option = el('option', title);
+        item.option.value = item.value;
+        select.append(item.option);
+      }
+      // A host serving older assets can still use the native select.
+      if (window.PortalVideoSelect) card.selectors.push(window.PortalVideoSelect(dialog, select, items, ui));
     }
+    if (name === 'vision') inputs.protocol.parentElement.append(el('small', ui(
+      '预设仅填入服务地址，请确认套餐和模型支持 video_url 视频输入。',
+      'Presets fill the endpoint. Check that the plan and model accept video_url inputs.'
+    ), 'video-hint'));
     field('model', ui('模型名称', 'Model name'), 'text');
+    if (modelHints[name]) {
+      const modelHint = el('small', modelHints[name], 'video-hint');
+      modelHint.id = inputs.model.id + '-hint';
+      inputs.model.setAttribute('aria-describedby', modelHint.id);
+      inputs.model.parentElement.append(modelHint);
+    }
     field('base_url', ui('服务地址', 'Base URL'), 'url');
     const keyHeader = field('api_key', 'API Key', 'password');
     const noAuth = el('input');
@@ -612,11 +828,33 @@
       syncModelCards();
     }
     for (const input of Object.values(inputs)) input.oninput = input.onchange = edit;
+    inputs.provider.onchange = () => {
+      const preset = card.presets.find(item => item.value === inputs.provider.value);
+      inputs.protocol.value = preset.protocol;
+      inputs.base_url.value = preset.url;
+      inputs.api_key.value = '';
+      inputs.no_auth.checked = ['hashing', 'bge_m3'].includes(preset.value);
+      edit();
+    };
+    inputs.protocol.onchange = () => {
+      inputs.api_key.value = '';
+      inputs.no_auth.checked = false;
+      edit();
+    };
+    inputs.base_url.oninput = () => {
+      const preset = card.presets.find(item => item.value === inputs.provider.value);
+      if (preset?.url && inputs.base_url.value !== preset.url) {
+        inputs.provider.value = 'custom';
+        inputs.api_key.value = '';
+      }
+      edit();
+    };
     save.onclick = () => saveModel(name);
     discard.onclick = async () => {
       if (modelBusy) return;
       card.dirty = false;
       restoreModel(name);
+      if (dialog.open) dialog.close();
       if (modelConflict && !hasDrafts()) await loadModels();
       syncModelCards();
     };
@@ -628,17 +866,26 @@
   function restoreModel(name) {
     const card = cards[name], item = modelData.models[name];
     if (!item) return;
-    if (name === 'embedding' && ![...card.inputs.provider.options].some(o => o.value === item.provider)) {
-      const option = el('option', item.provider);
-      option.value = item.provider;
-      option.disabled = true;
-      card.inputs.provider.append(option);
+    const protocol = name === 'asr' && item.provider === 'token_plan' ? 'dashscope' : 'openai';
+    const provider = savedPreset(card, item, protocol);
+    const selected = card.presets.find(preset => preset.value === provider);
+    const prefix = selected?.url ? [selected.label, selected.group] : [selected?.label || item.provider];
+    card.summary.textContent = item.model
+      ? [...prefix, item.model].join(' · ')
+      : modelHints[name] || ui('将记忆转换为向量，用于语义检索。', 'Embed memories for semantic search.');
+    if (name === 'embedding') {
+      const hashing = [...card.inputs.provider.options].find(option => option.value === 'hashing');
+      hashing.hidden = !modelData.hashing_available && item.provider !== 'hashing';
+      hashing.disabled = !modelData.hashing_available;
     }
     for (const [key, input] of Object.entries(card.inputs)) {
       if (key === 'api_key') {
         input.value = '';
         input.placeholder = item.key_configured ? ui('已保存，留空保留', 'Saved, leave blank to keep') : ui('请输入 API Key', 'Enter API key');
       } else if (key === 'no_auth') input.checked = !!item[key];
+      else if (key === 'provider') input.value = provider;
+      else if (key === 'protocol') input.value = protocol;
+      else if (key === 'base_url') input.value = item.base_url || selected?.url || '';
       else input.value = item[key] ?? '';
     }
     card.status.textContent = '';
@@ -653,12 +900,25 @@
       const {inputs, toggle, badge, status} = card;
       const local = name === 'embedding' && inputs.provider.value === 'bge_m3';
       const hashing = name === 'embedding' && inputs.provider.value === 'hashing';
+      const custom = inputs.provider.value === 'custom';
+      inputs.protocol.parentElement.hidden = local || hashing;
+      for (const option of card.protocols) {
+        option.option.hidden = !custom && option.value !== inputs.protocol.value;
+      }
+      inputs.base_url.placeholder = inputs.protocol.value === 'dashscope' ? 'https://…/api/v1' : 'https://…/v1';
+      inputs.api_key.placeholder = item.key_configured && inputs.base_url.value === item.base_url
+        ? ui('已保存，留空保留', 'Saved, leave blank to keep') : ui('请输入 API Key', 'Enter a new API key');
       if (name === 'embedding') {
         inputs.local_path.parentElement.hidden = !local;
         for (const key of ['model', 'base_url', 'api_key']) inputs[key].parentElement.hidden = local || hashing;
       }
       for (const input of Object.values(inputs)) input.disabled = modelBusy;
+      for (const refresh of card.selectors) refresh();
+      inputs.no_auth.disabled = modelBusy || (name === 'asr' && inputs.protocol.value === 'dashscope');
       inputs.api_key.disabled = modelBusy || inputs.no_auth.checked;
+      card.configure.disabled = modelBusy;
+      card.configure.textContent = card.dirty ? ui('继续编辑', 'Continue editing') :
+        item.model ? ui('编辑配置', 'Edit') : ui('配置模型', 'Configure');
       const complete = item.provider === 'hashing' ||
         !!(item.model && (item.provider === 'bge_m3' ? item.local_path : item.base_url));
       const enabled = complete && item.enabled !== false;
@@ -694,12 +954,15 @@
     syncModelCards();
   }
   async function loadModels() {
-    if (modelBusy || hasDrafts()) return;
+    if (modelBusy || hasDrafts() || (typeof sharedPortal !== 'undefined' && sharedPortal && !activeInstance)) return;
     const sequence = ++modelReadSequence;
     try {
       const data = await call('/settings');
       if (sequence !== modelReadSequence || hasDrafts()) return;
       acceptModels(data);
+      // Another Portal tab may have enabled or disabled the video models.
+      await refreshUploadAvailability();
+      if (sequence !== modelReadSequence) return;
       if (typeof videoModelSettingsAvailable !== 'undefined' && !videoModelSettingsAvailable) {
         videoModelSettingsAvailable = true;
         if (typeof renderSettings === 'function') renderSettings();
@@ -711,6 +974,7 @@
   }
   async function updateModel(name, value, saving) {
     if (modelBusy || modelConflict) return;
+    const instance = activeInstance;
     ++modelReadSequence;
     modelBusy = true;
     syncModelCards();
@@ -718,17 +982,27 @@
     status.textContent = ui('正在保存…', 'Saving…');
     try {
       const data = await call('/settings', 'POST', {version: modelVersion, models: {[name]: value}});
+      if (instance !== activeInstance) return;
       acceptModels(data, saving ? name : null);
-      capabilities = null;
-      try { await getCapabilities(); } catch { capabilities = null; }
+      if (saving && cards[name].dialog.open) cards[name].dialog.close();
+      await refreshUploadAvailability();
       const restart = name === 'embedding' ? data.embedding_requires_restart : data.video_requires_restart;
       status.textContent = restart ? ui('已保存，重启记忆服务生效。', 'Saved. Restart Memory to apply.') : ui('已保存', 'Saved');
+      if (name !== 'embedding' && !restart && data.video_hot_update) {
+        const other = name === 'vision' ? 'asr' : 'vision';
+        if (!data.models[other].model || data.models[other].enabled === false) {
+          status.textContent = ui(`已保存，请配置并启用${modelTitles[other]}模型。`,
+            `Saved. Configure and enable ${modelTitles[other]}.`);
+        }
+      }
     } catch (error) {
+      if (instance !== activeInstance) return;
       modelConflict = error.status === 409;
       status.textContent = ui('保存失败，草稿已保留。', 'Save failed. Draft retained. ') + error.message;
     } finally {
       modelBusy = false;
-      syncModelCards();
+      if (instance !== activeInstance) void loadModels();
+      else syncModelCards();
     }
   }
   async function toggleModel(name) {
@@ -736,6 +1010,7 @@
     if (card.toggle.disabled) return;
     const item = modelData.models[name];
     if (!item.model || !item.base_url) {
+      card.configure.onclick();
       card.status.textContent = ui('请先填写并保存模型配置。', 'Configure and save this model first.');
       return;
     }
@@ -746,7 +1021,16 @@
     if (card.save.disabled) return;
     const value = Object.fromEntries(Object.entries(card.inputs).map(([key, input]) =>
       [key, key === 'no_auth' ? !!input.checked : key === 'dimension' ? Number(input.value) : input.value]));
-    if (value.no_auth || value.provider === 'bge_m3') value.api_key = '';
+    const previous = modelData.models[name];
+    const keepVision = name === 'vision' && previous.base_url && previous.base_url === value.base_url;
+    value.provider = keepVision && previous.provider ? previous.provider : wireProvider(name, value.provider, value.protocol);
+    delete value.protocol;
+    if (value.provider === 'hashing' || value.provider === 'bge_m3') {
+      value.model = value.base_url = '';
+      value.no_auth = true;
+    }
+    if (name === 'embedding' && value.provider !== 'bge_m3') value.local_path = '';
+    if (value.no_auth) value.api_key = '';
     if (card.toggle && modelData.video_hot_update) {
       const old = modelData.models[name];
       value.enabled = !old.model || old.enabled !== false;
@@ -757,5 +1041,5 @@
   $('reload-settings').addEventListener('click', loadModels);
 
   const videoTopic=$('topic-video');
-  void (async()=>{try{capabilities=await getCapabilities();if(videoTopic)videoTopic.hidden=!capabilities.available;textAdd.hidden=!capabilities.available;textAdd.disabled=!capabilities.upload_enabled;if(!capabilities.available&&typeof activeTab!=='undefined'&&activeTab==='video')await switchTab('memories');else syncMemoryContext(memoryViewContext());}catch{if(videoTopic)videoTopic.hidden=true;textAdd.hidden=true;}})();
+  void (async()=>{try{capabilities=await getCapabilities();if(videoTopic)videoTopic.hidden=!capabilities.available;textAdd.hidden=!capabilities.available;syncUpload(capabilities);if(!capabilities.available&&typeof activeTab!=='undefined'&&activeTab==='video')await switchTab('memories');else syncMemoryContext(memoryViewContext());}catch{if(videoTopic)videoTopic.hidden=true;textAdd.hidden=true;}})();
 })();

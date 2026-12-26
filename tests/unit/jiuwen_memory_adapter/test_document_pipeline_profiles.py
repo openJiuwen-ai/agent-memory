@@ -87,6 +87,22 @@ def test_explicit_component_prevents_any_video_injection(profiles, slot):
     assert profiles == original
 
 
+@pytest.mark.unit
+def test_sdk_portal_leaves_explicit_video_pipeline_untouched(profiles, tmp_path, monkeypatch):
+    from jiuwen_memory.api import Scope
+    from jiuwen_memory_adapter.jiuwenswarm import sdk_video
+
+    probe = (tmp_path / "shadow.db", lambda: False)
+    monkeypatch.setattr(sdk_video, "_document_index_probe", lambda _: probe)
+    profiles["globals"] = {}
+    configure_video_pipeline(profiles, [], {"video_model": "host-vision", "asr_model": "host-asr"})
+    original = deepcopy(profiles)
+    owner = Scope(org="local", user="developer")
+    assert sdk_video.prepare_sdk_video(profiles, "default", owner) is None
+    assert profiles == original
+    assert not list(tmp_path.glob(".portal-media-*"))
+
+
 def test_explicit_routing_preserves_other_modalities(profiles):
     profiles["normalizer"]["default"] = {
         "target": "routing", "params": {"routes": {"image": "gallery"}},

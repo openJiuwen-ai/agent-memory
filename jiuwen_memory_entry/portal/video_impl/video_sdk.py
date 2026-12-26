@@ -22,9 +22,15 @@ def dispatch_video(api, payload, scope, security):
             return {"available": False}
         raise ValidationError("video archive is not configured")
     if method == "GET" and route == ["capabilities"]:
-        return {**library.capabilities(api), "upload_enabled": False}
+        return {**library.capabilities(api), "upload_enabled": False, "sdk_ingest": True}
     if route == ["settings"]:
-        raise ValidationError("video settings are managed by the SDK host")
+        if path != "/v1/portal-videos/settings" or library.models is None:
+            raise ValidationError("video settings are managed by the SDK host")
+        if method == "GET":
+            return library.models.read(security)
+        if method == "POST":
+            return library.models.save(payload.get("body"), security)
+        raise ValidationError("unsupported video settings operation")
     if method == "GET" and route == ["resources"]:
         offset, limit, filters = resource_query(parts.query, default_limit=6)
         try:

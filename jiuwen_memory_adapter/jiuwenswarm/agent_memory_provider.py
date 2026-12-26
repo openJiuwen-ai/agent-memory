@@ -3663,7 +3663,9 @@ def _prepare_document_portal(
     return None
 
 
-def _assemble_sdk_runtime(config, store, owner, current_security=None, *, consolidation_ready=None):
+def _assemble_sdk_runtime(
+    config, store, owner, current_security=None, *, consolidation_ready=None, document=None,
+):
     if store is None:
         return assemble_runtime(config=config, consolidation_ready=consolidation_ready)
 
@@ -3677,10 +3679,28 @@ def _assemble_sdk_runtime(config, store, owner, current_security=None, *, consol
         )
         return True
 
-    runtime = assemble_managed_runtime(
-        config=config, store=store, llm_instances=document_llm_instances(config),
-        authorize=authorize, consolidation_ready=consolidation_ready,
-    )
+    def build(candidate):
+        return assemble_managed_runtime(
+            config=candidate, store=store, llm_instances=document_llm_instances(candidate),
+            authorize=authorize, consolidation_ready=consolidation_ready,
+        )
+
+    if document is not None:
+        try:
+            from jiuwen_memory_adapter.jiuwenswarm.sdk_video import prepare_sdk_video
+
+            media = prepare_sdk_video(config, document.instance_id, owner)
+            if media is not None:
+                candidate, attach = media
+                runtime = build(candidate)
+                try:
+                    attach(runtime.api.video_resources, authorize)
+                except Exception as exc:
+                    logger.warning("SDK video settings unavailable (%s)", type(exc).__name__)
+                return runtime
+        except Exception as exc:
+            logger.warning("Retrying SDK memory without Portal video (%s)", type(exc).__name__)
+    runtime = build(config)
     return runtime
 
 
@@ -3782,7 +3802,9 @@ class _SharedSDKClient(_AgentMemoryClient):
 
                 def assemble():
                     store = setup.open_overlay() if setup is not None else None
-                    return _assemble_sdk_runtime(self._config, store, owner)
+                    return _assemble_sdk_runtime(
+                        self._config, store, owner, document=setup.document if setup else None,
+                    )
 
                 lease = _SDK_RUNTIME_POOL.acquire(
                     self._config, principal, assemble, portal_setup=setup,
@@ -3985,6 +4007,7 @@ class _InProcessClient(_AgentMemoryClient):
             ready = self._profile_activity.ready if self._profile_activity is not None else None
             self._runtime = _assemble_sdk_runtime(
                 config, store, owner, security_provider, consolidation_ready=ready,
+                document=setup.document if manage_configuration else None,
             )
         except BaseException:
             self._portal_claim.close()
@@ -4858,13 +4881,15 @@ class _LocalClient(_HttpClient):
         return result
 
     async def _local_post(self, path: str, payload: dict) -> tuple[int, dict]:
-        from jiuwen_memory_entry.local.client import is_connection_refused
+        from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, is_connection_refused
         from jiuwen_memory_entry.local.discovery import ServiceUnavailable
 
         if self._service is None:
             return 503, {}
+        # Capture can wait for extraction and embedding even after the chat has finished.
+        options = {"timeout": SYNC_REQUEST_TIMEOUT} if path == "/local/hook/capture" else {}
         try:
-            return await asyncio.to_thread(self._service.post, path, payload)
+            return await asyncio.to_thread(self._service.post, path, payload, **options)
         except (OSError, ServiceUnavailable) as exc:
             if not is_connection_refused(exc):
                 raise
@@ -4881,7 +4906,7 @@ class _LocalClient(_HttpClient):
             if self._service is None:
                 return 503, {}
             try:
-                return await asyncio.to_thread(self._service.post, path, payload)
+                return await asyncio.to_thread(self._service.post, path, payload, **options)
             except (OSError, ServiceUnavailable) as retry_error:
                 if not is_connection_refused(retry_error):
                     raise
