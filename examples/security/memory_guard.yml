@@ -1,0 +1,30 @@
+# 记忆投毒检测本地演练配置：固定 DEV USER，仅回环使用。
+# 在最小认证授权骨架上启用 memory_guard；业务记忆为内存后端，重启即失。
+# 使用说明见 docs/zh/API文档/security.md 第 14 节；叠加到已有服务时合入对应组件，
+# 不要将两个服务文件依次传给启动器（顶层 memory_api 会整体覆盖）。
+memory_api:
+  globals: {memory_guard_enabled: true, vector_enabled: false}
+  security:
+    default:
+      target: standard
+      params: {authenticator: local_dev, authorizer: default}
+  authenticator:
+    local_dev: {target: dev, params: {role: user}}
+  authorizer:
+    default:
+      target: standard
+      params: {grant_store: default, delegation_store: default}
+  grant_store:
+    default: {target: memory}
+  delegation_store:
+    default: {target: memory}
+  constructor:
+    default: {target: hybrid}
+  memory_guard:
+    default:
+      target: regex                 # v1 仅 regex；模型检测器为预留接口
+      params:
+        mode: enforce               # enforce 真阻断；observe 灰度只记录不阻断
+        on_error: flag              # 检测器异常处置：allow / flag / block
+        # rule_overrides:           # 按规则名启停；v1 仅 enabled: bool，其余字段静默忽略
+        #   credential_exfiltration: {enabled: false}
