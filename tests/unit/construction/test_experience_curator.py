@@ -18,6 +18,7 @@ import json
 import math
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -62,6 +63,10 @@ from jiuwen_memory.construction.evolver import EvolveMode, EvolveResult
 from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import (
     OrchestratingEvolver,
 )
+from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
+    DocumentIndexBuilder,
+)
+from jiuwen_memory.construction.index_builder_impl.skill_file_output import SkillFileOutput
 from jiuwen_memory.construction.prompt_registry import PromptRegistry
 from jiuwen_memory.storage.graph_impl.in_memory_graph_store import InMemoryGraphStore
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
@@ -592,7 +597,7 @@ class TestMergeAndDelete:
         assert merged_unit.system_metadata["condition"], "三段沿用被合并条目"
         assert merged_unit.provenance == ["t1", "t2"], "provenance 记旧 id"
         assert merged_unit.temporal.t_ingest == units[0].temporal.t_ingest, (
-            "落盘时间取最早的（不进隔离期）"
+            "落盘时间取最早的，保留合并前的时间信息"
         )
         # 新条目经 build 建全索引（运行摘要才是 FORWARD_ONLY）。
         indexed: list[MemoryUnit] = []
@@ -754,6 +759,22 @@ class TestMergeAndDelete:
         assert summary["failed_steps"] == [], "第 4 步整体未失败"
 
     @staticmethod
+    def test_explicit_token_budget_applies_to_retries():
+        llm = ScriptedLLM(["", _verdict()])
+        curator, _, _ = _make_curator(
+            llm=llm, embedder=TagEmbedder(), max_tokens=8192, retry_backoff_ms=0,
+        )
+        outcome = curator.curate_with_status([_tip("t1"), _tip("t2")])
+        assert outcome.succeeded, "重试返回有效判定后应完成整理"
+        assert [opts["max_tokens"] for _, opts in llm.calls] == [8192, 8192]
+
+    @staticmethod
+    @pytest.mark.parametrize("value", [0, -1, True, 1.5])
+    def test_invalid_curator_max_tokens(value):
+        with pytest.raises(ValidationError, match="curator_max_tokens"):
+            _make_curator(max_tokens=value)
+
+    @staticmethod
     def test_prompt_registry_replaces_default():
         """合并提示词可经 PromptRegistry（consolidate / merge）运行时替换。"""
         llm = ScriptedLLM([_verdict()])
@@ -769,6 +790,7 @@ class TestMergeAndDelete:
         system_prompt = llm.calls[0][0][0].content
         assert system_prompt == "CUSTOM MERGE PROMPT", "系统提示词被替换"
         assert llm.calls[0][1].get("temperature") == 0, "判定调用 temperature=0"
+        assert llm.calls[0][1]["max_tokens"] == 16384, "未配置上限时使用合并判断默认值"
 
 
 # ---------------------------------------------------------------------------
@@ -1329,14 +1351,14 @@ class _NullLLM(LLM):
         return ""
 
 
-def _make_evolver(curator: Curator | None):
+def _make_evolver(curator: Curator | None, *, abstractor=None, index_builder=None):
     kv = InMemoryKVStore()
     storage = make_storage(kv=kv, graph=InMemoryGraphStore())
     return OrchestratingEvolver(
         extractor=object(),  # CONSOLIDATE 路径不触发 extractor
-        abstractor=_RecordingAbstractor(),
+        abstractor=abstractor or _RecordingAbstractor(),
         associator=object(),  # CONSOLIDATE 路径不触发 associator
-        index_builder=RecordingIndexBuilder(),
+        index_builder=index_builder or RecordingIndexBuilder(),
         storage=storage,
         message_store=storage.kv(),
         dedup=object(),  # 升华产物为空时不走去重
@@ -1451,10 +1473,46 @@ def test_experience_mode_curates_exactly_once():
     curator = _RecordingCurator()
     evolver = _make_evolver(curator)
 
-    evolver.evolve([_entry("experience")], EvolveMode.EXPERIENCE_CONSOLIDATE)
+    result = evolver.evolve([_entry("experience")], EvolveMode.EXPERIENCE_CONSOLIDATE)
+    assert result.experience_counts == {"participating": 1, "merged": 0, "retired": 0}
+    repeated = evolver.evolve([_entry("experience")], EvolveMode.EXPERIENCE_CONSOLIDATE)
+    assert not repeated.experience_counts, "已整理输入不能再次计数"
 
     assert len(curator.calls) == 1, "专用入口复用整理主流程时不得重复整理"
     assert len(_evolver_abstractor(evolver).calls) == 1, "整理后归纳一次"
+
+
+@pytest.mark.parametrize("drafts_only", [False, True])
+def test_experience_counts_only_new_skill_files(tmp_path, drafts_only):
+    class SkillProducts(_RecordingAbstractor):
+        dedup_products = False
+
+        def abstract(self, units):
+            return [
+                MemoryUnit(
+                    id=str(index), scope=EXP_SCOPE, tags=[tag],
+                    segments=[Segment(content=units[0].content)],
+                    system_metadata={"memory_type": "skill", "skill_name": name},
+                )
+                for index, (tag, name) in enumerate([
+                    ("trial", "csv-check"), ("approved", "csv-check"),
+                    ("approved", "csv-sort"), ("draft", "csv-draft"),
+                ])
+            ]
+
+    files = SkillFileOutput(str(tmp_path), drafts_only=drafts_only)
+    builder = DocumentIndexBuilder(
+        SimpleNamespace(should_write_document=lambda: True),
+        skill_files=files,
+    )
+    evolver = _make_evolver(_RecordingCurator(), abstractor=SkillProducts(), index_builder=builder)
+    first = evolver.evolve([_entry("one")], EvolveMode.EXPERIENCE_CONSOLIDATE)
+    names = ["csv-draft"] if drafts_only else ["csv-check", "csv-sort"]
+    assert first.experience_counts["skills_created"] == len(names)
+    second = evolver.evolve([_entry("two")], EvolveMode.EXPERIENCE_CONSOLIDATE)
+    assert not second.experience_counts.get("skills_created"), "再次生成同名技能不重复统计"
+    assert sorted(p.parent.name for p in tmp_path.glob("distilled/*/SKILL.md")) == names
+    assert files.current(EXP_SCOPE, "csv-draft") is None, "草稿不作为已发布技能读取"
 
 
 # ---------------------------------------------------------------------------
@@ -1483,7 +1541,10 @@ class TestExperienceSpaceFilter:
         curator, builder, _store = _make_curator(
             curated_spaces=["shared-experience"]
         )
-        kept = curator.curate([chat_unit, exp_kept, exp_retired])
+        outcome = curator.curate_with_status([chat_unit, exp_kept, exp_retired])
+        assert outcome.retired_count == 2
+        assert outcome.merged_count == 0
+        kept = outcome.units
 
         kept_ids = {unit.id for unit in kept}
         assert "exp-kept" in kept_ids, "清单内的生效条目保留"

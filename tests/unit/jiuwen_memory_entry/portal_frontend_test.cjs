@@ -110,12 +110,22 @@ function memoryStorage() {
   const values = new Map();
   return {getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value)};
 }
+// Drop outstanding page timers when the suite closes, including ten-second notices.
+const pageTimeouts = new Set();
+const pageTimers = {
+  setTimeout(...args) {
+    const handle = setTimeout(...args);
+    pageTimeouts.add(handle);
+    return handle;
+  },
+  clearTimeout,
+};
 function setup(handler, listHandler, {
   bootstrap, bootstrapStatus=200, hash=bootstrap?'#access=grant':'', onHeaders,
   history={state:null,replaceState(state){this.state=state;}},
   profileHandler=async () => response({available:false}),
   dreamingHandler=async () => response({jobs: [], changes: []}),
-  storage=memoryStorage(), timers={setTimeout,clearTimeout},
+  storage=memoryStorage(), timers=pageTimers,
 } = {}) {
   const copied=[];
   const windowEvents = {};
@@ -1837,21 +1847,151 @@ async function experienceTabHandlesBootstrapFailure() {
   assert.match(page.get('notice').textContent,/无法打开记忆管理/);
 }
 
+async function experienceOrganizationIsSeparateFromPersonalSummary() {
+  const directory='D:/本地 记忆/skills/distilled';
+  let dreaming={status:'idle'};
+  const calls=[];
+  const page=setup(async(action,payload)=>{
+    calls.push(action);
+    assert.notEqual(action,'evolve','经验整理不能触发个人摘要');
+    if(action==='experience_activity')return response(dreaming);
+    if(action==='experience_consolidate'){
+      assert.deepEqual(payload,{});
+      dreaming={status:'succeeded',at:new Date().toISOString(),participating:4,
+        merged:1,retired:0,skills_created:2,skill_directory:directory};
+      return response(dreaming);
+    }
+    return response({items:[],count:0,dreaming});
+  },undefined,{
+    bootstrap:{session_token:'experience-token',experience_bound:true},
+    dreamingHandler:async()=>response({available:true}),
+  });
+  const personal=page.get('run-dreaming');
+  const toggle=page.get('organize-toggle'), menu=page.get('organize-options');
+  const button=page.get('run-experience-dreaming'), status=page.get('experience-dreaming-status');
+  await page.run('loadDreamingActivity()');
+  await page.run("switchTab('memories',false)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(page.get('organize').hidden,false);
+  assert.equal(toggle.textContent,'整理记忆');
+  assert.equal(page.get('organize-facts').textContent,'事实与偏好');
+  assert.equal(page.get('organize-experience').textContent,'任务经验');
+  assert.equal(menu.hidden,true);
+  toggle.onclick();
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.equal(personal.hidden,false);
+  assert.equal(button.hidden,false,'无需先进入经验页就能整理任务经验');
+  page.get('organize').events.keydown({key:'Escape',preventDefault(){}});
+  assert.equal(menu.hidden,true);
+  toggle.onclick();
+  assert.deepEqual(calls.filter(action=>action.startsWith('experience_')),['experience_activity']);
+  await button.onclick();
+  assert.equal(menu.hidden,true);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(status.hidden,false);
+  assert.deepEqual(calls.filter(action=>action.startsWith('experience_')),['experience_activity','experience_consolidate']);
+  assert.match(status.textContent,/已整理 4 条经验，合并 1 组，淘汰 0 条.*生成了 2 个技能/);
+  await page.run("switchTab('experience')");
+  assert.equal(personal.hidden,false);
+  assert.equal(button.hidden,false);
+  assert.equal(status.hidden,false);
+  assert.match(status.textContent,/已整理 4 条经验，合并 1 组，淘汰 0 条.*生成了 2 个技能/);
+  const copy=status.children.at(-1).children.find(item=>item.tag==='button');
+  await copy.onclick();
+  assert.deepEqual(page.copied,[directory]);
+  page.run('navigator.clipboard=undefined');
+  await copy.onclick();
+  assert.ok(status.textContent.includes(directory),'可手动复制目录');
+  toggle.onclick();
+  await page.run("switchTab('memories')");
+  assert.equal(menu.hidden,true);
+  assert.equal(personal.hidden,false);
+  assert.equal(button.hidden,false);
+  assert.equal(status.hidden,true);
+  await page.run("switchTab('overview',false)");
+  assert.ok(page.get('organize').hidden && button.hidden && status.hidden && !status.textContent);
+}
+
+async function organizeOptionsRespectPermissionsAndRunningJobs() {
+  let activity={status:'idle'}, poll, release;
+  const actions=[];
+  const page=setup(async(action,payload)=>{
+    actions.push(action);
+    if(action==='experience_activity')return response(activity);
+    if(action==='experience_consolidate'){
+      assert.deepEqual(payload,{});
+      return new Promise(resolve=>{release=resolve;});
+    }
+    if(action==='evolve')return response({job_id:'facts'});
+    if(action==='job_status')return response({status:'succeeded'});
+    return response({items:[],count:0,dreaming:activity});
+  },undefined,{
+    bootstrap:{session_token:'session',experience_bound:true},
+    dreamingHandler:async()=>response({available:true}),
+    timers:{clearTimeout,setTimeout(callback,ms){if(ms===2000)poll=callback;}},
+  });
+  const facts=page.get('run-dreaming'), experience=page.get('run-experience-dreaming');
+  await page.run("switchTab('experience')");
+  await facts.onclick();
+  assert.equal(page.get('dreaming-controls').hidden,false);
+  assert.deepEqual(actions.filter(x=>x==='evolve'||x==='experience_consolidate'),['evolve']);
+  const pending=experience.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(experience.disabled&&!facts.disabled);
+  await page.run("switchTab('profile')");
+  assert.equal(page.get('experience-dreaming-status').hidden,false);
+  await experience.onclick();
+  release(response({status:'running'}));
+  await pending;
+  assert.ok(experience.disabled);
+  activity={status:'succeeded',participating:3,merged:1,retired:0};
+  await poll();
+  assert.match(page.get('experience-dreaming-status').textContent,/已整理 3 条经验/);
+  assert.equal(experience.disabled,false);
+  assert.equal(actions.filter(x=>x==='experience_consolidate').length,1);
+  assert.equal(actions.filter(x=>x==='experience_list').length,1,'不重复加载其他分类的列表');
+
+  const readOnly=setup(async action=>action==='experience_activity'
+    ?response({error:'PermissionDeniedError'},false,403):response({items:[],count:0}),
+    undefined,{bootstrap:{session_token:'read-only',experience_bound:true}});
+  await readOnly.run("switchTab('memories')");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(readOnly.get('organize').hidden,true);
+  assert.equal(readOnly.get('notice').textContent,'');
+}
+
 async function experiencesUseReadOnlyDetailAndBoundSession() {
   const item = {
-    id:'tip',counts:{helpful:0,neutral:0,harmful:0},content:'Review CI\nRead the failure output',category:'dev',tier:'procedural',
+    id:'tip',counts:{helpful:0,neutral:0,harmful:0},title:'Review CI',content:'Read the failure output',category:'software-engineering-devops',tier:'procedural',
     condition:'On a failed job',capability:'CI access',action:'Inspect the log',
     updated_at:'2026-11-25T10:00:00Z',
   };
   const calls = [];
   const tokens = [];
+  const skillStates = {c:'available',d:'available',h:'available'};
   const history = {state:null,replaceState(state){this.state=state;}};
   const handler = async (action, payload) => {
     calls.push([action,payload]);
-    const feedback={mine:null,can_rate:true,counts:{helpful:2,harmful:1,neutral:0}};
-    if (action==='experience_rate') return response({...feedback,mine:payload.choice});
+    const feedback={mine:'helpful',can_rate:true,counts:{helpful:2,harmful:1,neutral:0}};
     if (action==='experience_get') return response({...item,feedback,sources:[{task:'build',session:'s1',agent:'runner'}],skills:[{name:'ci-check',content:'Read the build log'}],action:'Inspect the latest log'});
-    return response({available:true,items:[item],count:21,categories:['dev','other']});
+    const skill={name:'ci-check',description:'Inspect failures',created_at:item.updated_at};
+    if(action==='experience_skills'){
+      const count=payload.query==='missing'?0:payload.days===7?21:1;
+      const items=Array.from({length:count},(_,i)=>i?{...skill,name:'check-'+i}:skill);
+      return response({items:items.slice(payload.offset,payload.offset+payload.limit),count});
+    }
+    if(action==='experience_skill')return response({...skill,content:'---\nname: "ci-check"\n---\n# ci-check\n## Steps\n1. Read logs',
+      revision:'reviewed',install_targets:[{host:'codex',target:'c'},{host:'dsh',target:'d'},{host:'hermes',target:'h'}]
+        .map(t=>({...t,install_status:skillStates[t.target]}))});
+    if(action==='experience_skill_install'){
+      const results={};
+      for(const id of payload.targets){
+        results[id]=id==='d'?'conflict':'installed';
+        skillStates[id]=id==='d'?'conflict':'already_installed';
+      }
+      return response({results});
+    }
+    return response({available:true,can_view_skills:true,items:[item],count:21,categories:['software-engineering-devops','other']});
   };
   const page = setup(handler,undefined,{
     bootstrap:{session_token:'experience-token',experience_bound:true},history,
@@ -1862,23 +2002,28 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
   assert.equal(page.get('memories').hidden,false);
   const [heading, preview] = page.get('memory-list').children[0].children[1].children;
   assert.equal(heading.children[0].textContent, 'Review CI');
-  assert.equal(heading.children[2].textContent, item.category);
+  assert.equal(heading.children[2].textContent, '软件工程与运维');
   assert.equal(preview.textContent, item.content);
+  assert.equal(page.get('run-dreaming').hidden,true);
+  assert.equal(page.get('experience-category').options[1].textContent,'软件工程与运维');
+  assert.equal(page.get('experience-category').options[1].value,'software-engineering-devops');
+  assert.equal(page.get('run-experience-dreaming').hidden,true);
   assert.equal(heading.children[1].textContent,'有效');
   assert.equal(heading.children[1].className,'badge green');
   const meta=page.get('memory-list').children[0].children.at(-1);
   assert.equal(meta.children.at(-2).textContent,'☺ 0⊖ 0☹ 0');
   assert.equal(meta.children.at(-1).className,'memory-time');
   page.get('memory-filter').value='failure';
-  page.get('experience-category').value='dev';
+  page.get('experience-category').value='software-engineering-devops';
   await page.get('search-form').onsubmit({preventDefault(){}});
-  assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'dev',source:null,agent:null,project:null,lifecycle:'active',offset:0,limit:20}]);
+  assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'software-engineering-devops',source:null,agent:null,project:null,lifecycle:'active',offset:0,limit:20}]);
   await page.get('memory-list').children[0].children[1].onclick();
   assert.deepEqual(calls.at(-1),['experience_get',{unit_id:'tip'}]);
   assert.match(page.get('experience-detail').textContent,/On a failed job.*CI access.*Inspect the latest log/);
   assert.doesNotMatch(page.get('experience-detail').textContent,/纠正|遗忘/);
   const detail=page.get('experience-detail');
-  assert.doesNotMatch(detail.textContent,/任务反馈/);
+  assert.doesNotMatch(detail.textContent,/任务反馈|我的评价|有帮助|中性|有害|撤回评价/);
+  assert.equal(detail.children.some(el=>el.className==='experience-review'),false);
   assert.equal(detail.children[0].className,'experience-intro');
   assert.equal(detail.textContent.split('Review CI').length,2,'show the title only once');
   assert.equal(detail.children[2].className,'experience-step');
@@ -1888,18 +2033,111 @@ async function experiencesUseReadOnlyDetailAndBoundSession() {
     assert.ok(detail.textContent.includes(content));
     await detail.children[0].onclick();
   }
-  const feedback=page.get('experience-detail').children.at(-1);
-  await feedback.children.at(-2).children[0].onclick();
-  assert.deepEqual(calls.at(-1),['experience_rate',{unit_id:'tip',choice:'helpful'}]);
-  assert.equal(feedback.children.at(-2).children[0]['aria-pressed'],'true');
+  assert.doesNotMatch(detail.textContent,/我的评价|撤回评价/);
   page.get('language-toggle').onclick();
   assert.match(page.get('experience-detail').textContent,/When to use/);
+  assert.doesNotMatch(detail.textContent,/My assessment|Helpful|Neutral|Harmful|Withdraw assessment/);
+  assert.equal(calls.some(([action])=>action==='experience_rate'),false);
+  assert.match(detail.textContent,/Software engineering and DevOps/);
+  assert.equal(page.get('experience-category').options[1].textContent,'Software engineering and DevOps');
   await page.get('next').onclick();
-  assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'dev',source:null,agent:null,project:null,lifecycle:'active',offset:20,limit:20}]);
+  assert.deepEqual(calls.at(-1),['experience_list',{query:'failure',category:'software-engineering-devops',source:null,agent:null,project:null,lifecycle:'active',offset:20,limit:20}]);
   assert.equal(page.get('page-info').textContent,'Page 2 of 2');
   page.run("cards('memory-list',[])");
   assert.doesNotMatch(page.get('memory-list').textContent,/Add Memory/i);
+  assert.equal(page.get('generated-skills').hidden,false);
+  await page.get('generated-skills').onclick();
+  assert.equal(page.get('memory-count').hidden,false);
+  assert.equal(page.get('memory-count').textContent,'1 skill');
+  assert.equal(page.get('memory-controls').hidden,false);
+  assert.equal(page.get('memory-pager').hidden,false);
+  assert.equal(page.get('page-info').textContent,'Page 1 of 1');
+  assert.equal(page.get('previous').disabled,true);
+  assert.equal(page.get('next').disabled,true);
+  assert.equal(page.get('filter-count').textContent,'');
+  page.get('view-grid').onclick();
+  assert.equal(page.get('view-grid')['aria-pressed'],'true');
+  page.get('view-list').onclick();
+  assert.equal(page.get('view-list')['aria-pressed'],'true');
+  page.get('select-page').checked=true;
+  page.get('select-page').onchange();
+  assert.equal(page.get('batch-bar').hidden,false);
+  assert.equal(page.get('forget-selected').hidden,true);
+  assert.equal(page.get('export-with-source').hidden,true);
+  await page.get('copy-selected').onclick();
+  assert.match(page.copied.at(-1),/Read logs/);
+  page.get('clear-selection').onclick();
+  assert.equal(page.get('batch-bar').hidden,true);
+  assert.match(page.get('memory-list').textContent,/ci-check.*Inspect failures/);
+  await page.get('memory-list').children[0].children[1].onclick();
+  assert.deepEqual(calls.at(-1),['experience_skill',{name:'ci-check'}]);
+  assert.match(detail.textContent,/Download ZIP.*Steps.*1\. Read logs/);
+  await detail.children[0].children.at(-1).children[0].onclick();
+  assert.match(page.copied.at(-1),/^---\nname: "ci-check"/);
+  const openInstall=()=>detail.querySelectorAll('button').find(b=>b.textContent==='Install to agents').onclick();
+  await openInstall();
+  const targets=page.get('skill-install-targets'), confirm=page.get('skill-install-confirm');
+  const all=page.get('skill-install-all');
+  assert.equal(all.hidden,false);
+  assert.equal(all.textContent,'Install all (3)');
+  assert.match(targets.textContent,/Codex.*DSH.*Desktop and Web.*Hermes/);
+  assert.equal(confirm.disabled,true);
+  assert.equal(targets.querySelectorAll('input:checked').length,0);
+  for(const input of targets.querySelectorAll('input').slice(0,2)){
+    input.checked=true;
+    input.onchange();
+  }
+  assert.equal(confirm.disabled,false);
+  assert.equal(all.hidden,true);
+  assert.equal(confirm.textContent,'Install selected (2)');
+  assert.equal(calls.at(-1)[0],'experience_skill');
+  await confirm.onclick();
+  assert.deepEqual(calls.at(-1),['experience_skill_install',{
+    name:'ci-check', revision:'reviewed', targets:['c','d'],
+  }]);
+  assert.match(targets.textContent,/Installed.*Name taken/);
+  assert.equal(confirm.hidden,true);
+  page.get('skill-install-cancel').onclick();
+  assert.equal(page.get('skill-install-dialog').open,false);
+  assert.match(detail.textContent,/Installed on 1 of 3/);
+  await openInstall();
+  assert.match(targets.textContent,/Already installed.*Name taken/);
+  assert.equal(all.textContent,'Install all (1)');
+  assert.deepEqual(targets.querySelectorAll('input').map(input=>input.disabled),[true,true,false]);
+  const countBefore=calls.length;
+  await Promise.all([all.onclick(),all.onclick()]);
+  assert.equal(calls.length,countBefore+1);
+  assert.deepEqual(calls.at(-1),['experience_skill_install',{
+    name:'ci-check',revision:'reviewed',targets:['h'],
+  }]);
+  assert.match(detail.textContent,/Installed on 2 of 3/);
+  page.get('skill-install-cancel').onclick();
+  skillStates.d='already_installed';
+  await openInstall();
+  assert.match(detail.textContent,/Installed on 3 of 3/);
+  assert.equal(all.hidden,true);
+  assert.equal(confirm.hidden,true);
+  assert.match(page.get('skill-install-status').textContent,/installed on all connected clients/);
+  page.get('skill-install-cancel').onclick();
+  page.get('skill-days').value='7';
+  await page.get('skill-days').onchange();
+  assert.equal(page.get('memory-count').textContent,'21 skills');
+  assert.equal(page.get('page-info').textContent,'Page 1 of 2');
+  await page.get('next').onclick();
+  assert.deepEqual(calls.at(-1),['experience_skills',{offset:20,limit:20,query:'',days:7}]);
+  assert.equal(page.get('page-info').textContent,'Page 2 of 2');
+  assert.match(page.get('memory-list').textContent,/check-20/);
+  page.get('memory-filter').value='missing';
+  await page.run('loadMemories(true)');
+  assert.equal(page.get('memory-count').textContent,'0 skills');
+  assert.equal(page.get('memory-pager').hidden,true);
+  await page.get('reset-filters').onclick();
+  assert.equal(page.get('page-info').textContent,'Page 1 of 1');
   await page.get('topic-all').onclick();
+  assert.equal(page.get('forget-selected').hidden,false);
+  assert.equal(page.get('skill-age-field').hidden,true);
+  assert.equal(page.get('generated-skills').hidden,true);
+  assert.equal(page.get('memory-count').hidden,false);
   assert.equal(page.get('browse-results').hidden,false);
   assert.equal(page.get('experience-category-field').hidden,true);
   const reloaded = setup(handler,undefined,{history,onHeaders:headers=>tokens.push(headers['X-Memory-Portal-Session'])});
@@ -2079,6 +2317,10 @@ async function dreamingExplainsSubmissionAndJobFailures() {
   const button = page.get('run-dreaming');
   const notice = page.get('notice');
   const activity = page.get('dreaming-status');
+  await page.run("switchTab('memories',false)");
+  await page.run('loadDreamingActivity()');
+  assert.equal(page.get('run-experience-dreaming').hidden,true);
+  assert.equal(page.get('organize').hidden,false);
   await button.onclick();
   assert.match(notice.textContent, /没有整理这些记忆的权限/);
   denied = false;
@@ -2629,8 +2871,10 @@ async function disconnectedDshWebImportsSharedHistory() {
     }
     calls.push(body);
     if (body.action === 'preview') return response({plan_id:'plan', added:1, egress:[]});
-    if (body.action === 'apply') return response({job:{job_id:'job', state:'complete'}});
-    return response({roots:['dsh'], types:['session_turn'], source_id:'source'});
+    if (body.action === 'apply') return response({job:{
+      job_id:'job', state:'complete', created_memories:0, created_experiences:1,
+    }});
+    return response({roots:['dsh'], types:['session_turn','trajectory'], source_id:'source'});
   });
   await page.run("switchTab('agents')");
   const actions = page.get('agent-cards').children[0].children[1];
@@ -2642,15 +2886,19 @@ async function disconnectedDshWebImportsSharedHistory() {
   const history = page.get('agent-import-types').querySelector('input');
   assert.equal(history.value, 'session_turn');
   assert.equal(history.checked, false);
+  assert.equal(page.get('agent-import-types').textContent, '从历史对话提取记忆');
+  assert.equal(page.get('agent-import-tools').hidden, true);
   history.checked = true;
   history.onchange();
+  assert.equal(page.get('agent-import-tools').hidden, false);
   assert.equal(page.get('submit-agent-import').disabled, false);
   await page.get('submit-agent-import').onclick();
   await page.get('submit-agent-import').onclick();
   assert.deepEqual(calls.slice(1), [
-    {action:'preview', source_key:'dsh-history', source_id:'source', types:['session_turn']},
+    {action:'preview', source_key:'dsh-history', source_id:'source', types:['session_turn','trajectory']},
     {action:'apply', source_key:'dsh-history', plan_id:'plan'},
   ]);
+  assert.match(page.get('agent-import-summary').textContent, /新增普通记忆 0 条，经验记忆 1 条/);
 }
 
 async function unavailableHistoryDoesNotShowImportButton() {
@@ -3748,6 +3996,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await memoryPagerShowsLastPageForPartialTailOfSinglePageList();
   await dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard();
   await experienceTabHandlesBootstrapFailure();
+  await experienceOrganizationIsSeparateFromPersonalSummary();
+  await organizeOptionsRespectPermissionsAndRunningJobs();
   await experiencesUseReadOnlyDetailAndBoundSession();
 
   await newLaunchReloadsExpiredDocument();
@@ -3828,4 +4078,5 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   assert.match(html, /agentCleanupIncomplete:/);
   assert.match(html, /cleanup_incomplete:'agentCleanupIncomplete'/);
   console.log('portal frontend fixed-behavior checks passed');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().catch(error => { console.error(error); process.exitCode = 1; })
+  .finally(() => pageTimeouts.forEach(handle => clearTimeout(handle)));

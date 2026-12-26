@@ -281,6 +281,17 @@ class HttpServer(Server):
     def invoke_memory_request(self, verb, payload, security, *, headers=None):
         """Dispatch one authenticated public API request."""
         return invoke_api(self.api, verb, payload, security)
+    portal_experience_dreaming = None
+
+    def portal_experience_default(self, security, write_scope):
+        memory = self.config.settings.get("memory_api") or {}
+        experience = (memory.get("globals") or {}).get("experience")
+        if not isinstance(experience, dict):
+            return None
+        space = experience.get("default_space", "own")
+        if space == "own":
+            space = (write_scope or security.auth.actor).space
+        return space or None
 
     def portal_task_scope(self, security):
         actor = security.auth.actor
@@ -324,6 +335,10 @@ class HttpServer(Server):
                     home, target, self.api, self._authorize_http_agents,
                     memory_settings=self.config.settings.get("memory_api"),
                     configuration=self.configuration,
+                    experience_enabled=isinstance(
+                        ((self.config.settings.get("memory_api") or {}).get("globals") or {})
+                        .get("experience"), dict,
+                    ),
                 )
                 connections = PortalAgentConnections(
                     home, self._authorize_http_agents, http=target,
@@ -483,15 +498,58 @@ class HttpServer(Server):
                 raise ValidationError(
                     "http.local_agent_home requires a fixed personal owner and an absolute path"
                 )
+        personal_experience = None
         if http_settings.get("agent_write_target") is not None:
             if not _supports_http_agents(owner):
                 raise ValidationError("http.agent_write_target requires a fixed personal owner")
-            _portal_write_scope(http_settings["agent_write_target"], owner)
+            target = _portal_write_scope(http_settings["agent_write_target"], owner)
+            # Swarm's managed HTTP host supplies a document baseline without SDK profiles.
+            engine = (memory_config or {}).get("engine", {}).get("default")
+            globals_config = (memory_config or {}).get("globals") or {}
+            document_agent = isinstance(engine, dict) and engine.get("target") == "agent"
+            if document_agent and globals_config.get("write_document") and (
+                "experience" not in globals_config and not memory_config.get("pipeline")
+            ):
+                from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+                    configure_document_pipelines,
+                    configure_local_experience,
+                )
+                from jiuwen_memory_entry.local.home import resolve_home
+
+                memory_config = configure_document_pipelines(memory_config)
+                home = Path(override) if override else resolve_home().root
+                if not target.space:
+                    # Only provision a host-derived personal space, never a requested one.
+                    identity = json.dumps([owner.org, owner.user]).encode()
+                    personal_experience = "experience-" + hashlib.sha256(identity).hexdigest()[:24]
+                    if security_runtime is None:
+                        memory_config.setdefault("authorizer", {
+                            "default": {
+                                "target": "space_aware", "params": {"delegate": "standard"},
+                            },
+                            "standard": {"target": "standard", "params": {
+                                "grant_store": "default", "delegation_store": "default",
+                            }},
+                        })
+                    else:
+                        security_runtime = _api_module.personal_space_runtime(security_runtime)
+                configure_local_experience(
+                    memory_config, home / "http-agents", space=target.space or personal_experience,
+                )
+                config = replace(config, settings={**config.settings, "memory_api": memory_config})
         kwargs = {} if security_runtime is None else {"security_runtime": security_runtime}
         if store is None:
             store = open_config_overlay(memory_config, config.config_paths)
         if store is None:
             server = super().build(config, **kwargs)
+            if personal_experience:
+                try:
+                    server._runtime.space_maintenance.ensure_membership(
+                        owner.org, personal_experience, owner, owner_only=True,
+                    )
+                except Exception:
+                    server.close()
+                    raise
             server.portal_enabled = True
             server.enable_http_agents(owner, authorize)
             return server
@@ -506,6 +564,10 @@ class HttpServer(Server):
             **kwargs,
         )
         try:
+            if personal_experience:
+                runtime.space_maintenance.ensure_membership(
+                    owner.org, personal_experience, owner, owner_only=True,
+                )
             server = cls(config, runtime, runtime.security_runtime)
             server._uses_configured_security = security_runtime is None
             server.portal_enabled = True
@@ -648,7 +710,7 @@ class HttpServer(Server):
                 if agent_mcp:
                     verb = self.path.removeprefix(MCP_ROUTE)
                     if not browser_request and _loopback_peer(peer) and verb in {
-                        "status", "add", "search",
+                        "status", "add", "search", "submit_experience",
                     }:
                         manager = srv.agent_manager(self.server.server_address)
                     if manager is None or manager.http is None:
@@ -803,6 +865,7 @@ class HttpServer(Server):
                                 write_scope = _portal_write_scope(payload["write_target"], owner)
                             else:
                                 write_scope = srv.agent_portal_write_scope(owner)
+                            experience_space = srv.portal_experience_default(security, write_scope)
                             if "experience_space" in payload:
                                 experience_space = portal_experience_space(
                                     payload["experience_space"]
@@ -831,15 +894,28 @@ class HttpServer(Server):
                             body = invoke_agent_mcp(
                                 srv.api, verb, payload, security, source_app=source_app,
                                 write_scope=manager.http.write_scope,
+                                experience_space=srv.portal_experience_default(
+                                    security, manager.http.write_scope,
+                                ),
                             )
                         elif browser_request:
+                            local_browser = _loopback_peer(peer) and _loopback_peer(
+                                credentials.peer_address
+                            )
                             if verb in {"agent_connections", AGENT_IMPORT_VERB}:
-                                if not (
-                                    _loopback_peer(peer)
-                                    and _loopback_peer(credentials.peer_address)
-                                ):
+                                if not local_browser:
                                     raise PermissionDeniedError(message="local browser required")
                                 manager = srv.agent_manager(self.server.server_address)
+                            elif local_browser and verb in {
+                                "experience_skill", "experience_skill_install",
+                            }:
+                                # Authorize the local operator before binding the memory view
+                                # to its target installation. A reader token cannot write files.
+                                local = srv.agent_connections
+                                if local is not None and local.http is None and local.authorize(
+                                    security, "write",
+                                ):
+                                    manager = local
                             if verb == AGENT_IMPORT_VERB:
                                 binding = srv.portal_agent_import_binding(
                                     security, write_scope,
@@ -865,6 +941,7 @@ class HttpServer(Server):
                                     srv.api, verb, payload, configuration=srv.configuration,
                                     security=security, write_scope=write_scope,
                                     experience_space=experience_space,
+                                    experience_dreaming=srv.portal_experience_dreaming,
                                     agent_connections=manager,
                                     task_memory_scope=task_memory_scope,
                                 )

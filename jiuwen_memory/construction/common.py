@@ -35,6 +35,8 @@ from jiuwen_memory.common.type_def import (
 )
 
 __all__ = [
+    "DEFAULT_CONSOLIDATION_MAX_TOKENS",
+    "DEFAULT_EXTRACTION_MAX_TOKENS",
     "DEFAULT_IMPORTANCE",
     "DEFAULT_IMPORTANCE_CATEGORY_MAP",
     "DEFAULT_VECTOR_PROJECTION_SCHEME",
@@ -47,6 +49,7 @@ __all__ = [
     "ImportanceCategory",
     "VectorProjectionSpec",
     "batch_source_table",
+    "consolidation_token_budget",
     "default_importance_for_category",
     "fill_missing_importance",
     "importance_category_map_from_config",
@@ -56,6 +59,7 @@ __all__ = [
     "merge_importance_max",
     "merge_unit_tags",
     "build_prompt_id_map",
+    "input_token_count",
     "is_ordinal_reference",
     "parse_importance",
     "parse_importance_category",
@@ -150,6 +154,31 @@ if TYPE_CHECKING:
 
 # LLM 抽的 tags 上限（prompt 要求 1-3 个，解析端兜底截断）。
 MAX_TAGS = 3
+
+# Ordinary dialogue extraction and experience distillation share this output limit.
+DEFAULT_EXTRACTION_MAX_TOKENS = 8192
+
+# Ordinary and experience merge decisions may spend most of their output on reasoning.
+DEFAULT_CONSOLIDATION_MAX_TOKENS = 16384
+
+
+def input_token_count(model: object, text: str) -> int:
+    """Use a provider counter when available, otherwise budget one token per UTF-8 byte."""
+    counter = getattr(model, "count_tokens", None)
+    if callable(counter):
+        count = counter(text)
+        if type(count) is int and count >= 0:
+            return count
+    return len(text.encode("utf-8"))
+
+
+def consolidation_token_budget(value: int | None, key: str = "consolidation_max_tokens") -> int:
+    if value is None:
+        return DEFAULT_CONSOLIDATION_MAX_TOKENS
+    if type(value) is not int or value < 1:
+        raise ValidationError(f"{key} must be a positive integer")
+    return value
+
 
 _DEPRECATED_LLM_ATTEMPT_KEYS = {
     "extractor": {"extractor_retry_max": "extractor_max_attempts"},

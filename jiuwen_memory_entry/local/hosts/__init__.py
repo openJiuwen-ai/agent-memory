@@ -399,7 +399,7 @@ CAPABILITIES: dict[str, HostCapabilities] = {
         "supported", "supported", "supported", "supported", "supported"
     ),
     "workbuddy": HostCapabilities(
-        "supported", "unverified", "unverified", "supported", "unsupported"
+        "supported", "unverified", "unverified", "supported", "supported"
     ),
     "jiuwenswarm": HostCapabilities(
         "supported", "supported", "supported", "supported", "supported"

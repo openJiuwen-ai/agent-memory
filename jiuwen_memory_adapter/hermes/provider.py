@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -11,6 +13,88 @@ CONTEXT_OPEN = "<agent-memory-context>"
 CONTEXT_CLOSE = "</agent-memory-context>"
 NEUTRAL_OPEN = "‹agent-memory-context›"
 NEUTRAL_CLOSE = "‹/agent-memory-context›"
+
+
+class HermesBridge:
+    """Run the installed adapter with its own dependencies, outside Hermes Python."""
+
+    def __init__(self):
+        self._turns = {}
+        self._primary = False
+        self._session = ""
+
+    @staticmethod
+    def _binding():
+        from hermes_cli.config import load_config_readonly
+
+        config = load_config_readonly()
+        memory = config.get("memory") or {}
+        servers = config.get("mcp_servers") or config.get("mcpServers") or {}
+        launch = servers.get("jiuwen-memory") or {}
+        env = launch.get("env") or {}
+        install = memory.get("install_id", "")
+        home = Path(env.get("JIUWEN_MEMORY_HOME", ""))
+        python = Path(launch.get("command", ""))
+        if memory.get("provider") != "jiuwen_memory":
+            return None
+        if not re.fullmatch(r"hermes-[0-9a-f]{16}", install):
+            return None
+        if env.get("JIUWEN_MEMORY_INSTALL") != install:
+            return None
+        if launch.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
+            return None
+        if not home.is_absolute() or not python.is_absolute() or not python.is_file():
+            return None
+        record = _install_record(home / "installs" / install) or {}
+        if record.get("state") != "connected" or not record.get("hooks"):
+            return None
+        if record.get("host") != "hermes" or record.get("install_id") != install:
+            return None
+        return python, dict(home=str(home), install_id=install, project=record["project"])
+
+    def is_available(self):
+        try:
+            return self._binding() is not None
+        except Exception:
+            return False
+
+    def initialize(self, session_id, **kwargs):
+        self._session = session_id
+        self._primary = kwargs.get("agent_context", "primary") == "primary"
+
+    def get_tool_schemas(self):
+        return []
+
+    def _call(self, action, **payload):
+        try:
+            binding = self._binding()
+            if not binding:
+                return ""
+            python, settings = binding
+            result = subprocess.run(
+                [str(python), "-I", "-m", "jiuwen_memory_adapter.hermes"],
+                input=json.dumps([settings, action, payload]).encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=15,
+            )
+            return json.loads(result.stdout)
+        except Exception:
+            return ""
+
+    def prefetch(self, query, *, session_id=""):
+        session = session_id or self._session
+        turn = self._turns[session] = uuid.uuid4().hex
+        return self._call("prefetch", query=query, session_id=session, turn_id=turn)
+
+    def sync_turn(self, user_content, assistant_content, *, session_id="", messages=None, **kwargs):
+        if not self._primary:
+            return
+        session = session_id or self._session
+        turn = self._turns.pop(session, None)
+        if not turn:
+            return
+        self._call("sync_turn", user=user_content, assistant=assistant_content,
+                   session_id=session, turn_id=turn, messages=messages)
 
 
 def _neutralize_markers(text: str) -> str:
@@ -96,86 +180,56 @@ class JiuwenMemoryProvider:
             return None
         return ServiceClient(entry, token), install
 
-    def _scope(self, kwargs: dict) -> dict:
-        return {
-            "org": str(kwargs.get("org") or "local"),
-            "space": str(kwargs.get("project") or self._project or "default"),
-        }
+    def _post(self, path, options, *, messages=None, **payload):
+        connection = self._connection()
+        if connection is None:
+            return {}
+        client, _ = connection
+        payload["project"] = str(options.get("project") or self._project or "default")
+        if isinstance(messages, list) and messages:
+            from jiuwen_memory_entry.local.sync.readers.trajectory import chat_events, paired_steps
+
+            if steps := paired_steps(chat_events(messages), host="hermes"):
+                payload["steps"] = steps
+        status, body = client.post(path, payload)
+        return body if status == 200 else {}
 
     def prefetch(self, query: str, **kwargs):
         session = str(kwargs.get("session_id") or kwargs.get("session") or "")
         turn_id = str(kwargs.get("turn_id") or uuid.uuid4().hex)
         self._turns[session] = turn_id
         try:
-            connection = self._connection()
-            if connection is None:
-                return ""
-            client, _install = connection
-            status, body = client.post(
-                "/local/hook/recall",
-                {
-                    "host_session_id": session,
-                    "turn_id": turn_id,
-                    "prompt": query,
-                    "project": self._scope(kwargs)["space"],
-                },
+            body = self._post(
+                "/local/hook/recall", kwargs,
+                host_session_id=session, turn_id=turn_id, prompt=query,
             )
-            if status != 200:
-                return ""
-            view = body.get("view") or {}
-            items = view.get("items") or []
+            items = (body.get("view") or {}).get("items") or []
             text = "\n".join(
-                _neutralize_markers(str(item.get("content", "")))
-                for item in items
-                if item.get("content")
+                _neutralize_markers(str(item["content"])) for item in items if item.get("content")
             )
-            if not text:
-                return ""
-            return f"{CONTEXT_OPEN}\n{text}\n{CONTEXT_CLOSE}"
+            return f"{CONTEXT_OPEN}\n{text}\n{CONTEXT_CLOSE}" if text else ""
         except Exception:  # noqa: BLE001 - host turn must not fail
             return ""
 
     def on_memory_write(self, target, content, action="add", **kwargs):
         """Mirror Hermes' own memory writes through the service, best-effort."""
         try:
-            connection = self._connection()
-            if connection is None:
-                return None
-            client, _install = connection
-            client.post(
-                "/local/sync/mirror",
-                {
-                    "profile": str(kwargs.get("profile") or self._profile or "default"),
-                    "target": str(target),
-                    "content": str(content or ""),
-                    "action": str(action),
-                    "project": self._scope(kwargs)["space"],
-                },
+            self._post(
+                "/local/sync/mirror", kwargs,
+                profile=str(kwargs.get("profile") or self._profile or "default"),
+                target=str(target), content=str(content or ""), action=str(action),
             )
         except Exception:  # noqa: BLE001 - host write must not fail
             return None
-        return None
 
     def sync_turn(self, user, assistant, **kwargs):
         session = str(kwargs.get("session_id") or kwargs.get("session") or "")
-        turn_id = self._turns.pop(session, "") or str(
-            kwargs.get("turn_id") or uuid.uuid4().hex
-        )
+        turn_id = self._turns.pop(session, "") or str(kwargs.get("turn_id") or uuid.uuid4().hex)
         try:
-            connection = self._connection()
-            if connection is None:
-                return None
-            client, _install = connection
-            client.post(
-                "/local/hook/capture",
-                {
-                    "host_session_id": session,
-                    "turn_id": turn_id,
-                    "prompt": str(user or ""),
-                    "answer": str(assistant or ""),
-                    "project": self._scope(kwargs)["space"],
-                },
+            self._post(
+                "/local/hook/capture", kwargs, host_session_id=session, turn_id=turn_id,
+                prompt=str(user or ""), answer=str(assistant or ""),
+                messages=kwargs.get("messages"),
             )
         except Exception:  # noqa: BLE001 - capture must never break the host
             return None
-        return None

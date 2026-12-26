@@ -40,6 +40,7 @@ from jiuwen_memory.common.factory.factory import Factory
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Segment
+from jiuwen_memory.construction.experience_consolidation import collect_skill_writes
 from jiuwen_memory.construction.index_builder_impl.document_index_builder import (
     DocumentIndexBuilder,
 )
@@ -482,7 +483,12 @@ def test_experience_and_portable_skill_mask_sensitive_text(protected_domain, tmp
         scope=SCOPE, tags=["approved"], segments=[Segment(content="skill phone 13900139003")],
         system_metadata={"memory_type": "skill", "skill_name": "sample-skill"},
     )
-    DocumentIndexBuilder(domain, skill_files=SkillFileOutput(str(tmp_path))).build([skill])
+    builder = DocumentIndexBuilder(domain, skill_files=SkillFileOutput(str(tmp_path)))
+    counts = {}
+    with collect_skill_writes(counts):
+        builder.build([skill])
+        builder.build([skill])
+    assert counts == {"skills_created": 1}, "隐私写入只统计首次保存成功的技能"
     assert "13900139003" not in (
         tmp_path / "distilled" / "sample-skill" / "SKILL.md"
     ).read_text(encoding="utf-8")
@@ -754,7 +760,7 @@ def test_skill_and_dreaming_summary_round_trip(tmp_path):
             api.read_agent_skill("sample-skill", SCOPE, revision=digest, **args)
         api.add("联系电话 13800138000", SCOPE, security=security())
 
-        def summarize(messages):
+        def summarize(messages, **_options):
             payload = json.loads(messages[-1].content)
             contact, = payload["memories"]
             assert "[JW-PRIVATE:" in contact and "13800138000" not in contact

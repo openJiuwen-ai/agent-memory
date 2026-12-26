@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -505,14 +505,15 @@ UTC 零点标签按同一日历解释，保留原始存储值和显式查询时�
 SDK Adapter 在目标 `org + space` 的授权范围内按经验类型检索。query 必填；category
 可省略，指定后只在经验 Selector 排序阶段给匹配候选加分。工具能力清单与复现作者数均
 不排除候选。对可执行条目返回 reproduction_verified，表示复现作者数是否达到两位，
-读取经验不授予执行权限。相关性、探索名额和结果条数约束仍生效。
+读取经验不授予执行权限。通过相关性过滤的经验从写入起即可参与普通排序。
+归因样本不足的经验还可竞争一个探索名额。名额分配后统一按 `top_k` 截断。
 
 ### Selector（`selector.py`）
 
 相关性过滤之后、截断 `top_k` 之前的可选阶段：从通过过滤的候选中决定返回哪几条、
 按什么顺序（名额分配），与 Fuser 的分工是「Fuser 合并多路候选成一份按相关性排好
 的列表，Selector 在过滤后的候选上分配名额」。首版实现是经验条目的选取
-（`selector_impl/experience_selector.py`，注册名 `experience`：复现要求、排序分、
+（`selector_impl/experience_selector.py`，注册名 `experience`：复现标记、排序分、
 探索名额、按能力分组四步），对话记忆检索不配置。
 
 | 方法 | 签名 | 语义 |

@@ -62,7 +62,10 @@ def _set_restore(home, install_id: str, enabled: bool) -> None:
         )
         if enabled and not eligible:
             raise ConflictError(message="refresh the client before changing restore settings")
-        _update_record(home, fresh, swarm_restore=enabled)
+        _update_record(
+            home, fresh, swarm_restore=enabled,
+            ordinary_owner_id=fresh.ordinary_owner_id if eligible else "",
+        )
 
 
 def _cleanup(home, install: Installation):
@@ -191,6 +194,7 @@ class _RestoreGrant:
     edition: str
     capture: str
     hooks: bool
+    ordinary_owner_id: str
 
 
 def _restore_grant(install: Installation) -> _RestoreGrant:
@@ -205,6 +209,7 @@ def _restore_grant(install: Installation) -> _RestoreGrant:
         edition=install.edition,
         capture=install.capture,
         hooks=install.hooks,
+        ordinary_owner_id=install.ordinary_owner_id,
     )
 
 

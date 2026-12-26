@@ -27,12 +27,18 @@ from jiuwen_memory_entry.local.sync.readers import (
 )
 
 
-def _session_rows(conn: sqlite3.Connection) -> sqlite3.Cursor:
+def _session_rows(conn: sqlite3.Connection, *, tools=False) -> sqlite3.Cursor:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
     time_column = "timestamp" if "timestamp" in columns else "created_at"
     if not {"session_id", "role", "content", time_column} <= columns:
         raise ValueError("unsupported Hermes session schema")
     filters = ["role IN ('user', 'assistant')", "session_id <> ''"]
+    projection = ""
+    if tools:
+        if not {"tool_calls", "tool_call_id"} <= columns:
+            return conn.execute("SELECT 1 WHERE 0")
+        filters[0] = "role IN ('user', 'assistant', 'tool')"
+        projection = ", tool_calls, tool_call_id"
     if "observed" in columns:
         filters.append("COALESCE(observed, 0) = 0")
     if "_compressed_summary" in columns:
@@ -41,7 +47,7 @@ def _session_rows(conn: sqlite3.Connection) -> sqlite3.Cursor:
         filters.append("(COALESCE(active, 1) = 1 OR compacted = 1)")
     # The interpolated timestamp column and predicates come from constants above.
     return conn.execute(
-        f"SELECT session_id, rowid, role, content, {time_column} FROM messages "
+        f"SELECT session_id, rowid, role, content, {time_column}{projection} FROM messages "
         f"WHERE {' AND '.join(filters)} ORDER BY session_id, {time_column}, rowid"
     )
 
@@ -88,6 +94,25 @@ def _session_items(
             locator=f"state.db#user:{user_id}",
             root=str(root),
         )
+
+
+def _trajectories(conn, root, since):
+    from .trajectory import chat_events, session_items
+
+    for session, rows in groupby(_session_rows(conn, tools=True), key=itemgetter(0)):
+        def messages(rows):
+            for _, _, role, content, timestamp, calls, call_id in rows:
+                if since and (timestamp is None or float(timestamp) < since.timestamp()):
+                    # Preserve absolute turn numbers across incremental scans without
+                    # importing any pre-cutoff text or tool calls.
+                    if role == "user":
+                        yield {"role": "user", "content": ""}
+                    continue
+                yield {"role": role, "content": content, "tool_calls": calls,
+                       "tool_call_id": call_id}
+
+        yield from session_items(chat_events(messages(rows)), "hermes",
+                                 f"hermes:{session}", str(root), {"trajectory"})
 
 
 class HermesReader:
@@ -193,16 +218,22 @@ def _scan_hermes(access, *, types, since, limit):
                         break
                     result.items.append(item)
                     count += 1
-        if "session_turn" in types and not memories_only:
+        if types & {"session_turn", "trajectory"} and not memories_only:
             db = root if root.name == "state.db" else root / "state.db"
-            key = RangeKey(str(root), "session_turn")
+            kind = "session_turn" if "session_turn" in types else "trajectory"
+            key = RangeKey(str(root), kind)
             if db.is_file():
                 result.complete[key] = since is None and limit is None
                 try:
                     remaining = None if limit is None else max(0, limit - count)
-                    with closing(access.open_sqlite(db, kind="session_turn")) as conn:
-                        turns = _session_items(_session_rows(conn), root, since)
-                        items = list(islice(turns, remaining))
+                    with closing(access.open_sqlite(db, kind=kind)) as conn:
+                        items = []
+                        if "session_turn" in types:
+                            turns = _session_items(_session_rows(conn), root, since)
+                            items.extend(islice(turns, remaining))
+                        if "trajectory" in types:
+                            room = None if remaining is None else remaining - len(items)
+                            items.extend(islice(_trajectories(conn, root, since), room))
                 except AccessDenied:
                     result.complete[key] = False
                 except (OSError, sqlite3.Error, ValueError, OverflowError, TypeError) as exc:

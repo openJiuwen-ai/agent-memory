@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Iterable
 from contextlib import closing
@@ -11,12 +10,22 @@ from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts.codex import codex_home
 from jiuwen_memory_entry.local.sync.access import AccessDenied
-from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
+from jiuwen_memory_entry.local.sync.model import (
+    ImportItem,
+    ItemId,
+    RangeKey,
+    ScanResult,
+    SourceFile,
+)
 from jiuwen_memory_entry.local.sync.readers import (
     _source,
+    dialogue_items,
     finish_scan,
+    jsonl_events,
     markdown_items,
     older_than,
+    scan_jsonl_sessions,
+    scan_markdown,
 )
 
 
@@ -56,7 +65,9 @@ class CodexReader:
         if source.path.suffix == ".jsonl":
             if older_than(source.mtime, since):
                 return []
-            return self._rollout(source)
+            text = source.path.read_text(encoding="utf-8", errors="replace")
+            turns = _dialogues(jsonl_events(text.splitlines()))
+            return list(dialogue_items(turns, self.host, source.path.name))
         return markdown_items(
             source.path, source.path.parent, host=self.host, kind="fact"
         )
@@ -67,55 +78,12 @@ class CodexReader:
         del source
         return []
 
-    @staticmethod
-    def _rollout(source: SourceFile) -> list[ImportItem]:
-        items: list[ImportItem] = []
-        pending = ""
-        for raw_line in source.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                event = json.loads(raw_line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict) or event.get("type") != "response_item":
-                continue
-            payload = event.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != "message":
-                continue
-            role = payload.get("role")
-            if role not in {"user", "assistant"}:
-                continue
-            texts = []
-            for part in payload.get("content") or []:
-                if isinstance(part, dict) and part.get("type") in {"input_text", "output_text"}:
-                    texts.append(str(part.get("text", "")))
-            text = "\n".join(texts).strip()
-            if not text:
-                continue
-            if role == "user":
-                pending = text
-            elif pending:
-                items.append(
-                    ImportItem(
-                        kind="session_turn",
-                        text=f"user: {pending}\nassistant: {text}",
-                        source_key=f"codex:{source.path.name}#turn:{len(items)}",
-                        locator=f"{source.path.name}#{len(items) + 1}",
-                    )
-                )
-                pending = ""
-        return items
-
-
     def scan(self, access, *, types, since, limit):
-        return _scan_codex(self, access, types=types, since=since, limit=limit)
+        return _scan_codex(access, types=types, since=since, limit=limit)
 
 
-def _scan_codex(self, access, *, types, since, limit):
-    from jiuwen_memory_entry.local.sync.model import ItemId, RangeKey, ScanResult
-    from jiuwen_memory_entry.local.sync.readers import scan_markdown
-
+def _scan_codex(access, *, types, since, limit):
     result = ScanResult()
-    count = 0
     for root in access.roots:
         db = root / "memories_1.sqlite"
         if db.is_file() and "fact" in types:
@@ -134,7 +102,7 @@ def _scan_codex(self, access, *, types, since, limit):
                 result.skipped.append((str(db), "sqlite busy or unsupported"))
                 rows = []
             for thread_id, updated, raw in rows:
-                if limit is not None and count >= limit:
+                if limit is not None and len(result.items) >= limit:
                     result.complete[key] = False
                     break
                 text = str(raw or "").strip()
@@ -155,12 +123,11 @@ def _scan_codex(self, access, *, types, since, limit):
                         root=str(root),
                     )
                 )
-                count += 1
         if "fact" in types:
             for path in _memory_markdown(root):
                 key = RangeKey(str(root), "fact")
                 result.complete.setdefault(key, True)
-                if limit is not None and count >= limit:
+                if limit is not None and len(result.items) >= limit:
                     result.complete[key] = False
                     break
                 try:
@@ -175,49 +142,34 @@ def _scan_codex(self, access, *, types, since, limit):
                     result.complete[key] = False
                     result.skipped.append((str(path), "memory file unreadable"))
                     continue
-                available = items if limit is None else items[:limit - count]
+                available = items if limit is None else items[:limit - len(result.items)]
                 if len(available) < len(items):
                     result.complete[key] = False
                 result.items.extend(available)
-                count += len(available)
-        if "session_turn" in types:
-            for path in sorted((root / "sessions").rglob("rollout-*.jsonl")):
-                key = RangeKey(str(root), "session_turn")
-                result.complete.setdefault(key, True)
-                if limit is not None and count >= limit:
-                    result.complete[key] = False
-                    continue
-                try:
-                    if older_than(path.stat().st_mtime, since):
-                        result.complete[key] = False
-                        continue
-                    text = access.open_text(path, kind="session_turn")
-                except AccessDenied:
-                    result.complete[key] = False
-                    continue
-                except OSError:
-                    result.complete[key] = False
-                    result.skipped.append((str(path), "session file unreadable"))
-                    continue
-                for item in _rollout_from_text(text, path.name, root=str(root)):
-                    if limit is not None and count >= limit:
-                        result.complete[key] = False
-                        break
-                    result.items.append(item)
-                    count += 1
+        if types & {"session_turn", "trajectory"}:
+            scan_jsonl_sessions(
+                access, root, (root / "sessions").rglob("rollout-*.jsonl"), result=result,
+                types=types, since=since, limit=limit, read=_session_items,
+            )
     return finish_scan(access, result)
 
 
-def _rollout_from_text(text, name, root=""):
-    from jiuwen_memory_entry.local.sync.model import ItemId
-    items = []
+def _session_items(lines, *, collection, root, types):
+    from .trajectory import session_items
+
+    events = jsonl_events(lines)
+    if "session_turn" in types:
+        if "trajectory" in types:
+            events = list(events)
+        yield from dialogue_items(_dialogues(events), "codex", Path(collection).name, root)
+    if "trajectory" in types:
+        yield from session_items(events, "codex", collection, root, types)
+
+
+def _dialogues(events):
     pending = ""
-    for raw_line in text.splitlines():
-        try:
-            event = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "response_item":
+    for event in events:
+        if event.get("type") != "response_item":
             continue
         payload = event.get("payload")
         if not isinstance(payload, dict) or payload.get("type") != "message":
@@ -236,13 +188,5 @@ def _rollout_from_text(text, name, root=""):
         if role == "user":
             pending = content
         elif pending:
-            items.append(
-                ImportItem(
-                    item_id=ItemId("session_turn", name, f"turn:{len(items)}"),
-                    text=f"user: {pending}\nassistant: {content}",
-                    locator=f"{name}#{len(items) + 1}",
-                    root=root,
-                )
-            )
+            yield f"user: {pending}\nassistant: {content}"
             pending = ""
-    return items

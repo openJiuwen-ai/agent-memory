@@ -125,6 +125,7 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
     configure_document_pipelines,
     configure_video_pipeline,
+    experience_consolidation_candidate,
 )
 from jiuwen_memory_adapter.jiuwenswarm.recall_contract import (
     RECALL_POLICY_HEADER,
@@ -307,17 +308,6 @@ EXPERIENCE_SCHEMA: dict[str, Any] = {
         "required": ["query"],
     },
 }
-
-
-def _experience_consolidation_candidate() -> dict[str, Any]:
-    return {
-            "type": "predicate",
-            "filters": {
-                "lifecycle": "active",
-                "system_metadata.memory_type": "experience",
-                "tier": {"in": ["semantic", "procedural"]},
-            },
-    }
 
 
 _SKILL_PAGE_SIZE = 1000
@@ -598,7 +588,7 @@ def _agent_default_config(experience_space: str = "") -> dict[str, Any]:
     config["globals"]["experience"] = {
         "memory_class": "experience",
         "default_space": experience_space,
-        "skill": False,
+        "skill": True,
     }
     # 先声明 KV 回退所需的组件，Provider 合并配置时按有效开关装配文档组件。
     # 盖过 globals（ComponentConfig.get params 优先），KV 真源 + keyword/vector
@@ -1905,6 +1895,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     {"request_model": kwargs["request_model"]}
                     if kwargs.get("request_model") else {}
                 ),
+                **({"activities": kwargs["activities"]} if kwargs.get("activities") else {}),
                 **scene_options,
             )
         if self._collective_coordinates.get("team"):
@@ -2031,7 +2022,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         """
         if self._client is None:
             raise RuntimeError("provider not initialized")
-        metadata: dict[str, str] = {"memory_type": "experience", "infer": "true"}
+        metadata: dict[str, str] = {
+            "memory_type": "experience", "infer": "true", "source_app": "jiuwenswarm",
+        }
         if system_metadata:
             metadata.update(
                 {str(k): str(v) for k, v in system_metadata.items() if v is not None}
@@ -3568,7 +3561,7 @@ class _HttpClient(_AgentMemoryClient):
             "mode": "experience_consolidate",
             "dreaming": True,
             "interval": int(interval),
-            "candidate": _experience_consolidation_candidate(),
+            "candidate": experience_consolidation_candidate(),
         }
         logger.info(
             "[AgentMemoryMemoryProvider/http] evolve experience_consolidate "
@@ -4512,7 +4505,7 @@ class _InProcessClient(_AgentMemoryClient):
             EvolveMode.EXPERIENCE_CONSOLIDATE,
             Channel.BACKGROUND,
             security=self._security(),
-            candidate=_experience_consolidation_candidate(),
+            candidate=experience_consolidation_candidate(),
             dreaming=True,
             interval=int(interval),
         )
@@ -4524,7 +4517,7 @@ class _InProcessClient(_AgentMemoryClient):
             self._api.ensure_experience_dreaming,
             self._to_api_scope(scope),
             security=self._security(),
-            candidate=_experience_consolidation_candidate(),
+            candidate=experience_consolidation_candidate(),
             interval=interval,
             ready=ready,
         )
@@ -4951,6 +4944,7 @@ class _LocalClient(_HttpClient):
         project: str = "", is_scene: bool = False, sources: list[dict] | None = None,
         scene_route: str = "",
         request_model: dict[str, str] | None = None,
+        activities: list[dict] | None = None,
     ) -> dict | None:
         host_session_id = session_id or self._install_id
         event_id = event_id.strip()
@@ -4962,6 +4956,17 @@ class _LocalClient(_HttpClient):
             logger.info("[continuity.local.no_turn] no stable turn id; turn not written")
             return None
         self._forget_active_turn(host_session_id, turn_id)
+        steps = []
+        if activities and not is_scene:
+            from jiuwen_memory_adapter.jiuwenswarm.workflow_experience import build_agent_experience
+            from jiuwen_memory_entry.local.sync.readers.trajectory import chat_events, paired_steps
+
+            try:
+                trace = build_agent_experience(turn_id, user_msg, assistant_msg, activities)
+                if trace:
+                    steps = paired_steps(chat_events(json.loads(trace[0])["messages"]))
+            except (AttributeError, TypeError, ValueError, RecursionError):
+                logger.warning("Skipped malformed local tool activities")
         status, body = await self._local_post(
             "/local/hook/capture",
             {
@@ -4969,6 +4974,7 @@ class _LocalClient(_HttpClient):
                 "turn_id": turn_id,
                 "prompt": user_msg,
                 "answer": assistant_msg,
+                **({"steps": steps} if steps else {}),
                 **({"project": project} if project else {}),
                 **({"scene_route": scene_route} if scene_route else {}),
                 **({"sources": sources} if sources is not None else {}),

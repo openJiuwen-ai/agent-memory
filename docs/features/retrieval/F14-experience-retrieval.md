@@ -29,8 +29,8 @@ agent-core 侧（openjiuwen 仓库）不做；deploy 配置不含经验 profile�
 
 1. `PipelineRetriever` 支持可选选取阶段：配置 `selector_enabled` 时启用，
    未配置时链路行为与旧版逐位相同（对话记忆检索零影响）。
-2. 选取算法落地：复现要求、排序分（相关性^α × 质量分^β）、探索名额、
-   按能力分组；公式与常量单点维护在 `common/experience.py`。
+2. 按排序分（相关性^α × 质量分^β）分配探索名额、按能力分组并标注复现状态。
+   公式与常量单点维护在 `common/experience.py`。
 3. 单空间 search 按请求路由值选择 profile；具名检索流程可固定类型范围，
    见 [F10](F10-staged-retriever-and-selectable-pipelines.md)。经验查询保持单空间限制，
    默认查询在各空间排除经验与技能类型。
@@ -67,7 +67,7 @@ Selector 也要读效用记录（统计、基线、复现作者）并复用质�
   `ReproductionEvent` / `StatsRecord`、`UtilityStore`（读写全部效用记录）、
   策略取值（`EVIDENCE_WEIGHTS`、`SMOOTHING_K=2.0`、质量与排序权重、
   `RANK_ALPHA=2.0`、`RANK_BETA=1.0`、`EXPLORATION_THRESHOLD=5`、
-  `EXPLORATION_QUOTA=1`、`ISOLATION_PERIOD_DAYS=7`、`DEFAULT_BASELINE=0.5`、
+  `EXPLORATION_QUOTA=1`、`DEFAULT_BASELINE=0.5`、
   `REPRO_AUTHOR_LIMIT=2`）、质量分（`weighted_count` / `validity` /
   `freshness` / `quality_score`）、`usage_ref` 编解码。
 - `construction/experience.py`（既有）：保留构建侧专用部件（轨迹/判定记录、
@@ -75,8 +75,7 @@ Selector 也要读效用记录（统计、基线、复现作者）并复用质�
   效用域从 common 引入。
 
 分家线是**读者**：效用域记录的读取方横跨构建（写入）与检索（选取），轨迹/
-判定记录的读取方只在构建侧（周期整理 / 技能归纳 / 判定更新链）。`days_since` 从模块私有改公共
-（selector 的隔离期计算要用）。
+判定记录的读取方只在构建侧（周期整理 / 技能归纳 / 判定更新链）。`days_since` 用于计算新鲜度。
 
 ### 二、Selector 是独立可选算子（`retrieval/selector.py`）
 
@@ -122,21 +121,21 @@ Selector 在**过滤后**的候选上做名额分配——一次返回里探索�
 ### 四、ExperienceSelector 四步算法（`selector_impl/experience_selector.py`）
 
 ```
-第 0 关  复现要求：executable is True 的条目须统计记录 authors ≥ 2 或
-        复现作者记录 ≥ 2（REPRO_AUTHOR_LIMIT）；环境事实/不可执行不设关。
-        统计记录优先（周期聚合），没有或未满时读沉淀时增量维护的复现作者
-        记录——第二个用户的轨迹复现后随即放行，不等周期聚合（风险控制）。
-第 1 步  探索名额：covered（归因次数）< EXPLORATION_THRESHOLD(5) 的候选算
-        未经验证，其中排序分最高的一条先入选，ref="0.e"。
-第 2 步  按能力分组：组键 (category, capability_or_"")；隔离期内（落盘不满
-        ISOLATION_PERIOD_DAYS=7 天）的条目排除；各组最优进 grouped（组间按
-        组最优排序分降序），组内其余进 fill。
-第 3 步  补满：fill 按 rank 降序排在尾部。
-返回    [explore_pick?] + grouped + fill，每条换成带 usage_ref 的副本。
+第 1 步  计算通过相关性过滤的候选的排序分。
+第 2 步  从 covered < EXPLORATION_THRESHOLD(5) 的候选中取排序分最高的
+        一条作为 explore_pick，标注 usage_ref="0.e"。
+第 3 步  将所有其余候选按 (category, capability_or_"")
+        分组，各组最优进 grouped，组内其余进 fill。两份列表各按排序分降序排列。
+第 4 步  返回 [explore_pick?] + grouped + fill 的副本，普通名额标注 usage_ref="0.n"。
+        仅可执行条目附带 reproduction_verified，复现作者数不影响返回资格。
 ```
 
+周期整理按去重、限计后的归因事件计算 `covered`。有帮助和有害各计一次，中性和复现事件
+不计入。缺少统计时按 0 处理。达到 5 次只表示不再参与探索，不表示做法有效。
+可执行条目的复现标记优先检查统计记录中的作者数，未满两位时再查即时复现作者记录。
+
 排序分 = 相关性^RANK_ALPHA(2) × 质量分^RANK_BETA(1)；相关性 = 检索分 ÷
-本次参与排序的候选（已过复现要求）的最高检索分；质量分 = 0.7 × 有效性 +
+本次参与排序的候选的最高检索分；质量分 = 0.7 × 有效性 +
 0.3 × 新鲜度（公式在 `common/experience.py`，本模块只组合）。
 
 ### 五、五个关键取值决策
@@ -144,26 +143,26 @@ Selector 在**过滤后**的候选上做名额分配——一次返回里探索�
 1. **`DEFAULT_BASELINE=0.5`（冷启动中性基线）**：统计记录与类别基线由周期整理
    Curator（F10）的聚合步骤写入，检索侧只读。两样都没有时（冷启动）有效性取中性值
    0.5——新条目不因「还没有统计」被排到队尾，也不因无据而虚高；探索名额
-   机制会把它标记为未经验证先行试探。
+   机制为归因样本较少的条目提供试用机会。
 2. **`score` 保持检索分，不掺质量分**：返回给 agent 的分数仍是「与检索句的
    匹配程度」；质量分只在排序时用。调用方（agent-core）按 score 决定取用
    深度时不应被质量分污染。
-3. **`t_ingest` 缺失按已出隔离期处理**：落盘时间是隔离期的判据，元数据缺失
-   时若按「在隔离期内」处理会把条目永久锁死在探索名额之外；按已出隔离期
-   （`_in_isolation` 返回 False）让条目正常参与分组。
+3. **新经验立即参与普通排序**。新项目中的经验往往集中写入。按落盘年龄限制普通名额会让
+   整批经验只能返回一条，也会让短期内已获得足够反馈的经验无法返回。落盘时间仅作为
+   新鲜度的回退时间，不决定返回资格。归因时同一作者的限计窗口独立计算，不受此调整影响。
 4. **`max_score ≤ 0` 时相关性取 1**：全零分候选（如纯关键词通道无校准）参与
    排序时，排序退化为按质量分——除零防护的同时保留确定性顺序。
-5. **探索名额不受隔离期限制，第 2/3 步排除**：隔离期是「新条目未经时间检验
-   不进主力位」的约束，探索名额本身就是给未经验证条目的试探位——两者叠加
-   会让新条目在隔离期内完全不可见。环境事实不带 capability，组键 capability
-   取空串自成一组，保住「有环境事实通过过滤时至少返回 1 条」的保证。
+5. **探索与普通名额互补**。选出的探索条目从分组候选中移除，避免重复返回。
+   剩余条目无论是否达到归因阈值，都能参与分组和补满。环境事实的能力名取空串，
+   在类别内自成一组。分配名额后仍按请求的 `top_k` 截断。
 
 ### 六、副本语义与 metadata 裁剪
 
 `select` 返回的每个候选换成条目副本：`replace(candidate.unit,
 system_metadata=_stripped_metadata + usage_ref)` 再 `replace(candidate,
 unit=...)`。`system_metadata` 只留 `category` 与三段（`condition` /
-`capability` / `action`，只有条件动作带）加 `usage_ref`；写入侧落盘的
+`capability` / `action`，只有条件动作带）加 `usage_ref`，可执行条目另带
+`reproduction_verified`。写入侧落盘的
 memory_type / pipeline / 抽取策略 / 作者标记 / 可执行标记等内部元数据不
 外发。不原地修改入参：存储后端返回的可能是缓存中的同一对象。`usage_ref`
 （版本 "0" + 探索位 "e"/"n"）是 agent-core 回报使用记录的引用值。
@@ -223,11 +222,8 @@ memory_type / pipeline / 抽取策略 / 作者标记 / 可执行标记等内部�
 `PYTHONIOENCODING=utf-8 python -m pytest <路径> -m unit --no-header`；全量
 交付时按用户指示只跑局部目录回归：
 
-- `tests/unit/retrieval/test_experience_selector.py`（新，30 用例）：复现
-  要求 7（executable 门、统计/即时两路计数）、排序 4（相关性加权、质量分
-  破平、baseline 回退、全零分退化）、探索名额 4、按能力分组 4、隔离期 4
-  （7 天边界、t_ingest=None 不隔离、naive 时间补 UTC）、副本语义 4（score
-  保持、metadata 裁剪、不改入参、usage_ref 探索位）、边界 3。
+- `tests/unit/retrieval/test_experience_selector.py` 覆盖复现标记、排序、探索与分组、
+  新经验补满、归因阈值边界、缺失时间和副本语义。
 - `tests/unit/retrieval/test_pipeline_retriever_selector.py`（新，5 用例）：
   零分候选不进选取、副本到达披露与结果、top_k 截断在 select 之后、无
   selector 行为不变、轨迹 select 阶段有无。

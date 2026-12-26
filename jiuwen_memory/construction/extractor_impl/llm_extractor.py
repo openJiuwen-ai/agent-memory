@@ -75,6 +75,7 @@ from jiuwen_memory.common.type_def import (
     inherited_user_metadata,
 )
 from jiuwen_memory.construction.common import (
+    DEFAULT_EXTRACTION_MAX_TOKENS,
     build_prompt_id_map,
     importance_category_map_from_config,
     importance_category_prompt,
@@ -897,7 +898,9 @@ class ExtractorImpl(Extractor):
         _ = (item, source)
         return {MEMORY_CLASS_KEY: memory_class} if memory_class else {}
 
-    def call_llm_with_retry(self, messages: list, max_tokens: int = 8192) -> str:
+    def call_llm_with_retry(
+        self, messages: list, max_tokens: int = DEFAULT_EXTRACTION_MAX_TOKENS,
+    ) -> str:
         return self._call_llm_with_retry(messages, max_tokens=max_tokens)
 
     def parse_llm_response(self, response: str) -> list[dict]:
@@ -1233,7 +1236,9 @@ class ExtractorImpl(Extractor):
         """Build request-local instructions without mutating a shared extractor."""
         return self.EXTRACT_SYSTEM_PROMPT
 
-    def _call_llm_with_retry(self, messages: list, max_tokens: int = 8192) -> str:
+    def _call_llm_with_retry(
+        self, messages: list, max_tokens: int = DEFAULT_EXTRACTION_MAX_TOKENS,
+    ) -> str:
         """调用 LLM.chat()——统一走构建层重试入口（超时确定性失败不重试）。"""
         return call_llm_with_retry(
             self._llm.chat,

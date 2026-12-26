@@ -563,7 +563,7 @@ def test_restore_home_only_applies_to_current_operation(
 
 
 @pytest.mark.parametrize(
-    "change", ["sync", "project", "instance", "actor", "connector", "hooks", "consent"],
+    "change", ["sync", "project", "instance", "actor", "connector", "hooks", "owner", "consent"],
 )
 def test_restore_checks_grant_after_lock_and_uses_latest_sync_metadata(home, monkeypatch, change):
     record, _ = _install(home)
@@ -577,6 +577,7 @@ def test_restore_checks_grant_after_lock_and_uses_latest_sync_metadata(home, mon
         "actor": {"actor": replace(record.actor, user="other")},
         "connector": {"connector_id": "other"},
         "hooks": {"hooks": not record.hooks},
+        "owner": {"ordinary_owner_id": "jiuwenswarm-other"},
         "consent": {"swarm_restore": False},
     }
     update = changes.get(change)
@@ -587,6 +588,21 @@ def test_restore_checks_grant_after_lock_and_uses_latest_sync_metadata(home, mon
     monkeypatch.setattr(_swarm_connections, "_resume", lambda _, item, stop: resumed.append(item))
     _restore_clients(home, threading.Event())
     assert resumed == ([fresh] if change == "sync" else [])
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_suspension_retains_hook_owner_only_with_consent(home, restore):
+    source, _ = _install(home)
+    owner, _ = _install(home, "jiuwenswarm")
+    key = source.install_id
+    _update_record(home, source, hooks=True, ordinary_owner_id=owner.install_id)
+    _set_restore(home, key, restore)
+    assert _load_install(home, key).ordinary_owner_id == owner.install_id
+    assert not _suspend_clients(home)
+    paused = _load_install(home, key)
+    assert paused.ordinary_owner_id == (owner.install_id if restore else "")
+    _set_restore(home, key, False)
+    assert not _load_install(home, key).ordinary_owner_id
 
 
 def test_suspend_excludes_swarm_and_blocks_scan_even_for_included_clients(home, monkeypatch):
@@ -619,7 +635,10 @@ def test_conflict_retries_without_overwriting_user_changes_or_leaving_access(hom
     record, token = _install(home)
     writer = install.HOSTS["codex"].mcp_writer()
     entries = writer.merge(_host_install(home, record))
-    _update_record(home, record, entries=[_entry_record(e) for e in entries])
+    _update_record(
+        home, record, entries=[_entry_record(e) for e in entries],
+        hooks=True, ordinary_owner_id="jiuwenswarm-test",
+    )
     config = home.root.parent / "codex" / "config.toml"
     original = config.read_text(encoding="utf-8")
     edited = original.replace("command =", 'extra = "custom"\ncommand =')
@@ -639,9 +658,11 @@ def test_conflict_retries_without_overwriting_user_changes_or_leaving_access(hom
     config.write_text(original, encoding="utf-8")
     assert _suspend_clients(home, retry_only=True) == []
     assert _load_install(home, key).swarm_pending == "paused"
+    assert _load_install(home, key).ordinary_owner_id == "jiuwenswarm-test"
     install.disconnect(home, key)
     removed = _load_install(home, key)
     assert not removed.swarm_restore and not removed.swarm_pending
+    assert not removed.ordinary_owner_id
 
 
 def test_recovery_rechecks_client_and_supports_operator_opt_out(home, monkeypatch):

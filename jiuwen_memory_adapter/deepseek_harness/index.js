@@ -100,27 +100,171 @@ export function parseContexts(payload) {
 
 export function isHumanMessage(event) {
   if (!event || typeof event !== "object") return false;
-  if (event.source !== "user") return false;
+  const data = event.data || event.payload || event;
+  if ((data.source?.kind || data.source) !== "user") return false;
   const type = event.type || event.event || "";
   return type === "user/message" || type === "message/user";
 }
 
-// turn/end keeps only the human prompt and the final answer; tool and injected
-// memory events never become memory text.
+// Cordis emits one event at a time. Keep both halves of a tool step until turn/end.
+const TURN_EVENT_LIMIT = 401;
+const TURN_EVENTS = new Set(["assistant/message", "message/assistant", "tool/call", "tool/result"]);
+
+export function collectTurnEvent(events, event, turnId) {
+  const kind = event?.type || event?.event;
+  const data = event?.data || event?.payload || event;
+  if (data?.turn != null && String(data.turn) !== String(turnId)) return;
+  if (kind === "turn/start") {
+    events.length = 0;
+  } else if (isHumanMessage(event)) {
+    events.length = 0;
+    events.push(event);
+  } else if (events.length && TURN_EVENTS.has(kind)) {
+    events.push(event);
+    // Keep the human prompt and the latest events. Never infer a missing call from a result.
+    if (events.length > TURN_EVENT_LIMIT) events.splice(1, events.length - TURN_EVENT_LIMIT);
+  }
+}
+
+// Match the history reader's explicit tool metadata, never the text of stdout.
+function explicitFailure(data) {
+  const error = data.error;
+  const code = data.exit_code ?? data.exitCode;
+  const status = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+  if (data.isError === true || data.is_error === true || data.success === false
+      || (Number.isInteger(code) && code !== 0)
+      || error === true || ["failed", "error", "failure"].includes(status)) return true;
+  if (typeof error === "string") {
+    return !["", "false", "null", "0"].includes(error.trim().toLowerCase());
+  }
+  return error !== null && typeof error === "object" && !Array.isArray(error)
+    && Object.keys(error).length > 0;
+}
+
+function foregroundExit(data, message) {
+  for (const part of [data.value, data.result, message, data]) {
+    if (!part || typeof part !== "object" || (part.kind && part.kind !== "foreground")) continue;
+    const code = part.exitCode ?? part.exit_code;
+    if (Number.isInteger(code)) return part;
+  }
+  return null;
+}
+
+function canVerify(part) {
+  return !part.signal && !part.timedOut && !part.timed_out && !part.aborted
+    && !part.cancelled && !part.interrupted && !part.truncated && !part.background
+    && !part.run_in_background && !part.runInBackground && part.executed !== false
+    && (!part.status || ["ok", "success", "completed", "finished", "done"].includes(part.status));
+}
+
+export function completedSteps(events) {
+  const pending = new Map();
+  const seen = new Set();
+  let ambiguous = false;
+  const steps = [];
+  const asText = value => (typeof value === "string" ? value : JSON.stringify(value)) || "";
+  for (const event of events || []) {
+    if (!event) continue;
+    const data = event.data || event.payload || event;
+    const kind = event.type || event.event;
+    if (isHumanMessage(event) || kind === "turn/start") {
+      pending.clear();
+      seen.clear();
+      ambiguous = false;
+      steps.length = 0;
+    } else if (kind === "tool/call" && data.callId && typeof data.name === "string"
+               && data.name && !data.name.includes("agent_memory_")) {
+      if (seen.has(data.callId)) ambiguous = true;
+      seen.add(data.callId);
+      pending.set(data.callId, {tool: data.name, input: asText(data.arguments)});
+    } else if (kind === "tool/result") {
+      const message = data.message || data;
+      const id = message.toolCallId || data.callId;
+      const call = pending.get(id);
+      if (!call) {
+        if (seen.has(id)) ambiguous = true;
+        continue;
+      }
+      pending.delete(id);
+      const exit = call.tool === "bash" ? foregroundExit(data, message) : null;
+      const error = explicitFailure(message) || explicitFailure(data)
+        || (exit !== null && explicitFailure(exit));
+      const content = message.text || message.content || data.result || data.output;
+      const text = Array.isArray(content)
+        ? content.filter(p => p && (!p.type || p.type === "text") && typeof p.text === "string"
+            && p.text.trim()).map(p => p.text).join("\n")
+        : content;
+      const result = asText(typeof text === "string" ? text.trim() : text) || (error ? "error" : "");
+      const verified = exit && !error && [data, message, exit].every(canVerify);
+      if (result) steps.push({
+        ...call, result, error,
+        exit: verified ? {
+          kind: "foreground", exitCode: exit.exitCode ?? exit.exit_code,
+          command: exit.command ?? exit.cmd,
+        } : null,
+      });
+    }
+  }
+  if (pending.size || ambiguous) return [];
+  // Match the Local transport ceiling. Do not truncate a short turn just because
+  // a single test or build returned a long log.
+  const priority = steps.map((_, i) => i).reverse();
+  const important = i => Number(steps[i].error || steps[i].exit != null);
+  priority.sort((a, b) => important(b) - important(a));
+  for (const limit of [Infinity, 16384, 4096, 1024, 256]) {
+    const keep = new Map();
+    let remaining = 640 * 1024;
+    for (const i of priority.slice(0, 1024)) {
+      const {tool, input, result, error, exit} = steps[i];
+      const preview = excerpt(result, limit);
+      const step = {
+        tool, input: excerpt(input, Math.max(1025, limit)), error,
+        result: exit ? JSON.stringify({...exit, output: preview}) : preview,
+      };
+      const size = Buffer.byteLength(JSON.stringify(step)) + 1;
+      if (size <= remaining) {
+        keep.set(i, step);
+        remaining -= size;
+      } else if (limit !== 256) break;
+    }
+    if (keep.size === Math.min(steps.length, 1024) || limit === 256) {
+      return [...keep.keys()].sort((a, b) => a - b).map(i => keep.get(i));
+    }
+  }
+  return [];
+}
+
+function excerpt(text, limit) {
+  if (text.length <= limit) return text;
+  const half = Math.floor((limit - 5) / 2);
+  // Avoid splitting a supplementary character at either cut.
+  const left = /[\uD800-\uDBFF]$/.test(text.slice(0, half)) ? half - 1 : half;
+  const right = /^[\uDC00-\uDFFF]/.test(text.slice(-half)) ? half - 1 : half;
+  return text.slice(0, left) + " ... " + text.slice(-right);
+}
+
 export function pickTurnMessages(events) {
   let prompt = "";
   let answer = "";
   for (const event of events || []) {
+    const data = event?.data || event?.payload || event;
+    const message = data?.message || data;
+    const content = message?.text || message?.content || "";
+    const text = Array.isArray(content)
+      ? content.filter(part => part?.type === "text").map(part => part.text).join("\n")
+      : content;
     if (isHumanMessage(event)) {
-      const text = event.text || event.content || "";
-      if (typeof text === "string" && text.trim()) prompt = text;
+      if (typeof text === "string" && text.trim()) {
+        prompt = text;
+        answer = "";
+      }
       continue;
     }
     const type = (event && (event.type || event.event)) || "";
     const role = event && event.role;
     if ((type === "assistant/message" || type === "message/assistant" || role === "assistant")
-        && typeof (event.text || event.content) === "string") {
-      answer = event.text || event.content;
+        && typeof text === "string" && text.trim()) {
+      answer = text;
     }
   }
   return { prompt: prompt.trim(), answer };
@@ -217,11 +361,15 @@ export function createPlugin({ env = process.env, fetchImpl = fetch, home } = {}
     const state = await connection(fetchImpl);
     if (!state) return payload;
     try {
+      const steps = completedSteps(events);
       await post(
         `http://127.0.0.1:${state.discovery.port}`,
         state.token,
         "/local/hook/capture",
-        buildCaptureRequest({ hostSessionId: sessionId, turnId, prompt, answer }),
+        {
+          ...buildCaptureRequest({ hostSessionId: sessionId, turnId, prompt, answer }),
+          ...(steps.length ? {steps} : {}),
+        },
         state.callFetch,
       );
     } catch {

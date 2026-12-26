@@ -27,6 +27,7 @@
 
 - 仅 Work HTTP 前台主检索使用默认条数时发送[预取策略标记](../../docs/specs/S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)，请求体保留旧服务兼容值。显式条数、主动搜索、补召和 Local 共享检索保持原路。请求头按次合并，不修改共享客户端状态。
 - `_AgentMemoryClient.supports_work_prefetch_policy()` 默认关闭，仅普通 HTTP 开启。`BaseDocumentScene.search_memory_client` 优先处理项目共享，再按能力调用 `search_work_prefetch_default`。声明支持却缺少实现时抛出 `NotImplementedError`，失败沿用该路预取降级，不重发。
+- `pipeline_profiles.py` 提供共用的有效经验候选条件。Local 开启技能归纳时只写草稿到实例数据目录下的 `skills/distilled`。HTTP 共用装配函数，沿用原发布检查。
 
 - Swarm 侧栏显示 mV，设置页显示 memoryVault。写入脱敏状态只读展示记忆配置，Worker 回执只证明使用保护状态。会话使用保护开关只更新本地期望状态。
 - 新安装开启保护、原文读取、S2 和专用凭据使用，关闭 S3 原文读取。四个出口按 S2、S3
@@ -50,6 +51,8 @@
   主 Agent 才能请求显式原文授权。子 Agent 可接收获准转发的正文，来源继承不授予原文读取权限。
   来源登记与最终发送都要重新核验，审批卡只展示脱敏预览。
   配置页不改变九问记忆写入策略，原生 Provider 与受保护会话的只读接线分开维护。
+- Local 与固定个人 HTTP 的文档基线通过 configure_local_experience 复用 SDK 经验组件，保留普通文档路由。Swarm 原生轨迹默认标记来源 jiuwenswarm。
+- 内置经验配置默认开启技能生成，保留用户显式设置的 `skill: false`。Local 仅输出草稿，SDK 和 HTTP 沿用各自的发布策略。
 
 - 内置 SDK 的经验文档模式直接输出 `skills_dir/distilled/<skill_name>/SKILL.md`，保留现有同名技能，不启动发布清单同步。HTTP 与其余仍使用技能清单的模式同步时，仅更新或清理带当前空间来源标记且正文摘要未变的文件。
 

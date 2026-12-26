@@ -287,17 +287,29 @@ class TargetAPI(API):
         return self.units[unit_id]
 
 
-def test_portal_reimports_when_all_previous_outputs_are_missing(tmp_path):
-    scope = Scope(org="o", user="u", agent="main_agent")
+@pytest.mark.parametrize("local", [False, True], ids=["http", "local"])
+def test_portal_reimports_when_all_previous_outputs_are_missing(tmp_path, local):
+    if local:
+        scope = Scope(org="o", space="default", user="u")
+        write_scope = Scope(org="o", space="default")
+    else:
+        scope = write_scope = Scope(org="o", user="u", agent="main_agent")
     api = TargetAPI(scope)
-    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="portal:test")
+    grant = new_grant(
+        [str(tmp_path)], types={"session_turn"}, target_space=scope.space or "portal:test",
+    )
+    options = {
+        "write_scope": write_scope,
+        "ordinary_user": scope.user if local else None,
+        "check_target_outputs": True,
+    }
     reader = Reader(ScanResult(items=[
         ImportItem(item_id=ItemId("session_turn", "session", "a"), text="hello"),
     ]))
     path = tmp_path / "l.db"
     install = _install()
     with closing(SyncLedger(path)) as ledger:
-        engine = SyncEngine(api, ledger, write_scope=scope, check_target_outputs=True)
+        engine = SyncEngine(api, ledger, **options)
         first = engine.run_scan(None, install, reader, Access(), grant)
         assert first.added == 1
         key = next(iter(first.pending))
@@ -306,7 +318,7 @@ def test_portal_reimports_when_all_previous_outputs_are_missing(tmp_path):
     archived = api.units.pop(old_ids[0])
     api.units[old_ids[1]].lifecycle = "forgotten"
     with closing(SyncLedger(path)) as ledger:
-        engine = SyncEngine(api, ledger, write_scope=scope, check_target_outputs=True)
+        engine = SyncEngine(api, ledger, **options)
         repeat = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
         assert (repeat.added, repeat.already_imported) == (0, 1)
 
@@ -339,6 +351,71 @@ def test_portal_reimports_when_all_previous_outputs_are_missing(tmp_path):
             preview = engine.run_scan(None, install, reader, Access(), grant, dry_run=True)
             assert (preview.added, preview.already_imported) == (0, 0)
             assert preview.failed == [(key, f"target read: {type(error).__name__}")]
+
+
+def test_experience_reuses_old_source_across_parser_change_and_retries_reextraction(tmp_path):
+    from jiuwen_memory_entry.local.sync.readers.trajectory import experience_write, session_items
+
+    grant = new_grant(
+        [str(tmp_path)], types={"session_turn", "trajectory"}, target_space="default",
+    )
+    install = _install()
+    scope = Scope(org="o", user="u", space="default")
+    events = [
+        {"type": "message", "role": "user", "content": "earlier"},
+        {"type": "message", "role": "user", "content": "check"},
+        {"type": "function_call", "call_id": "a", "name": "terminal", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": "ok"},
+        {"type": "message", "role": "assistant", "content": "answer"},
+    ]
+    item, = session_items(events, "hermes", "hermes:s1", grant.roots[0], grant.types)
+    live = experience_write("hermes", {
+        "prompt": "check", "answer": "answer",
+        "steps": [{"tool": "terminal", "input": "{}", "result": "ok"}],
+    }, from_hook=True)
+    live_id = live["system_metadata"]["trajectory_id"]
+    assert str(item.item_id) == "trajectory|hermes:s1|turn:2"
+    reader = Reader(ScanResult(items=[item]))
+    old_id = "trajectory|hermes:s1|2:" + "a" * 64
+    key = f"{grant.grant_id}|default|{item.root}|{old_id}"
+    ids = []
+
+    def write(text, target, **kwargs):
+        assert text == item.text and target == scope
+        ids.append(kwargs["system_metadata"]["trajectory_id"])
+        if len(ids) == 2:
+            raise LLMTimeoutError("timeout", during_extraction=True)
+        return []
+
+    with closing(SyncLedger(tmp_path / "l.db")) as ledger:
+        def scan(*, preview=False, **kwargs):
+            engine = SyncEngine(
+                SimpleNamespace(add=write), ledger, write_scope=scope,
+                check_target_outputs=True, isolate_unconfirmed=True, **kwargs,
+            )
+            return engine.run_scan(None, install, reader, Access(), grant, dry_run=preview)
+
+        duplicate = scan(preview=True, captured={("s1", live_id): True})
+        assert duplicate.already_imported == 1 and not duplicate.pending
+        assert scan(preview=True, captured={("other", live_id): True}).added == 1
+        empty = {("s1", live_id): False}
+        assert scan(preview=True, captured=empty).previously_without_output == 1
+        assert scan(preview=True, captured=empty, reextract="without_output").pending
+        ledger.put_source(SourceRow(
+            install.install_id, item.root, old_id, "default", "a" * 64, state="ok",
+            grant_id=grant.grant_id, grant_version=grant.version,
+        ))
+        ledger.upsert(install.install_id, key, [], "a" * 64, 1.0)
+        preview = scan(preview=True)
+        assert preview.updated == 1 and not preview.added and set(preview.pending) == {key}
+        assert not scan().failed and ids == [live_id]
+        assert scan(preview=True).previously_without_output == 1
+        failed = scan(reextract="without_output")
+        assert len(failed.failed) == 1 and ids[1] != live_id
+        assert not scan(retry_writes=failed.pending).failed
+        assert len(ids) == 3 and ids[2] != live_id, "retry must not hit the completed appraisal"
+        source, = ledger.sources_for_install(install.install_id)
+        assert source.state == "ok" and source.item_id == old_id
 
 
 def test_portal_counts_an_unchanged_session_without_outputs_separately(tmp_path):

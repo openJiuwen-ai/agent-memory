@@ -15,6 +15,7 @@ from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import MD_FILENAME_KEY, ChatMessage, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.scope import ScopedUnitKey, scoped_unit_key
 from jiuwen_memory.config.context import ComponentConfig
+from jiuwen_memory.construction.common import consolidation_token_budget, input_token_count
 from jiuwen_memory.construction.dreaming import (
     LongTermSummaryOperator,
     LongTermSummaryProducer,
@@ -53,16 +54,6 @@ _SUMMARY_SYSTEM = """为下次接手任务的人写一份未来仍值得查阅�
 
 不要输出 JSON。材料均无长期价值时只输出 NO_MEMORY。
 """
-
-
-def _token_count(model: LLM, text: str) -> int:
-    """Use a provider counter when available, otherwise budget one token per UTF-8 byte."""
-    counter = getattr(model, "count_tokens", None)
-    if callable(counter):
-        count = counter(text)
-        if type(count) is int and count >= 0:
-            return count
-    return len(text.encode("utf-8"))
 
 
 def _revision(text: str | None) -> str:
@@ -116,10 +107,12 @@ class LongTermMemorySummary(LongTermSummaryOperator):
 
     def __init__(
         self, store: DomainStore, get_llm: Callable[[], LLM], *, context_window: int = 32768,
+        max_tokens: int | None = None,
     ) -> None:
         if type(context_window) is not int or context_window <= 0:
             raise ValidationError("long_term_summary.context_window must be a positive integer")
         self._context_window = context_window
+        self._max_tokens = consolidation_token_budget(max_tokens)
         self._store = store
         self._get_llm = get_llm
 
@@ -249,21 +242,17 @@ class LongTermMemorySummary(LongTermSummaryOperator):
         if not entries:
             return ""
         model = self._get_llm()
-        output = getattr(model, "output_token_limit", None)
-        limit = output if type(output) is int and output > 0 else 4096
         window = getattr(model, "context_window", None)
         capacity = window if type(window) is int and window > 0 else self._context_window
-        # A shared model may allow much longer answers than a 600-character summary.
-        # Keep room for reasoning, but never allocate over half the window to output.
-        reserve = min(limit, 16384, capacity // 2)
-        options = {"max_tokens": reserve} if reserve < limit else {}
-        budget = capacity - reserve - _token_count(model, _SUMMARY_SYSTEM) - 64
+        # Reserve exactly what we send, including room for reasoning.
+        reserve = min(self._max_tokens, capacity // 2)
+        budget = capacity - reserve - input_token_count(model, _SUMMARY_SYSTEM) - 64
 
         def payload(items: list[str]) -> str:
             return json.dumps({"audience": audience, "memories": items}, ensure_ascii=False)
 
         def fits(items: list[str]) -> bool:
-            return _token_count(model, payload(items)) <= budget
+            return input_token_count(model, payload(items)) <= budget
 
         for level in range(8):
             check_cancelled()
@@ -287,7 +276,7 @@ class LongTermMemorySummary(LongTermSummaryOperator):
                         _summary_body, audience, len(batch),
                         f"{round_index + 1}.{index}/{batch_count}",
                     ),
-                    **options,
+                    max_tokens=reserve,
                 )
 
             drafts = parallel(generate, list(enumerate(batches, 1)))
@@ -413,4 +402,7 @@ def _build(config: ComponentConfig) -> LongTermMemorySummary:
     if store is None:
         raise ValidationError("Long-term summary requires an assembled Dreaming domain store")
     llm = LlmProducer.bind_named(config.params.get("llm", "default"), config.ctx)
-    return LongTermMemorySummary(store, llm, context_window=config.get("context_window", 32768))
+    return LongTermMemorySummary(
+        store, llm, context_window=config.get("context_window", 32768),
+        max_tokens=config.get("consolidation_max_tokens"),
+    )

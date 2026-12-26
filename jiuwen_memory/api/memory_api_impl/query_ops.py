@@ -1921,6 +1921,15 @@ class QueryOpsMixin:
         )
         return job_id
 
+    def experience_consolidation_activity(
+        self, scope: Scope, *, security: RequestSecurityContext,
+    ) -> dict:
+        """Expose only activity for the authorized, exact experience space."""
+        mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+        self._dreaming.check_authorization(security, scope, mode)
+        self._authorize(security, scope, Action.READ, "job_status")
+        return self._dreaming.consolidation_activity(scope, mode)
+
     def ensure_experience_dreaming(
         self,
         scope: Scope,
@@ -1930,10 +1939,12 @@ class QueryOpsMixin:
         interval: int,
         ready: Callable[[], Awaitable[bool]] | None = None,
     ) -> str:
-        """Ensure the SDK experience timer and its optional host readiness gate."""
+        """Ensure the experience timer and its optional host readiness gate."""
         if interval <= 0:
             raise ValidationError("dreaming 注册要求 interval > 0（秒）")
         if ready is not None:
+            # A read-only installation must not change another owner's readiness gate.
+            self._dreaming.check_authorization(security, scope, EvolveMode.EXPERIENCE_CONSOLIDATE)
             self._dreaming.set_experience_readiness(scope, interval, ready)
             self._dreaming.restore()
         return self._dreaming.register(

@@ -448,7 +448,7 @@ def _publish_artifacts(vault, tmp_path):
     vault.domain.add(SCOPE, [video])
     vault.api.add("联系 summary contact 13900139004", SCOPE, security=security)
 
-    def summarize(messages):
+    def summarize(messages, **_options):
         payload = json.loads(messages[-1].content)
         contact = next(text for text in payload["memories"] if "summary contact" in text)
         return contact

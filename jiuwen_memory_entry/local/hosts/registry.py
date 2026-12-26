@@ -501,7 +501,7 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
     from jiuwen_memory_entry.local.hosts import windows_desktop
     from jiuwen_memory_entry.local.hosts.workbuddy import PERSONAL_DIR
 
-    importable = _importable("workbuddy")
+    importable = tuple(t for t in _importable("workbuddy") if t != "session_turn")
     editions = workbuddy_homes()
     projects: dict[str, list[str]] = {edition: [] for edition, _home in editions}
     project_markers = {"community": ".workbuddy", "enterprise": ".codebuddy"}
@@ -547,6 +547,9 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
         if root is None and not evidence and not projects[edition]:
             continue
         first_launch = root is None and bool(evidence)
+        offered = importable if root is not None else ()
+        if root is not None and view.is_dir(root / "projects"):
+            offered = (*offered, "session_turn")
         memory_roots = (
             ((str(root),) if root is not None else ()) + tuple(projects[edition])
         )
@@ -563,7 +566,7 @@ def _probe_workbuddy(view: PathView) -> list[ProbeResult]:
                 },
                 evidence=tuple(evidence) or memory_roots,
                 memory_roots=memory_roots,
-                importable=importable if root is not None else (),
+                importable=offered,
                 state="found" if evidence and not registered_app_missing else "suspected",
                 reason=(
                     "first-launch configuration will be created on connect"

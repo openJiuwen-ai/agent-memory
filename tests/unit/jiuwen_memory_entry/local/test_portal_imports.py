@@ -521,8 +521,7 @@ def test_shared_import_reprompts_after_readers_change(scenario):
         shared_scope=Scope(org="local", space="default"),
         readers=lambda _security: list(readers),
     ) as imports:
-        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(scenario.home.data_dir, 0o700)
+        private_directory(scenario.home.data_dir)
         first = scenario.preview(imports, types=["fact"])
         scenario.request(imports, "apply", plan_id=first["plan_id"])
         scenario.workers.pop(0)()
@@ -560,8 +559,7 @@ def test_shared_import_marks_authorization_change_as_changed(scenario):
         readers=lambda _security: list(readers),
     ) as imports:
         preview = scenario.preview(imports, types=["fact"])
-        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(scenario.home.data_dir, 0o700)
+        private_directory(scenario.home.data_dir)
         scenario.request(imports, "apply", plan_id=preview["plan_id"])
         original_scan = scenario.scan
 
@@ -599,8 +597,7 @@ def test_shared_retry_preview_rejects_missing_ledger(scenario):
             source_id=options["source_id"],
             types=["fact"],
         )
-        scenario.home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(scenario.home.data_dir, 0o700)
+        private_directory(scenario.home.data_dir)
         scenario.request(imports, "apply", plan_id=preview["plan_id"])
         scenario.apply_report = SyncReport(unconfirmed=1)
         scenario.workers.pop(0)()
@@ -1831,8 +1828,8 @@ def _write_registered_install(home, install_id, actor, token_db):
 
 
 def _prepare_shared_home(home):
-    home.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(home.data_dir, 0o700)
+    home.root.mkdir(parents=True, exist_ok=True)
+    private_directory(home.data_dir)
 
 
 def _installation_security(home, install_id, *, request_id=None):

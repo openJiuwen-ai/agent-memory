@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -46,7 +47,8 @@ CREATE TABLE IF NOT EXISTS sync_output (
     unit_id TEXT NOT NULL PRIMARY KEY, target_space TEXT NOT NULL, origin TEXT NOT NULL,
     created_by_op TEXT NOT NULL, initial_digest TEXT NOT NULL,
     protected INTEGER NOT NULL DEFAULT 0, refcount INTEGER NOT NULL DEFAULT 0,
-    retained_reason TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT ''
+    retained_reason TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT '',
+    target_user TEXT NOT NULL DEFAULT ''
 );
 {_PENDING_TABLE}
 CREATE TABLE IF NOT EXISTS sync_ref (
@@ -95,6 +97,7 @@ class SyncLedger:
                 self._conn.executescript(_TABLES)
                 self._conn.execute(_TABLE)
                 self._conn.execute("PRAGMA query_only=ON")
+            self._output_columns = self._read_output_columns()
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -103,7 +106,7 @@ class SyncLedger:
                 self._conn.executescript("BEGIN IMMEDIATE;\n" + _TABLES)
                 self._conn.execute(_TABLE)
                 self._ensure_pending_namespace()
-                self._ensure_output_namespace()
+                self._output_columns = self._ensure_output_columns()
                 self._backfill_refs_locked()
                 self._conn.execute(
                     "UPDATE sync_output SET protected=0, retained_reason='' "
@@ -141,18 +144,20 @@ class SyncLedger:
         )
         self._conn.execute("DROP TABLE sync_pending_legacy")
 
-    def _ensure_output_namespace(self) -> None:
-        if self._output_has_namespace():
-            return
-        self._conn.execute(
-            "ALTER TABLE sync_output ADD COLUMN namespace TEXT NOT NULL DEFAULT ''"
-        )
+    def _read_output_columns(self) -> set[str]:
+        return {row[1] for row in self._conn.execute("PRAGMA table_info(sync_output)")}
 
-    def _output_has_namespace(self) -> bool:
-        return any(
-            row[1] == "namespace"
-            for row in self._conn.execute("PRAGMA table_info(sync_output)")
-        )
+    def _ensure_output_columns(self) -> set[str]:
+        columns = self._read_output_columns()
+        if "namespace" not in columns:
+            self._conn.execute(
+                "ALTER TABLE sync_output ADD COLUMN namespace TEXT NOT NULL DEFAULT ''"
+            )
+        if "target_user" not in columns:
+            self._conn.execute(
+                "ALTER TABLE sync_output ADD COLUMN target_user TEXT NOT NULL DEFAULT ''"
+            )
+        return columns | {"namespace", "target_user"}
 
     def _source_namespace_predicate(
         self, column: str = "install_id",
@@ -419,32 +424,50 @@ class SyncLedger:
             self._conn.execute(
                 "INSERT INTO sync_output "
                 "(unit_id, target_space, origin, created_by_op, initial_digest, "
-                "protected, refcount, retained_reason, namespace) "
-                "VALUES (?,?,?,?,?,?,?,?,?) "
+                "protected, refcount, retained_reason, namespace, target_user) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(unit_id) DO UPDATE SET target_space=excluded.target_space, "
                 "created_by_op=excluded.created_by_op, "
                 "initial_digest=excluded.initial_digest, protected=excluded.protected, "
-                "retained_reason=excluded.retained_reason, namespace=excluded.namespace",
+                "retained_reason=excluded.retained_reason, namespace=excluded.namespace, "
+                "target_user=excluded.target_user",
                 (
                     output.unit_id, output.target_space, output.origin,
                     output.created_by_op, output.initial_digest,
                     int(output.protected), output.refcount, output.retained_reason,
-                    self._namespace,
+                    self._namespace, output.target_user,
                 ),
             )
 
-    def get_output(self, unit_id: str) -> OutputRow | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
-                "protected, refcount, retained_reason FROM sync_output WHERE unit_id=?",
-                (unit_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        return OutputRow(
-            row[0], row[1], row[2], row[3], row[4], bool(row[5]), int(row[6]), row[7]
+    def _outputs(
+        self, *, unit_id: str | None = None, op_id: str | None = None,
+    ) -> list[OutputRow]:
+        # Preview opens the ledger read-only, possibly before its first writable upgrade.
+        columns = (
+            "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
+            "protected, refcount, retained_reason, "
         )
+        columns += "target_user" if "target_user" in self._output_columns else "''"
+        if unit_id is not None:
+            sql = columns + " FROM sync_output WHERE unit_id=?"
+            params = (unit_id,)
+        elif "namespace" in self._output_columns:
+            sql = columns + " FROM sync_output WHERE created_by_op=? AND namespace=?"
+            params = (op_id, self._namespace)
+        elif not self._namespace:
+            sql = columns + " FROM sync_output WHERE created_by_op=?"
+            params = (op_id,)
+        else:
+            return []
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            OutputRow(*row[:5], bool(row[5]), int(row[6]), row[7], row[8]) for row in rows
+        ]
+
+    def get_output(self, unit_id: str) -> OutputRow | None:
+        rows = self._outputs(unit_id=unit_id)
+        return rows[0] if rows else None
 
     def add_refs(self, source_key, unit_ids: list[str]) -> None:
         key = _source_key(source_key)
@@ -552,31 +575,27 @@ class SyncLedger:
             )) for row in rows]
 
     def outputs_by_op(self, op_id: str) -> list[OutputRow]:
+        return self._outputs(op_id=op_id)
+
+    def trajectory_aliases(
+        self, install_id: str, target_space: str, grant_id: str,
+    ) -> dict[tuple[str, str], list[str]]:
+        """Locate pre-upgrade keys without rewriting receipts or mutating a preview."""
         with self._lock:
-            if self._output_has_namespace():
-                rows = self._conn.execute(
-                    "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
-                    "protected, refcount, retained_reason FROM sync_output "
-                    "WHERE created_by_op=? AND namespace=?",
-                    (op_id, self._namespace),
-                ).fetchall()
+            rows = self._conn.execute(
+                "SELECT root, item_id FROM sync_source WHERE install_id=? AND target_space=? "
+                "AND grant_id=? AND item_id LIKE 'trajectory|%' ORDER BY last_seen DESC, item_id",
+                (self._stored_install(install_id), target_space, grant_id),
+            ).fetchall()
+        aliases: dict[tuple[str, str], list[str]] = {}
+        for root, item in rows:
+            prefix, _, inner = item.rpartition("|")
+            legacy = re.fullmatch(r"(\d+):[0-9a-f]{64}", inner)
+            if legacy:
+                aliases.setdefault((root, f"{prefix}|turn:{legacy[1]}"), []).append(item)
             else:
-                if self._namespace:
-                    rows = []
-                else:
-                    rows = self._conn.execute(
-                        "SELECT unit_id, target_space, origin, created_by_op, "
-                        "initial_digest, protected, refcount, retained_reason "
-                        "FROM sync_output WHERE created_by_op=?",
-                        (op_id,),
-                    ).fetchall()
-        return [
-            OutputRow(
-                row[0], row[1], row[2], row[3], row[4], bool(row[5]),
-                int(row[6]), row[7],
-            )
-            for row in rows
-        ]
+                aliases.setdefault((root, item), []).insert(0, item)
+        return aliases
 
     def sources_for_install(self, install_id: str) -> list[SourceRow]:
         stored_install = self._stored_install(install_id)
@@ -700,6 +719,7 @@ class OutputRow:
     protected: bool = False
     refcount: int = 0
     retained_reason: str = ""
+    target_user: str = ""
 
 
 @dataclass

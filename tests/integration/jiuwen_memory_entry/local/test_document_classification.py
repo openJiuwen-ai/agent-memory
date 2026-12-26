@@ -56,6 +56,7 @@ from jiuwen_memory_entry.local.sync.model import ImportItem, ItemId, ScanResult
 from jiuwen_memory_entry.local.sync.readers.hermes import HermesReader
 from jiuwen_memory_entry.local.sync.readers.workbuddy import WorkBuddyReader
 from jiuwen_memory_entry.portal.requests import invoke_agent_mcp, invoke_browser_api
+from tests.support.whitebox import private_method
 
 pytestmark = pytest.mark.integration
 _ROOT = Path(__file__).resolve().parents[4]
@@ -288,18 +289,19 @@ def test_split_log_recovers_all_outputs_without_a_second_write(portal, tmp_path,
     assert _count(api, security, "daily_memory") == len(units)
 
 
+def _extract_profile(messages, *, evidence="", **options):
+    source_id = re.search(r"(?m)^\[ID: ([^\]]+)\]", messages[-1].content)[1]
+    return json.dumps([{
+        "source_id": source_id, "target": "fact", "tier": "semantic",
+        "memory_class": "user_profile", "content": "The user prefers green tea.",
+        **({"evidence_type": "user_statement", "evidence": evidence} if evidence else {}),
+        "confidence": 0.95, "is_credential": False, "project_fact": False,
+    }])
+
+
 def test_session_turn_still_extracts_derived_profile(portal, tmp_path, monkeypatch):
     api, security = portal
-
-    def extract(messages, **options):
-        source_id = re.search(r"(?m)^\[ID: ([^\]]+)\]", messages[-1].content)[1]
-        return json.dumps([{
-            "source_id": source_id, "target": "fact", "tier": "semantic",
-            "memory_class": "user_profile", "content": "The user prefers green tea.",
-            "confidence": 0.95, "is_credential": False, "project_fact": False,
-        }])
-
-    monkeypatch.setattr(_DocumentModel, "chat", staticmethod(extract))
+    monkeypatch.setattr(_DocumentModel, "chat", staticmethod(_extract_profile))
     item = ImportItem(
         item_id=ItemId("session_turn", "fixture", "turn1"), root=str(tmp_path),
         text="User: I prefer green tea.\nAssistant: Got it.",
@@ -447,6 +449,76 @@ def _local_add(service, port, install, token, content):
     return result
 
 
+def test_local_hook_uses_bound_owner_for_future_ordinary_turns_only(local_service, monkeypatch):
+    from functools import partial
+
+    from jiuwen_memory.storage.markdown_impl.profile_document import accepts_input
+    from jiuwen_memory_entry.local.portal_agents import bind_ordinary_owner
+    from jiuwen_memory_entry.local.profile import project_profile_context
+    from jiuwen_memory_entry.local.turns import TurnKey
+
+    api, service, port, clients = local_service
+    source, token, _ = clients["dsh"]
+    _write_record(service.home, replace(source, capture="all", hooks=True))
+    actor = Scope(org="local", user="owner")
+    owner = Installation("jiuwenswarm-test", "jiuwenswarm", "swarm", actor, "init",
+                         state="connected")
+    _write_record(service.home, owner)
+    secret, security = _register(service.home, owner.install_id, actor, Role.USER)
+    (service.home.installs_dir / owner.install_id / "token").write_text(secret, encoding="utf-8")
+    _, admin = _register(
+        service.home, "admin-hook", Scope(org="local", user="operator"), Role.ADMIN,
+    )
+    api.add_space_member("local", "init", SpaceMember(scope=actor), security=admin)
+    turn = {"host_session_id": "session", "prompt": "I prefer green tea.", "project": "init",
+            "ordinary_user": "untrusted", "user": "untrusted"}
+    model = partial(_extract_profile, evidence=turn["prompt"])
+    monkeypatch.setattr(_DocumentModel, "chat", staticmethod(model))
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{port}", headers={"Authorization": f"Bearer {token}"},
+        trust_env=False,
+    ) as client:
+        def hook(action, turn_id):
+            body = {**turn, "turn_id": turn_id}
+            if action == "capture":
+                body["answer"] = "Got it."
+            response = client.post(f"/local/hook/{action}", json=body)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        hook("recall", "old")
+        assert bind_ordinary_owner(service.home, source.install_id, owner.install_id)
+        hook("recall", "new")
+
+        def pending_user(turn_id):
+            key = TurnKey(source.connector_id, "init", turn["host_session_id"], turn_id)
+            return service.turn_store().get_pending(key).ordinary_user
+
+        assert pending_user("old") == ""
+        assert pending_user("new") == actor.user
+        result = hook("capture", "new")
+        assert result["status"] == "committed", result
+        assert hook("capture", "new")["status"] == "committed"
+        scope = replace(source.actor, user=actor.user, space="init")
+        page = api.list(scope, security=security, limit=100)
+        unit, = [item for item in page.items if item.content == turn["prompt"]]
+        assert unit.scope == scope
+        assert unit.system_metadata["author_principal"] == "user:owner"
+        assert unit.system_metadata["source_app"] == "dsh"
+        assert accepts_input(unit)
+        personal = replace(actor, space="init")
+        security = project_profile_context(security, "init")
+        targets = private_method(api, "_consolidation_targets")
+        buckets = private_method(api, "_consolidation_buckets")
+        can_read = private_method(api, "_can_read_summary_input")
+        assert scope in buckets(personal, security, None, dict(targets(personal, security))[None])
+        assert can_read(unit, security, consolidation_owner=personal)
+        hook("recall", "revoked")
+        with closing(LocalTokenStore(str(service.home.data_dir / "tokens.db"))) as store:
+            store.revoke(owner.install_id)
+        assert hook("capture", "revoked")["status"] == "rejected"
+
+
 def test_local_mcp_and_import_profiles_are_injected_only_for_their_author(
     local_service, monkeypatch, tmp_path,
 ):
@@ -513,6 +585,46 @@ def test_classified_credential_is_never_injected_by_ordinary_hooks(local_service
     api.add(shared, scope, security=security)
     for _, install_token, _ in clients.values():
         assert _ordinary_recall(port, install_token) == {shared}
+
+
+def test_local_experience_mcp_checks_installation_before_extraction(local_service, monkeypatch):
+    api, _, port, clients = local_service
+    install, token, _ = clients["dsh"]
+    scope = {"org": "local", "space": install.project, "agent": install.actor.agent}
+    task = {"prompt": "verify", "answer": "done", "steps": [{"tool": "test", "result": "ok"}]}
+
+    def submission(**extras):
+        return _apply_local_scope("agent_memory_submit_experience", task | extras, scope,
+                                  local_source="dsh")
+
+    payload = submission()
+    writes = Mock(return_value=[])
+    monkeypatch.setattr(api, "add", writes)
+    headers = {"Authorization": f"Bearer {token}", "X-Jiuwen-Local-MCP": "add"}
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{port}", headers=headers, trust_env=False,
+    ) as client:
+        for axis in ("space", "agent"):
+            forged = {**payload, "scope": {**scope, axis: "other"}}
+            assert client.post("/v1/add", json=forged).status_code == 403
+        assert client.post("/v1/add", json={**payload, "content": "changed"}).status_code == 400
+        writes.assert_not_called()
+        response = client.post("/v1/add", json=payload)
+        assert response.status_code == 200, response.text
+        writes.assert_called_once()
+        assert writes.call_args.kwargs["security"].auth.actor == install.actor
+
+        refs = [{"id": "lesson", "ref": "0.e"}]
+        with_refs = submission(retrieved=refs)
+        changed = with_refs["content"].replace("0.e", "0.n")
+        assert client.post("/v1/add", json={**with_refs, "content": changed}).status_code == 400
+        writes.assert_called_once()
+        response = client.post("/v1/add", json=with_refs)
+        assert response.status_code == 200 and writes.call_count == 2, response.text
+        submitted = writes.call_args.kwargs
+        original_id = payload["system_metadata"]["trajectory_id"]
+        assert submitted["system_metadata"]["trajectory_id"] == original_id
+        assert json.loads(submitted["content"])["retrieved"] == refs
 
 
 def test_local_add_requires_live_installation_and_fixed_shape(local_service, monkeypatch):

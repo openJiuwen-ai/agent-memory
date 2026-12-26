@@ -21,9 +21,11 @@ from jiuwen_memory.control.types import (
 
 @runtime_checkable
 class SpaceMaintenancePort(Protocol):
-    """Explicit bootstrap capability used only by the local maintenance service."""
+    """Server bootstrap for local installations and host-derived personal spaces."""
 
-    def ensure_membership(self, org: str, space: str, actor: Scope) -> dict:
+    def ensure_membership(
+        self, org: str, space: str, actor: Scope, *, owner_only: bool = False,
+    ) -> dict:
         ...
 
     def recover_admin(self, org: str, space: str, actor: Scope) -> None:
@@ -42,9 +44,13 @@ class LocalSpaceMaintenance:
         if not actor.user and not actor.agent:
             raise ValidationError("space maintenance actor requires user or agent")
 
-    def ensure_membership(self, org: str, space: str, actor: Scope) -> dict:
-        """Create the space owner or add the actor as a contributor."""
+    def ensure_membership(
+        self, org: str, space: str, actor: Scope, *, owner_only: bool = False,
+    ) -> dict:
+        """In owner-only mode, never turn a personal space into a shared space."""
         self._validate_actor(org, actor)
+        if owner_only and not actor.user:
+            raise ValidationError("personal space requires a user")
         try:
             info = self.manager.get(org, space)
         except NotFoundError:
@@ -68,6 +74,16 @@ class LocalSpaceMaintenance:
             raise ValidationError(
                 f"space is not writable: {org}/{space} status={info.status.value}"
             )
+        if owner_only:
+            expected = Scope(org=org, space=space, user=actor.user)
+            if info.owners != [expected]:
+                raise ValidationError("personal space owner mismatch")
+            return {
+                "state": "complete",
+                "space": space,
+                "created_space": False,
+                "member": "owner",
+            }
         members = self.manager.list_members(org, space)
         identity = (actor.user, actor.agent)
         if any((item.scope.user, item.scope.agent) == identity for item in members):

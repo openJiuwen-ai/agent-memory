@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -281,8 +281,12 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 纠正记忆 | `/v1/update` | `scope`、`unit_id`、`patch.content` | 新版 `MemoryUnit`，通过 `supersedes` 指向旧版 |
 | 遗忘记忆 | `/v1/delete` | `selector.scope`、只含一个 ID 的 `selector.unit_ids`、`selector.mode: "forget"` | 已遗忘的 ID 数组 |
 | 配置 | `/v1/read_config`、`/v1/save_config`、`/v1/test_config` | 见 HTTP 托管配置接口。跨进程共享页面为指定实例的请求附加 `instance_id` | 同上。跨进程共享页面用空请求体调用 `read_config` 时返回 `instances`、`default_instance_id` |
-| 经验列表 | `/v1/experience_list` | 可选 `query`、`category`、`source`、`agent`、`project`、`lifecycle`、`offset`、`limit` | `available`、`items`、`count` 及筛选选项 |
-| 经验详情 | `/v1/experience_get` | `unit_id` | 有效经验、反馈、可读的来源与关联技能 |
+| 经验列表 | `/v1/experience_list` | 可选 `query`、`category`、`source`、`agent`、`project`、`lifecycle`、`offset`、`limit` | `available`、`items`、`count` 及筛选选项，`query` 匹配 `title` 或 `content`，`category` 使用原始英文标识。`lifecycle` 缺省为 `active`，传 `null` 查询全部状态，也可指定 `archived`、`superseded` 或 `forgotten`。排除运行摘要 |
+| Local 整理经验 | `/v1/experience_consolidate`、`/v1/experience_activity` | 空对象。限 Portal 会话，经服务端核实目标空间和整理权限 | 返回最近或运行中的任务状态。已提交时附带 `at`、`automatic`、`participating`、`merged`、`retired`。仅成功且新建技能文件时附带 `skills_created` 和宿主可提供的 `skill_directory`（绝对目录路径）。不返回经验正文或任务 ID。有权限时经验列表也附带相同结构的 `dreaming` 和独立的 `can_view_skills` 开关 |
+| Local 生成的技能 | `/v1/experience_skills` | 可选 `query`、`days`、`offset`、`limit`，仅限绑定空间且有经验读取和整理权限的 Portal 会话。`days` 仅接受整数 0（默认，不限时间）、7 或 30，表示从请求时刻回溯的天数 | 按名称或描述及生成时间筛选，返回筛选后的总数 `count` 和当前页 `items`。每项含 `name`、`description` 和 `created_at`，按生成时间倒序 |
+| Local 技能详情 | `/v1/experience_skill` | 仅接受技能名 `name`，与技能列表同权，不接受路径 | 在列表字段外返回去除内部空间标记的 `content` 和同版 `zip`（Base64，包内仅 `<name>/SKILL.md`）。其他空间的技能返回 404。本机操作者还会收到 `revision`（正文 UTF-8 的 SHA-256）和 `install_targets`（同空间客户端的 `target`、`host`、`variant`、`label`、`install_status`）。按实际目录判断可安装 `available`、同版已装 `already_installed`、同名冲突 `conflict` 或不可用 `unavailable`，查询不创建文件 |
+| Local 手动安装技能 | `/v1/experience_skill_install` | 仅限本机操作者的回环浏览器请求，同时满足技能详情权限。只接受 `name`、预览的 `revision` 和不重复的 `targets`（1–64 个安装 ID）。服务端重读草稿并复核接入记录，不接受正文或路径 | 参数或技能头格式不合法返回 400，缺少权限返回 403，找不到当前空间的草稿返回 404，版本已变返回 409。`results` 按安装 ID 分别返回 `installed`、`already_installed`、`conflict`、`unavailable` 或 `failed`。同名文件不会被覆盖 |
+| 经验详情 | `/v1/experience_get` | `unit_id`、可选 `lifecycle`（默认 `active`，须与条目实际状态相同） | 列表和详情均独立返回 `title`、`content`、`category`。仅有效经验详情提供反馈、可读的来源与关联技能。标题优先读取 `md_title`，兼容旧 `title`，无标题时返回空串，由页面按普通记忆规则显示正文首行 |
 | 个人评价 | `/v1/experience_rate` | `unit_id`、`choice`（`helpful`、`neutral`、`harmful`、`clear`） | 任务反馈汇总及当前用户的评价 |
 | 任务目录及搜索 | `/v1/task_memory_catalog` | `state`（`all` / `open` / `closed`）、`query`、`search_records`、`limit`、`task_cursor`、`record_cursor` 均可选 | `available`、`reason`、状态计数、独立分页的 `tasks` 和 `record_hits` |
 | 任务记忆列表 | `/v1/task_memory_records` | `task_id`，Operator 跨空间时必填 `space`；可选 `source_key`、`query`、`order`（`graph` / `timeline`）、`cursor`、`limit`、`focus_record_key` | 任务摘要、来源选项及分组计数、记录摘录和分页；定位键与分页游标不能同时提供 |
@@ -291,7 +295,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 | 浏览器兑换会话 | `/portal/api/bootstrap` | `token`，可选 `embedded` | 普通独立页面建立 HttpOnly Cookie。iframe、跨进程共享页面以及绑定经验或任务空间的页面返回页签级 `session_token`。共享页面另返回 `shared: true`，只有绑定经验空间时返回 `experience_bound: true` |
 | 本机 Agent 接入 | `/v1/agent_connections` | 同源浏览器会话。`action` 可取 `status`、`scan`、`enable`、`disable`、`connect`、`disconnect` 或 `verify`。接入提交 `target: <connect_target>`（已有安装）或卡片的 `target`（首次接入或断开后）；断开提交卡片的 `target`，验证提交 `target: <verify_target>`。确认替换时提交布尔值 `replace: true` 和该次确认结果的 `replacement_token` | `availability`、`auto_connect`、`scanned`、`busy`、`clients`、最近的操作结果 `issues`；需要替换时另返回 `confirmation` |
 
-接入接口属于 Portal。`availability` 为 `unsupported`（当前实例无法管理 Agent（如进程内 SDK））、`unbound`（本机服务会话未获管理授权）、`uninitialized`（可直接扫描）或 `ready`。本机管理会话返回服务目录 `service_home`。待初始化时还返回首次创建服务使用的 `document_root`。此时 `scan` 只产生本次发现结果，`connect` 和 `enable` 需要在用户确认目标目录后提交布尔值 `initialize: true`。本机常驻服务使用自己的数据目录。固定个人身份的 HTTP Portal 状态包含 `service_url`。支持单次扫描、逐个接入、验证和断开，也可通过 `enable`、`disable` 管理当前实例的定期扫描授权。开启时立即批量接入，此后服务运行期间约每 24 小时检查一次。HTTP 实例已经初始化，拒绝 `initialize: true`。其它会话按实例能力或授权返回支持清单。初始化发现服务配置已存在时返回 409，页面可重新读取状态。
+接入接口属于 Portal。`availability` 为 `unsupported`（当前实例无法管理 Agent 或导入历史）、`unbound`（本机服务会话未获管理授权）、`uninitialized`（可直接扫描）或 `ready`。本机管理会话返回服务目录 `service_home`。待初始化时还返回首次创建服务使用的 `document_root`。此时 `scan` 只产生本次发现结果，`connect` 和 `enable` 需要在用户确认目标目录后提交布尔值 `initialize: true`。本机常驻服务使用自己的数据目录。固定个人身份的 HTTP Portal 状态包含 `service_url`。支持单次扫描、逐个接入、验证和断开，也可通过 `enable`、`disable` 管理当前实例的定期扫描授权。开启时立即批量接入，此后服务运行期间约每 24 小时检查一次。HTTP 实例已经初始化，拒绝 `initialize: true`。其它会话按实例能力或授权返回支持清单。初始化发现服务配置已存在时返回 409，页面可重新读取状态。
 
 `scan` 对客户端配置只读，由获准管理 Agent 的用户主动发起，授权仅限本次操作。后端能够根据本机安装信息确定首次配置位置时，也可返回 `available`。创建客户端配置属于用户选择的单卡接入或已获授权的自动接入。
 
@@ -342,6 +346,10 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 搜索结果与来源计数先授权、排序及过滤，再分页。`limit` 为 1–50，默认 20。游标绑定当前查询条件和授权结果，变化后返回 409，客户端从第一页重载。列表返回独立的正文开头和关键词摘录；图谱、时间线和单条详情共用 S11 的记录投影。没有任务关闭或绑定写入动作。
 
+#### 第三方 Agent 经验查询
+
+Local 和受管个人 HTTP 客户端可用 `agent_memory_experience` 提交 `query`，分别使用安装项目和服务端绑定的经验空间，沿用当前凭据与内核检索鉴权。客户端不能指定其他身份或空间。工具只查询经验，不修改普通查询默认行为。主动写入仍使用 `agent_memory_submit_experience`。
+
 #### 第三方 Agent 历史记忆导入
 
 固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
@@ -350,14 +358,17 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
 `agent_connections` 状态附带 `history_import`、按来源键索引的 `import_jobs` 以及当前目标
 范围内的 `import_tasks`。同一目录下的 DSH profile 共用一个来源键。
-声明项目共享记忆能力的 Local Operator Portal 将历史导入目标项目共享
-`Scope(org, space, user="", agent="", session="")`，保留来源应用且文档 `project` 为空；
-预览展示目标空间和当前可读成员，成员快照进入导入授权。
+声明项目共享记忆能力的 Local Operator Portal 将普通历史记忆（事实、画像、记忆日志和
+对话提取结果）写入 `Scope(org, space, user)`。`user` 取目标安装经认证的用户，缺失时留空。
+保留来源应用，文档 `project` 为空。预览展示目标空间和当前可读成员，成员快照进入导入授权。
+共享导入中的经验轨迹输入和操作回执使用经认证的写入主体补齐
+`user`、`agent`，最终经验仍归 `Scope(org, space)`。普通记忆回执沿用普通记忆写入范围。
+同项目复用导入进度时按原输出范围核验，读取和清理仍以本次请求的权限为准。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
 | `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
+| `preview` | `source_id`。普通预览传非空 `types`，重试仅附带 `retry_job_id`，重抽传 `reextract` 并可限定 `types`。WorkBuddy 的普通预览和重抽可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
@@ -371,7 +382,9 @@ SQLite；确认时存储准备或创建后复核失败，不创建任务或授�
 该条件只约束 Local 导入目标，不改变固定个人 HTTP Portal、`history_import` 能力声明、
 来源探测或其他导入校验错误。
 
-WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
+WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。发现客户端的 projects 目录时另提供 session_turn，常规记忆文件授权不包含会话。
+
+具备会话读取支持的 Codex、DSH、Hermes 和 WorkBuddy 来源可在启用经验时同时选择 `session_turn` 与 `trajectory`。工具轨迹只接受完整的工具调用和结果配对，通过同一个来源预览、授权和任务队列写入。任务结果分别报告 `created_memories` 与 `created_experiences`，前者只计普通记忆，后者只计经验。SDK Portal 不提供第三方客户端扫描、接入或历史导入。
 
 WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
@@ -416,7 +429,13 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 历史会话已处理但没有记忆输出时，`previously_without_output` 记录预览时已处理的来源条目，`without_output` 记录本次任务处理完成的来源条目。这两项与 `already_imported` 和本次有输出的 `added`、`updated` 分开。来源内容变化后，普通预览可重新纳入该条目。
 
-对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、完整可读成员及其角色、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
+对支持 `session_turn` 的来源，重抽默认选择 `["session_turn"]`。同时支持经验时可显式传入 `types=["session_turn","trajectory"]`，分别复核普通对话和工具轨迹的处理记录，不允许单独选择轨迹。
+
+轨迹的来源键由会话与轮次定位，内容变化单独核对摘要。旧版含摘要的键沿用原引用。重抽失败后重试仍校验原批次与摘要，使用独立的轨迹评价标识，防止复用首次成功的结果。Local 共享导入同时检查同组织、项目、宿主会话内已确认的 Hook 轨迹。相同轨迹有输出时跳过，无输出时允许显式重抽。
+
+Codex 和 WorkBuddy 的历史 JSONL 按记录读取，单条上限 2 MiB，整份上限 16 MiB。超过任一上限时跳过整份文件，报告来源截断。Local 自动采集和历史导入每轮工具步骤预算为 640 KiB、最多 1024 步。预算内保留工具参数和返回，不再统一截取前 1024 字符。字节超限时先缩短长字段并保留首尾，必须舍弃步骤时优先保留错误、验证与最近步骤，保持相对顺序。手动 MCP 提交的参数与返回仍各限 4096 字符。Local Hook 请求总上限仍为 1 MiB。普通写入确认后的经验重试使用独立操作标识，普通对话回执保持有效。
+
+`reextract="without_output"` 预览内容未变且此前没有输出的已处理条目。`reextract="with_output"` 仅预览仍有完整有效输出的已处理条目。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、完整可读成员及其角色、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
 
 ### 项目共享记忆能力与 Local 双 Scope 召回
 
@@ -446,7 +465,15 @@ Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `s
 
 管理操作超过总时限时，服务回收工作进程并解除 `busy`，返回 `worker_timeout`。客户端可重新扫描以确认批量操作中各项的状态。工作进程异常退出时返回 `worker_failed`。CLI 管理链接保存的客户端目录设置不可用时返回 `operator_homes_unavailable`，重新运行 `jiuwen-memory portal` 可刷新设置。
 
-HTTP 模式的 MCP 桥使用单独的回环入口 `POST /portal/agent-mcp/{status,add,search}`，目标地址是当前实例的 IPv4 或 IPv6 回环 IP 与监听端口。入口按当前 HTTP 实例核对安装令牌。`status` 验证令牌可用，`add` 接收 `content`，`search` 接收 `query`。读写使用该实例的固定个人主体，并经过已有 MemoryAPI 授权。浏览器管理凭据与安装令牌分别签发。
+HTTP 模式的 MCP 桥使用单独的回环入口 `POST /portal/agent-mcp/{status,add,search,submit_experience}`，目标地址是当前实例的 IPv4 或 IPv6 回环 IP 与监听端口。入口按当前 HTTP 实例核对安装令牌。`status` 验证令牌可用，`add` 接收 `content`，`search` 接收 `query`。读写使用该实例的固定个人主体，并经过已有 MemoryAPI 授权。浏览器管理凭据与安装令牌分别签发。
+
+Local 和固定个人 HTTP 的 MCP 工具 `agent_memory_submit_experience` 接收非空 `prompt`、`answer` 和 1 到 64 项已执行的 `steps`。每项包含工具名 `tool`、结果 `result`，可附字符串 `input` 与布尔值 `error`。调用方不得指定来源、写入范围或系统元数据。Local 桥绑定安装范围后走 add，HTTP 使用 submit_experience 按安装令牌和宿主个人范围提交。远程连续性工具集保持不变。
+
+首次提交可附 `retrieved` 数组，最多 64 条。每项仅含 `id`（对应经验结果的 `unit_id`）和 `ref`（对应 `system_metadata.usage_ref`）。调用方只回传当前任务检索到的条目。MCP 桥核对当前连接最近返回的引用，按条目 ID 保留首次引用。引用进入轨迹正文，不计入工具步骤和轨迹去重标识。省略或空数组均兼容旧请求，已完成的轨迹不因追加引用而重新处理。
+
+需要评价验证命令时，`input` 提供工具的原始调用参数，`result` 提供含退出状态的原始结果。缺少命令或退出状态的步骤仍可提交，但不能凭此确认任务成功。调用方不能在步骤中直接指定 `command_result` 或评价结论。
+
+Local 的 `/local/hook/capture` 可附同格式的 `steps`，仅在 `capture=all` 的普通对话首次提交成功后尝试抽取，任务绑定、重放及缺少工具证据的对话不触发。经验抽取失败只记错误类型，不回滚普通对话。
 
 `add` 由服务端将已认证安装记录的宿主标识（如 `codex`、`dsh`）写入 `system_metadata.source_app`。请求体只允许正文。个人记忆的 `scope.agent` 与 `system_metadata.agent_label` 保持各自语义，可留空。已有 `source_app=mcp` 的记录保留原值。
 
@@ -1099,6 +1126,8 @@ target。调用方还必须在配置中显式选择 Schema Extractor 和 Schema 
 
 - **`content` 为轨迹 JSON 对象**：`messages` 必填（元素带 `role`）；`retrieved` 可选（`[{id, ref}]` 使用记录，与 `retrieved_count` 核对）；`context` 可选背景块（预定义字段 `turn` / `started_at` / `ended_at` / `end_state` / `project` / `model` / `framework` / `extra`，v3 §2.1）。
 - 工具调用以 `tool_calls[].id` 关联工具结果的 `tool_call_id`，名称和参数写入 `function.name` 与 `function.arguments`，参数采用 JSON 字符串。评价侧兼容已存轨迹把名称和参数直接放在调用对象上的格式。
+- 第三方轨迹的工具结果用布尔字段 `is_error` 表示是否有明确的工具错误。历史读取、Hook 和 MCP 将宿主失败标记、已识别的非零命令退出码或步骤 `error=true` 映射为 `true`。没有错误证据时为 `false`，不据此认定任务成功。工具失败和任务最终成败分别判定。
+- 已配对的第三方前台验证命令可在工具消息上携带 `command_result`，仅含 `command` 字符串与整数 `exit_code`。接入层保留工具原名，将命令参数统一到 `function.arguments` 的 `command` 字段。评价时按 `context.framework` 与工具名复核，命令必须一致且属于允许的单条检查，退出码须为整数 0。只有模型明确引用候选消息并确认任务成功时才采用 `tool_verified`。原生 Swarm 仍从工具消息正文读取命令和退出码。
 - **概要字段走 `system_metadata`**：`trajectory_id` 必填；`previous_trajectory_id`（反馈回填关联）、`tool_call_count`、`retrieved_count`、`external_score`（0-1，外部结果补报——轨迹已处理完时只按补报更新判定，不作为新轨迹）可选。
 - 原文与轨迹记录同级别加密（`/trajectories/` 键归 `raw_message` purpose，见 F10 第一部分决策十）；缺生产者标记（运维通道等主体维全空的调用方）按参数错误拒绝。
 
@@ -1502,7 +1531,9 @@ def evolve(
 触发演进：鉴权 WRITE→（三态分发）→委托 Engine 纯执行链→返回 job_id。普通模式 EXTRACT/ASSOCIATE/CONSOLIDATE/FORGET 继续使用原演进链路；HIERARCHY 使用显式建树链路。调用成功返回 job id，不表示任务已经完成。索引维护不在此（随数据面自动跟进）。
 
 **经验 mode 的默认门控**：`EXPERIENCE_CONSOLIDATE` 对任务覆盖的各 Scope 检查有效经验 ID；
-首次或有新增时整理本轮该空间的完整有效候选，无新增则成功空跑，不重复运行整理/模型步骤。
+首次、有新增经验或新增有害归因时整理本轮该空间的完整有效候选。无变化时跳过模型步骤。
+同一协调器内，同一目标范围的经验整理提交与在途任务互斥。定时触发遇忙跳过，Portal 重复点击复用运行状态。
+个人摘要与经验整理按模式和范围分别查询近期活动。活动随运行时重建而清空，整理进度和定时登记持久化。
 进度在构建层持久化，成功后推进，失败保留重试；用户删除后的作者清除不受新增门控阻断。
 此规则对立即调用和 Dreaming 触发一致，不增加 evolve 参数，不改变 interval 或注册/注销语义。
 默认候选覆盖该空间全部有效经验；显式候选的过滤与数量约束继续生效。实现契约见 S05。

@@ -8,10 +8,12 @@ active bindings; cross-connector binding management and attach remain unavailabl
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import threading
+from collections import deque
 from ipaddress import ip_address
 from os import _exit
 from pathlib import Path
@@ -73,6 +75,7 @@ class _LocalConnection:
     def __init__(
         self, discovery, home, token: str, install_id: str, connector_id: str = "",
         hooks: bool = False, default_scope: dict | None = None, source_app: str = "",
+        actor: dict | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.home = home
@@ -82,6 +85,11 @@ class _LocalConnection:
         self.connector_id = connector_id
         self.hooks = hooks
         self.default_scope = default_scope
+        self.experience_scope = dict(default_scope or {})
+        if actor and actor.get("org") == self.experience_scope.get("org"):
+            self.experience_scope.update({
+                axis: actor[axis] for axis in ("agent", "user") if actor.get(axis)
+            })
         self.source_app = source_app
         self.base_url = ""
         self._continuity = None
@@ -280,11 +288,13 @@ def _connect():
     connector_id = ""
     hooks = False
     source_app = ""
+    actor = None
     try:
         record = json.loads(
             (home.installs_dir / install / "install.json").read_text(encoding="utf-8")
         )
         connector_id = str(record.get("connector_id", ""))
+        actor = record.get("actor")
         host = record.get("host")
         source_app = host if isinstance(host, str) else ""
         hooks = bool(record.get("hooks", str(record.get("host", "")) == "codex"))
@@ -299,7 +309,7 @@ def _connect():
         connector_id,
         hooks,
         {"org": default_scope.org, "space": default_scope.space},
-        source_app=source_app,
+        source_app=source_app, actor=actor if isinstance(actor, dict) else None,
     )
     return local, "local", local
 
@@ -338,12 +348,65 @@ def _connect_portal(url: str):
     return client, "portal_http", None
 
 
+def _experience_search_schema():
+    return {
+        "name": "agent_memory_experience",
+        "description": "Search reusable lessons from completed tasks in this memory space.",
+        "parameters": {
+            "type": "object", "additionalProperties": False, "required": ["query"],
+            "properties": {"query": {"type": "string", "minLength": 1}},
+        },
+    }
+
+
+def _experience_schema():
+    return {
+        "name": "agent_memory_submit_experience",
+        "description": (
+            "Submit a completed task with real tool results to extract reusable experience. "
+            "For command checks, pass the original JSON arguments as input and the native "
+            "result including its exit status. Never infer a missing exit code. "
+            "For this task's agent_memory_experience results, copy each unit_id to retrieved[].id "
+            "and system_metadata.usage_ref to retrieved[].ref. Omit retrieved if none. "
+            "Omit secrets, private data and reasoning. Never invent steps."
+        ),
+        "parameters": {
+            "type": "object", "additionalProperties": False,
+            "required": ["prompt", "answer", "steps"],
+            "properties": {
+                "prompt": {"type": "string", "maxLength": 4096},
+                "answer": {"type": "string", "maxLength": 4096},
+                "retrieved": {"type": "array", "maxItems": 64, "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["id", "ref"],
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "ref": {"type": "string", "pattern": r"^[0-9]{1,8}\.[en]$"},
+                    },
+                }},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["tool", "result"],
+                    "properties": {
+                        "tool": {"type": "string", "maxLength": 100},
+                        "input": {"type": "string", "maxLength": 4096},
+                        "result": {"type": "string", "maxLength": 4096},
+                        "error": {"type": "boolean"},
+                    },
+                }},
+            },
+        },
+    }
+
+
 def schemas_for(
     mode: str, *, hooks: bool = False, local_scope: dict | None = None
 ) -> list[dict]:
     """Expose only personal memory I/O for managed HTTP Portal installations."""
     if mode == "portal_http":
         return [
+            _experience_schema(),
+            _experience_search_schema(),
             {"name": "agent_memory_add", "description": "Write a memory to this Portal instance.",
              "parameters": {"type": "object", "properties": {"content": {"type": "string"}},
                             "required": ["content"], "additionalProperties": False}},
@@ -352,11 +415,35 @@ def schemas_for(
              "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
                             "required": ["query"], "additionalProperties": False}},
         ]
-    return tool_schemas(
+    schemas = tool_schemas(
         include_io=(mode == "local"),
         hooks=hooks,
         local_default_scope=local_scope if mode == "local" else None,
     )
+    if mode == "local":
+        schemas.extend((_experience_schema(), _experience_search_schema()))
+    return schemas
+
+
+class _ExperienceReferences:
+    """Remember only reference pairs returned by this bridge, never lesson text."""
+
+    def __init__(self) -> None:
+        self._recent: deque[tuple[str, str]] = deque(maxlen=256)
+
+    def record(self, result: dict) -> None:
+        for item in result.get("items") or []:
+            metadata = item.get("system_metadata") or {}
+            entry_id, ref = item.get("unit_id"), metadata.get("usage_ref")
+            if isinstance(entry_id, str) and isinstance(ref, str):
+                self._recent.append((entry_id, ref))
+
+    def check(self, raw: object) -> None:
+        from jiuwen_memory_entry.local.sync.readers.trajectory import experience_references
+
+        for item in experience_references(raw):
+            if (item["id"], item["ref"]) not in self._recent:
+                raise ValueError("retrieve the experience through this MCP connection first")
 
 
 def _same_service(current, original):
@@ -419,6 +506,7 @@ def _create_server(client, mode, local):
     by_name = {schema["name"]: schema for schema in schemas}
 
     server = Server("agent-memory-continuity")
+    experience_refs = _ExperienceReferences()
 
     @server.list_tools()
     async def list_tools():
@@ -437,13 +525,25 @@ def _create_server(client, mode, local):
             raise ValueError(f"unknown tool: {name}")
         verb = name.removeprefix("agent_memory_")
         arguments = arguments or {}
+        if verb == "submit_experience" and "retrieved" in arguments:
+            experience_refs.check(arguments["retrieved"])
+        if verb == "experience":
+            if set(arguments) != {"query"} or not isinstance(arguments["query"], str):
+                raise ValueError("experience search requires a query")
+            verb = "search"
+            if mode == "portal_http":
+                arguments = {**arguments, "memory_type": "experience"}
         if mode == "local":
-            arguments = _apply_local_scope(
-                name, arguments, local.default_scope, local_source=local.source_app,
-            )
+            scope = local.default_scope
+            if verb == "submit_experience":
+                scope = local.experience_scope
+                verb = "add"
+            arguments = _apply_local_scope(name, arguments, scope, local_source=local.source_app)
         if mode == "local" and verb == "continuity_task":
             await _check_task_operation(client, local, arguments)
         result = await asyncio.to_thread(client.call, verb, arguments)
+        if name == "agent_memory_experience":
+            experience_refs.record(result)
         return [types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
 
     return server
@@ -476,7 +576,27 @@ def _apply_local_scope(
     """Reject caller-supplied Scope and inject the fixed installation project."""
     if not local_scope:
         raise ValueError("local MCP mode has no installation scope")
+    if name == "agent_memory_submit_experience":
+        from jiuwen_memory_entry.local.sync.readers.trajectory import experience_write
+
+        if not (local_scope.get("agent") or local_scope.get("user")):
+            raise ValueError("experience submission requires an installation identity")
+        write = experience_write(local_source, arguments)
+        # Local verifies the complete wire content before deriving the stable evidence id.
+        if arguments.get("retrieved"):
+            write["system_metadata"]["trajectory_id"] = hashlib.sha256(
+                write["content"].encode()
+            ).hexdigest()
+        return {**write, "scope": dict(local_scope)}
     payload = dict(arguments)
+    if name == "agent_memory_experience":
+        return {
+            "query": arguments["query"],
+            "context": {"scope": dict(local_scope), "extensions": {"memory_type": "experience"}},
+            "filters": {"system_metadata.memory_type": "experience",
+                        "system_metadata.is_credential": {"ne": "true"}},
+            "disclosure": "l2", "top_k": 5,
+        }
     if name == "agent_memory_search":
         if "context" in payload:
             raise ValueError("context is managed automatically in local MCP mode")

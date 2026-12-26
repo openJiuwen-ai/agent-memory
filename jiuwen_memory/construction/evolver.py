@@ -88,6 +88,7 @@ class EvolveResult:
     consolidation_changes: list[dict] = field(default_factory=list)
     consolidation_participants: set[ScopedUnitKey] = field(default_factory=set)
     profile_updated: bool = False
+    experience_counts: dict[str, int] = field(default_factory=dict)
 
 
 MemoryConsolidationOperation = Callable[

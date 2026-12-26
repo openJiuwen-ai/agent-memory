@@ -147,6 +147,7 @@ from jiuwen_memory.construction.evolver_impl.temporal_validity import (
 from jiuwen_memory.construction.experience_consolidation import (
     ConsolidationSnapshot,
     ExperienceConsolidationProgress,
+    collect_skill_writes,
     harmful_event_ids,
     is_consolidation_entry,
 )
@@ -2579,22 +2580,39 @@ class OrchestratingEvolver(Evolver):
             snapshot = ConsolidationSnapshot(entries, harmful_event_ids(utility, scope))
             known = progress.load(scope)
             # Author erasure must not wait indefinitely for a new experience.
-            if not snapshot.has_new_inputs(known) and not utility.load_erased_authors(scope):
+            merges = progress.load_merges(scope, known)
+            if (
+                not merges.resuming
+                and not snapshot.has_new_inputs(known)
+                and not utility.load_erased_authors(scope)
+            ):
                 logger.info(
                     "Experience consolidation skipped unchanged scope=%s", scope_for_log(scope),
                 )
                 continue
-            outcome = self._curator.curate_with_status(group)
-            if not outcome.succeeded:
-                continue
-            result = self._consolidate_curated(outcome.units) if outcome.units else EvolveResult()
-            # Include our own merge products, but never entries concurrently added
-            # to storage after this round's input snapshot was captured.
-            snapshot.entry_ids.update({
-                u.id for u in [*outcome.units, *result.created_units]
-                if u.scope == scope and is_consolidation_entry(u)
-            })
-            progress.save(scope, snapshot)
+            with progress.track_merges(merges):
+                outcome = self._curator.curate_with_status(group)
+                counts = combined.experience_counts
+                if not outcome.succeeded:
+                    counts["incomplete"] = counts.get("incomplete", 0) + 1
+                    continue
+                counts["participating"] = counts.get("participating", 0) + len(entries)
+                counts["merged"] = counts.get("merged", 0) + outcome.merged_count
+                counts["retired"] = counts.get("retired", 0) + outcome.retired_count
+                skill_counts: dict[str, int] = {}
+                with collect_skill_writes(skill_counts):
+                    result = self._consolidate_curated(outcome.units)
+                for name, count in skill_counts.items():
+                    counts[name] = counts.get(name, 0) + count
+                # Include our own merge products, but never entries concurrently added
+                # to storage after this round's input snapshot was captured.
+                snapshot.entry_ids.update({
+                    u.id for u in [*outcome.units, *result.created_units]
+                    if u.scope == scope and is_consolidation_entry(u)
+                })
+                if not skill_counts.get("incomplete"):
+                    progress.save(scope, snapshot)
+                    merges.committed = True
             for field_name in (
                 "created_ids", "updated_ids", "superseded_ids", "forgotten_ids",
                 "created_units", "duplicate_ids",

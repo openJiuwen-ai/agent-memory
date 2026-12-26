@@ -2,7 +2,7 @@
 
 ## 模块地图
 
-- `provider.py`：`JiuwenMemoryProvider`，只走本机服务的 hook HTTP 端点。
+- `__init__.py` 注册 Hermes MemoryProvider。`provider.py` 中的 HermesBridge 核对当前配置和安装后，通过 `__main__.py` 在记忆服务解释器中执行单次回调，使用标准输入传递参数。JiuwenMemoryProvider 负责访问本机服务。
 - `plugin.yaml`：Hermes 插件元数据，provider 名为 `jiuwen_memory`。
 
 ## 行为铁律
@@ -17,4 +17,5 @@
 
 - 安装、替换 provider 与卸载由 `jiuwen_memory_entry.local.hosts.hermes` 负责，插件目录本身不写宿主配置。
 - MCP 配置同时接受 `mcp_servers` 与 `mcpServers` 两种键；按 profile 安装时只改该 profile 的配置，不覆盖用户原有 provider。
-- 会话历史导入格式未在选定 Hermes 版本核实，能力表把 `session_import` 标为 `unverified`；`sync grant` 在能力未核实前拒绝显式会话导入。
+- 历史导入由 Local 的 Hermes reader 在授权后读取所选 profile 的 state.db。新对话的采集只处理主会话，同轮召回和写入共用 turn_id。
+- 新对话和历史会话共用 Hermes 工具结果解析。先读结果 JSON 的错误标记和终端退出码，再截短正文。宿主追加的循环告警本身不作为工具失败依据。

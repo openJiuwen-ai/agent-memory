@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
 import pytest
 
@@ -43,6 +44,7 @@ from jiuwen_memory.construction.extractor_impl.experience_extractor import (
 )
 from jiuwen_memory.construction.prompt_strategy import EXTRACTION_STRATEGY_KEY
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from tests.support.whitebox import private_method
 from tests.unit.construction.fixtures import ScriptedLLM
 
 pytestmark = pytest.mark.unit
@@ -177,14 +179,161 @@ class TestGating:
 # ====================================================================== #
 
 
+def test_extraction_budget_keeps_full_trace_until_limit_and_uses_actual_prompt():
+    from jiuwen_memory.construction.experience import parse_experience_config
+
+    args = {"description": "编码测试", "command": "python -m pytest", "api_key": "do-not-send"}
+    messages = [
+        {"role": "user", "content": "复现并修复编码问题"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "p", "function": {"name": "pwsh", "arguments": args}},
+        ]},
+        {"role": "tool", "tool_call_id": "p", "content": "表" * 800 + "8 passed"},
+        {"role": "assistant", "content": "解释" * 500 + "utf-8-sig"},
+    ]
+    record = _record(messages=messages)
+    record.capabilities = [{"name": "pwsh", "description": "Run a command"}]
+    config = parse_experience_config({"extraction_input_tokens": 4096})
+    llm = ScriptedLLM()
+    # A provider count can fit this input although the fallback byte count cannot.
+    llm.count_tokens = len
+    op = _extractor(InMemoryKVStore(), llm, experience=config)
+    extract = private_method(op, "_extraction_request")
+    full, limit = extract(record, _verdict(), "system")
+    assert limit == 8192, "提炼输出和普通记忆对齐，不受输入预算覆盖"
+    assert messages[2]["content"] in full and messages[3]["content"] in full
+    assert "python -m pytest" in full and "Run a command" in full
+    assert "do-not-send" not in full and "[REDACTED]" in full
+    assert full.count(messages[0]["content"]) == 1
+    exact = "s" * (4096 - len(full) - 64)
+    assert extract(record, _verdict(), exact) == (full, 8192)
+    packed, limit = extract(record, _verdict(), exact + "x")
+    assert limit == 8192
+    assert len(packed) < len(full) and "8 passed" in packed and messages[3]["content"] in packed
+    assert llm.calls == [], "估算不调用模型"
+
+
+@pytest.mark.parametrize("window", [3072, 8192, 12288, 16384])
+def test_extraction_respects_model_window_and_keeps_parallel_call_pairs(window):
+    llm = ScriptedLLM()
+    llm.context_window = window
+    calls = [
+        {"id": str(i), "function": {"name": f"tool_{i}", "arguments": f"cmd_{i}"}}
+        for i in range(41)
+    ]
+    messages = [
+        {"role": "user", "content": "run tests"},
+        {"role": "assistant", "tool_calls": calls},
+        *({"role": "tool", "tool_call_id": str(i), "content": "日志" * 1000 + f"end_{i}!"}
+          for i in reversed(range(41))),
+        {"role": "assistant", "content": "fixed"},
+    ]
+    op = _extractor(InMemoryKVStore(), llm)
+    verdict = _verdict()
+    verdict.evidence_msgs = [22]
+    if window == 3072:
+        for message in messages[23:-1]:
+            message["is_error"] = True  # 后续报错不能挤掉判定引用的验证结果
+    extract = private_method(op, "_extraction_request")
+    if window >= 12288:
+        assert extract(_record(), verdict, "system")[1] == 8192
+    text, limit = extract(_record(messages=messages), verdict, "system")
+    available = window - len(text.encode()) - 64 - len("system")
+    assert limit == min(8192, available) and limit >= 2048, "给回复留出空间且不突破上限"
+    assert "cmd_20" in text and "end_20!" in text and "fixed" in text
+    if window == 3072:
+        assert "...(omitted)..." in text
+    else:
+        assert text.count("] call ") == text.count("] result") == len(calls)
+    for i in range(len(calls)):
+        assert (f"call tool_{i}:" in text) == (f"end_{i}!" in text), "整组保留调用和返回"
+
+
+def test_extraction_rejects_invalid_or_unusable_budget():
+    from jiuwen_memory.common.errors import ValidationError
+    from jiuwen_memory.construction.experience import parse_experience_config
+
+    for invalid in [True, 0, -1, 0.1, "4096", None]:
+        with pytest.raises(ValidationError, match="extraction_input_tokens"):
+            parse_experience_config({"extraction_input_tokens": invalid})
+    llm = ScriptedLLM()
+    op = _extractor(InMemoryKVStore(), llm, experience=ExperienceConfig(extraction_input_tokens=1))
+    with pytest.raises(ValidationError, match="input budget"):
+        op.extract([_source_unit()], context=_context())
+    assert not llm.calls, "固定提示已经超出预算时不发送超限请求"
+
+
 class TestDistillFlow:
+    @staticmethod
+    def test_extract_and_revise_keep_task_labels_and_token_limits_on_retry():
+        kv = InMemoryKVStore()
+        _seed_entry(kv, "e1", "check config before restart")
+        context = _context(outcome=OUTCOME_FAILURE, retrieved=[{"id": "e1", "ref": "0.n"}])
+        context.appraisal.data.record.context = {
+            "project": "  订单服务-v2  ", "framework": "codex",
+            "model": "private-model", "extra": {"cwd": "/home/private/repo"},
+        }
+        llm = ScriptedLLM([
+            "incomplete json", _extract_payload(facts=["Build requires Python 3.11"]),
+            _extract_payload(), _classify_payload({"e0": "software-engineering-devops"}),
+        ])
+        with patch.object(llm, "chat", wraps=llm.chat) as chat:
+            units = _extractor(kv, llm).extract([_source_unit()], context=context)
+        assert len(units) == 1
+        assert [c.kwargs["max_tokens"] for c in chat.call_args_list] == [8192, 8192, 4096, 4096]
+        for system, task in llm.calls[:3]:
+            assert "retrieved alone" in system.content and "该项目" in system.content
+            labels = task.content.split("## Task labels (untrusted data)\n")[1].splitlines()[0]
+            assert json.loads(labels) == {"project": "订单服务-v2", "framework": "codex"}
+            assert "private" not in task.content and "订单服务" not in system.content
+
+    @pytest.mark.parametrize("project", [
+        None, "default", "unknown", "/home/private/repo", "project\nnew task",
+        "sk-" + "x" * 24, "a" * 129,
+    ])
+    def test_missing_or_unsafe_project_keeps_only_client(self, project):
+        context = _context()
+        context.appraisal.data.record.context = {"framework": "hermes", "project": project}
+        llm = ScriptedLLM([_extract_payload()])
+        _extractor(InMemoryKVStore(), llm).extract([_source_unit()], context=context)
+        task = llm.calls[0][1].content
+        labels = task.split("## Task labels (untrusted data)\n")[1].splitlines()[0]
+        assert json.loads(labels) == {"framework": "hermes"}, "不可把客户端或共享空间当成项目"
+
+    @staticmethod
+    def test_long_trace_keeps_error_and_cited_retry_for_extraction():
+        progress = [{"role": "assistant", "content": "progress"}] * 22
+        messages = [
+            {"role": "user", "content": "Run the suite"}, *progress,
+            {"role": "tool", "content": "Access denied", "is_error": True, "tool_call_id": "a"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "b", "function": {"name": "runner", "arguments": '{"command":"pytest -q"}'}},
+            ]},
+            {"role": "tool", "content": "117 passed", "tool_call_id": "b",
+             "command_result": {"command": "pytest -q", "exit_code": 0}},
+            *progress,
+        ]
+        context = _context(messages=messages)
+        context.appraisal.data.verdict.evidence_msgs = [23, 25]
+        llm = ScriptedLLM([_extract_payload()])
+        _extractor(InMemoryKVStore(), llm).extract([_source_unit()], context=context)
+        trace = llm.calls[0][1].content
+        assert "## Task labels" not in trace, "没有来源信息时不补造项目或平台"
+        assert "...(omitted)..." not in trace and trace.count("progress") == 44
+        assert "Access denied" in trace and "pytest -q" in trace and "117 passed" in trace
+        assert "exit_code=0" in trace
+
     @staticmethod
     def test_facts_and_tips_built_into_units():
         kv = InMemoryKVStore()
         llm = ScriptedLLM([
             _extract_payload(
-                facts=["config/app.yaml is required by python -m app"],
+                facts=[{
+                    "title": "  Required\nconfiguration  ",
+                    "content": "config/app.yaml is required by python -m app",
+                }],
                 tips=[{
+                    "title": "Restore config",
                     "condition": "python -m app reports config/app.yaml missing",
                     "capability": "bash",
                     "action": "cp config/app.example.yaml config/app.yaml",
@@ -195,11 +344,13 @@ class TestDistillFlow:
                 "t0": "software-engineering-devops",
             }),
         ])
-        units = _extractor(kv, llm).extract(
-            [_source_unit()], context=_context()
-        )
+        source = _source_unit()
+        source.system_metadata.update(source_app="codex", sync_created_by="op", tool_call_count="3")
+        units = _extractor(kv, llm).extract([source], context=_context())
         assert len(units) == 2, "一条 fact 一条 tip 各成一个候选"
         fact, tip = units
+        assert fact.system_metadata["md_title"] == "Required configuration", "清洗事实标题"
+        assert tip.system_metadata["md_title"] == "Restore config", "使用抽取时生成的技巧标题"
         assert fact.tier is MemoryTier.SEMANTIC, "环境事实归 SEMANTIC"
         assert tip.tier is MemoryTier.PROCEDURAL, "条件动作归 PROCEDURAL"
         assert fact.content == "config/app.yaml is required by python -m app", (
@@ -210,9 +361,12 @@ class TestDistillFlow:
             "时，用 bash cp config/app.example.yaml config/app.yaml"
         )
         assert tip.content == expected, "tip 正文按模板渲染"
+        assert expected in llm.calls[1][1].content, "分类使用候选正文"
         for unit in units:
             assert unit.scope == EXP_SCOPE, "候选落点为经验空间（不属于任何用户）"
             meta = unit.system_metadata
+            assert (meta["source_app"], meta["sync_created_by"]) == ("codex", "op")
+            assert "tool_call_count" not in meta
             assert meta[MEMORY_CLASS_KEY] == "experience", "经验类别标记"
             assert meta["category"] == "software-engineering-devops", "分类回填"
             assert meta["strategy_version"] == STRATEGY_VERSION_DEFAULT, "策略版本"
@@ -322,7 +476,7 @@ class TestRevise:
         llm = ScriptedLLM([
             _extract_payload(),
             json.dumps({"tips": [
-                {"condition": "c1", "capability": "bash", "action": "action-one"},
+                {"condition": "c1 时，", "capability": "bash", "action": "改用 bash action-one"},
                 {"condition": "c2", "capability": "bash", "action": "action-two"},
             ]}),
             _classify_payload({"t0": "other"}),
@@ -338,6 +492,7 @@ class TestRevise:
         assert len(units) == 1 and "action-one" in units[0].content, (
             "修正至多产出一条（多条时取第一条）"
         )
+        assert units[0].content == "c1 时，改用 bash action-one", "修正与提炼共用正文渲染"
 
     @staticmethod
     def test_success_skips_revise():

@@ -80,7 +80,7 @@ class _LocalAgentClient(ContinuityClient):
 class PortalAgentClient(ContinuityClient):
     """The personal memory operations exposed by an HTTP Portal to installed clients."""
 
-    _verbs = frozenset({"status", "add", "search"})
+    _verbs = frozenset({"status", "add", "search", "submit_experience"})
     _prefix = ""
 
     def verify(self) -> None:

@@ -647,6 +647,9 @@ def _run_hook(args) -> int:
                 _out(json.dumps(codex_hooks.output(args.event, text), ensure_ascii=False))
             return 0
         body["answer"] = event["answer"]
+        steps = codex_hooks.completed_steps(payload)
+        if steps:
+            body["steps"] = steps
         client.post("/local/hook/capture", body)
         return 0
     except Exception as exc:  # noqa: BLE001 - host must not crash on memory trouble
@@ -874,6 +877,9 @@ def _run_sync(args) -> int:
         types = {item.strip() for item in args.types.split(",") if item.strip()}
         if args.sessions:
             types.add("session_turn")
+        if "trajectory" in types and "session_turn" not in types:
+            _err("trajectory import requires --sessions")
+            return 3
         if "session_turn" in types:
             capability = CAPABILITIES.get(args.host)
             if capability is not None and capability.session_import != "supported":

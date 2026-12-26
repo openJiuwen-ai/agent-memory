@@ -12,6 +12,7 @@ Run as ``python -m jiuwen_memory_entry.local.service <data-dir>`` (started by
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -44,6 +45,7 @@ from jiuwen_memory.api import (  # noqa: E402
     AgentMemoryError,
     AuthenticationError,
     ConflictError,
+    EvolveMode,
     LocalTokenStore,
     PermissionDeniedError,
     RateLimitedError,
@@ -228,6 +230,7 @@ class _LocalHttpServer(HttpServer):
         self.agent_connections = service.agent_connections
         self._service = service
         self._stopping = stopping
+        self._experience_owners: set[tuple[str, str]] = set()
         self.classify_task_document = getattr(runtime, "classify_task_document", None)
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
         self._search_recall_executor = RecallExecutor()
@@ -377,6 +380,84 @@ class _LocalHttpServer(HttpServer):
             raise PermissionDeniedError("Portal profile requires the installed project owner")
         return scoped
 
+    def portal_experience_default(self, security, write_scope):
+        from jiuwen_memory_entry.local.portal_agents import is_operator
+
+        space = super().portal_experience_default(security, write_scope)
+        if space or not is_operator(security, self._service.token_db()):
+            return space
+        local = self._service.settings.get("local") or {}
+        return local.get("default_space", "default")
+
+    def portal_experience_dreaming(self, security, scope, *, run=False):
+        """Resolve the space from an authenticated installation, never a browser selection."""
+        from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+            experience_consolidation_candidate,
+        )
+        from jiuwen_memory_entry.local.portal_agents import is_operator
+
+        auth = security.auth
+        if auth.auth_method != "local_token" or auth.delegation_id:
+            raise PermissionDeniedError("Local experience owner required")
+        if is_operator(security, self._service.token_db()):
+            project = (self._service.settings.get("local") or {}).get("default_space", "default")
+        else:
+            project, _, _ = self.scene_install(security)
+        owner = project_profile_context(security, project, surface=security.surface)
+        if (
+            owner is None or scope != Scope(org=auth.actor.org, space=project)
+            or not self._experience_configured()
+        ):
+            raise PermissionDeniedError("Experience space is not bound to this installation")
+        activity = self.api.experience_consolidation_activity(scope, security=owner)
+        if run and not activity["active"]:
+            self.api.evolve(
+                scope, EvolveMode.EXPERIENCE_CONSOLIDATE, security=owner,
+                candidate=experience_consolidation_candidate(),
+            )
+            activity = self.api.experience_consolidation_activity(scope, security=owner)
+        # Derive the directory from this Local writer only. Job details stay path-free.
+        memory = self.config.settings.get("memory_api") or {}
+        builder = (memory.get("constructor") or {}).get("experience")
+        if isinstance(builder, dict):
+            files = (builder.get("params") or {}).get("skill_files") or {}
+            if files.get("root"):
+                directory = Path(files["root"]).resolve() / "distilled"
+                return {**activity, "skill_directory": str(directory)}
+        return activity
+
+    def _experience_configured(self) -> bool:
+        memory = self.config.settings.get("memory_api") or {}
+        modes = memory.get("engine", {}).get("default", {})
+        return (
+            isinstance(modes, dict)
+            and "experience_consolidate" in modes.get("params", {}).get("mode_evolvers", {})
+        )
+
+    def _register_experience_owner(self, security: RequestSecurityContext) -> None:
+        from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+            experience_consolidation_candidate,
+        )
+
+        if not self._experience_configured():
+            return
+        actor = security.auth.actor
+        scope = Scope(org=actor.org, space=actor.space)
+        key = (scope.org, scope.space)
+        with self._profile_lock:
+            if key in self._experience_owners:
+                return
+            self._experience_owners.add(key)
+        try:
+            self.api.ensure_experience_dreaming(
+                scope, security=security, candidate=experience_consolidation_candidate(),
+                interval=24 * 60 * 60, ready=self._service.experience_dreaming_ready,
+            )
+        except Exception as exc:
+            with self._profile_lock:
+                self._experience_owners.discard(key)
+            logger.warning("Experience schedule registration failed: %s", type(exc).__name__)
+
     def portal_task_scope(self, security):
         from jiuwen_memory_entry.local.portal_agents import operator_binding
 
@@ -424,6 +505,30 @@ class _LocalHttpServer(HttpServer):
                 required = {"content", "scope", "system_metadata"}
                 if not isinstance(payload, dict) or payload.keys() != required:
                     raise ValidationError("invalid installed MCP add")
+                metadata = payload["system_metadata"]
+                if isinstance(metadata, dict) and metadata.get("memory_type") == "experience":
+                    expected = {"org": policy.org, "space": install.project}
+                    for axis in ("user", "agent"):
+                        if value := getattr(install.actor, axis):
+                            expected[axis] = value
+                    if payload["scope"] != expected or metadata.get("source_app") != install.host:
+                        raise PermissionDeniedError(message="invalid MCP experience destination")
+                    content = payload["content"]
+                    digest = (
+                        hashlib.sha256(content.encode()).hexdigest()
+                        if isinstance(content, str) else None
+                    )
+                    fields = {
+                        "memory_type", "infer", "source_app", "trajectory_id", "tool_call_count",
+                    }
+                    if metadata.keys() != fields or metadata["infer"] != "true":
+                        raise ValidationError("invalid MCP experience metadata")
+                    if not digest or metadata["trajectory_id"] != digest:
+                        raise ValidationError("invalid MCP experience metadata")
+                    from jiuwen_memory_entry.local.sync.readers.trajectory import trajectory_id
+
+                    metadata["trajectory_id"] = trajectory_id(content)
+                    return security
                 if (
                     payload["scope"] != {"org": policy.org, "space": install.project}
                     or payload["system_metadata"] != {"source_app": install.host}
@@ -620,6 +725,7 @@ class _LocalHttpServer(HttpServer):
                 scoped = project_profile_context(security, project)
                 if scoped is not None:
                     super().register_profile_owner(scoped)
+                    self._register_experience_owner(scoped)
                 return
         super().register_profile_owner(security)
 
@@ -2045,6 +2151,7 @@ class LocalService:
         self.agent_connections = PortalAgentConnections(
             home, lambda security, _operation: is_operator(security, self.token_db()),
             operator_homes=True, before_disconnect=self._portal_import_activity.before_disconnect,
+            operator_token_db=self.token_db,
             stopping=self._stop, worker_generation=lambda: self._swarm_generation,
             activity=self._portal_import_activity, child_runner=self._run_agent_operation,
         )
@@ -2189,6 +2296,10 @@ class LocalService:
                 authorize,
                 memory_settings=self._settings.get("memory_api"),
                 configuration=configuration,
+                experience_enabled=isinstance(
+                    ((self._settings.get("memory_api") or {}).get("globals") or {})
+                    .get("experience"), dict,
+                ),
                 activity=self._portal_import_activity,
                 shared_scope=project if self._supports_project_shared_memory() else None,
                 readers=readers,
@@ -2492,6 +2603,8 @@ class LocalService:
         api = server.api if server is not None else None
         if api is None:
             raise ValidationError("service is not assembled")
+        from jiuwen_memory_entry.local.portal_agents import ordinary_hook_destination
+
         policy = self._install_policy(security)
         spec = HOSTS.get(policy.host)
         scene_backend = spec.hook_scene() if spec and spec.hook_scene else None
@@ -2499,6 +2612,13 @@ class LocalService:
             api,
             self.turn_store(),
             policy,
+            ordinary_destination=ordinary_hook_destination(
+                self.home, self.token_db(), security, policy,
+            ),
+            experience_enabled=isinstance(
+                ((self._settings.get("memory_api") or {}).get("globals") or {})
+                .get("experience"), dict,
+            ),
             executor=self._recall_executor,
             profile_executor=self._profile_recall_executor,
             summary_executor=self._summary_recall_executor,
@@ -2591,6 +2711,7 @@ class LocalService:
                 project=body.get("project"),
                 sources=sources,
                 scene_route=route,
+                steps=body.get("steps"),
             ),
         )
         if result.status == "committed":
@@ -2620,7 +2741,6 @@ class LocalService:
         from jiuwen_memory_entry.local.swarm_model import load_service_settings
 
         settings = load_service_settings(self.home)
-        self._settings = settings
         memory = settings.get("memory_api", {})
         pipeline = (memory.get("pipeline") or {}).get("default")
         writes_document = (memory.get("globals") or {}).get("write_document") is True
@@ -2631,8 +2751,15 @@ class LocalService:
             for spec in HOSTS.values():
                 if spec.document_pipelines is not None:
                     memory = spec.document_pipelines(memory)
+            from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+                configure_local_experience,
+            )
+
+            configure_local_experience(memory, self.home.data_dir, drafts_only=True)
             settings = {**settings, "memory_api": memory}
+            self._settings = settings
             return self._assemble_document_server(settings)
+        self._settings = settings
         return self._build_server(settings)
 
     def _assemble_document_server(self, settings):
@@ -2819,6 +2946,13 @@ class LocalService:
         if write_document and watch_document is not False:
             return True
         return bool(self._settings.get("dreaming"))
+
+    async def experience_dreaming_ready(self) -> bool:
+        """Defer scheduled experience work during a history import or runtime reload."""
+        return not (
+            self.reloading or self._portal_import_activity.reload_pending
+            or self._portal_import_activity.busy()
+        )
 
     def should_exit_idle(self) -> bool:
         """Return whether the service can stop after its idle timeout."""

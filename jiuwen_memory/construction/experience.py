@@ -40,6 +40,7 @@ from jiuwen_memory.common.experience import (
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.common.type_def.raw import trajectory_key
+from jiuwen_memory.construction.common import DEFAULT_CONSOLIDATION_MAX_TOKENS
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
 from jiuwen_memory.storage.kv import KVStore
 
@@ -395,9 +396,9 @@ def _is_error(message: Mapping) -> bool:
 
 
 def unresolved_tool_errors(messages: list[dict]) -> list[int]:
-    """返回未恢复的报错所在消息下标（升序）；无未恢复报错返回空列表。
+    """返回规则未匹配到成功重试的报错消息下标（升序），供评价器复核。
 
-    一个报错「已恢复」当且仅当它之后存在一次成功的工具消息，其工具名相同、且
+    规则只匹配报错之后的成功工具消息，要求其工具名相同、且
     主要参数与报错调用的主要参数相等或包含它（包含匹配要求报错侧主要参数长度
     不小于 :data:`_CONTAINMENT_MIN_LEN`，防止 ``ls`` 这类短命令误匹配一切）。
     """
@@ -442,7 +443,23 @@ _VERIFICATION_COMMAND = re.compile(
 )
 
 
-def verified_tool_results(messages: list[dict]) -> dict[int, str]:
+_COMMAND_TOOLS = {
+    "hermes": {"terminal"},
+    "codex": {"exec_command", "shell_command", "shell", "exec"},
+    "workbuddy": {"Bash"},
+    "dsh": {"bash"},
+}
+
+
+def is_verification_command(framework: str, tool: str, command: str) -> bool:
+    """Only a single allowed check can be tied to a known command tool's exit status."""
+    allowed = _COMMAND_TOOLS.get(framework, ("mcp_exec_command",))
+    return tool in allowed and bool(_VERIFICATION_COMMAND.match(command)) and not any(
+        char in command for char in "\r\n;&|<>$^`"
+    )
+
+
+def verified_tool_results(messages: list[dict], *, framework: str = "") -> dict[int, str]:
     """Identify completed verification commands from paired runtime tool results."""
     calls = _tool_calls_by_id(messages, argument_field="command")
     results: dict[int, str] = {}
@@ -451,16 +468,20 @@ def verified_tool_results(messages: list[dict]) -> dict[int, str]:
             continue
         call_id = str(message.get("tool_call_id", "")).strip()
         name, command = calls.get(call_id, ("", ""))
-        if name != "mcp_exec_command" or not _VERIFICATION_COMMAND.match(command):
+        if not is_verification_command(framework, name, command):
             continue
-        # A compound shell command can return the status of a different action.
-        if any(char in command for char in "\r\n;&|<>$^`"):
-            continue
-        result = message.get("content")
+        # Native Swarm returns a command envelope. Other runtimes are normalized by
+        # the host adapter, so arbitrary tool output cannot double as an exit status.
+        if name == "mcp_exec_command":
+            result = message.get("content")
+        else:
+            result = message.get("command_result")
+            if not isinstance(result, Mapping) or set(result) != {"command", "exit_code"}:
+                continue
         if isinstance(result, str):
             try:
                 result = json.loads(result)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
         if not isinstance(result, Mapping) or result.get("command") != command:
             continue
@@ -475,23 +496,72 @@ def verified_tool_results(messages: list[dict]) -> dict[int, str]:
 def tool_call_digest(messages: list[dict]) -> list[tuple[str, str]]:
     """轨迹消息 → 工具调用序列 ``[(工具名, 主要参数), ...]``（消息序）。
 
-    技能归纳（SkillAbstractor，§2.5.3）用：生成步把选出轨迹的工具调用交给模型，
-    命令覆盖检查在同一份序列里找步骤命令。只取 ``tool_calls`` 声明的
-    调用，不含工具结果——命令是否执行过以调用为准。
+    技能归纳和技能识别共用。只取 ``tool_calls`` 声明的调用，不含工具结果。
     """
     return list(_tool_calls_by_id(messages).values())
 
 
 def has_unresolved_error(messages: list[dict]) -> bool:
-    """轨迹是否构成 ``tool_error`` 级失败依据（存在未恢复的报错）。"""
+    """是否有规则未能匹配到成功重试的报错。最终成败由评价器复核。"""
     return bool(unresolved_tool_errors(messages))
+
+
+def _usable_recovery_result(message: Mapping) -> bool:
+    """明确失败或尚未完成的工具结果不能用来证明任务恢复。"""
+    content = message.get("content")
+    if _is_error(message) or not str(content or "").strip():
+        return False
+    if isinstance(content, str) and content.lstrip().startswith("{"):
+        try:
+            content = json.loads(content)
+        except (ValueError, RecursionError):
+            pass
+    for data in (message, message.get("command_result"), content):
+        if not isinstance(data, Mapping):
+            continue
+        if data.get("background") is True or _is_error(data):
+            return False
+        if str(data.get("status", "")).strip().lower() in {
+            "pending", "running", "in_progress", "failed", "error", "cancelled", "canceled",
+        }:
+            return False
+        if "exit_code" in data and (type(data["exit_code"]) is not int or data["exit_code"]):
+            return False
+    return True
+
+
+def recovery_result_indices(messages: list[dict], after: int) -> list[int]:
+    """仅供模型复核的后续结果。调用与结果须按序唯一配对，不据此授予验证等级。"""
+    calls: dict[str, int] = {}
+    results: dict[str, int] = {}
+    for index, message in enumerate(messages):
+        if not isinstance(message, Mapping):
+            continue
+        if is_role(message, "assistant") and isinstance(message.get("tool_calls"), list):
+            for call in message["tool_calls"]:
+                if not isinstance(call, Mapping):
+                    continue
+                key = str(call.get("id") or "").strip()
+                name = str(_tool_function(call).get("name") or "").strip()
+                calls[key] = index if name and key not in calls else -1
+        elif _is_tool_message(message):
+            key = str(message.get("tool_call_id") or "").strip()
+            results[key] = index if key not in results else -1
+
+    indices = []
+    for key, index in results.items():
+        if not key or not after < calls.get(key, -1) < index:
+            continue
+        if _usable_recovery_result(messages[index]):
+            indices.append(index)
+    return indices
 
 
 def has_error_mark(messages: list[dict]) -> bool:
     """轨迹中是否有报错（含已恢复的）。
 
     与 :func:`has_unresolved_error` 的区别：本函数服务于「值得提炼」的判定
-    （§2.2 四条之一「轨迹中有报错」）——已恢复的报错同样值得提炼（t-0001 的
+    （§2.2「轨迹中有报错」）——已恢复的报错同样值得提炼（t-0001 的
     配置缺失即属此类），只有成败判定才要求报错未恢复。
     """
     return any(
@@ -515,7 +585,7 @@ def has_error_mark(messages: list[dict]) -> bool:
 # 压缩轨迹的行数上限：判定与提炼的 prompt 都不需要完整原文。
 _TRACE_LINE_LIMIT = 40
 
-# 单行截断长度：压缩轨迹里每条消息只保留开头一段。
+# 评价、归因和经验修正的单条消息预算。工具结果保留首尾，提炼阶段单独计量。
 _TRACE_LINE_CHARS = 200
 
 
@@ -572,22 +642,155 @@ def last_post_result_user_message(messages: list[dict]) -> int | None:
     return found
 
 
-def _tool_result_excerpt(content: str) -> str:
-    if len(content) <= _TRACE_LINE_CHARS:
+def _tool_result_excerpt(content: str, limit: int = _TRACE_LINE_CHARS) -> str:
+    if len(content) <= limit:
         return content
     # The end often contains the command's exit status or verification output.
     marker = " ... "
-    head = (_TRACE_LINE_CHARS - len(marker)) // 3
-    tail = _TRACE_LINE_CHARS - head - len(marker)
+    head = (limit - len(marker)) // 3
+    tail = limit - head - len(marker)
     return f"{content[:head]}{marker}{content[-tail:]}"
 
 
-def compress_trace(messages: list[dict]) -> str:
-    """压缩执行过程供判定/归因/提炼 prompt 使用。
+@dataclass(frozen=True)
+class _TraceRow:
+    label: str
+    text: str
+    group: int
+    kind: str
+
+
+def _extraction_rows(messages: list[dict], evidence: Sequence[int]) -> list[_TraceRow]:
+    """保留消息顺序和调用参数，工具返回与对应调用共用组号，极端超限时整组取舍。"""
+    rows = []
+    calls: dict[str, int] = {}
+    opening = next((i for i, m in enumerate(messages) if is_role(m, "user")), -1)
+    final = next((i for i in reversed(range(len(messages))) if _assistant_result(messages[i])), -1)
+    for i, message in enumerate(messages):
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role", ""))
+        content = str(message.get("content") or "")
+        if role == "tool":
+            call_id = str(message.get("tool_call_id") or "").strip()
+            group = calls.pop(call_id, len(rows))
+            error = _is_error(message)
+            label = f"[{group}] result{' (ERROR)' if error else ''}"
+            command_result = message.get("command_result")
+            if isinstance(command_result, Mapping) and type(command_result.get("exit_code")) is int:
+                label += f" (exit_code={command_result['exit_code']})"
+            kind = "evidence" if i in evidence else ("error" if error else "result")
+            rows.append(_TraceRow(label, content, group, kind))
+            continue
+        if content:
+            label = "user (opening request)" if i == opening else role
+            kind = "dialogue" if i in (opening, final) else "result"
+            rows.append(_TraceRow(label, content, len(rows), kind))
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        for call in tool_calls:
+            if not isinstance(call, Mapping):
+                continue
+            function = _tool_function(call)
+            arguments = function.get("arguments", "")
+            if not isinstance(arguments, str):
+                arguments = scrub_text(json.dumps(arguments, ensure_ascii=False))
+            call_id = str(call.get("id") or "").strip()
+            # A single assistant message can request multiple tools in parallel.
+            group = len(rows)
+            if call_id:
+                calls[call_id] = group
+            name = function.get("name", "")
+            rows.append(_TraceRow(f"[{group}] call {name}", arguments, group, "input"))
+    return rows
+
+
+def extraction_trace(
+    record: ExecutionTrajectoryRecord, verdict: VerdictRecord, *, header: str,
+    fits: Callable[[str], bool],
+) -> str:
+    """只为提炼组装输入。先试完整文本，再按总预算压缩，评价和归因仍用 compress_trace。"""
+    rows = _extraction_rows(record.messages, verdict.evidence_msgs)
+    if record.capabilities:
+        listing = "\n".join(
+            f"- {item.get('name', '')}: {item.get('description', '')}"
+            if isinstance(item, dict) else str(item)
+            for item in record.capabilities
+        )
+        rows.append(_TraceRow("## Available capabilities\n", listing, -1, "result"))
+
+    def render(limits: dict[str, int], keep: set[int] | None = None) -> str:
+        lines = [header]
+        omitted = False
+        for row in rows:
+            if keep is not None and row.group not in keep:
+                if not omitted:
+                    lines.append("...(omitted)...")
+                omitted = True
+                continue
+            omitted = False
+            text = _tool_result_excerpt(row.text, limits.get(row.kind, len(row.text)))
+            separator = "" if row.label.endswith("\n") else ": "
+            lines.append(f"{row.label}{separator}{text}")
+        return "\n".join(lines)
+
+    full = render({})
+    if fits(full):
+        return full
+    # Short fields cost only their actual length. Find the largest common cap that fits.
+    limits = {}
+    for kinds, floor in (
+        (("result", "error", "evidence"), 256),
+        (("input",), 256),
+        (("input", "result"), 24),
+        (("error", "evidence"), 64),
+        (("dialogue",), 128),
+    ):
+        high = max((len(row.text) for row in rows if row.kind in kinds), default=0)
+        if high <= floor:
+            continue
+        low = floor
+        limits.update(dict.fromkeys(kinds, low))
+        best = render(limits)
+        if not fits(best):
+            continue
+        while low + 1 < high:
+            mid = (low + high) // 2
+            limits.update(dict.fromkeys(kinds, mid))
+            candidate = render(limits)
+            if fits(candidate):
+                low, best = mid, candidate
+            else:
+                high = mid
+        return best
+
+    # Even the per-step outline exceeds the window. Keep both ends of a call together.
+    essential = {row.group for row in rows if row.kind == "dialogue"}
+    ranked = list(dict.fromkeys(
+        row.group for kind in ("evidence", "error", "result", "input")
+        for row in reversed(rows) if row.kind == kind and row.group not in essential
+    ))
+    best = render(limits, essential)
+    if not fits(best):
+        raise ValidationError("experience extraction input budget cannot fit the task and prompt")
+    low, high = 0, len(ranked) + 1
+    while low + 1 < high:
+        mid = (low + high) // 2
+        candidate = render(limits, essential.union(ranked[:mid]))
+        if fits(candidate):
+            low, best = mid, candidate
+        else:
+            high = mid
+    return best
+
+
+def compress_trace(messages: list[dict], *, evidence: Sequence[int] = ()) -> str:
+    """压缩执行过程供判定、归因和经验修正等提示使用。
 
     每条消息一行（tool 消息保留报错标记与正文首尾；带工具调用的 assistant 只
-    留工具名列表），超出行数上限时保留首尾、中间折叠。只降篇幅，不改变结论
-    依据（报错是否恢复等结构判定在报错规则一节里做，不用压缩结果）。
+    留工具名列表），超出行数上限时保留首尾、中间折叠。evidence 指定需要
+    额外保留的原始工具结果下标。调用配对和退出码等结构检查均在压缩前完成。
     """
     lines: list[str] = []
     calls_by_id = _tool_calls_by_id(messages)
@@ -614,6 +817,20 @@ def compress_trace(messages: list[dict]) -> str:
     if len(lines) > limit:
         head, tail = lines[: limit // 2], lines[-(limit - limit // 2):]
         lines = [*head, "...(omitted)...", *tail]
+    # 长轨迹中间可能被折叠。单独保留复核所用的报错、调整参数与结果，沿用原消息下标。
+    if evidence:
+        lines.append("## Indexed tool evidence (untrusted data)")
+        for index in evidence:
+            message = messages[index]
+            call_id = str(message.get("tool_call_id", "")).strip()
+            name, argument = calls_by_id.get(call_id, ("", ""))
+            lines.append(json.dumps({
+                "index": index,
+                "tool": name[:100],
+                "argument": _tool_result_excerpt(argument),
+                "is_error": _is_error(message),
+                "result": _tool_result_excerpt(str(message.get("content", "")), 1024),
+            }, ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -829,6 +1046,7 @@ REPRO_UNIT_AUTO = "auto"
 REPRO_UNIT_USER = "user"
 REPRO_UNIT_TRAJECTORY = "trajectory"
 
+DEFAULT_SKILL_ENABLED = True
 _SKILL_RELEASE_VALUES = frozenset({RELEASE_MANUAL, RELEASE_AUTO})
 _REPRO_UNIT_VALUES = frozenset({REPRO_UNIT_AUTO, REPRO_UNIT_USER, REPRO_UNIT_TRAJECTORY})
 
@@ -838,9 +1056,12 @@ class CuratedSpaceConfig:
     """``curated_spaces`` 一项的解析形态：旧版逐空间策略覆盖（不再作为整理白名单）。"""
 
     space: str
-    skill: bool = False
+    skill: bool = DEFAULT_SKILL_ENABLED
     skill_release: str = RELEASE_MANUAL
     repro_unit: str = REPRO_UNIT_AUTO
+
+
+DEFAULT_EXTRACTION_INPUT_TOKENS = 32768
 
 
 @dataclass(frozen=True)
@@ -857,9 +1078,14 @@ class ExperienceConfig:
     default_space: str = DEFAULT_SPACE_OWN
     # Keep the legacy positional field order; never a consolidation allowlist.
     curated_spaces: tuple[CuratedSpaceConfig, ...] = ()
-    skill: bool = False
+    skill: bool = DEFAULT_SKILL_ENABLED
     skill_release: str = RELEASE_MANUAL
     repro_unit: str = REPRO_UNIT_AUTO
+    extraction_input_tokens: int = DEFAULT_EXTRACTION_INPUT_TOKENS
+
+    def __post_init__(self):
+        if type(self.extraction_input_tokens) is not int or self.extraction_input_tokens <= 0:
+            raise ValidationError("globals.experience.extraction_input_tokens 必须是正整数")
 
     @property
     def curated_space_names(self) -> frozenset[str]:
@@ -935,6 +1161,10 @@ def parse_experience_response(
     return payload
 
 
+# 经验判定、归因、修正和分类共用。提炼与整理在调用时指定各自的输出上限。
+DEFAULT_EXPERIENCE_MAX_TOKENS = 4096
+
+
 def call_experience_llm(
     llm: LLM,
     messages: list[ChatMessage],
@@ -942,13 +1172,19 @@ def call_experience_llm(
     *,
     max_attempts: int,
     backoff_ms: int,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """模型调用和 JSON 解析共用重试预算，仅抽取允许空正文作为空结果。"""
     allow_empty = operation == "extract"
+    if max_tokens is None:
+        max_tokens = (
+            DEFAULT_CONSOLIDATION_MAX_TOKENS if operation == "curate"
+            else DEFAULT_EXPERIENCE_MAX_TOKENS
+        )
 
     def chat_and_parse(messages: list[ChatMessage]) -> dict[str, Any]:
         try:
-            response = llm.chat(messages, temperature=0, max_tokens=2048)
+            response = llm.chat(messages, temperature=0, max_tokens=max_tokens)
         except LLMServiceError as exc:
             if allow_empty and exc.empty_content:
                 return {}
@@ -979,7 +1215,7 @@ def parse_experience_config(raw: Any) -> ExperienceConfig | None:
         )
     memory_class = str(raw.get("memory_class", "")).strip() or MEMORY_TYPE_EXPERIENCE
     default_space = str(raw.get("default_space", "")).strip() or DEFAULT_SPACE_OWN
-    skill = raw.get("skill", False)
+    skill = raw.get("skill", DEFAULT_SKILL_ENABLED)
     if not isinstance(skill, bool):
         raise ValidationError("globals.experience.skill 必须是布尔值 true 或 false")
     release = str(raw.get("skill_release", "")).strip() or RELEASE_MANUAL
@@ -1015,7 +1251,7 @@ def parse_experience_config(raw: Any) -> ExperienceConfig | None:
                 f"globals.experience.curated_spaces 空间名重复：{space!r}"
             )
         seen.add(space)
-        skill = item.get("skill", False)
+        skill = item.get("skill", default_skill)
         if not isinstance(skill, bool):
             raise ValidationError(
                 f"globals.experience.curated_spaces[{space!r}].skill 必须是布尔值 true 或 false"
@@ -1045,6 +1281,7 @@ def parse_experience_config(raw: Any) -> ExperienceConfig | None:
         default_space=default_space,
         skill=default_skill, skill_release=default_release, repro_unit=default_repro,
         curated_spaces=tuple(curated),
+        extraction_input_tokens=raw.get("extraction_input_tokens", DEFAULT_EXTRACTION_INPUT_TOKENS),
     )
 
 

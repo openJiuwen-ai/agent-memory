@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -308,8 +308,10 @@ Portal 更换模型服务时要求显式提交服务网址、API Key 和模型�
   不能跨组织，也不能提升为 `ADMIN` 或 `ROOT`。
 - 本机 Operator 的历史导入必须绑定一个已连接目标安装。缓存的管理器不保存 Operator 身份；
   成员查询和配置读取使用本次 Operator 上下文，确认与后台任务保留本次任务对应的上下文。
-  管理准入、预览、成员快照和出站清单使用 Operator 权限；共享能力开启时写入目标安装的组织和
-  项目共享 `Scope(org, space, user="", agent="", session="")`，否则保留目标安装的个人导入范围。
+  管理准入、预览、成员快照和出站清单使用 Operator 权限。共享能力开启时，普通记忆写入
+  `Scope(org, space, user)`，用户来自已认证的目标安装，缺失时留空。经验产出仍在项目
+  `Scope(org, space)`。核查历史输出时沿用其原归属，操作权限仍由当前凭据决定。
+  未启用共享能力时保留目标安装的个人导入范围。
   浏览器不能指定目标或写入身份，未绑定目标的普通 Operator 不开放导入。服务端从已连接目标
   安装重新加载有效令牌，实际写入和每次提交前的权限检查使用目标安装主体，管理属性不传入
   写入。来源由服务端按已授权根目录探测，无需来源安装已接入或拥有令牌；来源应用只作归因，

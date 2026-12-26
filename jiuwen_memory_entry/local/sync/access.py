@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 
 from jiuwen_memory_entry.local.sync.grant import SyncGrant
 
 MAX_READ_BYTES = 2 * 1024 * 1024
+MAX_SESSION_BYTES = 16 * 1024 * 1024
 TRUNCATED_FILE_REASON = "file exceeds 2 MiB"
 
 
@@ -26,6 +28,7 @@ class SourceAccess:
         self.opened: list[str] = []
         self.skipped: list[tuple[str, str]] = []
         self.truncated: list[str] = []
+        self.truncation_reasons: dict[str, str] = {}
 
     def _resolve(self, relative: str | Path) -> Path:
         candidate = Path(relative)
@@ -74,6 +77,26 @@ class SourceAccess:
         data = self.open_bytes(relative, kind=kind)
         text = data.decode("utf-8", errors="replace").lstrip("\ufeff")
         return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def session_lines(self, relative: str | Path, *, kind: str) -> Iterator[str]:
+        """Read authorized JSONL records with separate event and session bounds.
+
+        Readers stage each file until EOF so a rejected tail cannot publish a prefix.
+        """
+        path = self._authorized(relative, kind)
+        if kind not in ("session_turn", "trajectory") or path.suffix != ".jsonl":
+            raise AccessDenied("expected a conversation event stream")
+        total = 0
+        with path.open("rb") as stream:
+            while line := stream.readline(MAX_READ_BYTES + 1):
+                total += len(line)
+                if len(line) > MAX_READ_BYTES or total > MAX_SESSION_BYTES:
+                    self.truncated.append(str(path))
+                    if total > MAX_SESSION_BYTES:
+                        self.truncation_reasons[str(path)] = "session exceeds 16 MiB"
+                    raise AccessDenied("conversation exceeds its read budget")
+                yield line.decode("utf-8", errors="replace").lstrip("\ufeff")
+        self.opened.append(str(path))
 
     def open_sqlite(self, relative: str | Path, *, kind: str) -> sqlite3.Connection:
         path = self._authorized(relative, kind)

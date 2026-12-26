@@ -1032,7 +1032,22 @@ def test_global_skill_policy_applies_to_new_spaces():
     policy = config.curated_of("p_created_after_startup")
     assert policy.skill and policy.skill_release == "manual"
     assert config.resolved_repro_unit(policy.space, None) == "user"
-    assert parse_experience_config({"default_space": "own"}).curated_of("u_new").skill is False
+    default = parse_experience_config({"default_space": "own"}).curated_of("u_new")
+    assert default.skill is True and default.skill_release == "manual"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_space_skill_policy_inherits_global_unless_explicit(enabled):
+    config = parse_experience_config({
+        "skill": enabled,
+        "curated_spaces": [
+            {"space": "inherit", "repro_unit": "user"},
+            {"space": "override", "skill": not enabled},
+        ],
+    })
+    assert config.curated_of("new").skill is enabled
+    assert config.curated_of("inherit").skill is enabled
+    assert config.curated_of("override").skill is not enabled
 
 
 def test_erasure_discovers_experience_spaces_created_after_callback():
@@ -1051,7 +1066,7 @@ def test_erasure_discovers_experience_spaces_created_after_callback():
 
 
 def test_experience_config_preserves_legacy_positional_order():
-    legacy = (CuratedSpaceConfig(space="old-space", skill=True),)
+    legacy = (CuratedSpaceConfig(space="old-space", skill=False),)
     config = ExperienceConfig("experience", "own", legacy)
-    assert config.curated_of("old-space").skill is True
-    assert config.curated_of("new-space").skill is False
+    assert config.curated_of("old-space").skill is False
+    assert config.curated_of("new-space").skill is True

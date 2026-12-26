@@ -1107,8 +1107,8 @@ def test_stale_page_connect_reaches_worker_for_a_not_ready_instance(home, monkey
     monkeypatch.setattr(manager, "_status", lambda: status)
     seen = []
 
-    def work(*args):
-        seen.append(args)
+    def work(*args, **kwargs):
+        seen.append((args, kwargs))
 
     monkeypatch.setattr(manager, "_work", work)
     monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
@@ -1120,7 +1120,8 @@ def test_stale_page_connect_reaches_worker_for_a_not_ready_instance(home, monkey
         "replacement_token": token,
     }, None)
 
-    assert seen == [("connect", target, home.worker_env(), True, token)]
+    expected = ("connect", target, home.worker_env(), True, token)
+    assert seen == [(expected, {"swarm_restore": False, "owner_id": ""})]
 
     def denied_manager():
         denied = portal_agents.PortalAgentConnections(home, lambda *_: True)
@@ -1224,7 +1225,8 @@ def test_disconnected_legacy_dsh_does_not_block_available_profiles(tmp_path):
     old = Installation("old", "dsh", "old", Scope(org="local"), "default",
                        state=STATE_CONNECTED, entries=[{"path": str(path)}])
     (desktop,) = install.covered_instances(old)
-    assert desktop == InstanceRef("dsh", os.path.normcase(str(tmp_path)), profile="desktop")
+    root = os.path.normcase(str(tmp_path.resolve()))
+    assert desktop == InstanceRef("dsh", root, profile="desktop")
     removed = replace(old, state="disconnected", instance=InstanceRef("dsh", str(tmp_path)),
                       entries=[], disconnected_profiles=("desktop",))
     snapshot = {"instances": [

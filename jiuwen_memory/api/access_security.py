@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from jiuwen_memory.common.bootstrap import register_plugins
@@ -49,6 +50,19 @@ def build_configured_security_runtime(
         if runtime is not None:
             lifecycle.bind(runtime.security_resource_owner())
         return runtime
+
+
+def personal_space_runtime(runtime: SecurityRuntime) -> SecurityRuntime:
+    """Reuse host security stores for a personal Portal with an owned experience space."""
+    from jiuwen_memory.common.security.authorization.authorization_impl import (
+        space_aware_authorizer,
+        standard_authorizer,
+    )
+
+    if type(runtime.authorizer) is standard_authorizer.StandardAuthorizer:
+        aware = space_aware_authorizer.SpaceAwareAuthorizer(runtime.authorizer)
+        return replace(runtime, authorizer=aware)
+    return runtime
 
 
 def fixed_personal_owner(config: Mapping[str, Any] | None):

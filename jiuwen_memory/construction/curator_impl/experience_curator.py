@@ -66,6 +66,7 @@ from jiuwen_memory.common.type_def.memory_codec import loads
 from jiuwen_memory.config.document_flag import resolve_index_builder_default
 from jiuwen_memory.construction.base import OperatorType
 from jiuwen_memory.construction.common import (
+    consolidation_token_budget,
     resolve_message_store,
     validate_llm_attempt_policy,
 )
@@ -75,6 +76,10 @@ from jiuwen_memory.construction.experience import (
     ExperienceConfig,
     call_experience_llm,
     desensitization_hit,
+)
+from jiuwen_memory.construction.experience_consolidation import (
+    MergeProgress,
+    current_merge_progress,
 )
 from jiuwen_memory.construction.index_builder import IndexBuilder, IndexBuilderProducer
 from jiuwen_memory.construction.prompt_registry import PHASE_CONSOLIDATE, PromptRegistry
@@ -167,6 +172,7 @@ class ExperienceCurator(Curator):
         space_naming: SpaceNaming | None = None,
         cluster_similarity: float = CLUSTER_SIMILARITY,
         cluster_size_limit: int = CLUSTER_SIZE_LIMIT,
+        max_tokens: int | None = None,
         max_attempts: int = 3,
         retry_backoff_ms: int = 1000,
     ) -> None:
@@ -204,6 +210,7 @@ class ExperienceCurator(Curator):
         self._trajectory_spaces = trajectory_spaces
         self._cluster_similarity = float(cluster_similarity)
         self._cluster_size_limit = max(2, int(cluster_size_limit))
+        self._max_tokens = consolidation_token_budget(max_tokens, "curator_max_tokens")
         self._max_attempts, self._retry_backoff_ms = validate_llm_attempt_policy(
             max_attempts, retry_backoff_ms,
         )
@@ -227,6 +234,7 @@ class ExperienceCurator(Curator):
         kept: list[MemoryUnit] = []
         all_ok = True
         clusters_ok = True
+        merged = retired = 0
         groups: dict[tuple[str, str], tuple[Scope, list[MemoryUnit]]] = {}
         for unit in candidates:
             key = (unit.scope.org, unit.scope.space)
@@ -247,11 +255,18 @@ class ExperienceCurator(Curator):
             summary["elapsed_seconds"] = round(
                 (datetime.now(UTC) - started).total_seconds(), 3
             )
+            merged += summary.get("merged", 0)
+            retired += sum(summary.get(key, 0) for key in (
+                "erased_retired", "retired_idle", "retired_harmful", "retired_incomplete",
+                "retired_too_broad", "eliminated_competing", "scaled_down",
+            ))
             self._write_run_summary(scope, summary)
         if not all_ok:
             logger.warning("ExperienceCurator: some step failed, no consolidation this round")
             return CurateOutcome([], succeeded=False)
-        return CurateOutcome(kept, succeeded=clusters_ok)
+        return CurateOutcome(
+            kept, succeeded=clusters_ok, merged_count=merged, retired_count=retired,
+        )
 
     @staticmethod
     def _entry_filter(units: list[MemoryUnit]) -> list[MemoryUnit]:
@@ -498,7 +513,14 @@ class ExperienceCurator(Curator):
         summary["merged"] = 0
         summary["competed"] = 0
         summary["retired_too_broad"] = 0
+        progress = current_merge_progress(scope)
         if self._llm is None or self._embedder is None:
+            # Missing dependencies cannot complete a previously failed model review.
+            if progress is not None and progress.pending:
+                active = {unit.id for unit in remaining}
+                summary["skipped_clusters"] = sum(
+                    len(active.intersection(ids)) >= 2 for ids in progress.pending
+                )
             return remaining
         summary["skipped_clusters"] = 0
         summary["blocked_merges"] = 0
@@ -508,14 +530,31 @@ class ExperienceCurator(Curator):
         # 比较、类别计数（继承的统计已在 stats 里）。新条目不在任何簇内，
         # 不会与其他簇的退休集合冲突。
         created: list[MemoryUnit] = []
-        for cluster in self._cluster_units(remaining):
+        known = progress.known | progress.reviewed if progress is not None else set()
+        summary["review_inputs"] = sum(unit.id not in known for unit in remaining)
+        summary["judged_clusters"] = 0
+        clusters = self._review_clusters(remaining, known, progress)
+        if progress is not None:
+            # Mark singletons now. A group counts only after its verdict has been applied.
+            grouped = {unit.id for cluster in clusters for unit in cluster}
+            progress.reviewed.update(unit.id for unit in remaining if unit.id not in grouped)
+            progress.pending = []
+        for cluster in clusters:
             try:
                 verdict = self._judge_cluster(cluster)
             except Exception as exc:  # noqa: BLE001 —— 簇级容错：跳过该簇
                 logger.warning("ExperienceCurator: cluster judge failed: %s", exc)
                 summary["skipped_clusters"] += 1
+                if progress is not None:
+                    progress.pending.append([unit.id for unit in cluster])
                 continue
+            start = len(created)
             retired_ids = self._apply_verdict(scope, cluster, verdict, stats, summary, created)
+            summary["judged_clusters"] += 1
+            if progress is not None:
+                # A successful merge has already replaced its inputs in storage.
+                progress.reviewed.update(unit.id for unit in cluster)
+                progress.reviewed.update(unit.id for unit in created[start:])
             retired.extend(unit for unit in cluster if unit.id in retired_ids)
         remaining = _without(remaining, retired)
         remaining.extend(created)
@@ -588,7 +627,7 @@ class ExperienceCurator(Curator):
         """落盘一条合并产生的新条目；旧条目退休、统计由新条目继承。
 
         新条目经 ``build``（本体 + 检索索引）进入检索；类别沿用被合并条目、
-        ``provenance`` 记被合并条目的 id、落盘时间取最早的（不进隔离期）。
+        ``provenance`` 记被合并条目的 id、落盘时间沿用最早的时间戳。
         合并内容写入前做脱敏检查（§2.5.2「合并产生的条目」），命中即放弃该
         组合并且旧条目保留。返回 ``None`` 表示该组合未执行。
         """
@@ -663,12 +702,35 @@ class ExperienceCurator(Curator):
             record.competition_group = group_id
             self._utility.save_stats(scope, unit.id, record)
 
-    def _cluster_units(self, units: list[MemoryUnit]) -> list[list[MemoryUnit]]:
-        """按 (类别, tier) 分桶后贪心聚簇，返回 ≥2 条的簇。
+    def _review_clusters(
+        self, units: list[MemoryUnit], known: set[str], progress: MergeProgress | None,
+    ) -> list[list[MemoryUnit]]:
+        """重试时按原组恢复，避免顺序变化或簇大小上限把已完成的组重新拆进来。"""
+        if progress is None or not progress.pending:
+            return self._cluster_units(units, known)
+        by_id = {unit.id: unit for unit in units}
+        pending = {uid for group in progress.pending for uid in group}
+        # 新增或退休改变了待处理集合时，保留成功记录，只用未完成和新增条目重新建簇。
+        if pending - by_id.keys() or by_id.keys() - known - pending:
+            return self._cluster_units(units, known)
+        clusters = []
+        for ids in progress.pending:
+            group = [by_id[uid] for uid in ids]
+            buckets = {(_category_of(unit), unit.tier) for unit in group}
+            if len(buckets) != 1 or not 2 <= len(group) <= self._cluster_size_limit:
+                return self._cluster_units(units, known)
+            if any(uid not in known for uid in ids):
+                clusters.append(group)
+        return clusters
+
+    def _cluster_units(
+        self, units: list[MemoryUnit], known: set[str],
+    ) -> list[list[MemoryUnit]]:
+        """按 (类别, tier) 分桶后贪心聚簇，只返回含待判断条目且至少两条的簇。
 
         环境事实与条件动作不同桶（「环境事实只参与 merge」由分桶保证一半）。
         贪心：顺序遍历，与某簇心余弦相似度 ≥ 阈值则入簇（簇满即封），否则
-        自成一簇；簇心取簇内向量的增量均值。
+        仅待判断条目可以新建簇。簇心取簇内向量的增量均值。
         """
         if self._embedder is None:  # _merge_and_delete 已挡；这里为类型窄化
             raise RuntimeError("embedder is not configured")
@@ -677,9 +739,13 @@ class ExperienceCurator(Curator):
             buckets.setdefault((_category_of(unit), unit.tier.value), []).append(unit)
         clusters: list[list[MemoryUnit]] = []
         for members in buckets.values():
-            if len(members) < 2:
+            if len(members) < 2 or all(unit.id in known for unit in members):
                 continue
+            # 先用新增或重试条目建簇。旧条目只参与匹配，避免旧簇先占满名额挤掉新增条目。
+            members.sort(key=lambda unit: unit.id in known)
             vectors = self._embedder.embed([unit.content for unit in members])
+            if len(vectors) != len(members):
+                raise ValueError("Incomplete experience embedding batch")
             centers: list[list[float]] = []
             groups: list[list[int]] = []
             for i, vector in enumerate(vectors):
@@ -693,8 +759,9 @@ class ExperienceCurator(Curator):
                             center[j] += (x - center[j]) / n
                         break
                 else:
-                    centers.append(list(vector))
-                    groups.append([i])
+                    if members[i].id not in known:
+                        centers.append(list(vector))
+                        groups.append([i])
             clusters.extend(
                 [members[i] for i in group] for group in groups if len(group) >= 2
             )
@@ -728,6 +795,7 @@ class ExperienceCurator(Curator):
         ]
         return call_experience_llm(
             self._llm, messages, "curate",
+            max_tokens=self._max_tokens,
             max_attempts=self._max_attempts, backoff_ms=self._retry_backoff_ms,
         )
 
@@ -1259,6 +1327,7 @@ def _build(config):
             [str(name) for name in identifiers] if identifiers else None
         ),
         attribution_window_days=ATTRIBUTION_WINDOW_DAYS,
+        max_tokens=config.get("curator_max_tokens", config.get("consolidation_max_tokens")),
         max_attempts=config.get("curator_max_attempts", 3),
         retry_backoff_ms=config.get("curator_retry_backoff", 1000),
     )

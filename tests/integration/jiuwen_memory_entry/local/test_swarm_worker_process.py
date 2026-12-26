@@ -579,13 +579,18 @@ def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_c
     try:
         service = discovery.ensure_service(home, swarm_worker=worker)
         browser = Browser(f"http://127.0.0.1:{service.port}")
-        browser.bootstrap(operator_url(home))
+        owner = install.connect(
+            home, "jiuwenswarm", confirm=lambda _: True, write_host_config=False,
+        )
+        assert owner.state == "complete", owner
+        browser.bootstrap(operator_url(home, target_install_id=owner.install_id))
         available = browser.perform("scan")["codex", ""]
         assert available["status"] == "available"
         connected = browser.perform(
             "connect", target=available["target"], swarm_restore=True,
         )["codex", ""]
         key = connected["target"]
+        assert _load_install(home, key).ordinary_owner_id == owner.install_id
         assert browser.agents()["swarm_restore"] == [key]
         original = codex_config.read_text(encoding="utf-8")
         edited = original.replace("command =", 'extra = "custom"\ncommand =')
@@ -610,6 +615,7 @@ def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_c
         browser.perform("retry_swarm")
         assert not browser.agents()["swarm_pending"]
         assert _load_install(home, key).state == "connected"
+        assert _load_install(home, key).ordinary_owner_id == owner.install_id
         assert "mcp_servers" in codex_config.read_text(encoding="utf-8")
     assert not _wait_closed(home, restarted)
     assert codex_config.read_text(encoding="utf-8").strip() == 'model = "user-choice"'

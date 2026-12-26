@@ -27,7 +27,7 @@ stage_forget_context 在单条原文上登记待核对的目标 ID。forget_cont
 recover_forget_context 和抽取前读取历史时，均按写入方真源核对已遗忘目标，保留其他独立派生记忆。
 后台 FORGET 仍只处理允许清理的 SUPERSEDED 旧版本。
 
-文档构建器可交给 `skill_file_output.py` 将通过自动试用检查的经验技能写成宿主技能库文件。
+文档构建器复用 `skill_file_output.py` 写技能文件。默认仅写试用或已批准的技能，Local 配对启用 `drafts_only` 后仅写草稿。
 
 | 文件 | 职责 |
 |---|---|
@@ -37,7 +37,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `base.py` | ConstructionOperator 基类 + OperatorType 枚举；`ExtractContext` 携带 `appraisal`（评价结论，可选） |
 | `extractor.py` | Extractor 接口：信息提取（低抽象粒度） |
 | `appraiser.py` | Appraiser 接口：写入准入与评价（抽取之前 `appraise`、流程结束 `finalize`）+ `Appraisal`（`proceed` 短路 / `data` 实现自定义）+ AppraiserProducer 工厂；可选装配，不配置即不接线（同 Router/LayerAnnotator 形态） |
-| `experience.py` | 经验记忆的构建侧部件单文件（轨迹与判定记录及两 Store——轨迹记录带生产者主体 `producer` 与凭据指纹 `credential_id`、背景块 `context`（v3 §2.1，生产者只认认证结果注入的内核保留键）/ 报错规则 / 轨迹消息（含工具调用摘要 `tool_call_digest`）/ 密钥清洗与脱敏 / 危险操作清单 `risky_operation_hit` / 作者摘要 HMAC / 部署配置解析 `parse_experience_config`（`ExperienceConfig`：`memory_class`/`default_space`/`curated_spaces`，v3 §2）及其 `resolved_repro_unit`（`auto` 口径装配期按落点解析到底：写入者自己的空间按 trajectory、其余按 user）与 `space_naming_of` / `ExperienceAppraisal` / 按作者清除的登记回调 `make_erasure_callback`），评价与抽取算子共用；技能归纳的轨迹选取与命令覆盖、技能识别共用 `tool_call_digest`。效用域部件（效用事件、统计记录、`UtilityStore`、策略取值、质量分、`usage_ref`）下沉 `common/experience.py`——检索侧选取算子也读，按 F09 分家线（读者）拆分 |
+| `experience.py` | 经验记忆的构建侧部件单文件（轨迹与判定记录及两 Store——轨迹记录带生产者主体 `producer` 与凭据指纹 `credential_id`、背景块 `context`（v3 §2.1，生产者只认认证结果注入的内核保留键）/ 报错规则 / 轨迹消息（含工具调用摘要 `tool_call_digest`）/ 密钥清洗与脱敏 / 危险操作清单 `risky_operation_hit` / 作者摘要 HMAC / 部署配置解析 `parse_experience_config`（`ExperienceConfig`：`memory_class`/`default_space`/`curated_spaces`，v3 §2）及其 `resolved_repro_unit`（`auto` 口径装配期按落点解析到底：写入者自己的空间按 trajectory、其余按 user）与 `space_naming_of` / `ExperienceAppraisal` / 按作者清除的登记回调 `make_erasure_callback`），评价与抽取算子共用；技能归纳与技能识别共用 `tool_call_digest`。效用域部件（效用事件、统计记录、`UtilityStore`、策略取值、质量分、`usage_ref`）下沉 `common/experience.py`——检索侧选取算子也读，按 F09 分家线（读者）拆分 |
 | `curator.py` | Curator 接口：周期整理（CONSOLIDATE 与 EXPERIENCE_CONSOLIDATE 归纳之前 `curate`，返回参与归纳的条目）+ CuratorProducer 工厂；可选装配，不配置即不接线（同 Appraiser 形态） |
 | `abstractor.py` | Abstractor 接口：抽象与精炼/升华（高抽象粒度）；类属性 `dedup_products`（缺省 True）声明产物是否过语义去重，技能实现置 False |
 | `associator.py` | Associator 接口：关联分析（实体共指/因果链/引用关系） |
@@ -59,7 +59,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `extractor_impl/` | Extractor 实现目录（keyword / llm / agent_llm / dynamic_llm / video_memory / team_llm，以及显式启用的 entity_schema 与 experience）；entity_schema 为 Property 产出稳定实体分组 key、Source 时间上下文与事件精度/区间（日精度使用部署本地日界）；video_memory 将视频规约结果转换为 CLM/ELM；`agent_llm` 是 `llm` 的 agent 方向版——继承管线、响应解析与批内 `1..N` 来源协议，prompt 指令面 user↔agent 场景重定向 + `extractor_language` cn/en 切换（输出契约恒英文），先按来源分开记录用户事项与有执行依据的助手交付至 `daily_memory`（仅从用户陈述和明确确认中提炼 `user_profile` / `long_term_memory`，拿不准长期价值只留 `daily_memory`；子类 `build_candidates` / `_candidate_metadata` 负责 `project_fact`、`is_credential` 与跨项目 `project` 坐标收口，子类 `extract` 收口 `memory_class` 值域及 `user_profile`/凭据的 `EPISODIC → SEMANTIC` 层级，非法/缺失兜底 `long_term_memory`）；`team_llm` 使用同一批内短引用映射，采用三档分流与两阶段指令（先产含归属主体与核心交付正文、去过程审计噪音的 `kind="daily"` 项目日记，跳过纯分工播报，未决裁决与局部个例禁止升格或过度泛化为 `experience`，严格单源连续原文 `evidence` 校验，并透传 `observation_date` 解析绝对时间及支持可选 `event_date` 回填 `t_event`） |
 | `appraiser_impl/` | Appraiser 实现目录（experience：轨迹沉淀八步中的 1-5 与 8 步；轨迹请求的 `context` 背景块校验（预定义字段 turn/started_at/ended_at/end_state/project/model/framework/extra 与 extra 的键数/键名/值约束，v3 §2.1）；第 5 步归因含技能识别——轨迹 `skill_tool` 调用在经验落点空间找同名已发布技能（v3 §2.5 技能与经验同空间），与取用过的经验同一次模型调用归因，见 F10；补报与反馈回填更新判定后补做——补报须与轨迹同一生产者（三主体维比对）、反馈回填按会话核对（session 相同且 turn 递增，只 gate 回填不 gate Pair P），按 `derived_ids` 补写复现事件、结论翻转时复用第 5 步重新归因，事件键带新修订号、聚合取最新一轮，见 F10） |
 | `curator_impl/` | Curator 实现目录（experience：经验空间周期整理——第 0 步按作者清除、聚合（`trajectory_spaces` 内的空间按轨迹数复现、不按作者限计，v3 §3.2）、退闲置/有害、合并删除（模型可选+簇级容错）、竞争淘汰、控规模、第 7 步技能维护（同空间的聚合回写/有害退休/试用转正/旧版取代，v3 §2.5）、类别重数；运行摘要条目 `memory_type=experience`；失败隔离见 F10） |
-| `abstractor_impl/` | Abstractor 实现目录（concat / llm / skill：技能归纳——类别+相似度+capability 分组、可靠成功与效用等草稿条件；独立复现数量用于自动试用（repro_unit 按落点解析为 user/trajectory）、逐组一次模型、技能名/脱敏/命令覆盖三项校验，草稿与来源经验同空间且 `dedup_products=False`（v3 §2.5），见 F10；llm 实现另支持 `prompts.abstract.default` 整段替换内置三路 system prompt，见 F18） |
+| `abstractor_impl/` | Abstractor 实现目录（concat / llm / skill：技能归纳——类别+相似度+capability 分组、可靠成功与效用等草稿条件；独立复现数量用于自动试用（repro_unit 按落点解析为 user/trajectory）、逐组一次模型、技能名校验与脱敏检查，草稿与来源经验同空间且 `dedup_products=False`（v3 §2.5），见 F14；llm 实现另支持 `prompts.abstract.default` 整段替换内置三路 system prompt，见 F18） |
 | `associator_impl/` | Associator 实现目录（keyword / llm） |
 | `classifier_impl/` | Classifier 实现目录（keyword / llm） |
 | `router_impl/` | `LLMRouter` 判定空间归属，个人文档的原文分类不经过空间路由 |
@@ -142,12 +142,26 @@ prompt_guard 对受保护 unit 的内容分批保留原子引用，过小的正�
 
 ## 行为铁律
 
+- `CurateOutcome` 区分合并组数和淘汰条数。经验整理只累计成功组的参与数，未完成组保留重试进度。
+- 整理期间只统计文件写入器实际新建的技能，同名跳过和未发布的候选均不计数。统计随本轮结束而解除绑定。
+- Local 技能草稿由文件写入器标记来源空间。只读预览按空间匹配，缺失归属的历史文件不自动认领。
+- 技能步骤描述可跨客户端执行的操作，保留必要的命令、参数和依赖。手动安装由 Local 接入层处理，归纳器不写客户端目录。
+
 - 长期摘要可选取有保护修订的脱敏正文，仍排除 `is_credential=true`。发布前重新校验
   输入版本和授权，禁止把此例外扩展到合并或覆盖。技能文件只创建新文件，不能覆盖用户编辑。
 - Schema 抽取单独保留 DAY 的原始自然日。Property Merge 按自然日匹配更新和删除，兼容历史 UTC 零点标签，保留显式时刻的精度。
 
 - 已知文档来源不调用分类模型。仅专用 `agent_direct` 分类器同时判定文档类别、项目事实和凭据，标签与认知层级沿用原请求。模型输出不能指定作者、Scope 或文件路径。
 - `agent_direct` 的模型调用须限制并发并共享等待预算。后台线程只请求模型，只有等待方可以应用按时返回的分类结果。
+- 经验提炼和普通对话记忆提取共用输出上限默认值。判定、归因、修正和分类共用另一输出上限，与小窗口提炼的最小输出预留量、经验整理的输出额度相互独立。
+- 经验提炼在脱敏后按整次模型输入预算组装轨迹，与长期记忆摘要共用输入计数方式。优先完整保留步骤，必须舍弃时对调用和返回整组取舍。判定、归因和经验修正仍走原有 `compress_trace`。
+- 经验提炼和修正时随正文生成标题，复用普通记忆的标题清洗规则，非空标题写入 `system_metadata.md_title`。分类只负责类别。
+- 经验提炼和修正共用条件动作正文，分类和候选写入使用同一份渲染结果。保留三段原文及基于原始动作的可执行性判断。
+- 经验事实正文和技巧的适用条件应能单独理解。提炼和修正只从轨迹背景中选取可用的项目和平台名称作为参考，不能将共享空间、来源平台或安装身份当作项目名。
+- `experience.py` 统一维护验证工具与测试、构建命令的匹配规则。`verified_tool_results` 复核平台、工具和已配对的命令结果，只生成候选。评价模型须引用有效候选并判定任务成功，方可采用 `tool_verified`。
+- 经验判定优先采用外部评分和用户明确反馈。规则未匹配到成功重试时，模型须引用最后一次未匹配报错之后、可唯一配对的工具结果，才能判为成功或部分成功。保留原始报错用于提炼，复核不放宽 `tool_verified` 的条件。
+
+- 经验抽取保留来源应用 source_app 与同步批次标记 sync_created_by，用于 Portal 来源筛选和新建计数。
 
 Orchestrating 的 `_commit_candidates` 在路由后、去重及落盘前调用 `_filter_edited_profiles`；
 Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执行同一复核，
@@ -159,9 +173,12 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
   空响应在一次调用内共用一次重试机会，遇到其他错误不重置；耗尽后保留原异常，
   置 `retryable=False` 并提示自动重试已结束。所有重试仍受原有总尝试次数及退避
   预算约束，不按 SDK 异常类型分流。可选 ReplyCheck 将文本解析和调用统计纳入同一重试预算。
+- 经验评价中的 `tool_call_threshold` 只决定是否满足按次数尝试提炼的条件。显式配置优先，
+  未配置时装配入口和直接构造共用 `DEFAULT_TOOL_CALL_THRESHOLD`。次数不参与任务成败判定。
 - 经验抽取、评价、整理通过 `experience.call_experience_llm` 将调用和 JSON 解析
   纳入同一重试预算，不嵌套重试循环。仅抽取的 `allow_empty=True` 将有 choice 的
   空正文视为无候选；缺失 choices、评价和整理的空正文仍是服务错误。
+- 普通记忆合并、经验整理的簇判定、长期摘要与画像合并共用整理输出预算，按请求传入，重试沿用该批次的上限。摘要按实际预留组批，画像在模型声明窗口时扣除已用输入。经验整理允许单独配置。经验评价、抽取和技能生成保持各自的输出预算。
 - `LLMResolver` 对 `LLMServiceError.empty_content=True` 恢复待复核候选，
   不重试、不自动选胜；缺失 choices 和其他服务异常继续传播。
 
@@ -350,7 +367,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
 - 写入准入与评价（Appraiser，mem2.0 经验记忆）
 - 技能归纳与使用反馈（mem2.0 四期：SkillAbstractor 归纳草稿、Curator 第 7 步
   维护、Appraiser 从轨迹识别加载并归因；技能条目与来源经验同空间
-  （v3 §2.5），不经检索使用——同步到 agent 技能目录、按名加载，见 F10）
+  （v3 §2.5）。已发布技能可同步到 Agent 技能目录并按名加载，Local 只保存文档，见 F14）
 - 经验记忆的专用记录读写（轨迹/判定记录与效用事件的写入；效用域部件在
   `common/experience.py` 供检索侧共用——F08。都不建索引、不参与检索）
 - 关联分析（Associator）
@@ -483,9 +500,10 @@ AgentLlmExtractor 与 DocumentFactExtractor 对项目事实统一检查来源项
 契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；展示与解析共用本批短号映射，来源必须能还原为本批输入，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
 继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 [群体记忆 F12](../../docs/features/control/F12-collective-memory.md)。
 
-经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行；待处理作者清除也可触发。不以 curated_spaces 作白名单；新增空间的 repro_unit 在运行时解析。skill 默认关闭，旧逐空间配置仅兼容策略覆盖。
+经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行，待处理作者清除也可触发。不以 curated_spaces 作白名单，新增空间的 repro_unit 在运行时解析。启用经验后 skill 默认开启，旧逐空间配置省略 skill 时继承全局开关，显式布尔值优先。
 
-EXPERIENCE_CONSOLIDATE 的新增门控在 Evolver 内，不能只在 API/宿主做。experience_consolidation.py 按完整 Scope 记录成功输入 ID 快照；CurateOutcome 区分成功空结果与失败。进度在全部阶段正常完成后保存，合并产物纳入快照，并发新增不纳入，作者清除标记不能被门控阻断。普通 CONSOLIDATE 不应用该门控。
+EXPERIENCE_CONSOLIDATE 的新增门控在 Evolver 内。experience_consolidation.py 按完整 Scope 隔离成功快照和未完成轮次的分组记录。内置 ExperienceCurator 只对含新增或待重试经验的相似组调用合并模型，旧经验参与匹配，统计和淘汰仍覆盖完整候选集。
+CurateOutcome 区分成功空结果与失败。整理、归纳及写入全部成功后才提交本轮开始时的输入 ID 和有害事件快照，另计本轮合并产物，不确认并发新增。未完成的轮次和作者清除标记独立触发重试。普通 CONSOLIDATE 不应用该门控。
 
 video_memory 合并来源手动标签与视频包络的模型标签，去重且手动优先，复制给 CLM/ELM；不修改输入来源对象。
 视频包络的初始 category 经共享固定枚举校验后写入 CLM/ELM 的 system_metadata.video_category，缺失或无效归为 other。
