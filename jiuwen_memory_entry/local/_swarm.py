@@ -161,7 +161,9 @@ def _reserve_launch(home: MemoryHome, generation: str) -> None:
 
 
 def _validate_storage(home: MemoryHome, settings: dict) -> None:
-    """Refuse managed configurations that redirect files outside the dedicated home."""
+    """Only the verified 0.2.2 stores may live outside the dedicated home."""
+    from jiuwen_memory_entry.local.swarm_legacy_storage import bound_paths
+
     root = home.root.resolve()
     for directory in (home.run_dir, home.data_dir, home.installs_dir, root / "documents"):
         if directory.resolve() != root / directory.name:
@@ -169,19 +171,25 @@ def _validate_storage(home: MemoryHome, settings: dict) -> None:
     api = settings["memory_api"]
     if not api.get("markdown_store", {}).get("default", {}).get("params", {}).get("root"):
         raise discovery.ServiceUnavailable("Swarm requires a dedicated Markdown directory")
+    legacy = bound_paths(home, settings)
     for kind, group in api.items():
         if not isinstance(group, dict):
             continue
-        for spec in group.values():
+        for name, spec in group.items():
             params = spec.get("params") if isinstance(spec, dict) else None
             if not isinstance(params, dict):
                 continue
             if kind == "markdown_store":
                 documents = Path(params.get("root", ""))
-                if not documents.is_absolute() or documents.resolve() != root / "documents":
+                expected = legacy.get((kind, name), root / "documents")
+                if not documents.is_absolute() or documents.resolve() != expected:
                     raise discovery.ServiceUnavailable("unexpected Swarm Markdown directory")
             if "db_path" in params:
                 database = Path(params["db_path"])
+                if (kind, name) in legacy and kind != "markdown_store":
+                    if not database.is_absolute() or database.resolve() != legacy[kind, name]:
+                        raise discovery.ServiceUnavailable("unexpected legacy Swarm database")
+                    continue
                 if not database.is_absolute() or root / "data" not in database.resolve().parents:
                     raise discovery.ServiceUnavailable("Swarm databases must use <home>/data")
 

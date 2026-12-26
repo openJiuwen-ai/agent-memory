@@ -105,7 +105,9 @@ class KVBackedMemberStore:
                 raise ConflictError(
                     "collective snapshot is not a JSON object, refusing to overwrite",
                 ) from None
-            logger.warning("collective members snapshot is not a JSON object for %s, using empty dict", home)
+            logger.warning(
+                "collective members snapshot is not a JSON object for %s, using empty dict", home
+            )
             return raw, {}
         return raw, snapshot
 
@@ -158,7 +160,9 @@ class KVBackedMemberStore:
     def initialize(
         self, dimension: Dimension, members: Sequence[Member], *, host_managed: bool = False,
     ) -> tuple[Member, ...]:
-        if not host_managed and not any(m.role == "manager" and m.status == "active" for m in members):
+        if not host_managed and not any(
+            m.role == "manager" and m.status == "active" for m in members
+        ):
             raise ValidationError("Collective dimension needs an active manager")
         return self._enroll(dimension, members, operator=None, reactivate=False)
 
@@ -167,6 +171,18 @@ class KVBackedMemberStore:
     ) -> tuple[Member, ...]:
         return self._enroll(dimension, members, operator=operator, reactivate=True)
 
+    def merge_missing(self, dimension: Dimension, members: Sequence[Member]) -> None:
+        """Import historical members atomically, preserving local roles and departures."""
+        self._validate(dimension, [member.scope for member in members])
+
+        def merge(current):
+            records = {(m.scope.user, m.scope.agent): m for m in current}
+            for member in members:
+                records.setdefault((member.scope.user, member.scope.agent), member)
+            return tuple(records.values()), None
+
+        self._mutate(dimension, merge)
+
     def _enroll(self, dimension, members, *, operator, reactivate):
         self._validate(dimension, [member.scope for member in members])
         if any(member.status != "active" for member in members):
@@ -174,7 +190,8 @@ class KVBackedMemberStore:
 
         def update(current):
             if operator is not None and not any(
-                m.scope == operator and m.role == "manager" and m.status == "active" for m in current
+                m.scope == operator and m.role == "manager" and m.status == "active"
+                for m in current
             ):
                 raise PermissionDeniedError("collective enrollment requires a manager")
             records = {(m.scope.user, m.scope.agent): m for m in current}
@@ -196,7 +213,8 @@ class KVBackedMemberStore:
 
         def update(current):
             if operator is not None and any(scope != operator for scope in subjects) and not any(
-                m.scope == operator and m.role == "manager" and m.status == "active" for m in current
+                m.scope == operator and m.role == "manager" and m.status == "active"
+                for m in current
             ):
                 raise PermissionDeniedError("collective departure requires a manager")
             updated = tuple(

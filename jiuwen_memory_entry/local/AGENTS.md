@@ -17,6 +17,7 @@
 | portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权、读者快照和共享引用；Windows Local 导入核验实际访问的存储 |
 | swarm_video.py | Swarm 托管的默认 Local 服务按安装身份和项目绑定视频目录，加载 Portal 的视频、音频和 Embedding 配置。共享 Embedding 独立校验并保留。视频装配失败时只关闭视频运行能力，保留可用的配置修复入口 |
 | swarm_model.py | 按本机服务配置锁保存 Swarm 全局默认模型，service.yaml 保存受保护的凭据引用 |
+| swarm_legacy_storage.py、_swarm_inventory.py、_swarm_merge.py | 核对 0.2.2 managed-http 归属，合并到标准 Local 路径，记录进度，校验后清理旧库 |
 | http_agents.py | HTTP 实例的 Agent 安装记录、令牌与宿主 MCP 配置 |
 | mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并检查记忆工具列表 |
 | install.py | `connect`/`disconnect` 步骤 0–6：安装 ID、令牌、连接登记、空间成员、reload、状态核对、宿主配置合并 |
@@ -35,6 +36,7 @@
 - Dreaming 租约竞争由内核在同一进程内执行有界重试。独立入口透传退出码，启动失败或超时指向服务日志。systemd-run 成功移交后只等待原服务就绪，确认该单元停止时提前报错，禁止重复拉起。
 - `ensure_service(home)` 默认只发现存活服务。仅用户主动执行 `service start` 或 `service restart` 时传入 `allow_start=True`。初始化、接入、Portal、校验、同步和迁移不能隐式启动服务。服务不可用时接入和迁移须在写入安装或配置之前失败。
 - `SwarmLocalService` 在专属 Home 启动服务，Worker 持有本次子进程句柄与锁。底层 `swarm_worker` 仅在本次新启动服务时返回 `started_by_worker=True`，借用独立服务时由原宿主管理其生命周期。
+- 仅专属 Worker 可迁移同一数据根目录内的 managed-http 库。已有 Local 数据和此前原地绑定均须迁入标准 Local 路径。只按经核验的安装身份补齐成员资格，禁止推理改写正文。先核验新库对账结果、权限和源文件清单，成功后才清理旧目录。详见 F17 D12。
 - 运行中的 Worker 锁与临时启动记录共同标识该次启动。CLI 以运行锁释放确认停服完成。旧服务持锁时不得清理其发现文件或拉起替代服务。停服后新到达的请求不参与排空。后台扫描无法核实 Worker 身份时报告错误，在保存快照或自动接入前结束。
 - 所有第三方 MCP、Hook 和 Provider 只发现活服务。CLI 的 `service ensure` 只查状态。本机 MCP 只复用原实例，失去原服务或 Worker 后自行退出。
 - Worker 关闭栈释放锁，由 Swarm 等待服务清理和进程退出；超时后只通过本 Worker 持有的原始子进程句柄强杀托管进程，不按裸 PID 查找或终止。服务只监控启动时绑定的 Worker，失锁后执行清理，重载和 Provider 关闭不触发。仅对本次新增或恢复的第三方安装先撤销令牌再按记录回滚，保留用户原有安装和修改。自动恢复必须逐实例同意并复核原授权，历史导入与自动扫描不能代替确认。

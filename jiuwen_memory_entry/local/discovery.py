@@ -200,10 +200,15 @@ def _confirm_stopping(home, instance: Discovery) -> bool:
     )
 
 
+def is_dedicated_swarm_home(home) -> bool:
+    """Distinguish a dedicated home from a temporary Worker session."""
+    return (home.run_dir / _SWARM_OWNER).is_file()
+
+
 def _swarm_managed(home) -> bool:
     """Recognize a dedicated home or one temporarily owned by a Worker."""
     worker = home.run_dir / "swarm-worker.lock"
-    if (home.run_dir / _SWARM_OWNER).is_file():
+    if is_dedicated_swarm_home(home):
         return True
     if not worker.is_file() and not (home.run_dir / _SWARM_SESSION).is_file():
         return False
@@ -298,6 +303,9 @@ def _launch(
     env = service_env(home)
     if swarm_generation:
         env[_SWARM_GENERATION] = swarm_generation
+        # The old personal HTTP config can reference this exact user override.
+        if is_dedicated_swarm_home(home) and "MEMORY_USER_ID" in os.environ:
+            env["MEMORY_USER_ID"] = os.environ["MEMORY_USER_ID"]
         if _windows():
             executable = Path(command[0])
             venv = executable.parent.parent / "pyvenv.cfg"

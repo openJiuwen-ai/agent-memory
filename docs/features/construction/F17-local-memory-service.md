@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-25 |
+| 日期 | 2026-12-28 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 原有 9 项，增加禁止自行启动服务的用例后共 10 项。完整真机矩阵见「验证」 |
@@ -540,7 +540,18 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 
 ### D12：默认使用 Local home 存储
 
-首次启用时，通过 `jiuwen-memory init` 初始化 Local home。用户或 Swarm Worker 启动服务后，才能通过 `jiuwen-memory connect jiuwenswarm` 完成安装。服务使用 `JIUWEN_MEMORY_HOME` 对应 home 内的默认数据目录、数据库和 Markdown 目录。旧 SDK 的存储留在原处，默认接入无需迁移或指定 `managed-http` 路径。
+首次启用时，通过 `jiuwen-memory init` 初始化 Local home。用户或 Swarm Worker 启动服务后，通过 `jiuwen-memory connect jiuwenswarm` 完成安装。普通 Local 实例继续使用 `JIUWEN_MEMORY_HOME` 下的数据目录、数据库和 Markdown 目录。
+
+**JiuwenSwarm 从 0.2.2 升级时的例外**
+
+升级前先停止旧版记忆服务。专用 Worker 启动时从标准 `memory/agent-memory` 目录推导同一数据根目录中的 `profile/agent/memory/managed-http` 或兼容的 `agent/memory/managed-http`。两个路径指向不同库、旧库归属不明、存在待撤权记录或文件重定向时停止迁移。
+
+- 首次升级、新旧库都有记忆以及此前已原地绑定的用户走同一迁移流程。只在 Local 数据目录内的临时副本合并，保留已有 Local 记忆和权限。相同文档路径保留新库原文并追加旧文档。迁移直接写入已有记忆单元和全文索引，绕过 infer、抽取和摘要。旧索引存在时保留 ID、正文、分类、时间和生命周期。只有个人 Markdown 时按原文分块补建索引。
+- 将历史归属映射到当前 Swarm 安装和固定项目空间，保留 Agent、会话及团队坐标。首次启动早于 connect 时，复用安装流程的第一步预留身份，由正常接入步骤签发凭据。通过空间维护接口补齐成员资格，团队成员合并保留 Local 已有角色和离开状态。普通审计事件仅在 ID 非空时按 ID 去重，空 ID 事件按原始顺序逐条追加。内容 KV 按完整作用域和键合并。非空 ID 或键相同而内容不同、文件无法识别或索引与正文不符时停止，保留源库供排查。
+- `data/swarm-upgrade/plan.json` 记录准备、发布和验证进度。按摘要逐文件替换并恢复 Local 标准路径，启动对账后复核正文、数据库记录和权限。中断后复用同一批次重试。确认完成后才移除旧目录、临时副本和旧绑定标记，写入 `swarm-migration.json`。原地绑定产生的自动快照仅在确认内容已被覆盖时清理，含独有数据的快照保留。后续服务仅从 `documents` 和 `data` 读取。
+- 首次启动时，迁移程序按 Local 的表结构初始化缺失的内容库、审计库和 dreaming 调度库。旧绑定和自动快照也按同一份数据库清单核验。若清理中断后仅剩空的 `swarm-upgrade` 目录，下次启动自动清理。若目录非空但计划缺失或损坏，或旧绑定收据无效，服务停止迁移并保留现场，避免重复导入或误删。
+
+以下为旧 SDK 的任务与授权迁移设计，与上述文档库复用分开处理。
 
 1. **识别旧存储、身份与授权。** 从原配置和旧数据中逐项解析：
 

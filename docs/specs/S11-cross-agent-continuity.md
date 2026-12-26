@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -29,6 +29,12 @@ instance_nonce 与该句柄一致，state 为 closed、pending 为空；failed �
 Provider 的 Local 连接支持可选 `local_home`；缺省仍按既有环境解析服务目录。
 Provider.shutdown 只释放本客户端租约和连接，关闭期间不再自动重连。
 Swarm 没有启动并托管的实例由原宿主管理，Swarm 不停止它，也不据裸 PID 终止进程。
+
+#### 0.2.2 文档记忆兼容
+
+专用服务将同一 Swarm 数据目录中的 0.2.2 `managed-http` 库合并到 `memory/agent-memory`。Local 库已有记忆、已有空间权限或此前已原地绑定均支持迁移。禁止调用推理改写记忆。合并校验成功后清理旧目录，失败时保留来源。流程见 [F17 D12](../features/construction/F17-local-memory-service.md)。
+
+迁移以唯一的 Swarm 安装身份和项目空间为目标，文档、团队成员关系、任务和后续读写共用该身份。不得覆盖现有成员权限或重新激活已离开的成员。
 
 ### 数据接口边界
 
