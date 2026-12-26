@@ -15,6 +15,7 @@ from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.time_utils import (
     ENGLISH_MONTH_PATTERN,
     ENGLISH_MONTHS,
+    ISO_DATE_RANGE,
     YEAR_MONTH_RANGE,
     local_calendar_boundary,
     next_month,
@@ -179,30 +180,22 @@ def _absolute_range(text: str) -> ExtractedTimeWindow:
             precision = EventTimePrecision.MONTH
         return ExtractedTimeWindow(start, end, precision, TemporalIntentSource.RULE)
 
-    iso_range = re.search(
-        r"(?P<start>\d{4}-\d{2}(?:-\d{2})?)\s*(?:至|到|—|~|～)\s*"
-        r"(?P<end>\d{4}-\d{2}(?:-\d{2})?)",
-        text,
-    )
+    iso_range = ISO_DATE_RANGE.search(text)
     if iso_range:
         start, start_precision = _parse_partial_date(iso_range.group("start"))
         end_start, end_precision = _parse_partial_date(iso_range.group("end"))
-        if start is not None and end_start is not None:
-            precision = EventTimePrecision.UNKNOWN
-            if start_precision == end_precision:
-                precision = start_precision
-            try:
-                # 排他端计算：区间右端 9999-12 经 _exclusive_end 越界
-                # （ValueError/OverflowError），同样空窗回落。
-                end = _exclusive_end(end_start, end_precision)
-            except (ValueError, OverflowError):
-                return ExtractedTimeWindow()
-            return ExtractedTimeWindow(
-                start,
-                end,
-                precision,
-                TemporalIntentSource.RULE,
-            )
+        if start is None or end_start is None:
+            return ExtractedTimeWindow()
+        try:
+            end = _exclusive_end(end_start, end_precision)
+        except (ValueError, OverflowError):
+            return ExtractedTimeWindow()
+        if start >= end:
+            return ExtractedTimeWindow()
+        precision = (
+            start_precision if start_precision == end_precision else EventTimePrecision.UNKNOWN
+        )
+        return ExtractedTimeWindow(start, end, precision, TemporalIntentSource.RULE)
 
     chinese = re.search(
         r"(?<!\d)(?P<year>\d{4})\s*年"

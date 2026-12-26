@@ -23,6 +23,10 @@ YEAR_MONTH_RANGE = re.compile(
     r"\s*(?:至|到|—|-|~|～)\s*"
     r"(?P<ey>\d{4})\s*年(?:\s*(?P<em>\d{1,2})\s*月)?"
 )
+ISO_DATE_RANGE = re.compile(
+    r"(?P<start>\d{4}-\d{2}(?:-\d{2})?)\s*(?:至|到|—|~|～)\s*"
+    r"(?P<end>\d{4}-\d{2}(?:-\d{2})?)"
+)
 _DATE_SEPARATOR = r"[的，,\s]*"
 _ABSOLUTE_DATE_PATTERNS = (
     re.compile(rf"(?<!\d)(\d{{4}})[-/年]{_DATE_SEPARATOR}(\d{{1,2}})[-/月]"
