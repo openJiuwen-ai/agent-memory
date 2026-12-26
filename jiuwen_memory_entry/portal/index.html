@@ -879,7 +879,6 @@ ul.portrait-object-list li::before {
     <div id="agent-import-options">
       <p class="muted" data-i18n="agentImportDestination">导入到当前记忆库。原客户端文件保留。</p>
       <div id="agent-import-target"></div>
-      <div id="agent-import-readers"></div>
       <div id="agent-import-sources"></div>
       <div id="agent-import-types" class="agent-import-types"></div>
       <p id="agent-import-profile-notice" class="muted" data-i18n="agentImportProfileNotice" hidden>本次选择包含用户画像，可能含个人信息。</p>
@@ -1131,15 +1130,6 @@ const messages = {
   agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
   agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
   agentImportSharedTarget: [(org, space) => `目标共享空间：${org} / ${space}`, (org, space) => `Shared destination: ${org} / ${space}`],
-  agentImportSharedReaders: [
-    (...names) => `当前可读成员：${names.join('、')}`,
-    (...names) => `Current readers: ${names.join(', ')}`,
-  ],
-  agentImportReaderInstances: [
-    (name, count) => `${name}（${count} 个实例）`,
-    (name, count) => `${name} (${count} instances)`,
-  ],
-  agentImportSharedNoReaders: ["当前可读成员：暂无已登记成员", "Current readers: no registered members"],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
   agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
@@ -3220,40 +3210,10 @@ function showImportEgress(egress) {
     ? msg('agentImportEgress', services.join(', ')) : '');
 }
 
-function agentImportReaderNames(readers) {
-  const entries = [];
-  const installations = new Map();
-  for (const row of readers) {
-    const scope = row.scope || {};
-    const identity = scope.user || scope.agent || scope.org;
-    if (!identity) continue;
-    const host = (scope.user || scope.agent)?.match(/^(.+)-[0-9a-f]{16}$/)?.[1];
-    if (!host || !Object.hasOwn(agentBrands, host)) {
-      entries.push({name: identity, count: 1});
-      continue;
-    }
-    if (!installations.has(host)) {
-      const entry = {name: agentName({host}), count: 0};
-      installations.set(host, entry);
-      entries.push(entry);
-    }
-    installations.get(host).count++;
-  }
-  return entries.map(({name, count}) =>
-    count > 1 ? msg('agentImportReaderInstances', name, count) : name);
-}
-
 function showAgentImportShared(data) {
   const target = data?.target;
   setText($('agent-import-target'), target
     ? msg('agentImportSharedTarget', target.org, target.space) : '');
-  // Display groups never replace the full reader snapshot used for confirmation.
-  const names = agentImportReaderNames(data?.readers || []);
-  setText($('agent-import-readers'), target
-    ? names.length
-      ? msg('agentImportSharedReaders', ...names)
-      : msg('agentImportSharedNoReaders')
-    : '');
 }
 
 function agentImportChoice(caption, checked, onchange) {
@@ -3670,8 +3630,7 @@ async function runAgentImport(reextract = null) {
       const sameReextractScope = reextract === 'without_output'
         && pending === previousPreview.previously_without_output
         && JSON.stringify(result.egress) === JSON.stringify(previousPreview.egress)
-        && JSON.stringify(result.target) === JSON.stringify(previousPreview.target)
-        && JSON.stringify(result.readers) === JSON.stringify(previousPreview.readers);
+        && JSON.stringify(result.target) === JSON.stringify(previousPreview.target);
       if (!selection.plan || !(sameReextractScope || (retry && result.retry_requires_confirmation === false))) return;
       plan = selection.plan;
       agentImportApplying = selection.target;

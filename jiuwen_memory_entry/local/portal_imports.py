@@ -63,7 +63,6 @@ _TRUNCATED_SOURCES_KEY = "_truncated_sources"
 _RETRY_GRANT_KEY = "_retry_grant_fingerprint"
 _SOURCE_CHANGED = "Agent import source changed; reopen import options"
 _AUTHORIZATION_CHANGED = "Agent import authorization changed; preview again"
-_READERS_CHANGED = "Agent import readers changed; preview again"
 _SOURCE_KEY = re.compile(r"[a-f0-9]{64}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
 _REQUEST_FIELDS = {
@@ -345,17 +344,20 @@ class PortalImportActivity:
 class PortalAgentImports:
     def __init__(
         self, home, target, api, authorize, *, memory_settings=None, configuration=None,
-        activity=None, shared_scope: Scope | None = None, readers=None,
+        activity=None, shared_scope: Scope | None = None,
     ):
         self._home = home
         self._http = target
         self._scope = target.memory_scope
         self._import_scope = shared_scope or self._scope
         self._shared_import = shared_scope is not None
-        target_identity = {
-            "scope": asdict(self._scope),
-            "install_id": self._http.target_install_id,
-        }
+        target_identity = (
+            ["portal-shared", self._import_scope.org, self._import_scope.space]
+            if self._shared_import else {
+                "scope": asdict(self._scope),
+                "install_id": self._http.target_install_id,
+            }
+        )
         self._target = f"portal:{_fingerprint(target_identity)}"
         self._api = api
         self._authorize = authorize
@@ -369,7 +371,6 @@ class PortalAgentImports:
         self._grant_target = (
             self._import_scope.space if self._shared_import else self._target
         )
-        self._readers = readers
         self._activity = activity or PortalImportActivity()
         self._owns_activity = activity is None
         self._lock = self._activity.lock
@@ -441,16 +442,6 @@ class PortalAgentImports:
     def matches_scope(self, write_scope) -> bool:
         return write_scope is None or write_scope == self._scope
 
-    def _reader_rows(self, security) -> list[dict]:
-        if not self._shared_import or self._readers is None:
-            return []
-        rows = self._readers(security.management)
-        return rows if isinstance(rows, list) else []
-
-    @staticmethod
-    def _reader_snapshot(rows: list[dict]) -> tuple[str, ...]:
-        return tuple(_fingerprint(row) for row in rows)
-
     @contextmanager
     def _storage_guard(self):
         if not self._strict_storage:
@@ -462,9 +453,6 @@ class PortalAgentImports:
             if not _storage_access_failed(exc):
                 raise
             self._storage_error(exc)
-
-    def _visible_members(self, security) -> tuple[str, ...]:
-        return self._reader_snapshot(self._reader_rows(security))
 
     def _target_info(self) -> dict | None:
         if not self._shared_import:
@@ -634,7 +622,6 @@ class PortalAgentImports:
         if self._shared_import:
             options.update(
                 target=self._target_info(),
-                readers=self._reader_rows(security),
                 profile_warning="profile" in sources.types,
             )
         return options
@@ -677,11 +664,6 @@ class PortalAgentImports:
             or grant.roots != roots or not grant.types.issubset(types)
         ):
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
-        if (
-            self._shared_import
-            and grant.visible_snapshot != self._visible_members(security)
-        ):
-            raise ConflictError(message=_READERS_CHANGED)
         latest = self._job(install.install_id, include_changed=False)
         if (
             not latest or latest["job_id"] != job_id
@@ -730,20 +712,14 @@ class PortalAgentImports:
         if self._strict_storage:
             self._check_job_storage()
         current = self._load_grant(install.install_id)
-        reader_rows = self._reader_rows(security) if self._shared_import else []
-        readers = self._reader_snapshot(reader_rows)
         if retry is not None:
             if current != retry.grant:
                 raise ConflictError(message=_AUTHORIZATION_CHANGED)
-            if self._shared_import and readers != retry.grant.visible_snapshot:
-                raise ConflictError(message=_READERS_CHANGED)
             grant = retry.grant
         elif current is None or current.revoked or current.target_space != self._grant_target:
-            # The reader scope is pinned to the roots already checked by the source probe.
             grant = replace(
                 new_grant(
                     [], types=set(types), target_space=self._grant_target,
-                    visible_snapshot=list(readers) if self._shared_import else None,
                 ),
                 roots=roots,
             )
@@ -755,8 +731,6 @@ class PortalAgentImports:
                 current.roots == roots and types <= current.types
             ):
                 changes.update(roots=roots, types=set(types))
-            if self._shared_import and current.visible_snapshot != readers:
-                changes["visible_snapshot"] = list(readers)
             grant = change_grant(current, **changes) if changes else current
         retry_writes = retry.writes if retry is not None else None
         report, _ = self._run(
@@ -768,7 +742,7 @@ class PortalAgentImports:
         if retry is not None and (
             any(code == "SyncAuthorizationChanged" for _, code in report.failed)
             or not self._grant_matches(
-                install, grant, security, reader_grant=grant, operation="read",
+                install, grant, security, operation="read",
             )
         ):
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
@@ -799,7 +773,6 @@ class PortalAgentImports:
             "plan_id": plan.plan_id,
             "egress": egress,
             "target": self._target_info(),
-            "readers": reader_rows,
             **summary,
         }
         if retry is not None:
@@ -870,11 +843,6 @@ class PortalAgentImports:
             self._check_pending(install_id, preview)
             if self._activity.disconnecting(target_install_id):
                 raise ConflictError(message="Agent import destination is disconnecting")
-            if (
-                self._shared_import
-                and preview.grant.visible_snapshot != self._visible_members(security)
-            ):
-                raise ConflictError(message=_READERS_CHANGED)
             if not self._activity.accepts(install_id, self._target):
                 raise AgentImportBusyError()
         if self._strict_storage:
@@ -900,7 +868,7 @@ class PortalAgentImports:
             raise
 
     def _grant_matches(
-        self, install, expected_grant, security, *, reader_grant, operation,
+        self, install, expected_grant, security, *, operation,
         on_storage_error=None,
     ):
         try:
@@ -910,17 +878,11 @@ class PortalAgentImports:
                 on_storage_error(exc)
             raise
         authorized = self._authorize(security.write, operation)
-        readers_ok = not self._shared_import
-        if not readers_ok:
-            readers_ok = (
-                reader_grant is not None
-                and reader_grant.visible_snapshot == self._visible_members(security)
-            )
-        matched = stored_ok and authorized and readers_ok
+        matched = stored_ok and authorized
         if not matched:
             logger.debug(
-                "Agent import grant rejected: stored=%s authorized=%s readers=%s",
-                stored_ok, authorized, readers_ok,
+                "Agent import grant rejected: stored=%s authorized=%s",
+                stored_ok, authorized,
             )
         return matched
 
@@ -949,7 +911,6 @@ class PortalAgentImports:
                 install,
                 expected_grant,
                 security,
-                reader_grant=grant,
                 operation="read" if reading else "write",
                 on_storage_error=record_storage_error,
             )
@@ -1015,7 +976,6 @@ class PortalAgentImports:
                 install,
                 preview.grant,
                 security,
-                reader_grant=preview.grant,
                 operation="write",
             ):
                 raise PlanChanged("import authorization changed while queued")

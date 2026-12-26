@@ -12,6 +12,7 @@ Run as ``python -m jiuwen_memory_entry.local.service <data-dir>`` (started by
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ from os import _exit
 from pathlib import Path
 
 from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, ServiceClient
-from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
+from jiuwen_memory_entry.local.home import MemoryHome, _write_private, resolve_home
 
 _src = Path(__file__).resolve().parents[2]
 if str(_src) not in sys.path:
@@ -55,10 +56,12 @@ from jiuwen_memory.api import (  # noqa: E402
     ValidationError,
     bind_collective_context,
     collective_coordinates,
+    issue_token,
     merge_ranked_results,
     new_request_context,
     shared_project_filters,
     shared_project_scope,
+    token_digest,
 )
 from jiuwen_memory_entry.core.api_contract import invoke_api, parse_request  # noqa: E402
 from jiuwen_memory_entry.core.auth_middleware import (  # noqa: E402
@@ -103,6 +106,7 @@ from jiuwen_memory_entry.local.install import (  # noqa: E402
 from jiuwen_memory_entry.local.locks import (  # noqa: E402
     _cleanup_window,
     file_lock,
+    private_directory,
     source_sync_lock_path,
 )
 from jiuwen_memory_entry.local.maintenance import claim_secret  # noqa: E402
@@ -2032,8 +2036,10 @@ class LocalService:
             stopping=lambda: bool(self._swarm_generation) and self._stop.is_set(),
         )
         self._portal_import_lock = threading.Lock()
+        self._portal_import_writer_lock = threading.Lock()
         self._portal_import_activity = PortalImportActivity()
         self._portal_imports: dict[_PortalImportKey, object] = {}
+        self._portal_import_writers: dict[_PortalImportKey, list[object]] = {}
         self._swarm_ready = False
         self._worker_check_failed = False
         self._listener = None
@@ -2107,9 +2113,11 @@ class LocalService:
         return self._install_policy(security)
 
     def agent_import_binding(self, security, write_scope):
-        """Bind history import to the target install selected by an Operator Portal."""
+        """Bind history import through the Portal's trusted project scope."""
         from jiuwen_memory_entry.local.portal_agents import operator_destination
 
+        if self._supports_project_shared_memory():
+            return self._shared_project_import_binding(security, write_scope)
         try:
             destination = operator_destination(
                 self.home, security, self.token_db(), write_scope,
@@ -2132,6 +2140,113 @@ class LocalService:
             return None
         imports = self._portal_import_manager(policy.install_id, target_scope)
         return imports, target_security, target_scope
+
+    def _shared_project_import_binding(self, security, write_scope):
+        from jiuwen_memory_entry.local.portal_agents import operator_import_actor
+
+        if write_scope is None or not write_scope.org or not write_scope.space:
+            return None
+        project = Scope(org=write_scope.org, space=write_scope.space)
+        actor = operator_import_actor(
+            self.home, security, self.token_db(), write_scope,
+        )
+        if actor is None:
+            return None
+        with self._portal_import_writer_lock:
+            writer = self._project_import_writer(actor, project, security)
+            if writer is None:
+                return None
+            imports = self._project_import_manager(writer, project)
+        return imports, writer, project
+
+    def _project_import_writer(self, actor, project, security):
+        """Issue one durable project writer credential independent of Agent installs."""
+        actor = replace(
+            actor, space="", agent="" if actor.user else actor.agent, session="",
+        )
+        key = hashlib.sha256(
+            json.dumps([project.org, project.space]).encode("utf-8")
+        ).hexdigest()[:32]
+        writer_id = f"portal-project-import:{key}"
+        self.home.run_dir.mkdir(parents=True, exist_ok=True)
+        directory = private_directory(self.home.run_dir / "portal-import")
+        path = directory / f"{key}.token"
+        store = LocalTokenStore(self.token_db())
+        try:
+            token = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+            auth = store.resolve(token) if token else None
+            if not self._project_import_writer_valid(store, auth, writer_id, actor):
+                token = issue_token()
+                store.register(writer_id, token_digest(token), actor, Role.USER)
+                _write_private(path, token)
+                auth = store.resolve(token)
+        finally:
+            store.close()
+        if auth is None:
+            return None
+        return new_request_context(
+            auth,
+            surface=security.surface,
+            peer=security.peer,
+            request_id=security.request_id,
+            attributes=security.attributes,
+        )
+
+    @staticmethod
+    def _project_import_writer_valid(store, auth, writer_id, actor):
+        if auth is None:
+            return False
+        if store.install_for_digest(auth.credential_id) != writer_id:
+            return False
+        return auth.actor == actor and auth.role is Role.USER
+
+    def _project_import_manager(self, writer, project):
+        from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
+
+        key = self._portal_import_key("", project)
+        with self._portal_import_lock:
+            current = self._portal_imports.get(key)
+            if current is not None:
+                self._portal_import_writers[key][0] = writer.auth
+                return current
+            expected = [writer.auth]
+            self._portal_import_writers[key] = expected
+            target = _LocalAgentImportTarget(
+                project, self.token_db(), "", self._run_agent_operation,
+            )
+
+            def authorize(current_security, operation):
+                auth = getattr(current_security, "auth", None)
+                if operation not in {"read", "write"} or auth is None:
+                    return False
+                if auth.auth_method != "local_token" or auth.delegation_id:
+                    return False
+                if (
+                    auth.credential_id != expected[0].credential_id
+                    or auth.actor != expected[0].actor
+                ):
+                    return False
+                if operation == "read":
+                    return True
+                try:
+                    self.api.check_write(project, security=current_security)
+                except (AgentMemoryError, OSError, ValueError):
+                    return False
+                return True
+
+            configuration = self._server.configuration if self._server is not None else None
+            imports = PortalAgentImports(
+                self.home,
+                target,
+                self.api,
+                authorize,
+                memory_settings=self._settings.get("memory_api"),
+                configuration=configuration,
+                activity=self._portal_import_activity,
+                shared_scope=project,
+            )
+            self._portal_imports[key] = imports
+            return imports
 
     @staticmethod
     def _portal_import_key(install_id: str, target_scope: Scope) -> _PortalImportKey:
@@ -2176,11 +2291,6 @@ class LocalService:
                     self.home, current_security,
                 )
 
-            def readers(operator):
-                return self._shared_space_readers(
-                    project, _operator_management_context(operator),
-                )
-
             configuration = self._server.configuration if self._server is not None else None
             imports = PortalAgentImports(
                 self.home,
@@ -2191,47 +2301,16 @@ class LocalService:
                 configuration=configuration,
                 activity=self._portal_import_activity,
                 shared_scope=project if self._supports_project_shared_memory() else None,
-                readers=readers,
             )
             self._portal_imports[key] = imports
             return imports
-
-    def _shared_space_readers(self, scope: Scope, security):
-        from datetime import UTC, datetime
-
-        members = self.api.list_space_members(
-            scope.org, scope.space, security=security
-        )
-        now = datetime.now(UTC)
-        rows = []
-        for member in members:
-            expires = member.expires_at
-            if expires is not None and expires.tzinfo is None:
-                expires = expires.replace(tzinfo=UTC)
-            if expires is not None and expires <= now:
-                continue
-            role = getattr(member.content_role, "value", str(member.content_role))
-            if role == "none":
-                continue
-            rows.append({
-                "scope": asdict(member.scope),
-                "content_role": role,
-            })
-        return sorted(
-            rows,
-            key=lambda row: (
-                row["scope"]["org"],
-                row["scope"]["space"],
-                row["scope"]["user"],
-                row["scope"]["agent"],
-            ),
-        )
 
     def _prepare_import_close(self):
         with self._portal_import_lock:
             managers = tuple(self._portal_imports.values())
             prepared = self._portal_import_activity.prepare_close(managers)
             self._portal_imports.clear()
+            self._portal_import_writers.clear()
             return prepared
 
     def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:

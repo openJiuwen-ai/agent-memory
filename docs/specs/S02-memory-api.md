@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -344,19 +344,22 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 #### 第三方 Agent 历史记忆导入
 
-固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
+固定个人 HTTP Portal，以及绑定了本机项目的 Operator Portal，提供浏览器专用
 `POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用来源卡片的
 `source_key`（发现卡片的 `import_target`，不依赖接入状态）；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
-入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
+入口绑定的项目，不从卡片或浏览器参数推导。普通未绑定 Operator 会话不开放该能力。管理会话的
 `agent_connections` 状态附带 `history_import`、按来源键索引的 `import_jobs` 以及当前目标
 范围内的 `import_tasks`。同一目录下的 DSH profile 共用一个来源键。
 声明项目共享记忆能力的 Local Operator Portal 将历史导入目标项目共享
 `Scope(org, space, user="", agent="", session="")`，保留来源应用且文档 `project` 为空；
-预览展示目标空间和当前可读成员，成员快照进入导入授权。
+预览展示目标空间和数据类型。共享导入使用独立的项目写入凭据，任务、授权和结果查询不按第三方
+安装令牌分区；断开提供历史或绑定项目的 Harness 不等待、不取消导入，原 Portal 会话仍可查询
+该任务。写入仍由标准 MemoryAPI PEP 按当前成员和空间状态核对权限；撤权后不能继续提交或开始
+新任务，已完成结果和读取任务状态不受影响。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target` 与 `profile_warning` |
 | `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
 | `apply` | `plan_id` | `job`；重复确认返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
@@ -376,15 +379,14 @@ WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profil
 WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
 预览计划有有效期，只可用于原来源、授权与写入范围。预览不保存或变更授权。`apply` 校验
-来源、数据去向和可用的私有导入目录后，保存按来源键、目标安装与完整目标 Scope
+来源、数据去向和可用的私有导入目录后，保存按来源键与目标范围
 分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
 执行期间与 CLI 同步共用按来源身份选择的执行锁，防止两套账本并发抽取同一历史。每次提交前复核导入授权和目标权限。断开第三方接入不会取消导入，
-Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。若 Portal 请求断开正在使用的写入目标，先等待该目标的任务，
-然后撤销目标凭据；外部直接撤销目标授权仍会停止后续写入。共享导入确认前展示目标空间和当时
-可读成员，成员或目标变化使原确认失效并要求重新预览；快照只作授权展示，后续可见性仍由空间
-当前权限决定。共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
-和 CLI 共用输出引用及实际空间锁。每次提交前复核目标权限、可读成员和有效授权，并在同一账本
-检查其他入口的未确认操作与引用。后台复核发现来源、成员、目标或数据去向变化时，任务置为
+Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。个人导入若断开当前写入安装，先等待该安装的任务；共享项目导入不等待该安装的任务，也不撤销项目写入凭据。外部直接撤销项目权限仍会阻止后续
+写入。成员名单、实例数及其快照不属于共享导入的确认内容，成员变化不使原确认失效，页面也不
+新增导入后通过 MCP 检索的提示。共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
+和 CLI 共用输出引用及实际空间锁。每次提交前复核目标权限和有效授权，并在同一账本
+检查其他入口的未确认操作与引用。后台复核发现来源、目标或数据去向变化时，任务置为
 `changed`，上次实际导入记录仍可查询。任务还可处于 `queued`、`running`、`complete`、
 `partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
@@ -410,13 +412,13 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 服务正常关闭中断运行中批次时，任务进入 `interrupted`。已提交结果、账本确认的失败和写入结果未知分别保留为对应计数，尚未开始的条目计入 `unprocessed`；关闭控制信号本身不得增加 `failed` 或来源截断数，预览与执行扫描已经确认的来源截断仍须按来源标识合并去重，内部标识不进入任务响应。账本外已存在的写入结果未知继续保留，且不因预览与执行报告同时报告而重复计数。最终条目计数以批次账本为准，`retryable` 只包含账本确认可安全重试的条目。
 
-`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权和冻结读者快照，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权或成员变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
 
 对于账本已提交且摘要相同的来源条目，预览会在原写入范围内核对输出。已有任一可读取输出时计入 `already_imported`，包括已遗忘或被替代的记录。已记录的输出全部确认不存在时计入 `added`。目标查询失败时计入 `failed`。确认时重新核对目标输出，待写入集合变化时任务进入 `changed`。
 
 历史会话已处理但没有记忆输出时，`previously_without_output` 记录预览时已处理的来源条目，`without_output` 记录本次任务处理完成的来源条目。这两项与 `already_imported` 和本次有输出的 `added`、`updated` 分开。来源内容变化后，普通预览可重新纳入该条目。
 
-对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、完整可读成员及其角色、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
+对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
 
 ### 项目共享记忆能力与 Local 双 Scope 召回
 
@@ -438,8 +440,8 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 坐标时保持原本的单 Scope 路径，不申请双查容量。
 
 同一 HTTP 服务一次只执行一个导入任务；不同来源或目标范围可继续预览并确认排队，同一来源
-与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。断开来源或无关 Agent 不等待
-导入；断开当前写入目标时保留其待办，等该目标的任务全部结束后再撤销凭据。对已创建批次的
+与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。共享项目导入断开来源或绑定该项目的
+Agent 均不等待导入。个人导入断开当前写入安装时仍等待该安装的待办结束后再撤销凭据。对已创建批次的
 重复 `apply` 返回已有任务。未选中的来源类型不参与预览问题统计。
 
 Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `state.db` 文件。只有发现该 profile 的会话数据库时，`types` 才包含 `session_turn`，用户需显式选择此类型后才会读取会话。
