@@ -27,6 +27,12 @@ def test_iso_date_with_dash() -> None:
     assert first_absolute_date("2026-06-08的行程", NOW) == datetime(2026, 6, 8, tzinfo=UTC)
 
 
+def test_iso_range_keeps_first_date_for_direct_ingestion() -> None:
+    assert first_absolute_date("2025-08-31至2025-09-03 出差", NOW) == datetime(
+        2025, 8, 31, tzinfo=UTC
+    )
+
+
 def test_iso_date_with_slash() -> None:
     assert first_absolute_date("2026/6/8 出差", NOW) == datetime(2026, 6, 8, tzinfo=UTC)
 

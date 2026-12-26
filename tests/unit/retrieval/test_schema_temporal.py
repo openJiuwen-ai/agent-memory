@@ -428,6 +428,44 @@ def test_auto_query_detects_english_month_as_half_open_range() -> None:
     assert plan.query.event_to == datetime(2023, 9, 1).astimezone(UTC)
 
 
+@pytest.mark.parametrize(
+    ("text", "start", "end", "precision"),
+    [
+        ("2025-09-01至2025-09-03", "2025-09-01", "2025-09-04", EventTimePrecision.DAY),
+        ("2025-08 到 2025-09-03", "2025-08-01", "2025-09-04", EventTimePrecision.UNKNOWN),
+        ("2025-08-31～2025-09", "2025-08-31", "2025-10-01", EventTimePrecision.UNKNOWN),
+    ],
+)
+def test_auto_iso_range_preserves_both_endpoints(text, start, end, precision) -> None:
+    time_from, time_to = parse_time(text)
+    parsed = ParsedQuery(raw=text, time_from=time_from, time_to=time_to)
+    plan = resolve_temporal_query(None, parsed, auto_enabled=True)
+
+    assert plan.query.event_from == datetime.fromisoformat(start).astimezone(UTC)
+    assert plan.query.event_to == datetime.fromisoformat(end).astimezone(UTC)
+    assert plan.query.event_precision is precision
+
+
+@pytest.mark.parametrize("text", ["2025-09-03至2025-08-31", "2025-02-01至2025-02-29"])
+def test_invalid_iso_range_does_not_apply_a_partial_window(text: str) -> None:
+    time_from, time_to = parse_time(text)
+    parsed = ParsedQuery(raw=text, time_from=time_from, time_to=time_to)
+    assert not resolve_temporal_query(None, parsed, auto_enabled=True).enabled
+
+
+def test_explicit_temporal_query_overrides_iso_range() -> None:
+    text = "2025-08-31至2025-09-03"
+    time_from, time_to = parse_time(text)
+    parsed = ParsedQuery(raw=text, time_from=time_from, time_to=time_to)
+    explicit = SchemaTemporalQuery(
+        mode=SchemaTemporalMode.RANGE,
+        event_from=_dt("2025-09-02T09:00:00"),
+        event_to=_dt("2025-09-02T12:00:00"),
+    )
+
+    assert resolve_temporal_query(explicit, parsed, auto_enabled=True).query == explicit
+
+
 def test_typed_query_inherits_top_level_knowledge_controls() -> None:
     as_of = _dt("2023-08-15T00:00:00")
     plan = resolve_temporal_query(
@@ -1823,6 +1861,7 @@ def test_extractor_llm_preserves_exact_current_time_for_relative_window() -> Non
     [
         ("2025年8月至2025年9月", {"aug", "sep", "aug-month", "sep-month"}),
         ("2025-08至2025-09", {"aug", "sep", "aug-month", "sep-month"}),
+        ("2025-08-01至2025-09-30", {"aug", "sep", "aug-month", "sep-month"}),
         ("9999年1月", {"jan"}),
     ],
 )
