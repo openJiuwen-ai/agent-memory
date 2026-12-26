@@ -26,6 +26,50 @@ def _memory_markdown(root: Path) -> list[Path]:
     return [path for path in [*legacy, consolidated] if path.is_file()]
 
 
+def _event_time(event: dict) -> datetime | None:
+    value = event.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.utcoffset() is not None else None
+
+
+def _rollout_turns(text: str) -> Iterable[tuple[str, str, datetime | None]]:
+    pending = ""
+    pending_at = None
+    for raw_line in text.splitlines():
+        try:
+            event = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "response_item":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "message":
+            continue
+        role = payload.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        texts = [
+            str(part.get("text", ""))
+            for part in payload.get("content") or []
+            if isinstance(part, dict) and part.get("type") in {"input_text", "output_text"}
+        ]
+        content = "\n".join(texts).strip()
+        if not content:
+            continue
+        if role == "user":
+            pending = content
+            pending_at = _event_time(event)
+        elif pending:
+            yield pending, content, _event_time(event) or pending_at
+            pending = ""
+            pending_at = None
+
+
 class CodexReader:
     host = "codex"
 
@@ -69,41 +113,17 @@ class CodexReader:
 
     @staticmethod
     def _rollout(source: SourceFile) -> list[ImportItem]:
-        items: list[ImportItem] = []
-        pending = ""
-        for raw_line in source.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                event = json.loads(raw_line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict) or event.get("type") != "response_item":
-                continue
-            payload = event.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != "message":
-                continue
-            role = payload.get("role")
-            if role not in {"user", "assistant"}:
-                continue
-            texts = []
-            for part in payload.get("content") or []:
-                if isinstance(part, dict) and part.get("type") in {"input_text", "output_text"}:
-                    texts.append(str(part.get("text", "")))
-            text = "\n".join(texts).strip()
-            if not text:
-                continue
-            if role == "user":
-                pending = text
-            elif pending:
-                items.append(
-                    ImportItem(
-                        kind="session_turn",
-                        text=f"user: {pending}\nassistant: {text}",
-                        source_key=f"codex:{source.path.name}#turn:{len(items)}",
-                        locator=f"{source.path.name}#{len(items) + 1}",
-                    )
-                )
-                pending = ""
-        return items
+        text = source.path.read_text(encoding="utf-8", errors="replace")
+        return [
+            ImportItem(
+                kind="session_turn",
+                text=f"user: {user}\nassistant: {assistant}",
+                source_key=f"codex:{source.path.name}#turn:{turn}",
+                locator=f"{source.path.name}#{turn + 1}",
+                occurred_at=occurred_at,
+            )
+            for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(text))
+        ]
 
 
     def scan(self, access, *, types, since, limit):
@@ -210,39 +230,13 @@ def _scan_codex(self, access, *, types, since, limit):
 
 def _rollout_from_text(text, name, root=""):
     from jiuwen_memory_entry.local.sync.model import ItemId
-    items = []
-    pending = ""
-    for raw_line in text.splitlines():
-        try:
-            event = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "response_item":
-            continue
-        payload = event.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "message":
-            continue
-        role = payload.get("role")
-        if role not in {"user", "assistant"}:
-            continue
-        texts = [
-            str(part.get("text", ""))
-            for part in payload.get("content") or []
-            if isinstance(part, dict) and part.get("type") in {"input_text", "output_text"}
-        ]
-        content = "\n".join(texts).strip()
-        if not content:
-            continue
-        if role == "user":
-            pending = content
-        elif pending:
-            items.append(
-                ImportItem(
-                    item_id=ItemId("session_turn", name, f"turn:{len(items)}"),
-                    text=f"user: {pending}\nassistant: {content}",
-                    locator=f"{name}#{len(items) + 1}",
-                    root=root,
-                )
-            )
-            pending = ""
-    return items
+    return [
+        ImportItem(
+            item_id=ItemId("session_turn", name, f"turn:{turn}"),
+            text=f"user: {user}\nassistant: {assistant}",
+            occurred_at=occurred_at,
+            locator=f"{name}#{turn + 1}",
+            root=root,
+        )
+        for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(text))
+    ]

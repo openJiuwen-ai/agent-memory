@@ -27,6 +27,7 @@ _HERMES_FILES = (
     ("profiles/work/memories", "USER.md"),
     ("profiles/life/memories", "USER.md"),
 )
+_MISSING = object()
 
 
 def _access(root: Path, types: set[str]) -> SourceAccess:
@@ -492,6 +493,125 @@ def _rollout_text() -> str:
         }},
     ]
     return "\n".join(json.dumps(event) for event in events)
+
+
+def _codex_event(role: str, text: str, timestamp=_MISSING) -> dict:
+    event = {
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": role,
+            "content": [
+                {"type": "input_text" if role == "user" else "output_text", "text": text}
+            ],
+        },
+    }
+    if timestamp is not _MISSING:
+        event["timestamp"] = timestamp
+    return event
+
+
+def _codex_turn_results(
+    tmp_path, user_timestamp=_MISSING, assistant_timestamp=_MISSING,
+) -> tuple[list, list]:
+    codex = tmp_path / "codex"
+    session = codex / "sessions" / "rollout-x.jsonl"
+    session.parent.mkdir(parents=True)
+    events = [
+        _codex_event("user", "question", user_timestamp),
+        _codex_event("assistant", "answer", assistant_timestamp),
+    ]
+    session.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+    scanned = CodexReader().scan(
+        _access(codex, {"session_turn"}), types=frozenset({"session_turn"}),
+        since=None, limit=None,
+    )
+    source = next(iter(CodexReader.discover(codex, sessions=True)))
+    read = list(CodexReader().read(source))
+    assert [(item.text, item.occurred_at) for item in scanned.items] == [
+        (item.text, item.occurred_at) for item in read
+    ]
+    return scanned.items, read
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "occurred"),
+    [
+        ("2026-01-01T19:04:09Z", datetime(2026, 1, 1, 19, 4, 9, tzinfo=UTC)),
+        (
+            "2026-01-02T03:04:09+08:00",
+            datetime.fromisoformat("2026-01-02T03:04:09+08:00"),
+        ),
+    ],
+)
+def test_codex_session_turn_keeps_its_original_message_time(tmp_path, timestamp, occurred):
+    scanned, read = _codex_turn_results(
+        tmp_path,
+        user_timestamp="2025-12-31T00:00:00+08:00",
+        assistant_timestamp=timestamp,
+    )
+
+    assert scanned[0].occurred_at == occurred
+    assert read[0].occurred_at == occurred
+    assert scanned[0].occurred_at.utcoffset() == occurred.utcoffset()
+
+
+@pytest.mark.parametrize(
+    ("user_timestamp", "assistant_timestamp"),
+    [
+        ("2026-01-02T03:04:06", "2026-01-02"),
+        ("2026-01-02", "2026-01-02T03:04:09"),
+        ("2026-01-02T03:04:06", "2026-01-02T03:04:09"),
+    ],
+)
+def test_codex_rollout_ignores_naive_timestamps_and_keeps_turn(
+    tmp_path, user_timestamp, assistant_timestamp,
+):
+    scanned, read = _codex_turn_results(tmp_path, user_timestamp, assistant_timestamp)
+
+    assert [item.text for item in scanned] == ["user: question\nassistant: answer"]
+    assert [item.occurred_at for item in scanned] == [None]
+    assert [item.occurred_at for item in read] == [None]
+
+
+@pytest.mark.parametrize(
+    "assistant_timestamp",
+    [_MISSING, None, 123, "not-a-time", "2026-01-02T03:04:09", "2026-01-02"],
+)
+def test_codex_rollout_falls_back_to_user_time(tmp_path, assistant_timestamp):
+    occurred = datetime.fromisoformat("2026-01-02T03:04:06+08:00")
+    scanned, read = _codex_turn_results(
+        tmp_path,
+        user_timestamp=occurred.isoformat(),
+        assistant_timestamp=assistant_timestamp,
+    )
+
+    assert [item.occurred_at for item in scanned] == [occurred]
+    assert [item.occurred_at for item in read] == [occurred]
+
+
+def test_codex_aware_assistant_time_wins_when_user_time_is_invalid(tmp_path):
+    occurred = datetime.fromisoformat("2026-01-02T03:04:09+08:00")
+    scanned, read = _codex_turn_results(
+        tmp_path,
+        user_timestamp="2026-01-02T03:04:06",
+        assistant_timestamp=occurred.isoformat(),
+    )
+
+    assert [item.occurred_at for item in scanned] == [occurred]
+    assert [item.occurred_at for item in read] == [occurred]
+
+
+def test_codex_rollout_without_valid_time_keeps_turn(tmp_path):
+    scanned, read = _codex_turn_results(
+        tmp_path,
+        user_timestamp="2026-01-02",
+        assistant_timestamp=123,
+    )
+
+    assert [item.text for item in scanned] == ["user: question\nassistant: answer"]
+    assert scanned[0].occurred_at is None
+    assert read[0].occurred_at is None
 
 
 @pytest.mark.parametrize("since_text", ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+08:00"])
