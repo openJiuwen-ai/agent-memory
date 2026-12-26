@@ -550,7 +550,7 @@ PostgreSQL, enabling SSL verification internally selects `sslmode=verify-full`.
 |---|---|---|---|---|
 | `memory` | `InMemoryVectorStore` | In-process exhaustive vector search for tests and small datasets. | None | None |
 | `milvus` | `MilvusVectorStore` | Milvus ANN with metadata filtering and metadata returned during recall. | `uri` and a positive `dim` (which may fall back to `globals.embedder_dim`) | `token`, `collection`, `metric_type`, `consistency_level`, `scope_field_max_length`, `id_max_length`, `ssl_verify`, `ssl_ca_cert` |
-| `pgvector` | `PgVectorStore` | PostgreSQL + pgvector with HNSW, pushed-down Scope/metadata filtering, and connection pooling. | `dsn` and a positive `dim` (which may fall back to `globals.embedder_dim`) | `schema`, `table`, `metric_type`, `index_type`, `hnsw_m`, `hnsw_ef_construction`, `ef_search`, `max_scan_tuples`, `create_metadata_index`, `pool_min_size`, `pool_max_size`, `connect_timeout`, `application_name`, `auto_create_schema`, `create_extension`, `ssl_verify`, `ssl_ca_cert` |
+| `pgvector` | `PgVectorStore` | PostgreSQL + pgvector with HNSW / IVFFlat, native `upsert`, custom extension schema, pushed-down Scope/metadata filtering, and connection pooling. | `dsn` and a positive `dim` (which may fall back to `globals.embedder_dim`) | `schema`, `table`, `extension_schema`, `metric_type`, `index_type` (`hnsw\|ivfflat\|none`), `hnsw_m`, `hnsw_ef_construction`, `ef_search`, `max_scan_tuples`, `ivfflat_lists`, `ivfflat_probes`, `ivfflat_max_probes`, `create_metadata_index`, `pool_min_size`, `pool_max_size`, `connect_timeout`, `application_name`, `auto_create_schema`, `create_extension`, `ssl_verify`, `ssl_ca_cert` |
 
 ```yaml
 globals:
@@ -588,6 +588,13 @@ and `L2`.
 
 With `ssl_verify=true`, `milvus` sets `secure=True` and `server_pem_path`. The `pgvector` SSL behavior
 matches the PostgreSQL KV implementation.
+
+When `pgvector` uses `index_type: ivfflat`, schema initialization skips creating the IVFFlat index on
+an empty table so centroids are not trained on 0 rows; load vectors first and then call
+`PgVectorStore.build_index()` (or run `CREATE INDEX ... USING ivfflat` manually). Queries use
+`ivfflat.iterative_scan = relaxed_order` with explicit re-sorting outside a `MATERIALIZED` CTE to
+preserve strict distance ordering. Switching `index_type` on an existing table does not automatically
+drop preexisting ANN indexes; drop unused indexes manually to avoid unintended index selection.
 
 ### 13.5 FulltextStore Implementations
 

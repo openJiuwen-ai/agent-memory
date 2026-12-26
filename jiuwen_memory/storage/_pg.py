@@ -431,13 +431,37 @@ class PgStoreBase:
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", _SCHEMA_LOCK_KEY)
 
     @staticmethod
-    async def _require_vector_extension(conn: Any, minimum: str = "0.8.0") -> str:
-        row = await conn.fetchrow("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+    async def _require_vector_extension(
+        conn: Any,
+        minimum: str = "0.8.0",
+        *,
+        expected_schema: str | None = None,
+    ) -> str:
+        if expected_schema is None:
+            row = await conn.fetchrow(
+                "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+            )
+        else:
+            row = await conn.fetchrow(
+                """
+                SELECT e.extversion, n.nspname
+                FROM pg_extension e
+                JOIN pg_namespace n ON n.oid = e.extnamespace
+                WHERE e.extname = 'vector'
+                """
+            )
         if row is None:
             raise ValidationError("pgvector 扩展不存在；请执行 CREATE EXTENSION vector")
         actual = str(row[0])
         if _version_tuple(actual) < _version_tuple(minimum):
             raise ValidationError(f"pgvector 版本过低：实际 {actual}，要求 >= {minimum}")
+        if expected_schema is not None:
+            actual_schema = str(row[1])
+            if actual_schema != expected_schema:
+                raise ValidationError(
+                    f"pgvector 扩展位于 schema {actual_schema!r}，"
+                    f"与配置的 extension_schema={expected_schema!r} 不一致"
+                )
         return actual
 
     async def _create_schema(self, conn: Any) -> None:
