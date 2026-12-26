@@ -128,12 +128,17 @@ class HttpAgentTarget:
             tokens.close()
 
     @staticmethod
-    def source_roots(home: MemoryHome, source_key: str):
-        from jiuwen_memory_entry.local.portal_catalog import import_sources
+    def source_roots(home: MemoryHome, source_key: str, *, raise_on_failure: bool = False):
+        """An incomplete scan cannot establish that the requested source disappeared."""
+        from jiuwen_memory_entry.local.portal_catalog import SourceProbeError, import_sources
         from jiuwen_memory_entry.local.scan import load_scan_grant, probe_all
 
         grant = replace(load_scan_grant(home), allowed=True)
-        return import_sources(source_key, probe_all(grant), max_entries=grant.max_entries)
+        report = probe_all(grant)
+        source = import_sources(source_key, report, max_entries=grant.max_entries)
+        if raise_on_failure and source is None and report.incomplete:
+            raise SourceProbeError("source probe failed: incomplete source scan")
+        return source
 
     @staticmethod
     def prepare_home(home: MemoryHome) -> None:
