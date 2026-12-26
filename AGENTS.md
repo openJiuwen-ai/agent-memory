@@ -9,6 +9,7 @@
 ├── jiuwen_memory/      # 内核源码（接口/接入/构建/检索/编排/存储/共享插件）
 ├── tests/              # 测试（unit / integration，路径镜像 jiuwen_memory/）
 ├── jiuwen_memory_entry/  # 接入形态（CLI / HTTP / MCP / SDK；whl 独立顶层）
+├── memory_standard/  # 独立记忆互通标准、工具、示例与测试，入口见目录 README.md
 ├── docs/               # 设计文档归档（design / specs / features）
 ├── jiuwen_memory_adapter/ # 外部 agent 插件适配（whl 独立顶层）
 ├── deploy/             # 部署配置（docker / local）

@@ -1,0 +1,8 @@
+{
+  "id": 4,
+  "jsonrpc": "2.0",
+  "result": {
+    "memories": [],
+    "next_cursor": 9
+  }
+}

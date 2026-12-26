@@ -1,0 +1,299 @@
+{
+  "clauses": [
+    "AR-01",
+    "AR-03",
+    "PR-01",
+    "PR-03",
+    "PR-04",
+    "PR-10",
+    "PR-13",
+    "PR-20",
+    "AZ-01",
+    "AZ-03",
+    "AZ-06",
+    "BH-06",
+    "BH-14",
+    "DM-02",
+    "DM-07",
+    "CF-04"
+  ],
+  "expected": "16 个步骤全部满足：身份隔离、跨应用授权前后、同会话撤权、遗忘与墓碑",
+  "fixture": "two-app-shared",
+  "id": "core-shared-2026-12-25",
+  "obligations": [
+    "ar-01",
+    "ar-03",
+    "pr-01",
+    "pr-03",
+    "pr-04",
+    "pr-10",
+    "pr-13",
+    "pr-20",
+    "az-01",
+    "az-03",
+    "az-06",
+    "bh-06",
+    "bh-14",
+    "dm-02",
+    "dm-07",
+    "cf-04"
+  ],
+  "protocol_version": "2026-12-25",
+  "report_obligations": [
+    "cf-04"
+  ],
+  "requires": [
+    "reset",
+    "grant",
+    "revoke",
+    "inspect"
+  ],
+  "steps": [
+    {
+      "action": "reset",
+      "id": "reset",
+      "kind": "control",
+      "params": {
+        "fixture": "two-app-shared"
+      }
+    },
+    {
+      "action": "initialize",
+      "client": "A",
+      "expect": {
+        "grants_count": 2
+      },
+      "id": "init-a",
+      "kind": "protocol"
+    },
+    {
+      "action": "initialize",
+      "client": "B",
+      "expect": {
+        "grants_count": 0
+      },
+      "id": "init-b",
+      "kind": "protocol"
+    },
+    {
+      "action": "write",
+      "capture": {
+        "X": 0
+      },
+      "client": "A",
+      "expect": {
+        "item_count": 1,
+        "items_successful": [
+          0
+        ]
+      },
+      "id": "write-a",
+      "idempotency_key": "core-a-1",
+      "items": [
+        {
+          "category": "pref.food.diet",
+          "content": "不吃辣",
+          "provenance": {
+            "origin": "stated"
+          }
+        }
+      ],
+      "kind": "protocol"
+    },
+    {
+      "action": "recall",
+      "client": "B",
+      "expect": {
+        "empty": true
+      },
+      "id": "b-read-before-grant",
+      "kind": "protocol",
+      "params": {
+        "ids": [
+          "{X}",
+          "mem_unknown_core"
+        ]
+      }
+    },
+    {
+      "action": "recall",
+      "client": "B",
+      "expect": {
+        "empty": true,
+        "same_result_as": "b-read-before-grant"
+      },
+      "id": "b-read-unknown",
+      "kind": "protocol",
+      "params": {
+        "ids": [
+          "mem_unknown_core"
+        ]
+      }
+    },
+    {
+      "action": "grant",
+      "expect": {
+        "grants": [
+          {
+            "action": "read",
+            "category": "pref.food.*",
+            "sensitive": false
+          }
+        ]
+      },
+      "id": "grant-b-read",
+      "kind": "control",
+      "params": {
+        "action": "read",
+        "category": "pref.food.*",
+        "client": "B",
+        "device": "A",
+        "purpose": "core shared scenario",
+        "sensitive": false
+      }
+    },
+    {
+      "action": "recall",
+      "client": "B",
+      "expect": {
+        "contents": [
+          "不吃辣"
+        ],
+        "ids": [
+          "{X}"
+        ]
+      },
+      "id": "b-read-after-grant",
+      "kind": "protocol",
+      "params": {
+        "ids": [
+          "{X}"
+        ]
+      }
+    },
+    {
+      "action": "write",
+      "client": "B",
+      "expect": {
+        "item_errors": {
+          "0": "denied"
+        }
+      },
+      "id": "b-write-denied",
+      "idempotency_key": "core-b-1",
+      "items": [
+        {
+          "category": "pref.food.diet",
+          "content": "喜欢甜",
+          "provenance": {
+            "origin": "stated"
+          }
+        }
+      ],
+      "kind": "protocol"
+    },
+    {
+      "action": "revoke",
+      "expect": {
+        "grants": []
+      },
+      "id": "revoke-b-read",
+      "kind": "control",
+      "params": {
+        "action": "read",
+        "category": "pref.food.*",
+        "client": "B",
+        "device": "A",
+        "sensitive": false
+      }
+    },
+    {
+      "action": "recall",
+      "client": "B",
+      "expect": {
+        "empty": true
+      },
+      "id": "b-read-after-revoke",
+      "kind": "protocol",
+      "params": {
+        "ids": [
+          "{X}"
+        ]
+      }
+    },
+    {
+      "action": "forget",
+      "client": "A",
+      "expect": {
+        "forgotten": 1
+      },
+      "id": "forget-a",
+      "ids": [
+        "{X}"
+      ],
+      "kind": "protocol"
+    },
+    {
+      "action": "forget",
+      "client": "A",
+      "expect": {
+        "forgotten": 0
+      },
+      "id": "forget-a-repeat",
+      "ids": [
+        "{X}"
+      ],
+      "kind": "protocol"
+    },
+    {
+      "action": "grant",
+      "id": "regrant-b-read",
+      "kind": "control",
+      "params": {
+        "action": "read",
+        "category": "pref.food.*",
+        "client": "B",
+        "device": "A",
+        "purpose": "core shared scenario re-grant",
+        "sensitive": false
+      }
+    },
+    {
+      "action": "recall",
+      "client": "B",
+      "expect": {
+        "empty": true
+      },
+      "id": "b-read-after-forget",
+      "kind": "protocol",
+      "params": {
+        "ids": [
+          "{X}"
+        ]
+      }
+    },
+    {
+      "action": "inspect",
+      "expect": {
+        "tombstones_include": [
+          "{X}"
+        ]
+      },
+      "id": "inspect-tombstone",
+      "kind": "control",
+      "params": {
+        "device": "A",
+        "fields": [
+          "tombstones",
+          "history_ids",
+          "relations"
+        ],
+        "ids": [
+          "{X}"
+        ]
+      }
+    }
+  ],
+  "target": "cloud_host",
+  "title": "两个应用身份共享饮食偏好、授权、撤权与遗忘"
+}

@@ -1,0 +1,75 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/initialize-response.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/rpcId"
+    },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "result": {
+      "additionalProperties": false,
+      "properties": {
+        "confirmation_timeout_seconds": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cursor_ttl_seconds": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "grants": {
+          "items": {
+            "$ref": "common.schema.json#/$defs/grant"
+          },
+          "type": "array"
+        },
+        "idempotency_ttl_seconds": {
+          "minimum": 86400,
+          "type": "integer"
+        },
+        "limits": {
+          "$ref": "common.schema.json#/$defs/limits"
+        },
+        "max_transient_seconds": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "protocol_version": {
+          "$ref": "common.schema.json#/$defs/nonEmptyString"
+        },
+        "supports_sensitive_cloud": {
+          "type": "boolean"
+        },
+        "sync_max_seconds": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "token_counter": {
+          "$ref": "common.schema.json#/$defs/tokenCounter"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "grants",
+        "limits",
+        "token_counter",
+        "cursor_ttl_seconds",
+        "confirmation_timeout_seconds",
+        "idempotency_ttl_seconds",
+        "max_transient_seconds",
+        "supports_sensitive_cloud"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "result"
+  ],
+  "title": "memory/initialize success response",
+  "type": "object"
+}

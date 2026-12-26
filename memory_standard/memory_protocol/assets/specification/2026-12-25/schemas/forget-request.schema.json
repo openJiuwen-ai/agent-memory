@@ -1,0 +1,36 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/forget-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/rpcId"
+    },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "method": {
+      "const": "memory/forget"
+    },
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "ids": {
+          "$ref": "common.schema.json#/$defs/idArray"
+        }
+      },
+      "required": [
+        "ids"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "method",
+    "params"
+  ],
+  "title": "memory/forget request",
+  "type": "object"
+}

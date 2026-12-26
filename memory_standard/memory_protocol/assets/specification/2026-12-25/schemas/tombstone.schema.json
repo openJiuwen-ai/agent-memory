@@ -1,0 +1,19 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/tombstone.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "forgotten_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "id": {
+      "$ref": "common.schema.json#/$defs/id"
+    }
+  },
+  "required": [
+    "id",
+    "forgotten_at"
+  ],
+  "title": "Content-free tombstone",
+  "type": "object"
+}

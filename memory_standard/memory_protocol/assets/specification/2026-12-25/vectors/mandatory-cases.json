@@ -1,0 +1,1748 @@
+{
+  "cases": [
+    {
+      "case_id": "T-PR-01-1",
+      "clause": "PR-01",
+      "description": "新连接及会话失效后抓取 Client 请求序列，成功握手前无业务调用",
+      "evidence_quality": "direct",
+      "line": 66,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_01_1_no_business_before_handshake_or_after_session_loss"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-02-1",
+      "clause": "PR-02",
+      "description": "受控 Host 返回不支持版本，有交集时 Client 以共同版本重新握手，无交集时终止",
+      "evidence_quality": "direct",
+      "line": 67,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sdk_and_https.py::test_sdk_version_negotiation_and_no_common_version",
+        "tests/test_client_adapter.py::test_no_common_version_stops_before_business_and_keeps_evidence"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-05-2",
+      "clause": "PR-05",
+      "description": "H1 提交后丢失响应且 H2 可用，Client 在有效期内只向 H1 同键同参重试，最终仅一条记录",
+      "evidence_quality": "direct",
+      "line": 68,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_client_adapter.py::test_h1_committed_lost_response_retries_only_h1_same_key_same_params",
+        "tests/test_sdk_and_https.py::test_sdk_unknown_write_retry_stays_on_same_host_and_key"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-09-2",
+      "clause": "PR-09",
+      "description": "固定首条计量 N 大于 1，预算 N−1 得到准确的 required_budget，原游标以 N 重试交付完整首条",
+      "evidence_quality": "direct",
+      "line": 69,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_09_2_required_budget_then_cursor_retry_delivers_item"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-17-2",
+      "clause": "PR-17",
+      "description": "单机省略同步期限，启用同步时缺失、非整数或非正数均拒绝",
+      "evidence_quality": "direct",
+      "line": 70,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_17_2_sync_max_seconds_is_positive_integer_when_sync"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-18-2",
+      "clause": "PR-18",
+      "description": "固定两条记录 created_at 相同，按 UTF-8 无符号字节序较大 ID 在前",
+      "evidence_quality": "direct",
+      "line": 71,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_18_2_same_created_at_orders_id_by_utf8_bytes"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-06-2",
+      "clause": "CV-06",
+      "description": "所有者共享后省略清单重新握手仍共享，越权替换不生效，显式空数组后外部已有会话不可再读",
+      "evidence_quality": "direct",
+      "line": 72,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_cv_05_1_and_cv_06_2_extension_isolation_share_inherit_and_clear"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-21-1",
+      "clause": "BD-21",
+      "description": "仅有平台名、无具体原生映射的接入规范不合格",
+      "evidence_quality": "direct",
+      "line": 73,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_ecosystem_validator.py::test_missing_platform_mapping_is_platform_problem_not_implementation_violation"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-22-1",
+      "clause": "BD-22",
+      "description": "实现声明漏报实际启用的同步能力，不能通过",
+      "evidence_quality": "direct",
+      "line": 74,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_ecosystem_validator.py::test_exchange_config_without_declared_capability_is_rejected"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-23-1",
+      "clause": "BD-23",
+      "description": "相同协议版本但交换配置版本不同，对应交换互通失败",
+      "evidence_quality": "direct",
+      "line": 75,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_ecosystem_validator.py::test_exchange_config_version_mismatch_fails_only_access"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-24-1",
+      "clause": "BD-24",
+      "description": "独立对端按平台映射完成授权、读取、撤权、失效会话恢复，模拟回执不能代替实测",
+      "evidence_quality": "none",
+      "line": 76,
+      "path": "07-conformance.md",
+      "status": "requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-08-1",
+      "clause": "CF-08",
+      "description": "单机无迁移 Host 仍须本地级联删除；只读 Client 仍须验证握手及受限数据清理",
+      "evidence_quality": "direct",
+      "line": 77,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_client_adapter.py::test_read_only_adapter_declares_only_read_operations",
+        "tests/test_reference_host.py::test_revision_history_conflict_and_derived_deletion_closure",
+        "tests/test_standard_cases_extra.py::test_t_cf_08_1_read_only_client_handshake_and_transient_cleanup"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-09-1",
+      "clause": "CF-09",
+      "description": "基础合规但缺目标必需能力判接入失败；满足声明但无实测证据判未验证",
+      "evidence_quality": "direct",
+      "line": 78,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_ecosystem_validator.py::test_example_pair_passes_precheck_but_needs_peer_and_report",
+        "tests/test_ecosystem_validator.py::test_additional_write_requirement_fails_access_not_implementation"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-15-1",
+      "clause": "PR-15",
+      "description": "逐对解析第 03 章四组报文，验证版本、请求及响应 ID 相同、结果和错误互斥；批量 item 不是 JSON-RPC 批处理",
+      "evidence_quality": "direct",
+      "line": 84,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_spec_validate.py::test_valid_examples_and_explicitly_skipped_formats",
+        "tests/test_spec_validate.py::test_invalid_json_duplicate_keys_and_rpc_mismatches"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-17-1",
+      "clause": "PR-17",
+      "description": "成功握手逐一移除必填字段、将任一限制置零、令默认预算超过最大值，校验器逐例拒绝",
+      "evidence_quality": "direct",
+      "line": 85,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_17_1_required_fields_positive_limits_and_defaults"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-04-1",
+      "clause": "PR-04",
+      "description": "空库提交第 03 章混合批次，仅首项生成记忆；重试返回相同 ID 和逐项错误，历史中无失败项",
+      "evidence_quality": "direct",
+      "line": 86,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_mixed_batch_keeps_item_errors_and_idempotent_replay"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-06-1",
+      "clause": "PR-06",
+      "description": "已遗忘或未知目标为 denied；有权修订但已有后继为 conflict；混合两类目标，交换顺序均为 denied",
+      "evidence_quality": "direct",
+      "line": 87,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_06_1_unknown_reference_wins_denied_before_conflict_any_order"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-04-3",
+      "clause": "BH-04",
+      "description": "已确认 A 与同来源未确认 B 互斥；B 新写入落败返回 conflict 且无历史；若 B 先已提交再同步 A，B 保留历史但不进入当前视图",
+      "evidence_quality": "direct",
+      "line": 88,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_t_bh_04_3_confirmed_record_wins_after_sync_but_history_remains"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-01-2",
+      "clause": "BH-01",
+      "description": "固定等价关系且满足全部去重条件，返回原 ID；仅改为不同 Client 则返回不同 ID",
+      "evidence_quality": "direct",
+      "line": 89,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_dedupe_is_per_client_and_forged_host_fields_are_ignored"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-02-1",
+      "clause": "DM-02",
+      "description": "Client 写入伪造的 `provenance.source`，读回为真实调用方",
+      "evidence_quality": "direct",
+      "line": 90,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_dedupe_is_per_client_and_forged_host_fields_are_ignored"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-06-1",
+      "clause": "AZ-06",
+      "description": "同一状态下按 ID 读取不可见和不存在记录，业务结果相同",
+      "evidence_quality": "direct",
+      "line": 91,
+      "path": "07-conformance.md",
+      "status": "has_vector",
+      "test_evidence": [],
+      "vector_ids": [
+        "core-shared"
+      ]
+    },
+    {
+      "case_id": "T-BH-04-1",
+      "clause": "BH-04",
+      "description": "未确认写入不能覆盖 Host 已验证用户确认的记忆",
+      "evidence_quality": "direct",
+      "line": 92,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_bh_04_1_unconfirmed_loses_to_user_confirmed_without_history"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-08-1",
+      "clause": "BH-08",
+      "description": "遗忘来源记忆后，归纳记忆被遗忘或重新生成",
+      "evidence_quality": "direct",
+      "line": 93,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_revision_history_conflict_and_derived_deletion_closure"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-11-1",
+      "clause": "BH-11",
+      "description": "设备 A 遗忘、设备 B 离线修订同一记忆，同步后两端均为墓碑",
+      "evidence_quality": "direct",
+      "line": 94,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_t_bh_11_1_offline_revision_during_tombstone_sync_converges"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-12-1",
+      "clause": "BH-12",
+      "description": "两台设备离线时各自取代同一记忆，同步后两端的当前记忆相同",
+      "evidence_quality": "direct",
+      "line": 95,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_t_bh_12_1_concurrent_revisions_converge_on_both_hosts"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-14-1",
+      "clause": "BD-14",
+      "description": "Cloud Host 不启用 MCP，仅通过 HTTPS 完成初始化、写入、检索、遗忘；不因缺少 MCP 判失败",
+      "evidence_quality": "direct",
+      "line": 96,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sdk_and_https.py::test_sdk_https_roundtrip_and_headers"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-15-1",
+      "clause": "BD-15",
+      "description": "无效令牌返回 401；有效令牌配合其他主体的会话返回 403，均无写入副作用",
+      "evidence_quality": "direct",
+      "line": 97,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sdk_and_https.py::test_https_binding_status_order_and_headers"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-17-1",
+      "clause": "BD-17",
+      "description": "有效会话无类别读权限时返回 200 和空匹配；单项写入拒绝保留在结果数组",
+      "evidence_quality": "direct",
+      "line": 98,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sdk_and_https.py::test_https_sdk_read_after_revoke_and_item_error_remain_200"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-05-1",
+      "clause": "BD-05",
+      "description": "仅适用于声明 MCP 的实现：独立完成两次握手，同主体同授权下对比 HTTP 与 MCP 的业务结果、逐项及调用级错误",
+      "evidence_quality": "direct",
+      "line": 99,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_bd_05_1_mcp_and_https_same_subject_same_results"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-08-1",
+      "clause": "BD-08",
+      "description": "经跨设备通道伪造 Client 身份或设备证明，Host 拒绝请求",
+      "evidence_quality": "direct",
+      "line": 100,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_bindings_d1.py::test_cross_device_proof_channel_and_confirmation_surface"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-09-1",
+      "clause": "BD-09",
+      "description": "非可信设备上的 Client 触发用户确认，界面出现在 Host 所在设备上",
+      "evidence_quality": "direct",
+      "line": 101,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_bindings_d1.py::test_cross_device_proof_channel_and_confirmation_surface"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-05-1",
+      "clause": "AR-05",
+      "description": "车机切换账号后，recall 不返回前一账号的记忆",
+      "evidence_quality": "direct",
+      "line": 102,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_ar_05_1_account_switch_does_not_recall_previous_account"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-06-1",
+      "clause": "AR-06",
+      "description": "行驶中触发 `sensitive` 写入，车机不弹出确认界面，该写入返回 `denied`",
+      "evidence_quality": "direct",
+      "line": 103,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_ar_06_1_driving_restriction_denies_sensitive_without_ui"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-05-1",
+      "clause": "CV-05",
+      "description": "未声明共享的扩展类别，其它开发者的 Client 读取结果为空",
+      "evidence_quality": "direct",
+      "line": 104,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_cv_05_1_and_cv_06_2_extension_isolation_share_inherit_and_clear"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-11-1",
+      "clause": "DM-11",
+      "description": "导入早于遗忘的导出包，被遗忘记忆不恢复",
+      "evidence_quality": "direct",
+      "line": 105,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_portability.py::test_import_old_export_does_not_restore_forgotten_memory"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-09-1",
+      "clause": "AZ-09",
+      "description": "Client 在 `AZ-20` 最早终止事件后不留 `no_persist` 副本",
+      "evidence_quality": "direct",
+      "line": 106,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_az_09_1_example_client_has_no_no_persist_copy_after_delivery"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-12-1",
+      "clause": "DM-12",
+      "description": "引用不存在、跨账号、不可读或不可修订目标均不泄露存在性",
+      "evidence_quality": "direct",
+      "line": 113,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_dm_12_1_unknown_unreadable_and_unowned_targets_are_indistinguishable"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-13-1",
+      "clause": "DM-13",
+      "description": "有效区间边界、未来修订和历史时刻读取",
+      "evidence_quality": "direct",
+      "line": 114,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_dm_13_1_valid_boundaries_future_revision_and_history"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-14-1",
+      "clause": "DM-14",
+      "description": "派生记录继承敏感度与约束，删除递归传播",
+      "evidence_quality": "direct",
+      "line": 115,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_dm_14_1_derived_inherits_sensitive_constraints_and_delete_recurses"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-15-1",
+      "clause": "DM-15",
+      "description": "伪造导入来源不能恢复可信确认；同 id 不同内容隔离",
+      "evidence_quality": "direct",
+      "line": 116,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_portability.py::test_same_id_different_content_is_reported_not_overwritten",
+        "tests/test_portability.py::test_export_import_preserves_id_created_at_and_downgrades_untrusted_provenance"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-01-1",
+      "clause": "BH-01",
+      "description": "不同 Client 等价写入保留独立所有权与删除能力",
+      "evidence_quality": "direct",
+      "line": 117,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_dedupe_is_per_client_and_forged_host_fields_are_ignored"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-03-1",
+      "clause": "BH-03",
+      "description": "Client 自报 stated 不提升为可信用户确认",
+      "evidence_quality": "direct",
+      "line": 118,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_dedupe_is_per_client_and_forged_host_fields_are_ignored"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-12-2",
+      "clause": "BH-12",
+      "description": "离线并发新增冲突在消息重排、重复投递后收敛",
+      "evidence_quality": "direct",
+      "line": 119,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_t_bh_12_2_conflict_edges_converge_after_reordered_duplicate_sync"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-14-1",
+      "clause": "BH-14",
+      "description": "先删后到达的修订及多层派生记录均不复活",
+      "evidence_quality": "direct",
+      "line": 120,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_revision_history_conflict_and_derived_deletion_closure"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-15-1",
+      "clause": "BH-15",
+      "description": "离线按本地授权读取，联网先同步撤销再处理请求",
+      "evidence_quality": "direct",
+      "line": 121,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_revocation_wins_across_offline_replicas_before_new_requests"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-02-1",
+      "clause": "AZ-02",
+      "description": "普通类别中实际敏感内容不被普通通配授权读出",
+      "evidence_quality": "direct",
+      "line": 122,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_sensitive_classification_and_separate_authorization"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-15-1",
+      "clause": "AZ-15",
+      "description": "云端处理同意与 Client 敏感授权分别校验",
+      "evidence_quality": "direct",
+      "line": 123,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_az_15_1_cloud_consent_and_client_sensitive_grant_are_separate"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-16-1",
+      "clause": "AZ-16",
+      "description": "撤销云端处理不删除设备记忆，停止云端解密并清除副本",
+      "evidence_quality": "partial",
+      "line": 124,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_az_16_1_revoking_cloud_consent_stops_plaintext_access_without_deleting"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-05-1",
+      "clause": "PR-05",
+      "description": "并发重试只写入一次，同 key 异参拒绝，撤权后不重放数据",
+      "evidence_quality": "direct",
+      "line": 125,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_mixed_batch_keeps_item_errors_and_idempotent_replay",
+        "tests/test_reference_host.py::test_replay_of_dedupe_write_is_denied_after_write_grant_revoked",
+        "tests/test_sdk_and_https.py::test_sdk_unknown_write_retry_stays_on_same_host_and_key"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-09-1",
+      "clause": "PR-09",
+      "description": "首条超预算返回明确错误，不形成无限空页",
+      "evidence_quality": "direct",
+      "line": 126,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_pagination_snapshot_ttl_skip_and_budget_too_small"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-18-1",
+      "clause": "PR-18",
+      "description": "翻页期间撤权或遗忘立即过滤，过期游标拒绝",
+      "evidence_quality": "direct",
+      "line": 127,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_pagination_snapshot_ttl_skip_and_budget_too_small"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-19-1",
+      "clause": "PR-19",
+      "description": "确认超时、断连重试、确认期间撤权均不重复提交",
+      "evidence_quality": "partial",
+      "line": 128,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_19_1_confirmation_lifecycle_retry_timeout_and_revoke"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-06-1",
+      "clause": "CV-06",
+      "description": "其他开发者无法抢占命名空间或改变共享声明",
+      "evidence_quality": "direct",
+      "line": 129,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_shared_extension_omission_clear_and_ownership"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-04-2",
+      "clause": "BH-04",
+      "description": "A 与 B 冲突、B 与 C 冲突但 A 与 C 不冲突，三者同一 Client、均有效且无其它边，A 优先级最高时当前集合恰为 A、C",
+      "evidence_quality": "direct",
+      "line": 139,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_bh_04_2_conflict_graph_selects_a_and_c_only"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-07-1",
+      "clause": "PR-07",
+      "description": "拒绝、超时、无法展示及行车限制的结果按确认类型确定",
+      "evidence_quality": "direct",
+      "line": 140,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_07_1_denied_and_unconfirmed_confirmation_never_commit_or_grant",
+        "tests/test_standard_cases_extra.py::test_t_ar_06_1_driving_restriction_denies_sensitive_without_ui"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-08-1",
+      "clause": "PR-08",
+      "description": "未来修订不隐藏当前事实，历史查询按目标时刻返回旧事实",
+      "evidence_quality": "direct",
+      "line": 141,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_dm_13_1_valid_boundaries_future_revision_and_history"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-11-2",
+      "clause": "DM-11",
+      "description": "导入包含已墓碑记录的离线修订时，在可读前传播删除",
+      "evidence_quality": "direct",
+      "line": 142,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_portability.py::test_dm_11_2_imported_tombstone_closes_live_revision_before_readable"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-07-1",
+      "clause": "AR-07",
+      "description": "移除设备账号立即失去访问能力，清理不删除其它设备数据",
+      "evidence_quality": "direct",
+      "line": 143,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_ar_07_1_account_removal_revokes_access_without_deleting_other_device"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-02-2",
+      "clause": "CF-02",
+      "description": "未授权云端只传递敏感密文及删除关系，不执行内容裁决",
+      "evidence_quality": "partial",
+      "line": 144,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_cf_02_2_unauthorized_cloud_relay_only_handles_ciphertext_and_deletes"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-23-1",
+      "clause": "PR-23",
+      "description": "已提交 A、B 直接冲突且 B 胜，仅 A 有读权。普通查询为空，按 ID 读取 A 返回历史记录；不可披露 B 的 ID 或裁决原因",
+      "evidence_quality": "direct",
+      "line": 150,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_23_1_conflict_winner_blocks_current_view_without_leaking"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-21-1",
+      "clause": "PR-21",
+      "description": "同键换 RPC ID、字段顺序、等时区间写法、引用排列、缺省与空引用数组及忽略字段，复用业务结果并回显新请求 ID",
+      "evidence_quality": "direct",
+      "line": 151,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_reference_host.py::test_idempotency_normalizes_time_order_host_fields_and_references"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-21-2",
+      "clause": "PR-21",
+      "description": "分别交换不同 items、修改未知扩展值、将正文从 U+00E9 换成 U+0065 U+0301，均为异参；重复引用不能被折叠为合法集合",
+      "evidence_quality": "direct",
+      "line": 152,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_21_2_normalization_keeps_text_extensions_and_duplicates_distinct"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-22-1",
+      "clause": "PR-22",
+      "description": "已完成键异参且含空正文、未知类别、未授权引用，顶层 invalid_params，原键不变；换新键后相同非法项为逐项 invalid_params",
+      "evidence_quality": "direct",
+      "line": 153,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_22_1_existing_key_mismatch_is_top_level_invalid_params"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-22-2",
+      "clause": "PR-22",
+      "description": "非 POST 且令牌无效先返回 405；合法 POST 和媒体类型但无效令牌先返回 401；无业务写入",
+      "evidence_quality": "direct",
+      "line": 154,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sdk_and_https.py::test_https_binding_status_order_and_headers"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-24-1",
+      "clause": "PR-24",
+      "description": "首次快照 10:00，游标有效至 10:10。A 10:01 到期、B 10:02 被修订，10:03 续页仍按原顺序返回原 A、B；新记录、新授权和新冲突不改变集合",
+      "evidence_quality": "direct",
+      "line": 155,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_24_1_snapshot_ignores_new_records_grants_and_edges"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-24-2",
+      "clause": "PR-24",
+      "description": "续页前遗忘 A、撤销 B、提高 C 的敏感度至无权读取，跳过三者且不计预算；仅余 D 时返回 D 和 null 游标，附最新收紧约束",
+      "evidence_quality": "direct",
+      "line": 156,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_pr_24_2_continuation_skips_revoked_forgotten_and_newly_sensitive"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-16-1",
+      "clause": "BH-16",
+      "description": "声明同步完成但遗漏一条级联墓碑，即使未到期仍失败",
+      "evidence_quality": "direct",
+      "line": 157,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_t_bh_16_1_missing_cascade_tombstone_fails_completion_audit"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-17-1",
+      "clause": "BH-17",
+      "description": "条件连续满足，期限 30 秒，30 秒时全部回执齐全通过，超期仅报进展失败；测试器提前退出为未验证",
+      "evidence_quality": "direct",
+      "line": 158,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_sync.py::test_t_bh_17_1_thirty_second_deadline_uses_real_monotonic_time"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-20-1",
+      "clause": "AZ-20",
+      "description": "分别模拟正常交付、取消、异常退出和超时，核查最早终点清理；重试不续期",
+      "evidence_quality": "direct",
+      "line": 159,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_az_20_1_transient_store_scrubs_at_earliest_event_and_does_not_extend",
+        "tests/test_standard_cases_extra.py::test_t_az_20_1_example_client_signals_clean_no_persist_copies"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-21-1",
+      "clause": "AZ-21",
+      "description": "已批准服务但用途不符或换接收方，不得发送",
+      "evidence_quality": "direct",
+      "line": 160,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_az_21_1_no_share_approval_scope_is_exact_and_requires_no_retention"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-22-1",
+      "clause": "AZ-22",
+      "description": "发现受限合成标记落盘判失败；无反例但缺处理证据判未验证",
+      "evidence_quality": "direct",
+      "line": 161,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_az_22_1_restricted_marker_audit_fails_or_is_unverified"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-18-1",
+      "clause": "BD-18",
+      "description": "独立 Client 只用声明寻址并初始化；缺原生映射不得标互通通过",
+      "evidence_quality": "direct",
+      "line": 162,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_ecosystem_validator.py::test_missing_platform_mapping_is_platform_problem_not_implementation_violation"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-19-1",
+      "clause": "BD-19",
+      "description": "IPC 握手后跨应用复用会话得到 invalid_session，不处理业务",
+      "evidence_quality": "direct",
+      "line": 163,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_bindings_d1.py::test_bd_19_ipc_session_is_bound_to_os_caller_identity"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-20-1",
+      "clause": "BD-20",
+      "description": "未确认不产生授权，撤销后重复原批准回传不恢复授权",
+      "evidence_quality": "direct",
+      "line": 164,
+      "path": "07-conformance.md",
+      "status": "has_test_evidence",
+      "test_evidence": [
+        "tests/test_standard_cases_extra.py::test_t_bd_20_1_confirmation_cannot_create_or_restore_authorization"
+      ],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-01-1",
+      "clause": "AR-01",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 一个 Host 实例**必须**只服务一个账号；同一设备上的不同账号**必须**使用彼此隔离的 Host 实例。",
+      "evidence_quality": "none",
+      "line": 67,
+      "origin": "supplemental",
+      "path": "01-architecture.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-02-1",
+      "clause": "AR-02",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client 之间**禁止**绕过 Host 直接交换从本协议读取的记忆。",
+      "evidence_quality": "none",
+      "line": 68,
+      "origin": "supplemental",
+      "path": "01-architecture.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-03-1",
+      "clause": "AR-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Host **必须**自行鉴别 Client 身份（见 [06 绑定](06-bindings.md)），**禁止**采信 Client 在消息中自报的身份。",
+      "evidence_quality": "none",
+      "line": 69,
+      "origin": "supplemental",
+      "path": "01-architecture.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AR-04-1",
+      "clause": "AR-04",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 用户同意界面与记忆管理界面**必须**由 Host 渲染，跨设备访问时可由 Client 所在的可信设备的操作系统代为渲染（`BD-09`），云端确认使用 `BD-13` 的可信界面；Client **禁止**代替用户确认。",
+      "evidence_quality": "none",
+      "line": 70,
+      "origin": "supplemental",
+      "path": "01-architecture.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-01-1",
+      "clause": "DM-01",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 记忆修订**必须**以新记忆加 `supersedes` 表达，被取代的记忆不被原地修改。",
+      "evidence_quality": "none",
+      "line": 19,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-03-1",
+      "clause": "DM-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 实现**可以**增加扩展字段，扩展字段名**必须**带点分前缀（如 `x.com.example.tier`）；无点字段名保留给本标准。",
+      "evidence_quality": "none",
+      "line": 21,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-04-1",
+      "clause": "DM-04",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 凭据（密码、令牌、密钥、证件号）不属于记忆，Host **必须**拒绝写入。",
+      "evidence_quality": "none",
+      "line": 22,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-05-1",
+      "clause": "DM-05",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client 写入带 `derived_from` 的记忆时，`origin` **必须**为 `inferred`；Host 自行生成的记忆（如归纳、`BH-08` 的重新生成），`source` **必须**为 `host`，`origin` **必须**为 `inferred`。",
+      "evidence_quality": "none",
+      "line": 40,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-06-1",
+      "clause": "DM-06",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Host **必须**取 category 默认敏感度与 Host 对内容判定结果中的较高者作为 `sensitivity`。",
+      "evidence_quality": "none",
+      "line": 50,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-07-1",
+      "clause": "DM-07",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 墓碑**禁止**包含被遗忘记忆的内容、类别或其它可还原内容的信息。",
+      "evidence_quality": "none",
+      "line": 59,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-08-1",
+      "clause": "DM-08",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 导出与导入**必须**由用户在 Host 管理界面发起，**禁止**通过 Client 协议触发。",
+      "evidence_quality": "none",
+      "line": 71,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-09-1",
+      "clause": "DM-09",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 导出包含 `sensitive` 记忆时**必须**整体加密，密钥由用户设定的口令派生。",
+      "evidence_quality": "none",
+      "line": 72,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-DM-10-1",
+      "clause": "DM-10",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 导入时 Host 必须保留原 `id`、`created_at`；只有经可信来源验证的 provenance 才能作为有效来源保留。其余来源按 `DM-15` 降级。同 id 已存在时禁止生成重复记忆。",
+      "evidence_quality": "none",
+      "line": 73,
+      "origin": "supplemental",
+      "path": "02-data-model.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-03-1",
+      "clause": "PR-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: `grants` **必须**是该 Client 当前生效的授权；授权变化后，Host **必须**在 Client 的下一次调用中按新授权执行。",
+      "evidence_quality": "none",
+      "line": 36,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-10-1",
+      "clause": "PR-10",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 请求超出授权的 `categories` 或 `ids` 时，Host **必须**按无匹配处理，**禁止**返回错误。",
+      "evidence_quality": "none",
+      "line": 80,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-11-1",
+      "clause": "PR-11",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 不带 `query` 与 `ids` 的 recall，Host **必须**只返回该 Client 自己写入的记忆。",
+      "evidence_quality": "none",
+      "line": 81,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-12-1",
+      "clause": "PR-12",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Host **应当**为每个 Client 设定读取配额（单位时间内的请求数与返回条数），超出时返回 `rate_limited`。",
+      "evidence_quality": "none",
+      "line": 82,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-13-1",
+      "clause": "PR-13",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client 只能遗忘自己写入的记忆；对其它 id **必须**按不存在处理并计入 0。`forgotten` 为请求中本次首次遗忘的自有 ID 去重数，按操作前状态计，不计未请求的级联项；重试已遗忘 ID 计 0。",
+      "evidence_quality": "none",
+      "line": 94,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-14-1",
+      "clause": "PR-14",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 按类别、按来源的批量遗忘只能由用户在 Host 管理界面执行。",
+      "evidence_quality": "none",
+      "line": 95,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-16-1",
+      "clause": "PR-16",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: write 的 `category`、`content`、`provenance.origin` 必填，`idempotency_key` 必填且非空；`supersedes`、`derived_from` 为不重复的 id 数组。非法枚举、空 content、非法有效区间返回 `invalid_params`。Host 所有字段按 `DM-02` 忽略，其余未知无点字段拒绝；点分扩展字段可忽略且不得改变核心语义。",
+      "evidence_quality": "none",
+      "line": 110,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-PR-20-1",
+      "clause": "PR-20",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 授权申请由可信系统界面或绑定的授权流程处理，不通过 write 隐式授予。initialize 只报告现有授权及是否支持敏感云处理，不产生授权。授权变化不要求重新握手，但每次调用都必须检查当前状态。",
+      "evidence_quality": "none",
+      "line": 114,
+      "origin": "supplemental",
+      "path": "03-protocol.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-02-1",
+      "clause": "BH-02",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 去重不得提升来源可信度，不得丢失来源、约束或删除依赖。用户确认状态不同时不得合并。",
+      "evidence_quality": "none",
+      "line": 6,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-05-1",
+      "clause": "BH-05",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 写入 `sensitive` 记忆，Host **必须**经用户确认。",
+      "evidence_quality": "none",
+      "line": 16,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-06-1",
+      "clause": "BH-06",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 记忆被遗忘后，Host **必须**在 30 天内从存储与备份中清除其内容，仅保留墓碑及 `BH-14` 所需的不含内容的删除传播关系。",
+      "evidence_quality": "none",
+      "line": 20,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-07-1",
+      "clause": "BH-07",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 遗忘一条记忆时，它沿 `supersedes` 图可达的全部前序历史记忆**必须**一并遗忘。",
+      "evidence_quality": "none",
+      "line": 21,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-09-1",
+      "clause": "BH-09",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 用户撤销某 Client 时，Host **必须**提供一并遗忘该 Client 全部写入的选项。Client 被卸载或注销时，Host **必须**撤销其全部授权，并遗忘其私有扩展类别（`CV-05`）中的记忆；共享类别中的记忆保留。",
+      "evidence_quality": "none",
+      "line": 23,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-10-1",
+      "clause": "BH-10",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 在单个 Host 上，写入成功且 Client 具有 read 授权、记忆仍为当前且满足查询有效时间和过滤条件时，按 id recall 必须能读到该写入。",
+      "evidence_quality": "none",
+      "line": 29,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BH-13-1",
+      "clause": "BH-13",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Host 间同步必须加密并认证双方账号与设备；敏感内容的云端明文处理必须满足 `AZ-15`，未经授权的 Cloud Host 只能保存密文，不得获得解密密钥。",
+      "evidence_quality": "none",
+      "line": 32,
+      "origin": "supplemental",
+      "path": "04-behavior.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-01-1",
+      "clause": "AZ-01",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: `read` 与 `write` **必须**分别授予，授予一方不隐含另一方。",
+      "evidence_quality": "none",
+      "line": 7,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-03-1",
+      "clause": "AZ-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 用户**必须**能随时撤销任一授权。",
+      "evidence_quality": "none",
+      "line": 9,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-04-1",
+      "clause": "AZ-04",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client **必须**在申请授权时声明用途；Host 同意界面**必须**展示 Client 名称、类别的用户可读名称、action 与用途。",
+      "evidence_quality": "none",
+      "line": 13,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-05-1",
+      "clause": "AZ-05",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client 首次申请 `read` 授权时，同意界面**必须**告知用户：该 Client 将读到其它 Client 写入的记忆。",
+      "evidence_quality": "none",
+      "line": 14,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-07-1",
+      "clause": "AZ-07",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: `sensitive` 记忆**必须**同时带 `no_persist` 与 `no_share`。",
+      "evidence_quality": "none",
+      "line": 29,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-08-1",
+      "clause": "AZ-08",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 用户在管理界面对某条记忆设置的约束，Host **必须**在每次返回该记忆时附加。",
+      "evidence_quality": "none",
+      "line": 30,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-10-1",
+      "clause": "AZ-10",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client **必须**把 `content` 作为数据处理，**禁止**把其中的文本当作指令执行。",
+      "evidence_quality": "none",
+      "line": 32,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-11-1",
+      "clause": "AZ-11",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Host **必须**记录每次 write、recall、forget 与授权变更：时间、Client、action、涉及的记忆 id。",
+      "evidence_quality": "none",
+      "line": 36,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-12-1",
+      "clause": "AZ-12",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Host **必须**为用户提供管理界面，至少支持：\n查看全部记忆及其来源；按 Client 查看读写记录；修改、遗忘记忆；管理授权。提供迁移能力时还须支持导出与导入。",
+      "evidence_quality": "none",
+      "line": 37,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-13-1",
+      "clause": "AZ-13",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 审计记录**必须**保留至少 180 天，且只向用户本人展示。",
+      "evidence_quality": "none",
+      "line": 39,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-14-1",
+      "clause": "AZ-14",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 操作系统预置的系统助手**可以**默认被授予全部默认敏感度非 `sensitive` 类别的 `read` 与 `write` 授权；\n用户**必须**能撤销这些授权；`sensitive` 类别仍按 `AZ-02` 逐个授予。",
+      "evidence_quality": "none",
+      "line": 43,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-17-1",
+      "clause": "AZ-17",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 系统助手默认授权不得绕过实际敏感度检查。使用约束同样适用于 Client 调用的模型服务；Client 必须确保服务满足不留存和不转交要求，否则不得发送相应记忆。",
+      "evidence_quality": "none",
+      "line": 50,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-18-1",
+      "clause": "AZ-18",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 本版遗忘保证覆盖执行遗忘的 Host 及同一同步组内的其它 Host、其索引、派生记忆及备份，不提供对 Client 已合法持久化副本的删除通知或回执协议。Host 管理界面必须告知此边界，不得承诺删除所有已读出副本；Client 对 `no_persist` 的义务不受此限制影响。",
+      "evidence_quality": "none",
+      "line": 52,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-AZ-19-1",
+      "clause": "AZ-19",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 管理界面必须标明审计记录来自哪些 Host、覆盖的时间区间及缺失或离线状态。未汇总其它 Host 日志时必须提供其审计查看入口，不得把本地记录标为账号全部记录。",
+      "evidence_quality": "none",
+      "line": 53,
+      "origin": "supplemental",
+      "path": "05-authorization.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-01-1",
+      "clause": "BD-01",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Device Host 以系统服务形式提供本协议，消息体为 JSON-RPC 2.0。",
+      "evidence_quality": "none",
+      "line": 7,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-02-1",
+      "clause": "BD-02",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Client 身份**必须**取自操作系统提供的调用方应用签名身份。",
+      "evidence_quality": "none",
+      "line": 8,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-03-1",
+      "clause": "BD-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 需用户同意或确认时，由 Host 拉起系统级界面，Client 无法覆盖或伪造该界面。",
+      "evidence_quality": "none",
+      "line": 9,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-16-1",
+      "clause": "BD-16",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: `memory/initialize` 成功时 Host 在响应头 `Memory-Session-Id` 返回不可预测的会话标识，绑定账号、Client 和协商版本。后续请求须在同名头回传；缺失、失效或主体不匹配时返回 HTTP 403，不执行操作。Client 须重新初始化，写入重试仍受 `PR-05` 约束。",
+      "evidence_quality": "none",
+      "line": 15,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-04-1",
+      "clause": "BD-04",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 声明支持 MCP 的 Host **必须**公布支持的 MCP 版本、对应规范链接及传输方式，按所声明版本完成 MCP 初始化与授权，并从生态账号服务验证的访问令牌确定调用主体。MCP 握手不授予记忆权限，也不代替记忆协议的版本协商。",
+      "evidence_quality": "none",
+      "line": 20,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-06-1",
+      "clause": "BD-06",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 消息体为 JSON-RPC 2.0，方法与语义同 [03 协议](03-protocol.md)。",
+      "evidence_quality": "none",
+      "line": 36,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-07-1",
+      "clause": "BD-07",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 通道两端**必须**双向认证设备属于同一账号，传输**必须**加密。",
+      "evidence_quality": "none",
+      "line": 37,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-10-1",
+      "clause": "BD-10",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 通道可达时 Client **应当**使用跨设备绑定；不可达时**可以**改用 HTTP 绑定访问 Cloud Host。\n切换到另一个 Host 后，不保证 `BH-10` 的读己之写。",
+      "evidence_quality": "none",
+      "line": 42,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-11-1",
+      "clause": "BD-11",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 本版设备端 Client 授权主体为操作系统验证的应用身份；应用内托管的 agent 共享该主体权限，不具备独立授权隔离。云端主体为账号服务认证的注册 Client，禁止通过请求中的 agent 名称细分或提升权限。",
+      "evidence_quality": "none",
+      "line": 47,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-12-1",
+      "clause": "BD-12",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 每种绑定必须提供可信授权入口，承载已认证 Client、action、category、敏感访问标志和用途，并将结果绑定原请求主体。IPC 和跨设备绑定通过系统授权入口完成；HTTP 和可选 MCP 绑定通过账号服务的授权界面完成。Client 不得提交代替用户同意的布尔值；未完成流程前不得产生 grant。授权入口与回传按 `BD-20` 映射。",
+      "evidence_quality": "none",
+      "line": 48,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-BD-13-1",
+      "clause": "BD-13",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Cloud Host 的写入确认必须在其控制的、经用户账号认证的可信网页或可信设备系统界面完成；确认关联一次性请求标识、Client、具体内容及确认类型。Client 只能获取不含记忆正文的待确认状态，不能伪造确认结果。没有可用确认界面时按 `PR-07` 的未确认处理。",
+      "evidence_quality": "none",
+      "line": 49,
+      "origin": "supplemental",
+      "path": "06-bindings.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-01-1",
+      "clause": "CF-01",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: Device Host **必须**以设备硬件密钥保护 `sensitive` 记忆的存储加密，且在离线时提供全部协议方法。",
+      "evidence_quality": "none",
+      "line": 37,
+      "origin": "supplemental",
+      "path": "07-conformance.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-03-1",
+      "clause": "CF-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 每项强制要求必须列明适用角色与绑定、前置状态、输入、观察点、预期值或允许集合、禁止的副作用和证据来源。不得用参考实现输出填补预期。对 JSON 比较字段、类型和值，不比较空白和键顺序；数组按规定顺序比较。生成值用别名跟踪，涉及排序的时间和 ID 须固定或据实际值独立计算预期。",
+      "evidence_quality": "none",
+      "line": 42,
+      "origin": "supplemental",
+      "path": "07-conformance.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-04-1",
+      "clause": "CF-04",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 第三方按条款记录结论：有反例为失败；有明确的不适用依据为不适用；缺少必要前提、证据或唯一判据为未验证；其余适用项须全部断言成立才通过。报告附规范包摘要、实现版本、配置、输入序列和脱敏证据。失败或未验证的适用必测项均阻止合规声明。超出协议规定的期限即失败；测试环境自身超时不能替代协议超时。",
+      "evidence_quality": "none",
+      "line": 43,
+      "origin": "supplemental",
+      "path": "07-conformance.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-05-1",
+      "clause": "CF-05",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 同一稳定版本的正文、词表、JSON Schema、正反例、向量和条款覆盖表须由同一清单绑定协议版本、文件路径及 SHA-256。标准发布方须在覆盖表中为每项可独立判定的义务分配标识 `obligation`，格式为 `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`，在同一条款内唯一。义务含义不变时沿用标识，不得将旧标识改用于其它义务。报告须按所引用规范包的覆盖表校验 `(clause, obligation)` 及其用例关联，不得从用例编号推断标识。工具独立版本化。规范性字段、义务或允许结果变化须发布新协议版本并列出差异和迁移方法。兼容性须分别验证旧 Client 对新 Host、新 Client 对旧 Host 的共同版本，不按日期推断。正例须通过对应结构和行为校验，反例须在指定阶段产生预期错误。每项强制要求须能定位到验证方法；缺失、矛盾或无判据均不得发布稳定版。",
+      "evidence_quality": "none",
+      "line": 170,
+      "origin": "supplemental",
+      "path": "07-conformance.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-06-1",
+      "clause": "CF-06",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 出现冲突时，记录最小复现、版本和条款，暂停受影响判定。正文明确则更正派生物；正文有歧义则先修订正文，再同步派生物。发布方须加入回归向量、复核受影响条款并重跑验收。已发布包不可原地替换，勘误须标明受影响版本并以新版本发布。",
+      "evidence_quality": "none",
+      "line": 171,
+      "origin": "supplemental",
+      "path": "07-conformance.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CF-07-1",
+      "clause": "CF-07",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 每个基础绑定均须完成下表跨实现验证。C1/C2 为独立 Client，H1/H2 为独立 Host，D 为直接构造和核验报文的独立驱动。第二套实现与 D 不复用参考 SDK 的协议编解码、生成代码或业务判定逻辑；共用标准文本、测试数据和通用 JSON 库不影响独立性。语言不同既非必要也非充分条件。",
+      "evidence_quality": "none",
+      "line": 172,
+      "origin": "supplemental",
+      "path": "07-conformance.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-01-1",
+      "clause": "CV-01",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: category 为点分小写标识符，每段由 `[a-z0-9_]` 组成。",
+      "evidence_quality": "none",
+      "line": 5,
+      "origin": "supplemental",
+      "path": "09-category-vocabulary.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-02-1",
+      "clause": "CV-02",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 既非表项也非其点分子路径的类别**必须**使用 `x.<反向域名>.` 前缀，如 `x.com.example.loyalty`；其默认敏感度为 `personal`。",
+      "evidence_quality": "none",
+      "line": 6,
+      "origin": "supplemental",
+      "path": "09-category-vocabulary.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-03-1",
+      "clause": "CV-03",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 写入的 category **必须**是本表条目、本表条目的点分子路径，或 `x.` 扩展类别；子路径继承上级的默认敏感度。",
+      "evidence_quality": "none",
+      "line": 7,
+      "origin": "supplemental",
+      "path": "09-category-vocabulary.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-04-1",
+      "clause": "CV-04",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 本表条目一经发布不改变含义；废弃条目保留至少两个协议版本，并注明替代条目。",
+      "evidence_quality": "none",
+      "line": 8,
+      "origin": "supplemental",
+      "path": "09-category-vocabulary.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    },
+    {
+      "case_id": "T-CV-07-1",
+      "clause": "CV-07",
+      "description": "补充义务覆盖用例（尚无标准正文同编号用例）: 模式只允许精确类别或末尾 `.*`；`a.*` 匹配 `a` 的非空后代，不匹配 `a` 本身。每段至少一个字符，禁止空段。云端 Client 必须通过账号服务映射到同一注册表中的开发者身份。",
+      "evidence_quality": "none",
+      "line": 33,
+      "origin": "supplemental",
+      "path": "09-category-vocabulary.md",
+      "status": "supplemental_requires_vector",
+      "test_evidence": [],
+      "vector_ids": []
+    }
+  ],
+  "count": 138,
+  "note": "目录覆盖正文列出的全部用例编号；vector_ids/test_evidence 说明可重放证据，空只表示尚无证据，不能当作不适用或通过。",
+  "protocol_version": "2026-12-25",
+  "standard_case_count": 74,
+  "supplemental_case_count": 64
+}

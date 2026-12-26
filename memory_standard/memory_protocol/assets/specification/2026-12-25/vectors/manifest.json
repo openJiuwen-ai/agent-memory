@@ -1,0 +1,54 @@
+{
+  "catalog": "vectors/mandatory-cases.json",
+  "mandatory_case_count": 138,
+  "protocol_version": "2026-12-25",
+  "vectors": [
+    {
+      "clauses": [
+        "AR-01",
+        "AR-03",
+        "PR-01",
+        "PR-03",
+        "PR-04",
+        "PR-10",
+        "PR-13",
+        "PR-20",
+        "AZ-01",
+        "AZ-03",
+        "AZ-06",
+        "BH-06",
+        "BH-14",
+        "DM-02",
+        "DM-07",
+        "CF-04"
+      ],
+      "id": "core-shared-2026-12-25",
+      "name": "core-shared",
+      "obligations": [
+        "ar-01",
+        "ar-03",
+        "pr-01",
+        "pr-03",
+        "pr-04",
+        "pr-10",
+        "pr-13",
+        "pr-20",
+        "az-01",
+        "az-03",
+        "az-06",
+        "bh-06",
+        "bh-14",
+        "dm-02",
+        "dm-07",
+        "cf-04"
+      ],
+      "path": "vectors/core-shared.json",
+      "requires": [
+        "reset",
+        "grant",
+        "revoke",
+        "inspect"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,89 @@
+{
+  "categories": [
+    {
+      "category": "profile.basic",
+      "default_sensitivity": "normal",
+      "name": "称呼、语言、职业等基本资料"
+    },
+    {
+      "category": "profile.contact",
+      "default_sensitivity": "personal",
+      "name": "电话、邮箱"
+    },
+    {
+      "category": "profile.address",
+      "default_sensitivity": "personal",
+      "name": "住址、常用地址"
+    },
+    {
+      "category": "pref.food",
+      "default_sensitivity": "normal",
+      "name": "饮食偏好"
+    },
+    {
+      "category": "pref.media",
+      "default_sensitivity": "normal",
+      "name": "音乐、影视、阅读偏好"
+    },
+    {
+      "category": "pref.shopping",
+      "default_sensitivity": "normal",
+      "name": "购物偏好"
+    },
+    {
+      "category": "pref.travel",
+      "default_sensitivity": "normal",
+      "name": "出行与住宿偏好"
+    },
+    {
+      "category": "pref.interaction",
+      "default_sensitivity": "normal",
+      "name": "与助手交互的风格偏好"
+    },
+    {
+      "category": "routine",
+      "default_sensitivity": "normal",
+      "name": "作息与日常习惯"
+    },
+    {
+      "category": "relation",
+      "default_sensitivity": "personal",
+      "name": "家人、朋友等关系人信息"
+    },
+    {
+      "category": "event",
+      "default_sensitivity": "normal",
+      "name": "经历与事件"
+    },
+    {
+      "category": "health",
+      "default_sensitivity": "sensitive",
+      "name": "健康状况、过敏、用药"
+    },
+    {
+      "category": "finance",
+      "default_sensitivity": "sensitive",
+      "name": "金融账户与资产"
+    },
+    {
+      "category": "location.trace",
+      "default_sensitivity": "sensitive",
+      "name": "行踪轨迹"
+    },
+    {
+      "category": "belief",
+      "default_sensitivity": "sensitive",
+      "name": "宗教信仰"
+    }
+  ],
+  "protocol_version": "2026-12-25",
+  "rules": {
+    "category_pattern": "^[a-z0-9_]+(?:\\.[a-z0-9_]+)*$",
+    "mode": "exact-or-trailing-star",
+    "namespace": {
+      "default_sensitivity": "personal",
+      "prefix": "x.",
+      "sharing": "owner-registry"
+    }
+  }
+}

@@ -1,0 +1,200 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/implementation-declaration.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "role": {
+            "enum": [
+              "device_host",
+              "cloud_host"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "operations": {
+            "allOf": [
+              {
+                "contains": {
+                  "const": "memory/initialize"
+                }
+              },
+              {
+                "contains": {
+                  "const": "memory/write"
+                }
+              },
+              {
+                "contains": {
+                  "const": "memory/recall"
+                }
+              },
+              {
+                "contains": {
+                  "const": "memory/forget"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "role": {
+            "const": "device_host"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "binding": {
+            "enum": [
+              "ipc",
+              "cross_device"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "role": {
+            "const": "cloud_host"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "binding": {
+            "enum": [
+              "https",
+              "mcp"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "sync"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "exchange_configs": {
+            "required": [
+              "sync"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": {
+              "const": "portability"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "exchange_configs": {
+            "required": [
+              "portability"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "binding": {
+      "$ref": "common.schema.json#/$defs/binding"
+    },
+    "binding_spec": {
+      "$ref": "common.schema.json#/$defs/schemaRef"
+    },
+    "capabilities": {
+      "items": {
+        "$ref": "common.schema.json#/$defs/capability"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "exchange_configs": {
+      "additionalProperties": {
+        "$ref": "common.schema.json#/$defs/schemaRef"
+      },
+      "propertyNames": {
+        "enum": [
+          "sync",
+          "portability"
+        ]
+      },
+      "type": "object"
+    },
+    "implementation_id": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "implementation_version": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "operations": {
+      "$comment": "Every client used for this protocol needs initialize.",
+      "contains": {
+        "const": "memory/initialize"
+      },
+      "items": {
+        "$ref": "common.schema.json#/$defs/operation"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "profile_id": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "profile_version": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "protocol_versions": {
+      "items": {
+        "$ref": "common.schema.json#/$defs/nonEmptyString"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "role": {
+      "$ref": "common.schema.json#/$defs/role"
+    }
+  },
+  "required": [
+    "implementation_id",
+    "implementation_version",
+    "role",
+    "binding",
+    "protocol_versions",
+    "capabilities",
+    "operations",
+    "binding_spec",
+    "exchange_configs"
+  ],
+  "title": "BD-22 implementation declaration",
+  "type": "object"
+}

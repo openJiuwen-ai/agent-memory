@@ -1,0 +1,11 @@
+{
+  "id": 4,
+  "jsonrpc": "2.0",
+  "method": "memory/recall",
+  "params": {
+    "ids": [
+      "mem_01"
+    ],
+    "query": "饮食"
+  }
+}

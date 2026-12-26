@@ -1,0 +1,10 @@
+{
+  "code": -32000,
+  "data": {
+    "reason": "unsupported_version",
+    "supported_versions": [
+      "2026-12-25"
+    ]
+  },
+  "message": "unsupported_version"
+}
