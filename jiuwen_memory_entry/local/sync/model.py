@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-ImportKind = Literal["profile", "fact", "daily_log", "session_turn"]
+ImportKind = Literal["profile", "fact", "daily_log", "session_turn", "trajectory"]
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,8 @@ class ImportItem:
     kind: ImportKind | None = None
     source_key: str = ""
     root: str = ""
+    tool_call_count: int = 0
+    host_session_id: str = ""
 
     def __post_init__(self) -> None:
         if self.item_id is not None:

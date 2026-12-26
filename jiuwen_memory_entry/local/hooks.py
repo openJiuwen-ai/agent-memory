@@ -11,6 +11,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import logging
 import threading
 import time
 import uuid
@@ -27,9 +28,11 @@ from jiuwen_memory.api import (
     Context,
     ContinuityRecovery,
     ContinuityWrite,
+    DisclosureLevel,
     LifecycleState,
     MemoryRef,
     PermissionDeniedError,
+    RequestSecurityContext,
     Scope,
     TaskRequest,
     ValidationError,
@@ -54,6 +57,8 @@ RECALL_TIMEOUT_SECONDS = 2.0
 PROFILE_RECALL_TIMEOUT_SECONDS = 0.5
 TASK_CLASSIFY_TIMEOUT_SECONDS = 3.0
 TERMINAL_OPERATION_STATUSES = frozenset({"committed", "rejected", "stopped", "expired"})
+_EXPERIENCE_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
 VIEW_BYTE_LIMIT = 16 * 1024
 DEFAULT_TOP_K = 10
 _OPERATION_LOCKS: dict[str, threading.Lock] = {}
@@ -172,6 +177,7 @@ class CaptureRequest:
     project: str | None = None
     sources: list[dict] | None = None
     scene_route: str | None = None
+    steps: list[dict] | None = None
 
 
 @dataclass
@@ -337,6 +343,8 @@ class HookService:
         turns: TurnStore,
         policy: InstallPolicy,
         *,
+        ordinary_destination: tuple[RequestSecurityContext, Scope] | None = None,
+        experience_enabled: bool = False,
         default_top_k: int = DEFAULT_TOP_K,
         timeout: float = RECALL_TIMEOUT_SECONDS,
         executor: RecallExecutor | None = None,
@@ -352,6 +360,8 @@ class HookService:
         self._api = api
         self._turns = turns
         self._policy = policy
+        self._ordinary_destination = ordinary_destination
+        self._experience_enabled = experience_enabled
         self._default_top_k = default_top_k
         self._timeout = timeout
         self._executor = executor or RecallExecutor()
@@ -613,15 +623,21 @@ class HookService:
             injected = (safe_text,) if safe_text else ()
         else:
             deadline = time.monotonic() + self._timeout
-            profiles = None
+            profiles = lessons = None
             if self._policy.host and self._policy.host != "jiuwenswarm":
                 profiles = self._profile_executor.start(
                     lambda: self._project_profiles(security, project, request, deadline),
                 )
+                if self._experience_enabled:
+                    lessons = self._space_executor.start(
+                        lambda: self._project_experiences(security, project, request),
+                    )
             view = self._search(security, scope, request, task_id=None, ordinary=True)
-            if profiles is not None and view is not None:
+            for supplement in (profiles, lessons):
+                if supplement is None or view is None:
+                    continue
                 remaining = max(0.0, deadline - time.monotonic())
-                entries = profiles.wait(min(PROFILE_RECALL_TIMEOUT_SECONDS, remaining))
+                entries = supplement.wait(min(PROFILE_RECALL_TIMEOUT_SECONDS, remaining))
                 view = self._merge_task_profile(
                     view, entries, top_k=request.top_k or self._default_top_k,
                 )
@@ -636,6 +652,10 @@ class HookService:
             )
             self._turns.put_pending(
                 key, "", "", prompt, injected=injected, scene=request.scene,
+                ordinary_user=(
+                    self._ordinary_destination[1].user
+                    if self._ordinary_destination and not request.scene else ""
+                ),
             )
         return RecallResult(
             "unbound", view=view, candidates=candidates,
@@ -643,16 +663,32 @@ class HookService:
             else "this session is not bound to a task; this turn will not be saved",
         )
 
-    def _project_profiles(self, security, project: str, request: RecallRequest, deadline: float):
-        """Supplement ordinary recall only with this install's pure project-scope profiles."""
+    def _project_recall_scope(self, security, project: str) -> Scope | None:
         actor = security.auth.actor
         if actor != self._policy.actor or actor.org != self._policy.org:
+            return None
+        if security.auth.delegation_id or not (actor.user or actor.agent):
+            return None
+        return Scope(org=actor.org, space=project) if project in self._policy.projects else None
+
+    def _project_experiences(self, security, project, request):
+        scope = self._project_recall_scope(security, project)
+        if scope is None:
             return []
-        if not (actor.user or actor.agent) or security.auth.delegation_id:
+        result = self._api.search(
+            request.prompt, Context(scope, {"memory_type": "experience"}), security=security,
+            filters={"system_metadata.memory_type": "experience",
+                     "system_metadata.is_credential": {"ne": "true"}},
+            top_k=min(3, request.top_k or self._default_top_k), disclosure=DisclosureLevel.L2,
+        )
+        return [_jsonable(item) for item in result.items]
+
+    def _project_profiles(self, security, project: str, request: RecallRequest, deadline: float):
+        """Supplement ordinary recall only with this install's pure project-scope profiles."""
+        scope = self._project_recall_scope(security, project)
+        if scope is None:
             return []
-        if project not in self._policy.projects:
-            return []
-        scope = Scope(org=actor.org, space=project)
+        actor = security.auth.actor
         author = f"user:{actor.user}" if actor.user else f"agent:{actor.agent}"
         filters = {
             "system_metadata.author_principal": author,
@@ -715,7 +751,7 @@ class HookService:
     def _merge_task_profile(
         view: dict, entries: list[dict] | None, *, top_k: int | None = None,
     ) -> dict:
-        """Return a trimmed view copy enriched with deduplicated user profile entries."""
+        """Return a trimmed view copy enriched with deduplicated supplemental entries."""
         if not entries:
             return view
         items = view.get("items")
@@ -969,11 +1005,27 @@ class HookService:
                 },
                 "tags": ["conversation"],
             }
-        return {
+        frozen = {
             "project": project, "scope": dataclasses.asdict(scope),
             "verb": verb, "payload": payload,
             "coordinates": (scene or {}).get("coordinates"),
         }
+        # Keep the original install scope for task checks and experience submission.
+        if not scene and pending.ordinary_user:
+            frozen["ordinary_user"] = pending.ordinary_user
+        if request.steps:
+            from jiuwen_memory_entry.local.sync.readers.trajectory import experience_write
+
+            try:
+                # Freeze only the scrubbed trajectory, never the raw tool events.
+                frozen["experience"] = experience_write(self._policy.host, {
+                    "prompt": prompt[:4096], "answer": answer[:4096], "steps": request.steps,
+                }, from_hook=True)
+            except (ValidationError, ValueError, TypeError, RecursionError) as exc:
+                logger.warning(
+                    "Invalid Hook experience skipped (%s)", type(exc).__name__,
+                )
+        return frozen
 
     @staticmethod
     def _ordinary_sources(prompt, answer, injected, sources) -> list[dict]:
@@ -1032,7 +1084,7 @@ class HookService:
                 local_op_id=operation.local_op_id,
                 reason="this turn was frozen with a different answer",
             )
-        if operation.status == "committed":
+        if operation.status in ("committed", "experience_pending"):
             receipt = operation.receipt or {}
             refs, operation_id = self._echo(
                 security, list(receipt.get("refs") or []), str(receipt.get("operation_id", ""))
@@ -1043,6 +1095,8 @@ class HookService:
                 event_id=operation.event_id,
                 refs=refs,
                 operation_id=operation_id,
+                reason=("experience extraction pending"
+                        if operation.status == "experience_pending" else ""),
             )
         if operation.status == "rejected":
             return CaptureResult(
@@ -1073,6 +1127,8 @@ class HookService:
             current = self._turns.get_operation_by_id(operation.local_op_id) or operation
             if current.status == "stopped":
                 result = self._stopped_result(security, current)
+            elif current.status == "experience_pending":
+                result = self._advance_experience(security, current)
             elif current.status == "committed":
                 receipt = current.receipt or {}
                 refs, operation_id = self._echo(
@@ -1120,6 +1176,35 @@ class HookService:
             security = self._bind_collective(
                 security, None, coords, verb, {"scope": frozen["scope"]},
             )
+        write_security = security
+        owner = frozen.get("ordinary_user")
+        if owner:
+            # The connected Agent must still have its own write permission. Only the
+            # ordinary batch and its receipt use the verified Portal destination.
+            actor = self._policy.actor
+            direct = verb == "batch_add" and not coords and not security.auth.delegation_id
+            destination = self._ordinary_destination
+            bound = actor is not None and security.auth.actor == actor and direct
+            valid = bound and destination and scope == dataclasses.replace(
+                actor, space=operation.key.project,
+            )
+            if not valid or destination[1] != dataclasses.replace(scope, user=owner):
+                self._turns.update_operation(operation.local_op_id, status="rejected", request=None)
+                return CaptureResult(
+                    "rejected", local_op_id=operation.local_op_id, reason="ordinary owner changed",
+                )
+            if operation.status == "prepared":
+                try:
+                    self._api.check_write(
+                        scope, security, tags=payload["tags"],
+                        system_metadata=payload["system_metadata"],
+                    )
+                except PermissionDeniedError:
+                    self._turns.update_operation(
+                        operation.local_op_id, status="rejected", request=None,
+                    )
+                    raise
+            write_security, scope = destination
         operation_id = operation.event_id
         if operation.status != "prepared":
             collective_sources = (
@@ -1139,7 +1224,7 @@ class HookService:
                     next_actions=["inspect the team memory before taking any manual action"],
                 )
             receipt = self._api.operation_receipt(
-                operation_id, scope, security=security,
+                operation_id, scope, security=write_security,
             ) if self._api.supports_operation_receipt() else None
             result = None
             if receipt is not None:
@@ -1157,7 +1242,7 @@ class HookService:
             if verb == "batch_add":
                 result = self._api.batch_add(
                     [BatchWriteItem(**item) for item in payload["items"]],
-                    scope, security=security, operation_id=operation_id,
+                    scope, security=write_security, operation_id=operation_id,
                     system_metadata=payload["system_metadata"], tags=payload["tags"],
                 )
             else:
@@ -1194,9 +1279,20 @@ class HookService:
             units, complete = result, True
         refs = [_jsonable(MemoryRef.of(unit)) for unit in units]
         status = "committed" if complete else "unconfirmed"
+        receipt = {"operation_id": operation.event_id, "refs": refs, "status": status}
+        frozen = operation.request or {}
+        if complete and frozen.get("experience"):
+            # Persist the ordinary receipt and remaining work together. Recovery
+            # can now finish the experience even if the process exits during add.
+            pending = self._turns.update_operation(
+                operation.local_op_id, status="experience_pending", receipt=receipt,
+                request={"scope": frozen["scope"], "experience": frozen["experience"]},
+            )
+            if pending is not None:
+                return self._advance_experience(security, pending)
         self._turns.update_operation(
             operation.local_op_id, status=status,
-            receipt={"operation_id": operation.event_id, "refs": refs, "status": status},
+            receipt=receipt,
             **({"request": None} if complete else {}),
         )
         visible, operation_id = self._echo(security, refs, operation.event_id)
@@ -1204,6 +1300,68 @@ class HookService:
             status, local_op_id=operation.local_op_id, event_id=operation.event_id,
             refs=visible, operation_id=operation_id,
             reason="" if complete else "ordinary batch contains unsuccessful items",
+        )
+
+    def _matches_experience_source(self, operation: Operation, frozen: dict) -> bool:
+        policy = self._policy
+        if policy.capture != "all" or operation.actor != self._actor():
+            return False
+        if operation.install_id != policy.install_id:
+            return False
+        if operation.key.connector != policy.connector_id or frozen["scope"]["org"] != policy.org:
+            return False
+        source = frozen["experience"]["system_metadata"]["source_app"]
+        return operation.key.project in policy.projects and source == policy.host
+
+    def _advance_experience(self, security, operation: Operation) -> CaptureResult:
+        """Retry only the supplementary write under the ordinary operation lock."""
+        frozen = operation.request or {}
+        receipt = dict(operation.receipt or {})
+        write = frozen.get("experience")
+        attempts = frozen.get("attempts", 0)
+        outcome = "stopped"
+        active = write and operation.request_expires_at > time.time()
+        if active and self._matches_experience_source(operation, frozen):
+            scope = Scope(**frozen["scope"])
+            op_id = f"{operation.event_id}-experience"
+            try:
+                self._turns.update_operation(
+                    operation.local_op_id, request={**frozen, "attempts": attempts + 1},
+                )
+                previous = None
+                if attempts and self._api.supports_operation_receipt():
+                    previous = self._api.operation_receipt(op_id, scope, security=security)
+                if previous is None:
+                    if attempts >= _EXPERIENCE_ATTEMPTS:
+                        raise ValidationError("experience retry limit reached")
+                    units = self._api.add(
+                        scope=scope, security=security, operation_id=op_id, **write,
+                    )
+                else:
+                    units = previous.units
+                outcome = "committed"
+                receipt["experience_id"] = write["system_metadata"]["trajectory_id"]
+                receipt["experience_org"] = scope.org
+                receipt["experience_output"] = bool(units)
+            except (PermissionDeniedError, ValidationError) as exc:
+                logger.warning(
+                    "Hook experience stopped (%s)", type(exc).__name__,
+                )
+            except Exception as exc:  # ordinary capture is already committed
+                outcome = "pending" if attempts + 1 < _EXPERIENCE_ATTEMPTS else "failed"
+                logger.warning(
+                    "Hook experience %s (%s)", outcome, type(exc).__name__,
+                )
+        if outcome != "pending":
+            self._turns.update_operation(
+                operation.local_op_id, status="committed", request=None,
+                receipt={**receipt, "experience_status": outcome},
+            )
+        refs, operation_id = self._echo(security, receipt["refs"], operation.event_id)
+        return CaptureResult(
+            "committed", local_op_id=operation.local_op_id, event_id=operation.event_id,
+            refs=refs, operation_id=operation_id,
+            reason="" if outcome == "committed" else f"experience extraction {outcome}",
         )
 
     def _advance_locked(self, security, operation: Operation) -> CaptureResult:

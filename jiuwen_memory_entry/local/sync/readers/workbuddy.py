@@ -24,6 +24,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     finish_scan,
     markdown_items,
     older_than,
+    scan_jsonl_sessions,
     scan_markdown,
 )
 
@@ -232,6 +233,14 @@ class WorkBuddyReader:
     ) -> ScanResult:
         result = ScanResult()
         for root in access.roots:
+            if types & {"session_turn", "trajectory"}:
+                from .trajectory import session_items
+
+                scan_jsonl_sessions(
+                    access, root, (root / "projects").rglob("*.jsonl"), result=result,
+                    types=types, since=since, limit=limit,
+                    read=partial(session_items, host=self.host),
+                )
             for path, kind in _files(root, access=access, result=result):
                 if kind not in types or not path.is_file():
                     continue

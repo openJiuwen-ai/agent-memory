@@ -49,6 +49,7 @@ def test_local_mode_reads_install_token_and_port(tmp_path, monkeypatch):
     assert local.base_url == "http://127.0.0.1:4321"
     assert local.token == "token-x"
     assert local.default_scope == {"org": "local", "space": "project-x"}
+    assert local.experience_scope == {**local.default_scope, "agent": "codex-x"}
     client.close()
 
 

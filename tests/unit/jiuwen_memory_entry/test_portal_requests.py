@@ -7,6 +7,8 @@ import pytest
 from jiuwen_memory.api import (
     PERSONAL_PROJECT_SPACE,
     Credentials,
+    JobInfo,
+    JobStatus,
     RateLimitedError,
     Scope,
     Surface,
@@ -32,6 +34,29 @@ def test_portal_rate_limit_errors_use_the_fixed_public_response(error, kind):
 
     assert status == 429
     assert body == {"error": kind, "message": "too many requests", "retryable": True}
+
+
+def test_only_successful_new_skills_expose_the_host_directory():
+    job = JobInfo(status=JobStatus.SUCCEEDED, detail={
+        "experience_counts": {"skills_created": 2}, "skill_directory": "untrusted",
+    })
+    activity = {"latest": {"job": job, "at": "2026-12-25", "automatic": False}}
+    security = Mock(auth=Mock(actor=Scope(org="local", user="alice")))
+
+    def read():
+        return invoke_browser_api(
+            Mock(), "experience_activity", {}, security=security, experience_space="project",
+            experience_dreaming=Mock(return_value=activity),
+        )
+
+    assert "skill_directory" not in read(), "任务明细不能指定本地目录"
+    activity["skill_directory"] = "/local/skills/distilled"
+    assert read()["skill_directory"] == activity["skill_directory"]
+    job.status = JobStatus.FAILED
+    assert "skill_directory" not in read()
+    job.status = JobStatus.SUCCEEDED
+    job.detail["experience_counts"].clear()
+    assert "skill_directory" not in read()
 
 
 def test_project_bound_portal_search_uses_the_verified_space():

@@ -21,6 +21,31 @@ from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("drafts_only", [True, False], ids=["local", "personal-http"])
+@pytest.mark.parametrize(("override", "expected"), [(None, True), (False, False), (True, True)])
+def test_document_experience_skill_policy(tmp_path, drafts_only, override, expected):
+    from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _agent_default_config
+    from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
+        configure_document_pipelines,
+        configure_local_experience,
+    )
+
+    memory = _agent_default_config()
+    memory["globals"]["write_document"] = True
+    if override is not None:
+        memory["globals"]["experience"] = {"skill": override}
+    memory = configure_document_pipelines(memory)
+    configure_local_experience(memory, tmp_path, drafts_only=drafts_only)
+    policy = memory["globals"]["experience"]
+    assert policy["skill"] is expected
+    assert policy["default_space"] == "own"
+    files = memory["constructor"]["experience"]["params"]["skill_files"]
+    assert files["root"] == str(tmp_path / "skills")
+    assert files.get("drafts_only", False) is drafts_only
+    abstractor = memory["abstractor"]["experience_skill"]["params"]
+    assert abstractor.get("drafts_only", False) is drafts_only
+
+
 def test_local_task_tool_exposes_completion_to_the_host():
     request = _LOCAL_TASK_TOOL["parameters"]["properties"]["request"]
     assert set(request["properties"]["operation"]["enum"]) == {
@@ -382,8 +407,15 @@ def test_explicit_event_id_wins():
     asyncio.run(
         client.prefetch_local("q", project="p", duty="general", top_k=10, event_id="evt")
     )
-    asyncio.run(client.sync_turn_local("u", "a", event_id="other"))
-    assert client._service.calls[-1][1]["turn_id"] == "other"
+    activities = [
+        {"type": "tool_call", "tool_call_id": "a", "tool_name": "run",
+         "tool_result_preview": "verified"},
+        {"type": "tool_call", "tool_call_id": "b", "tool_name": "test"},
+    ]
+    asyncio.run(client.sync_turn_local("run", "done", event_id="other", activities=activities))
+    payload = client._service.calls[-1][1]
+    assert payload["turn_id"] == "other"
+    assert [(s["tool"], s["result"]) for s in payload["steps"]] == [("run", "verified")]
 
 
 def test_scene_turn_without_a_session_id_uses_the_install_id():

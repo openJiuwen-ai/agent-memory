@@ -14,6 +14,7 @@ async function cancelWhilePreparing(stage) {
       this.tag = tag; this.children = []; this.events = {}; this.value = '';
       this.classList = {add(){}, remove(){}}; elements.push(this);
     }
+    get options() { return this.children.filter(child=>child.tag==='option'); }
     append(...items) {for(const item of items){item.remove?.();item.parentElement=this;this.children.push(item);}}
     prepend(item){this.insertBefore(item,this.children[0]||null);}
     remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(item=>item!==this);this.parentElement=null;}}

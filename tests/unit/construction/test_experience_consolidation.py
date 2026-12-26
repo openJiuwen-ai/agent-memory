@@ -1,7 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """New-entry gating for EXPERIENCE_CONSOLIDATE, independent of scheduling."""
 
+import json
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -20,12 +22,20 @@ from jiuwen_memory.construction.base import OperatorType
 from jiuwen_memory.construction.curator import CurateOutcome, Curator
 from jiuwen_memory.construction.evolver import EvolveMode
 from jiuwen_memory.construction.experience_consolidation import (
+    MERGE_PROGRESS_KEY,
     PROGRESS_KEY,
     ExperienceConsolidationProgress,
 )
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from tests.support.whitebox import private, set_private
-from tests.unit.construction.test_experience_curator import _make_curator, _make_evolver
+from tests.unit.construction import test_skill_abstractor as skills
+from tests.unit.construction.test_experience_curator import (
+    ScriptedLLM,
+    TagEmbedder,
+    _make_curator,
+    _make_evolver,
+    _verdict,
+)
 
 pytestmark = pytest.mark.unit
 SCOPE = Scope(org="acme", space="project-a")
@@ -37,6 +47,206 @@ def entry(name, scope=None, tier=MemoryTier.SEMANTIC):
         segments=[Segment(content="reusable lesson")],
         system_metadata={"memory_type": "experience", "category": "other"},
     )
+
+
+def _lesson(name, tag="clusterA"):
+    unit = entry(name)
+    unit.segments[0].content = f"{tag} {name}"
+    return unit
+
+
+def _review_evolver(responses, **options):
+    llm = ScriptedLLM(responses)
+    embedder = TagEmbedder()
+    curator, builder, _store = _make_curator(
+        llm=llm, embedder=embedder, max_attempts=1, retry_backoff_ms=0, **options,
+    )
+    return _make_evolver(curator), llm, embedder, builder
+
+
+def _judgments(llm):
+    return [
+        [json.loads(line)["id"] for line in messages[-1].content.splitlines()]
+        for messages, _options in llm.calls
+    ]
+
+
+def test_new_entry_compares_with_old_and_retirement_still_checks_every_entry():
+    evolver, llm, embedder, builder = _review_evolver([_verdict()] * 3, cluster_size_limit=2)
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    old = [_lesson("a"), _lesson("b"), _lesson("c", "clusterB"), _lesson("d", "clusterB")]
+    other = _lesson("other")
+    other.system_metadata["category"] = "deploy"
+    evolver.evolve([*old, other], mode)
+    assert _judgments(llm) == [["a", "b"], ["c", "d"]]
+    old[-1].temporal.t_ingest = datetime.now(UTC) - timedelta(days=100)
+    embedder.calls.clear()
+    evolver.evolve([*old, other, _lesson("new")], mode)
+    assert _judgments(llm)[2:] == [["new", "a"]], "旧组已满也要给新增条目保留比较机会"
+    assert embedder.calls == [["clusterA new", "clusterA a", "clusterA b", "clusterB c"]]
+    assert [u.id for batch, _mode in builder.removed for u in batch] == ["d"]
+    assert {u.id for u in private(evolver, "_abstractor").calls[-1]} == {
+        "a", "b", "c", "new", "other",
+    }
+
+
+def test_retry_preserves_original_failed_group_after_restart_and_reordering(tmp_path):
+    path = str(tmp_path / "merge.sqlite")
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    units = [_lesson(name) for name in "abcde"] + [_lesson("single", "clusterB")]
+    first, llm, _, _ = _review_evolver([_verdict(), "broken"], cluster_size_limit=3)
+    store = SQLiteKVStore(path)
+    set_private(first, "_message_store", store)
+    try:
+        first.evolve(units, mode)
+        assert _judgments(llm) == [["a", "b", "c"], ["d", "e"]]
+        with pytest.raises(NotFoundError):
+            store.get(SCOPE, PROGRESS_KEY)
+        receipt = json.loads(store.get(SCOPE, MERGE_PROGRESS_KEY))
+        assert receipt["reviewed"] == ["a", "b", "c", "single"]
+        assert receipt["pending"] == [["d", "e"]]
+    finally:
+        store.close()
+
+    later, llm, embedder, _ = _review_evolver([_verdict()], cluster_size_limit=3)
+    reopened = SQLiteKVStore(path)
+    set_private(later, "_message_store", reopened)
+    try:
+        later.evolve(list(reversed(units)), mode)
+        later.evolve(units, mode)
+        assert _judgments(llm) == [["d", "e"]], "同类别的成功组不能被塞进重试组"
+        assert not embedder.calls
+        assert ExperienceConsolidationProgress(reopened).load(SCOPE).entry_ids == {
+            unit.id for unit in units
+        }
+        with pytest.raises(NotFoundError):
+            reopened.get(SCOPE, MERGE_PROGRESS_KEY)
+    finally:
+        reopened.close()
+
+
+def test_retry_does_not_advance_when_model_unavailable_or_embeddings_missing(monkeypatch):
+    evolver, llm, embedder, _ = _review_evolver(["broken", _verdict()])
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    units = [_lesson("a"), _lesson("b")]
+    store = private(evolver, "_message_store")
+    with monkeypatch.context() as patch:
+        patch.setattr(embedder, "embed", lambda _texts: [[1.0]])
+        assert evolver.evolve(units, mode).experience_counts["incomplete"] == 1
+    assert not llm.calls
+    assert evolver.evolve(units, mode).experience_counts["incomplete"] == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(private(evolver, "_curator"), "_llm", None)
+        assert evolver.evolve(units, mode).experience_counts["incomplete"] == 1
+    with pytest.raises(NotFoundError):
+        store.get(SCOPE, PROGRESS_KEY)
+    evolver.evolve(units, mode)
+    assert _judgments(llm) == [["a", "b"], ["a", "b"]]
+    assert ExperienceConsolidationProgress(store).load(SCOPE).entry_ids == {"a", "b"}
+
+
+def test_retry_includes_late_arrival_and_does_not_rejudge_merge_product():
+    merged = _verdict(merges=[{"ids": ["a", "b"], "content": "clusterA merged"}])
+    evolver, llm, _, builder = _review_evolver([merged, "broken", _verdict(), _verdict()])
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    old = [_lesson("old"), _lesson("peer", "clusterB"), _lesson("c", "clusterC")]
+    evolver.evolve(old, mode)
+    store = private(evolver, "_message_store")
+    progress = ExperienceConsolidationProgress(store)
+    before = progress.load(SCOPE)
+    failed = _lesson("failed", "clusterB")
+    evolver.evolve([*old, _lesson("a"), _lesson("b"), failed], mode)
+    assert progress.load(SCOPE) == before
+    product = next(u for batch, _mode in builder.built for u in batch if u.provenance == ["a", "b"])
+    assert product.id in json.loads(store.get(SCOPE, MERGE_PROGRESS_KEY))["reviewed"]
+    late = _lesson("late", "clusterC")
+    evolver.evolve([*old, product, failed, late], mode)
+    assert _judgments(llm)[2:] == [["failed", "peer"], ["late", "c"]]
+    assert {late.id, product.id, failed.id} <= progress.load(SCOPE).entry_ids
+
+
+@pytest.mark.parametrize("stage", ["abstractor", "progress"])
+def test_failed_final_stage_retries_without_rejudging_or_skipping_late_input(monkeypatch, stage):
+    evolver, llm, _, _ = _review_evolver([_verdict(), _verdict()])
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    store = private(evolver, "_message_store")
+    progress = ExperienceConsolidationProgress(store)
+    units = [_lesson("a"), _lesson("b"), _lesson("old", "clusterB")]
+    late = _lesson("late", "clusterB")
+
+    def fail(*_args):
+        units.append(late)
+        raise TimeoutError("late failure")
+
+    with monkeypatch.context() as patch:
+        if stage == "abstractor":
+            patch.setattr(private(evolver, "_abstractor"), "abstract", fail)
+        else:
+            patch.setattr(ExperienceConsolidationProgress, "save", fail)
+        with pytest.raises(TimeoutError):
+            evolver.evolve(list(units), mode)
+    assert not progress.load(SCOPE).entry_ids
+    assert late.id not in json.loads(store.get(SCOPE, MERGE_PROGRESS_KEY))["reviewed"]
+    evolver.evolve(units, mode)
+    assert _judgments(llm) == [["a", "b"], ["late", "old"]]
+    assert progress.load(SCOPE).entry_ids == {unit.id for unit in units}
+
+
+def test_failure_retries_after_last_new_entry_was_retired(monkeypatch):
+    evolver, llm, _, _ = _review_evolver([_verdict()])
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    old = [_lesson("a"), _lesson("b")]
+    evolver.evolve(old, mode)
+    abstractor = private(evolver, "_abstractor")
+
+    def fail(_units):
+        raise TimeoutError("failed after retirement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(abstractor, "abstract", fail)
+        with pytest.raises(TimeoutError):
+            evolver.evolve([*old, entry("incomplete", tier=MemoryTier.PROCEDURAL)], mode)
+    evolver.evolve(old, mode)
+    evolver.evolve(old, mode)
+    assert len(abstractor.calls) == 2, "新条目已退休也不能跳过未完成的后续阶段"
+    assert _judgments(llm) == [["a", "b"]]
+
+
+def test_skill_generation_failure_defers_progress_but_valid_empty_result_completes():
+    evolver, llm, _, _ = _review_evolver([_verdict()])
+    store = private(evolver, "_message_store")
+    units = skills._seed_qualifying_group(store, UtilityStore(store))
+    for unit in units:
+        unit.system_metadata["memory_type"] = "experience"
+    generation = skills.ScriptedLLM(["invalid-json", "{}"])
+    skill = skills._make_abstractor(
+        store, llm=generation, embedder=skills.TagEmbedder(), max_attempts=1,
+    )
+    set_private(evolver, "_abstractor", skill)
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    first = evolver.evolve(units, mode)
+    assert first.experience_counts["incomplete"] == 1
+    with pytest.raises(NotFoundError):
+        store.get(units[0].scope, PROGRESS_KEY)
+    second = evolver.evolve(units, mode)
+    assert not second.experience_counts.get("incomplete")
+    assert not evolver.evolve(units, mode).experience_counts
+    assert len(generation.calls) == 2 and len(llm.calls) == 1
+
+
+def test_harmful_event_runs_maintenance_without_rejudging_old_clusters():
+    evolver, llm, embedder, _ = _review_evolver([_verdict()])
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    units = [_lesson("a"), _lesson("b")]
+    evolver.evolve(units, mode)
+    store = private(evolver, "_message_store")
+    UtilityStore(store).write_attribution_event(
+        SCOPE, "a", "alice", "task", 0, AttributionEvent(verdict=ATTR_HARMFUL),
+    )
+    evolver.evolve(units, mode)
+    assert len(private(evolver, "_abstractor").calls) == 2
+    assert ExperienceConsolidationProgress(store).load(SCOPE).harmful_events
+    assert len(embedder.calls) == len(llm.calls) == 1
 
 
 class RecordingCurator(Curator):
@@ -231,9 +441,10 @@ def test_plain_consolidate_keeps_its_existing_behavior():
         private(evolver, "_message_store").get(SCOPE, PROGRESS_KEY)
 
 
-def test_corrupt_progress_is_reported_not_silently_overwritten():
+@pytest.mark.parametrize("key", [PROGRESS_KEY, MERGE_PROGRESS_KEY])
+def test_corrupt_progress_is_reported_not_silently_overwritten(key):
     evolver = _make_evolver(RecordingCurator())
-    private(evolver, "_message_store").insert(SCOPE, PROGRESS_KEY, b"invalid-json")
+    private(evolver, "_message_store").insert(SCOPE, key, b"invalid-json")
     with pytest.raises(ValidationError, match="progress"):
         evolver.evolve([entry("new")], EvolveMode.EXPERIENCE_CONSOLIDATE)
 

@@ -5,10 +5,12 @@ import json
 import re
 from collections.abc import Callable, Sequence
 
+from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import ChatMessage
 from jiuwen_memory.config.context import ComponentConfig
+from jiuwen_memory.construction.common import consolidation_token_budget, input_token_count
 from jiuwen_memory.construction.llm_retry import ReplyCheck, call_llm_with_retry
 from jiuwen_memory.construction.profile_merge import ProfileMerge, ProfileMergeProducer
 
@@ -96,12 +98,14 @@ _SYSTEM = """# 任务
 # 输出
 
 只输出完整 Markdown 正文。使用自然中文，需要称呼用户时用“你”。只写连贯的短段落，
-保留具体且准确的措辞。
+保留具体且准确的措辞。每批合并后的画像全文控制在 5000 字以内，信息少时写短些，无需凑字数。
+已有画像或合并后的内容过长时，合并重复表述，精简事例和过程细节，保留用户明确确认的要求及适用条件。
+
 有正文时可在最后单独附一行 Markdown 注释，格式为 <!-- keywords: 主题一 | 主题二 -->。
 从整份画像中提炼最多六个能独立理解的短词组，优先长期方向、稳定偏好和代表性工具。
 合并同义词，避免句子片段、孤立数字和临时细节。没有合适的词就省略注释。
 
-已有画像沿用旧结构时，将仍有效的内容归入上述四章。已有画像已符合章节和段落要求且没有实质变化时，
+已有画像沿用旧结构时，将仍有效的内容归入上述四章。已有画像符合章节、段落和字数要求且没有实质变化时，
 原样返回已有正文。确认四章都没有可保留内容时，只输出一句“暂无已确认的个人记忆。”，不加标题。
 """
 
@@ -111,8 +115,9 @@ _PROFILE_HEADINGS = tuple(line for line in _SYSTEM.splitlines() if line.startswi
 class LLMProfileMerge(ProfileMerge):
     """Apply the default profile prompt to a batch of evidence."""
 
-    def __init__(self, llm: Callable[[], LLM]) -> None:
+    def __init__(self, llm: Callable[[], LLM], *, max_tokens: int | None = None) -> None:
         self._llm = llm
+        self._max_tokens = consolidation_token_budget(max_tokens)
 
     def needs_refresh(self, current_profile: str) -> bool:
         body = current_profile.strip()
@@ -135,8 +140,18 @@ class LLMProfileMerge(ProfileMerge):
                 ensure_ascii=False,
             )),
         ]
+        model = self._llm()
+        limit = self._max_tokens
+        window = getattr(model, "context_window", None)
+        if type(window) is int and window > 0:
+            # Profile batches are sized in characters and also include the previous profile.
+            used = sum(input_token_count(model, message.content) for message in messages) + 64
+            limit = min(limit, window // 2, window - used)
+            if limit < 1:
+                raise ValidationError("Profile input exceeds the model context window")
         return call_llm_with_retry(
-            self._llm().chat, messages, max_attempts=2, backoff_ms=250, logger=logger,
+            model.chat, messages, max_attempts=2, backoff_ms=250, logger=logger,
+            max_tokens=limit,
             label="user_profile", reply_check=ReplyCheck(str.strip, "personal", len(new_memories)),
         )
 
@@ -144,7 +159,8 @@ class LLMProfileMerge(ProfileMerge):
 @ProfileMergeProducer.register("llm")
 def _build(config: ComponentConfig) -> LLMProfileMerge:
     reference = config.params.get("llm", "default")
+    max_tokens = config.get("consolidation_max_tokens")
     if isinstance(reference, str):
-        return LLMProfileMerge(LlmProducer.bind_named(reference, config.ctx))
+        return LLMProfileMerge(LlmProducer.bind_named(reference, config.ctx), max_tokens=max_tokens)
     model = LlmProducer.dep(config)
-    return LLMProfileMerge(lambda: model)
+    return LLMProfileMerge(lambda: model, max_tokens=max_tokens)

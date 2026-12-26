@@ -24,14 +24,22 @@ def _response(content):
     return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
 
 
+@pytest.fixture(scope="module")
+def experience_llm():
+    llm = OpenAILLM(model_name="test-model", api_key="test-key", default_max_tokens=8192)
+    try:
+        yield llm
+    finally:
+        llm.close()
+
+
 @pytest.fixture(name="operator_call", params=["extract", "appraise", "curate"])
-def fixture_operator_call(request):
-    """真实算子与适配器，仅替换网络返回值。"""
-    llm = OpenAILLM(model_name="test-model", api_key="test-key")
+def fixture_operator_call(request, experience_llm, monkeypatch):
+    """真实算子与适配器，每个用例独立替换网络返回值。"""
     create = MagicMock()
-    llm.client.chat.completions.create = create
+    monkeypatch.setattr(experience_llm.client.chat.completions, "create", create)
     kv = InMemoryKVStore()
-    options = {"llm": llm, "retry_backoff_ms": 0}
+    options = {"llm": experience_llm, "retry_backoff_ms": 0}
     if request.param == "curate":
         operator = ExperienceCurator(MagicMock(spec=IndexBuilder), UtilityStore(kv), **options)
     elif request.param == "appraise":
@@ -40,10 +48,7 @@ def fixture_operator_call(request):
         )
     else:
         operator = ExperienceExtractor(kv=kv, experience=ExperienceConfig(), **options)
-    try:
-        yield request.param, private(operator, "_call_llm"), create
-    finally:
-        llm.close()
+    return request.param, private(operator, "_call_llm"), create
 
 
 @pytest.mark.parametrize("content", [None, "", " \n\t"])
@@ -75,10 +80,12 @@ def test_empty_choices_is_never_an_empty_result(operator_call):
     (["{}"], 1),
 ])
 def test_json_parsing_still_retries_and_recovers(operator_call, responses, calls):
-    _, call, create = operator_call
+    operation, call, create = operator_call
     create.side_effect = [_response(content) for content in responses]
     assert call("system", "trajectory") == {}, "无效 JSON 后的合法对象可以正常返回"
     assert create.call_count == calls, "调用和解析只使用一层重试"
+    expected = 16384 if operation == "curate" else 4096
+    assert all(c.kwargs["max_tokens"] == expected for c in create.call_args_list)
 
 
 @pytest.mark.parametrize("responses", [

@@ -6,7 +6,7 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
 
@@ -161,7 +161,8 @@ Portal 普通模型设置仅展示和提交 target、llm_model、llm_base_url、
 
 - target、llm_model、llm_base_url、llm_api_key；
 - llm_temperature、llm_max_tokens、llm_timeout、llm_max_retries；
-- OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`（默认 32768）。长期摘要输出预留取模型上限（缺失时 4096）、16384 和窗口一半的最小值。降低上限时同步限制该次请求的 max_tokens，不修改共享模型配置。
+- OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`（默认 32768）。
+- 内置长期摘要和用户画像合并按组件 `params.consolidation_max_tokens`、`globals.consolidation_max_tokens`、默认值 16384 的顺序选择输出上限。该值须为正整数。长期摘要最多预留窗口的一半，并按预留量组批。模型声明窗口时，画像输出同时受窗口一半及扣除输入和消息封装后的剩余容量限制。两者将实际额度作为请求的 `max_tokens`，不改动共享模型的 `llm_max_tokens`。
 - DashScope 的 enable_thinking。
 
 字段键使用 llm.<name>.target 或 llm.<name>.params.<parameter>。保留实例的配置命名

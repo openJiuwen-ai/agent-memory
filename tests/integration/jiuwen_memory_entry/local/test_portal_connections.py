@@ -319,6 +319,204 @@ def test_service_scan_worker_runs_from_memory_home(tmp_path, monkeypatch):
     assert not host.exists(), "background worker recreated the original working directory"
 
 
+def _write_skill_draft(home, name, project="default", *, tools=None):
+    from jiuwen_memory.common.type_def import MemoryUnit, Segment
+    from jiuwen_memory.construction.abstractor_impl.skill_abstractor import (
+        _GeneratedSkill,
+        _render_skill_md,
+    )
+    from jiuwen_memory.construction.index_builder_impl.skill_file_output import SkillFileOutput
+
+    content = _render_skill_md(
+        _GeneratedSkill(description="校验 CSV", tools=tools or [], steps=["核对列名"]), name,
+    )
+    writer = SkillFileOutput(str(home.data_dir / "skills"), drafts_only=True)
+    writer.write(MemoryUnit(
+        id=name, scope=Scope(org="local", space=project), tags=["draft"],
+        segments=[Segment(content=content)], system_metadata={"skill_name": name},
+    ))
+    return content
+
+
+def _register_swarm(home, actor):
+    target = Installation(
+        f"jiuwenswarm-{actor.user}", "jiuwenswarm", actor.user, actor, "default",
+        state=STATE_CONNECTED,
+    )
+    _write_record(home, target)
+    token = step_token(home, target)
+    step_connector(home, target)
+    return target, token
+
+
+def _swarm_portal(home, discovery, target):
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm"))
+    return browser
+
+
+def test_portal_experience_consolidation_is_separate_and_space_bound(service, tmp_path):
+    from base64 import b64decode
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from jiuwen_memory.control.engine_impl.dreaming_registry import DreamingRegistry
+    from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+
+    home, discovery = service
+    reader = Scope(org="local", user="experience-viewer")
+    give_test_clients_membership(home, discovery, reader=reader, reader_role="viewer")
+
+    source, _ = _register_swarm(home, reader)
+    owner, token = _register_swarm(home, Scope(org="local", user="fixture-owner"))
+    client = ServiceClient(discovery, token)
+    client.reload()
+    _wait_for_service(client, {"org": "local", "space": "default"})
+    viewer = _swarm_portal(home, discovery, source)
+    # This space reserves direct experience listing and consolidation for editors.
+    assert viewer.call("experience_list", {})[0] == 403
+    assert viewer.call("experience_consolidate", {})[0] == 403
+    assert viewer.call("experience_activity", {})[0] == 403
+
+    browser = _swarm_portal(home, discovery, owner)
+    status, data = browser.call("experience_list", {})
+    assert status == 200, data
+    assert data["dreaming"] == {"status": "idle"}
+    assert data["can_view_skills"]
+    assert browser.call("experience_skills", {})[1]["items"] == []
+    _write_skill_draft(home, "hidden", "elsewhere")
+    content = _write_skill_draft(home, "csv-check")
+    assert viewer.call("experience_skills", {})[0] == 403
+    assert viewer.call("experience_skill", {"name": "csv-check"})[0] == 403
+    assert viewer.call("experience_skill_install", {
+        "name": "csv-check", "targets": ["codex-test"], "revision": "stale",
+    })[0] == 403
+    assert browser.call("experience_skill", {"name": "hidden"})[0] == 404
+    assert browser.call("experience_skill", {"name": "../csv-check"})[0] == 400
+    listing = browser.call("experience_skills", {"query": "校验", "days": 7})[1]
+    assert listing["count"] == 1
+    status, page = browser.call("experience_skills", {"days": 30, "offset": 1})
+    assert status == 200 and page == {"count": 1, "items": []}
+    for bad_days in (True, "7", -1, 8):
+        assert browser.call("experience_skills", {"days": bad_days})[0] == 400
+    assert [row["name"] for row in listing["items"]] == ["csv-check"]
+    assert set(listing["items"][0]) == {"name", "description", "created_at"}
+    skill = browser.call("experience_skill", {"name": "csv-check"})[1]
+    assert skill["content"] == content
+    assert skill["install_targets"] == []
+    assert browser.call("experience_skill_install", {
+        "name": "hidden", "revision": skill["revision"], "targets": ["codex-test"],
+    })[0] == 404
+    ordinary = Browser(browser.base)
+    code, grant = client.post("/portal/api/launch", {"experience_space": "default"})
+    assert code == 200
+    ordinary.bootstrap(grant["portal_url"])
+    code, preview = ordinary.call("experience_skill", {"name": "csv-check"})
+    assert code == 200 and "install_targets" not in preview
+    assert ordinary.call("experience_skill_install", {
+        "name": "csv-check", "revision": skill["revision"], "targets": ["codex-test"],
+    })[0] == 403
+    with ZipFile(BytesIO(b64decode(skill["zip"]))) as archive:
+        assert archive.namelist() == ["csv-check/SKILL.md"]
+        assert archive.read("csv-check/SKILL.md").decode() == content
+    for verb in ("experience_activity", "experience_consolidate"):
+        assert browser.call(verb, {"space": "another-project"})[0] == 400
+        assert browser.call(verb, {"skill": True})[0] == 400
+    status, job = browser.call("experience_consolidate", {})
+    assert status == 200, job
+    deadline = time.monotonic() + 5
+    while job["status"] in {"pending", "running"} and time.monotonic() < deadline:
+        status, job = browser.call("experience_activity", {})
+        assert status == 200, job
+    assert job["status"] == "succeeded" and not job["automatic"], job
+    assert job["participating"] == job["merged"] == job["retired"] == 0
+    assert browser.call("experience_list", {})[1]["dreaming"] == job
+    status, personal = browser.call("dreaming_activity", {})
+    assert status == 200 and not personal.get("completed"), personal
+
+    database = tmp_path / "documents" / "memory" / ".shadow" / "memory-dreaming.db"
+    assert database.is_file()
+    with closing(SQLiteKVStore(str(database))) as store:
+        schedules = DreamingRegistry(store).load_all()
+    experience = [e for e in schedules if e.mode == "experience_consolidate"]
+    assert len(experience) == 1
+    assert experience[0].scope == Scope(org="local", space="default")
+    assert experience[0].interval == 86_400
+    assert any(e.mode == "memory_consolidate" and e.interval == 14_400 for e in schedules)
+
+
+def test_install_reviewed_skill_to_connected_hosts(workflow_service, tmp_path):
+    from jiuwen_memory_entry.local.scan import _installs
+
+    home, discovery = workflow_service
+    roots = {}
+    for host in ("codex", "hermes", "dsh", "workbuddy"):
+        agent_launcher(tmp_path, host)
+        roots[host] = tmp_path / f"JIUWEN_{host.upper()}_HOME"
+        roots[host].mkdir()
+    (roots["codex"] / "auth.json").write_text("{}", encoding="utf-8")
+    (roots["hermes"] / "config.yaml").write_text("model: offline\n", encoding="utf-8")
+    (roots["workbuddy"] / "settings.json").write_text("{}", encoding="utf-8")
+    for profile in ("desktop", "web"):
+        (roots["dsh"] / "profiles" / profile).mkdir(parents=True)
+    give_test_clients_membership(home, discovery)
+    # Use the regular bridge and skill writers without five unrelated runtime reloads.
+    for installation in _installs(home):
+        if installation.host in roots:
+            step_token(home, installation)
+            local_install.step_hosts(home, replace(installation, hooks=False))
+            _update_record(
+                home, installation, state=STATE_CONNECTED, hooks=False,
+                mcp_check=local_install.VERIFIED,
+            )
+    owner, _ = _register_swarm(home, Scope(org="local", user="fixture-owner"))
+    browser = _swarm_portal(home, discovery, owner)
+    cards = browser.perform("scan")
+    assert all(cards["dsh", profile]["status"] == "connected" for profile in ("desktop", "web"))
+    name = "csv-check"
+    content = _write_skill_draft(home, name, tools=["python"])
+    code, skill = browser.call("experience_skill", {"name": name})
+    assert code == 200, skill
+    targets = {row["host"]: row["target"] for row in skill["install_targets"]}
+    assert targets.keys() == roots.keys() and len(skill["install_targets"]) == 4, cards
+    assert {row["install_status"] for row in skill["install_targets"]} == {"available"}
+    data = {"name": name, "revision": skill["revision"], "targets": list(targets.values())}
+    verb = "experience_skill_install"
+    for forged in ({"path": "elsewhere"}, {"content": "changed"}, {"targets": ["../host"]},
+                   {"targets": []}, {"targets": [targets["hermes"]] * 2}):
+        assert browser.call(verb, {**data, **forged})[0] == 400
+    draft = home.data_dir / "skills" / "distilled" / name / "SKILL.md"
+    original = draft.read_text(encoding="utf-8")
+    draft.write_text(original.replace("tools:", "hooks: {}\ntools:", 1), encoding="utf-8")
+    assert browser.call(verb, data)[0] == 409
+    code, changed = browser.call("experience_skill", {"name": name})
+    assert code == 200 and changed["revision"] != skill["revision"]
+    assert browser.call(verb, {**data, "revision": changed["revision"]})[0] == 400
+    draft.write_text(original, encoding="utf-8")
+    paths = {host: root / "skills" / name / "SKILL.md" for host, root in roots.items()}
+    assert not any(p.exists() for p in paths.values())
+    code, result = browser.call(verb, data)
+    assert code == 200 and result["results"] == dict.fromkeys(data["targets"], "installed"), result
+    for path in paths.values():
+        assert path.read_bytes() == content.encode()
+        assert list(path.parent.iterdir()) == [path]
+    code, installed = browser.call("experience_skill", {"name": name})
+    assert code == 200 and len(installed["install_targets"]) == 4
+    assert {row["install_status"] for row in installed["install_targets"]} == {"already_installed"}
+    paths["hermes"].write_text("local edits", encoding="utf-8")
+    _, reopened = browser.call("experience_skill", {"name": name})
+    states = {row["host"]: row["install_status"] for row in reopened["install_targets"]}
+    assert states == {**dict.fromkeys(roots, "already_installed"), "hermes": "conflict"}
+    browser.perform("disconnect", target=targets["codex"])
+    code, result = browser.call(verb, data)
+    assert code == 200 and result["results"] == {
+        targets["codex"]: "unavailable", targets["hermes"]: "conflict",
+        targets["workbuddy"]: "already_installed", targets["dsh"]: "already_installed",
+    }, result
+    assert paths["codex"].read_bytes() == content.encode()
+    assert paths["hermes"].read_bytes() == b"local edits"
+
+
 def test_operator_portal_manages_memories_from_all_agents(service):
     home, discovery = service
     identities = (
@@ -1114,7 +1312,9 @@ async def _verified_codex_session(launch, stderr):
             async with ClientSession(*streams) as mcp:
                 await mcp.initialize()
                 tools = await mcp.list_tools()
-                assert {"agent_memory_add", "agent_memory_search"} <= {t.name for t in tools.tools}
+                assert {
+                    "agent_memory_add", "agent_memory_search", "agent_memory_submit_experience",
+                } <= {t.name for t in tools.tools}
                 yield mcp
 
 
@@ -1353,6 +1553,11 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
     source.write_text("# Facts\n\n- prefers lemon tea\n", encoding="utf-8")
     config = tmp_path / "portal.yml"
     memory = document_config(tmp_path / "documents") if durable else {}
+    if durable:
+        # Preserve the space owner across restarts, as in Swarm managed HTTP.
+        memory["kv_store"]["default"] = {
+            "target": "sqlite", "params": {"db_path": str(tmp_path / "content.sqlite3")},
+        }
     # The fixture force-stops HTTP, so keep the unrelated Dreaming lease out of the restart.
     memory.setdefault("globals", {})["memory_consolidation"] = {"enabled": False}
     config.write_text(yaml.safe_dump({
@@ -1383,7 +1588,12 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         install_id = card["target"]
         assert browser.agents()["history_import"]
         options = import_request(browser, "options")
+        assert options["source_id"], options
         assert options["roots"] == [str(codex)]
+        assert ("trajectory" in options["types"]) is durable
+        if durable:
+            status, page = browser.call("experience_list", {"source": "codex"})
+            assert status == 200 and page["count"] == 0, page
         selection = {"source_id": options["source_id"], "types": ["fact"]}
         preview = import_request(browser, "preview", **selection)
         assert preview["added"] == 1, preview
@@ -1436,7 +1646,12 @@ def test_http_portal_import_uses_agent_scope_and_reuses_confirmed_results(
         port = urlsplit(browser.base).port
 
     with running_http_portal(config, port=port, reuse_worker=True) as browser:
+        assert browser.agents()["history_import"]
+        assert import_request(browser, "options")["source_id"] == selection["source_id"]
         assert import_request(browser, "status")["job"] == job
+        if durable:
+            status, page = browser.call("experience_list", {"source": "codex"})
+            assert status == 200 and page["count"] == 0, page
         if not durable:
             assert browser.call("list", personal_list(source="codex"))[1]["count"] == 0
             preview = import_request(browser, "preview", **selection)
@@ -1821,7 +2036,7 @@ def test_http_portal_auto_connect_resumes_on_the_same_instance(tmp_path, monkeyp
     assert not default_home.service_config.exists() and live_discovery(default_home) is None
 
 
-def give_test_clients_membership(home, discovery, *, reader=None):
+def give_test_clients_membership(home, discovery, *, reader=None, reader_role="contributor"):
     """An existing project with an owner and explicit members in the real local service."""
     owner = Scope(org="local", user="fixture-owner")
     token = issue_token()
@@ -1836,7 +2051,7 @@ def give_test_clients_membership(home, discovery, *, reader=None):
             code, body = client.post("/v1/create_space", {"spec": spec})
             assert code == 200, body
         if reader is not None:
-            member = {"scope": asdict(reader), "content_role": "contributor"}
+            member = {"scope": asdict(reader), "content_role": reader_role}
             code, body = client.post("/v1/add_space_member", {**project, "member": member})
             assert code == 200, body
         for result in probe_all(ScanGrant(allowed=True)).results:
@@ -1981,6 +2196,7 @@ def test_operator_connects_and_disconnects_in_one_browser_session(
     cards = browser.perform("connect", target=cards["codex", ""]["target"])
     install_id = cards["codex", ""]["target"]
     assert cards["codex", ""]["status"] == "connected"
+    assert not browser.agents().get("history_import")
     assert cards["hermes", "work"]["status"] == "available"
     assert not load_scan_grant(home).allowed
     assert {"UserPromptSubmit", "Stop"} <= json.loads((codex / "hooks.json").read_bytes())[
@@ -2232,8 +2448,13 @@ def test_bound_swarm_capture_reaches_project_documents_and_portal(
         ]
 
 
-def test_operator_portal_can_bind_an_installation_without_elevating_its_role(service):
+@pytest.mark.timeout(120)
+def test_operator_portal_can_bind_an_installation_without_elevating_its_role(service, tmp_path):
+    agent_launcher(tmp_path, "codex")
     home, discovery = service
+    codex = tmp_path / "JIUWEN_CODEX_HOME"
+    codex.mkdir()
+    (codex / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
     actor = Scope(org="local", user="workswarm-owner")
     target = Installation(
         "jiuwenswarm-test",
@@ -2245,6 +2466,7 @@ def test_operator_portal_can_bind_an_installation_without_elevating_its_role(ser
     )
     _write_record(home, target)
     token = step_token(home, target)
+    step_connector(home, target)
     give_test_clients_membership(home, discovery, reader=actor)
     marker = f"WorkSwarm operator target {uuid4()}"
     status, result = ServiceClient(discovery, token).post(
@@ -2274,6 +2496,14 @@ def test_operator_portal_can_bind_an_installation_without_elevating_its_role(ser
     code, page = browser.call("list", personal_list())
     assert code == 200, page
     assert marker in json.dumps(page)
+
+    # A connection made here inherits the ordinary-memory owner until disconnected.
+    cards = browser.perform("scan")
+    cards = browser.perform("connect", target=cards["codex", ""]["target"])
+    install_id = cards["codex", ""]["target"]
+    assert _load_install(home, install_id).ordinary_owner_id == target.install_id
+    browser.perform("disconnect", target=install_id)
+    assert not _load_install(home, install_id).ordinary_owner_id
 
     standalone = Browser(f"http://127.0.0.1:{discovery.port}")
     standalone.bootstrap(operator_url(home))
@@ -2715,11 +2945,12 @@ def test_operator_and_background_scan_use_native_homes(
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("host, edition, writable", [
-    ("codex", "", True), ("workbuddy", "community", True), ("codex", "", False),
+@pytest.mark.parametrize("host, edition, writable, reader_role", [
+    ("codex", "", True, "contributor"), ("workbuddy", "community", True, "contributor"),
+    ("codex", "", False, "contributor"), ("codex", "", True, "editor"),
 ])
 def test_operator_portal_imports_history_into_the_bound_installation(
-    workflow_service, tmp_path, host, edition, writable,
+    workflow_service, tmp_path, host, edition, writable, reader_role,
 ):
     home, discovery = workflow_service
     target = Installation(
@@ -2748,7 +2979,10 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         source = root / "memories" / "facts.md"
     marker = f"local operator import {uuid4()}"
     source.write_text(f"# Facts\n\n- shared {marker}\n", encoding="utf-8")
-    give_test_clients_membership(home, discovery, reader=target.actor if writable else None)
+    give_test_clients_membership(
+        home, discovery, reader=target.actor if writable else None,
+        reader_role=reader_role,
+    )
 
     browser = Browser(f"http://127.0.0.1:{discovery.port}")
     browser.bootstrap(
@@ -2772,6 +3006,13 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     options = import_request("options")
     assert options["roots"] == [str(root)]
     assert "fact" in options["types"]
+    if host == "codex":
+        assert "trajectory" in options["types"]
+        status, experiences = browser.call("experience_list", {"source": "codex"})
+        if reader_role == "editor":
+            assert status == 200 and experiences["count"] == 0, experiences
+        else:
+            assert status == 403, experiences
     selection = {}
     if host == "workbuddy":
         project, = [choice for choice in options["root_choices"] if choice["project"]]
@@ -2805,12 +3046,16 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     assert item["scope"] == {
         "org": "local",
         "space": "default",
-        "user": "",
+        "user": target.actor.user,
         "agent": "",
         "session": "",
     }
     assert item["system_metadata"]["source_app"] == host
     assert item["system_metadata"]["author_principal"] == f"user:{target.actor.user}"
+    repeated = import_request(
+        "preview", source_id=options["source_id"], types=["fact"], **selection,
+    )
+    assert (repeated["already_imported"], repeated["added"]) == (1, 0), repeated
     assert marker in source.read_text(encoding="utf-8")
     assert browser.perform("scan")[host, edition]["status"] == "available"
 
@@ -3145,6 +3390,7 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         reader, "list", personal_list(source="dsh"),
                     )
                     assert code == 200 and rows["count"] == 4, rows
+                    assert all(item["scope"]["user"] == owner.user for item in rows["items"])
         finally:
             model.shutdown()
             thread.join()
@@ -3194,7 +3440,7 @@ def test_operator_import_uses_saved_host_directory_after_service_start(
     assert [os.path.normcase(root) for root in options["roots"]] == [
         os.path.normcase(str(dsh))
     ]
-    assert options["types"] == ["session_turn"]
+    assert options["types"] == ["session_turn", "trajectory"]
 
     desktop = cards["dsh", "desktop"]
     cards = browser.perform("connect", target=desktop["target"])

@@ -2385,6 +2385,7 @@ def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
     )
 
     assert model.chat.call_count == 1
+    assert model.chat.call_args.kwargs["max_tokens"] == 16384, "普通记忆合并默认上限"
     assert result.archived_ids == ["d", "b"]
     assert result.updated_ids == ["a"]
     assert commit.call_count == 2
@@ -2463,11 +2464,12 @@ def test_review_batch_keeps_all_ten_candidates_of_one_seed_in_a_single_call():
         [facts[seed] for seed in candidates],
         {scoped_unit_key(scope, seed): peers for seed, peers in candidates.items()},
         dict.fromkeys((scoped_unit_key(scope, seed) for seed in candidates), "fruit"),
-        Mock(), lambda: None, lambda: model,
+        Mock(), lambda: None, lambda: model, max_tokens=8192,
     )
 
     requests = [json.loads(call.args[0][-1].content) for call in model.chat.call_args_list]
     assert [len(request["pairs"]) for request in requests] == [2, 10]
+    assert [call.kwargs["max_tokens"] for call in model.chat.call_args_list] == [8192, 8192]
     request = requests[1]
     assert {
         request["memories"][pair["older_id"]]["text"] for pair in request["pairs"]

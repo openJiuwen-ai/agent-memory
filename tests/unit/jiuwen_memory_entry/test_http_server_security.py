@@ -1912,6 +1912,9 @@ def test_http_portal_experience_sessions_bind_the_provider_space(http_endpoint, 
         unit(first, "tip", "Check CI output", "dev", tier=MemoryTier.PROCEDURAL),
         unit(first, "fact", "The runtime is local", "environment", tier=MemoryTier.SEMANTIC),
         unit(first, "archived", "Archived CI", "obsolete", lifecycle=LifecycleState.ARCHIVED),
+        unit(first, "merged", "Original CI", "dev", lifecycle=LifecycleState.FORGOTTEN),
+        unit(first, "summary", "Run", "dev", tags=["run-summary"],
+             lifecycle=LifecycleState.FORGOTTEN),
         unit(second, "other", "Other CI", "dev"),
     ]
     skill = MemoryUnit(
@@ -1955,7 +1958,17 @@ def test_http_portal_experience_sessions_bind_the_provider_space(http_endpoint, 
     assert page["categories"] == ["dev", "environment"]
     assert [item["id"] for item in page["items"]] == ["tip"]
     assert first_browser.call("experience_list", {"limit": 1, "offset": 1})[1]["count"] == 2
-    for filters in ({"lifecycle": "forgotten"}, {"project": "unknown"}, {"agent": "other"}):
+    history = {"lifecycle": "forgotten"}
+    assert first_browser.call("experience_list", {"lifecycle": None})[1]["count"] == 4
+    status, past = first_browser.call("experience_list", history)
+    assert status == 200 and [item["id"] for item in past["items"]] == ["merged"]
+    target = {"unit_id": "merged", **history}
+    status, original = first_browser.call("experience_get", target)
+    assert status == 200 and original["content"] == "Original CI" and "feedback" not in original
+    assert second_browser.call("experience_get", target)[0] == 404
+    assert first_browser.call("experience_get", {"unit_id": "summary", **history})[0] == 404
+    assert first_browser.call("experience_rate", {"unit_id": "merged", "choice": "clear"})[0] == 404
+    for filters in ({"lifecycle": "superseded"}, {"project": "unknown"}, {"agent": "other"}):
         assert first_browser.call("experience_list", filters)[1]["count"] == 0
     assert first_browser.call("experience_list", [])[0] == 400
     assert first_browser.call("experience_list", {"scope": {"space": second.space}})[0] == 400

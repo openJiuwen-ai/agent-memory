@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -34,11 +34,20 @@ from jiuwen_memory_entry.local.home import (
     init_home,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
+from jiuwen_memory_entry.local.hosts.skill import (
+    SKILL_NAME,
+    generated_skill_header_valid,
+    install_skill_document,
+    skill_directory,
+    skill_install_status,
+)
 from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     Installation,
     _load_install,
+    _settings_lock,
+    _write_record,
     covered_instances,
     current_mcp_config_matches,
     disconnect,
@@ -238,30 +247,36 @@ def operator_binding(home, security, token_db, write_scope=None) -> OperatorBind
         if not owner.startswith(f"{_OWNER}:"):
             return None
         install_id = owner[len(_OWNER) + 1:]
-        if not _INSTALL_ID.fullmatch(install_id):
-            raise PermissionDeniedError(message="invalid operator install id")
-        install = _load_install(home, install_id)
-        if install is None or install.state != STATE_CONNECTED:
-            raise PermissionDeniedError(message="target installation is disconnected")
-        try:
-            token = (home.installs_dir / install_id / "token").read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise PermissionDeniedError(
-                message="target installation credential is unavailable"
-            ) from exc
-        auth = store.resolve(token)
-        if (
-            auth is None
-            or auth.actor != install.actor
-            or store.install_for_digest(auth.credential_id) != install_id
-        ):
-            raise PermissionDeniedError(message="target installation credential is invalid")
+        binding = _verified_install_binding(home, store, install_id)
+        install = binding.install
     finally:
         store.close()
     if write_scope is not None and (
         write_scope.org != install.actor.org or write_scope.space != install.project
     ):
         raise PermissionDeniedError(message="target installation scope is invalid")
+    return binding
+
+
+def _verified_install_binding(home, store, install_id: str) -> OperatorBinding:
+    if not _INSTALL_ID.fullmatch(install_id):
+        raise PermissionDeniedError(message="invalid operator install id")
+    install = _load_install(home, install_id)
+    if install is None or install.state != STATE_CONNECTED:
+        raise PermissionDeniedError(message="target installation is disconnected")
+    try:
+        token = (home.installs_dir / install_id / "token").read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise PermissionDeniedError(
+            message="target installation credential is unavailable"
+        ) from exc
+    auth = store.resolve(token)
+    if (
+        auth is None
+        or auth.actor != install.actor
+        or store.install_for_digest(auth.credential_id) != install_id
+    ):
+        raise PermissionDeniedError(message="target installation credential is invalid")
     return OperatorBinding(install=install, auth=auth)
 
 
@@ -454,9 +469,78 @@ def run_action(
             issue += f":{outcome.issue}"
         issues.append(issue)
     result = {"snapshot": snapshot, "issues": issues}
+    connected = [
+        o.install_id for o in outcomes if o.state in {"complete", "partial"} and o.install_id
+    ]
+    if connected and http is None:
+        result["connected"] = connected
     if confirmation is not None:
         result["confirmation"] = confirmation
     return result
+
+
+def _ordinary_owner_matches(source, owner) -> bool:
+    """Check the same connected Agent / Swarm user pair at binding and on every write."""
+    if not source or not owner or not source.hooks:
+        return False
+    if source.state != STATE_CONNECTED or owner.state != STATE_CONNECTED:
+        return False
+    if source.host == "jiuwenswarm" or not source.actor.agent or source.actor.user:
+        return False
+    if owner.host != "jiuwenswarm" or not owner.actor.user:
+        return False
+    if owner.actor.agent or owner.actor.session or not source.project:
+        return False
+    return (source.actor.org, source.project) == (owner.actor.org, owner.project)
+
+
+def ordinary_hook_destination(home, token_db, security, policy):
+    """Resolve a server-owned link on every Hook request, including recovery."""
+    from jiuwen_memory.api import LocalTokenStore, Role
+
+    auth = security.auth
+    actor = auth.actor
+    if auth.auth_method != "local_token" or auth.delegation_id or auth.role is not Role.USER:
+        return None
+    if actor.user or not actor.agent or actor.session:
+        return None
+    if policy.host == "jiuwenswarm" or policy.capture != "all" or not policy.fixed_project:
+        return None
+    if actor.org != policy.org or actor.space not in ("", policy.fixed_project):
+        return None
+    source = _load_install(home, policy.install_id)
+    if not source or source.state != STATE_CONNECTED or not source.hooks:
+        return None
+    if source.actor != actor or source.project != policy.fixed_project:
+        return None
+    if not _INSTALL_ID.fullmatch(source.ordinary_owner_id):
+        return None
+    try:
+        with closing(LocalTokenStore(token_db)) as store:
+            binding = _verified_install_binding(home, store, source.ordinary_owner_id)
+    except PermissionDeniedError:
+        return None
+    owner = binding.install
+    if binding.auth.role is not Role.USER or not _ordinary_owner_matches(source, owner):
+        return None
+    if owner.actor.space not in ("", source.project):
+        return None
+    return operator_destination(home, security, token_db, source.actor, binding=binding)
+
+
+def bind_ordinary_owner(home, install_id: str, owner_id: str) -> bool:
+    """Only bind a new, same-project Hook installation to the selected Swarm owner."""
+    if not _INSTALL_ID.fullmatch(install_id) or not _INSTALL_ID.fullmatch(owner_id):
+        return False
+    with _settings_lock(home):
+        source = _load_install(home, install_id)
+        owner = _load_install(home, owner_id)
+        if not _ordinary_owner_matches(source, owner):
+            return False
+        if source.ordinary_owner_id not in ("", owner_id):
+            return False
+        _write_record(home, replace(source, ordinary_owner_id=owner_id))
+        return True
 
 
 class PortalAgentConnections:
@@ -464,10 +548,12 @@ class PortalAgentConnections:
         self, home: MemoryHome, authorize, *,
         operator_homes=False, http: HttpAgentTarget | None = None, before_disconnect=None,
         stopping=None, worker_generation=None, activity=None, child_runner=None,
+        operator_token_db=None,
     ):
         self.home = home
         self.authorize = authorize
         self.operator_homes = operator_homes
+        self._operator_token_db = operator_token_db
         self.http = http
         self._before_disconnect = before_disconnect
         self._stopping = stopping
@@ -559,7 +645,10 @@ class PortalAgentConnections:
                     env[name] = homes[name]
         return env
 
-    def _work(self, action, target, env, replace_confirmed, replacement_token, swarm_restore=False):
+    def _work(
+        self, action, target, env, replace_confirmed, replacement_token,
+        swarm_restore=False, owner_id="",
+    ):
         result = {"issues": ["worker_failed"]}
         transport = [] if self.http is None else [
             str(self.http.port), json.dumps(asdict(self.http.owner)), self.http.host,
@@ -615,6 +704,9 @@ class PortalAgentConnections:
                     detail = read_process_stderr(errors)
                     if detail:
                         logger.warning("Portal Agent %s reported issues, stderr=%s", action, detail)
+                if owner_id:
+                    for install_id in output.get("connected", ()):
+                        bind_ordinary_owner(self.home, install_id, owner_id)
                 result = output
         except subprocess.TimeoutExpired:
             result = {"issues": ["worker_timeout"]}
@@ -660,9 +752,14 @@ class PortalAgentConnections:
                 ):
                     _set_auto_connect(self.home, False, {})
             else:
+                owner_id = ""
+                if action in {"connect", "enable"} and self._operator_token_db is not None:
+                    binding = operator_binding(self.home, security, self._operator_token_db())
+                    if binding and binding.install and binding.install.host == "jiuwenswarm":
+                        owner_id = binding.install.install_id
                 self._start(
                     action, target, payload.get("initialize", False),
-                    replace_confirmed=replace_confirmed,
+                    owner_id=owner_id, replace_confirmed=replace_confirmed,
                     replacement_token=replacement_token,
                     swarm_restore=payload.get("swarm_restore", False),
                 )
@@ -724,6 +821,7 @@ class PortalAgentConnections:
         initialize,
         *,
         scheduled_at=None,
+        owner_id="",
         replace_confirmed=False,
         replacement_token="",
         swarm_restore=False,
@@ -779,7 +877,7 @@ class PortalAgentConnections:
                     replace_confirmed,
                     replacement_token,
                 ),
-                kwargs={"swarm_restore": True} if swarm_restore else {},
+                kwargs={"swarm_restore": swarm_restore, "owner_id": owner_id},
                 name="portal-agent-connections",
                 daemon=True,
             )
@@ -861,6 +959,94 @@ class PortalAgentConnections:
             issues=issues,
             confirmation=confirmation,
         )
+
+    def _skill_destinations(self, scope: Scope):
+        """Resolve connected client cards to the skill libraries recorded at setup."""
+        if self.http is not None or self._operator_token_db is None:
+            return
+        status = self._status()
+        if status["busy"]:
+            return
+        seen = set()
+        for client in status["clients"]:
+            target = client.get("verify_target")
+            if client["status"] != "connected" or not target or not _INSTALL_ID.fullmatch(target):
+                continue
+            install = _load_install(self.home, target)
+            if not install or install.state != STATE_CONNECTED or install.swarm_pending:
+                continue
+            if install.host != client["host"] or HOSTS[install.host].skill_writer is None:
+                continue
+            if (install.actor.org, install.project) != (scope.org, scope.space):
+                continue
+            ref = install_instance_ref(install)
+            if not Path(ref.config_root).is_absolute():
+                continue
+            library = skill_directory(install.host, Path(ref.config_root), ref.profile)
+            if library in seen or not any(
+                entry.get("layer") == "skill"
+                and Path(entry.get("path", "")) == library / SKILL_NAME / "SKILL.md"
+                for entry in install.entries
+            ):
+                continue
+            # DSH Desktop and Web share one library, including when only one is connected.
+            seen.add(library)
+            yield client, install, library
+
+    def skill_targets(self, scope: Scope, item: dict) -> list[dict]:
+        try:
+            return [
+                {
+                    "target": install.install_id, "host": install.host,
+                    "variant": "" if install.host == "dsh" else client["variant"],
+                    "label": client.get("label", ""),
+                    "install_status": skill_install_status(library, item["name"], item["content"]),
+                }
+                for client, install, library in self._skill_destinations(scope)
+            ]
+        except (ConflictError, OSError, ValueError):
+            # A busy or unavailable registry must not block preview and ZIP download.
+            return []
+
+    def install_skill(self, scope: Scope, item: dict, targets: list[str]) -> dict:
+        """Install only the server-read draft. Each target succeeds or fails independently."""
+        from jiuwen_memory.api import LocalTokenStore
+
+        if not generated_skill_header_valid(item):
+            raise ValidationError("Invalid generated skill metadata")
+        if not isinstance(targets, list) or not 1 <= len(targets) <= 64:
+            raise ValidationError("Expected distinct Agent targets")
+        valid = all(isinstance(t, str) and _INSTALL_ID.fullmatch(t) for t in targets)
+        if not valid or len(set(targets)) != len(targets):
+            raise ValidationError("Expected distinct Agent targets")
+        eligible = {
+            record.install_id: (record, directory)
+            for _, record, directory in self._skill_destinations(scope)
+        }
+        results = {}
+        for target in targets:
+            results[target] = "unavailable"
+            if target not in eligible:
+                continue
+            record, directory = eligible[target]
+            try:
+                with (
+                    lock_instances(self.home, covered_instances(record), timeout=0),
+                    closing(LocalTokenStore(self._operator_token_db())) as store,
+                ):
+                    fresh = _verified_install_binding(self.home, store, target).install
+                    if fresh != record or not current_mcp_config_matches(
+                        self.home, fresh, install_instance_ref(fresh),
+                    ):
+                        continue
+                    results[target] = install_skill_document(
+                        directory, item["name"], item["content"],
+                    )
+            except (ConflictError, PermissionDeniedError):
+                continue
+            except (OSError, RuntimeError, ValueError):
+                results[target] = "failed"
+        return {"results": results}
 
 
 if __name__ == "__main__":

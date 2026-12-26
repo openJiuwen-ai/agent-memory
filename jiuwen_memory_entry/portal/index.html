@@ -80,6 +80,13 @@
     .memory-heading-actions { display:flex; align-items:center; gap:12px; }
     .pill-button { min-height:30px; padding:4px 20px; border-radius:999px; border-color:#777; font-size:13px; white-space:nowrap; }
     .pill-button.emphasis:hover { background:#383838; border-color:#383838; }
+    .organize { position:relative; }
+    #organize-toggle::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); }
+    #organize-toggle[aria-expanded=true]::after { transform:translateY(2px) rotate(225deg); }
+    .organize .filter-panel { width:min(320px,calc(100vw - 48px)); padding:6px; }
+    .organize .filter-panel button { display:grid; justify-content:stretch; gap:3px; width:100%; text-align:start; border:0; padding:10px 12px; }
+    .organize .filter-panel button:enabled:is(:hover,:focus-visible) { background:var(--raised); }
+    .organize .filter-panel small { font-size:13px; color:var(--muted); }
     .memory-topics { display:flex; gap:clamp(16px,2.6vw,36px); overflow-x:auto; border-bottom:1px solid #eee; margin-bottom:22px; }
     .memory-topics button { flex:none; background:transparent; border:0; border-bottom:2px solid transparent; border-radius:0; padding:0 0 10px; font-size:15px; white-space:nowrap; }
     .memory-topics button[aria-pressed=true] { border-bottom-color:currentColor; font-weight:600; }
@@ -96,6 +103,7 @@
     .filter-panel { position:absolute; z-index:5; right:0; top:calc(100% + 6px); width:min(310px,100%); padding:15px; border:1px solid #ededed; border-radius:12px; background:var(--surface); box-shadow:0 4px 15px #0002; }
     .filter-panel h3 { margin-bottom:10px; }
     .filter-grid { display:grid; gap:10px; }
+.skill-filters .filter-field:not(#skill-age-field) { display:none; }
     .filter-field { display:grid; grid-template-columns:minmax(78px,1fr) minmax(0,2fr); align-items:center; gap:8px; }
     .filter-field label { margin:0; }
     .filter-field select { padding:4px 6px; }
@@ -511,17 +519,15 @@ ul.portrait-object-list li::before {
       .source-count { grid-column:2; grid-row:1; }
       .source-name { white-space:normal; overflow-wrap:anywhere; }
     }
-.experience-reactions,.experience-rating { display:inline-flex; align-items:center; gap:12px; flex-wrap:wrap; }
-.experience-reactions { font-variant-numeric:tabular-nums; }
+.experience-reactions { display:inline-flex; align-items:center; gap:12px; flex-wrap:wrap; font-variant-numeric:tabular-nums; }
 .experience-reactions .helpful { color:#23694f; }
 .experience-reactions .neutral { color:#596574; }
 .experience-reactions .harmful { color:#984b42; }
-.experience-rating { gap:4px; }
-.experience-rating .rating-choice { border:0; border-radius:999px; background:transparent; color:#545961; display:inline-flex; gap:5px; align-items:center; padding:5px 9px; }
-.experience-rating .rating-choice:hover,.experience-rating .rating-choice[aria-pressed=true] { color:#184d85; background:#e8f0fb; }
-.reaction-icon { font:20px/1 "Segoe UI Symbol",sans-serif; }
 #experience-dialog .dialog-header { align-items:center; padding:16px 24px; border-bottom:1px solid var(--line); }
 #experience-detail { padding:22px clamp(16px,4vw,26px) 28px; }
+#experience-detail > details { margin-top:20px; border-top:1px solid var(--line); padding-top:14px; }
+#experience-detail > details summary { cursor:pointer; font-weight:600; }
+#experience-detail > details pre { padding:12px; border-radius:8px; background:#f4f6f9; }
 .experience-intro { padding-bottom:20px; border-bottom:1px solid var(--line); }
 .experience-byline { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; color:var(--muted); font-size:12px; }
 .experience-category-tag { padding:2px 8px; border-radius:6px; background:#edf3fb; color:#375a80; font-weight:600; }
@@ -532,12 +538,9 @@ ul.portrait-object-list li::before {
 .experience-conditions dd { margin:0; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
 .experience-step { margin:18px 0; padding:14px 16px; border-inline-start:3px solid #83a8d8; border-radius:0 8px 8px 0; background:#f2f6fb; }
 .experience-step .experience-copy { margin:0; }
-#experience-detail > h3:not(.detail-heading),.experience-review h3 { font-size:14px; margin:22px 0 8px; }
+#experience-detail > h3:not(.detail-heading) { font-size:14px; margin:22px 0 8px; }
 .experience-related { display:flex; width:100%; justify-content:space-between; gap:16px; border:0; border-bottom:1px solid #edf0f3; border-radius:0; padding:10px 2px; text-align:start; color:#345a84; overflow-wrap:anywhere; }
 .experience-related::after { content:'›'; color:#728297; }
-.experience-review { margin-top:22px; padding-top:14px; border-top:1px solid var(--line); }
-.experience-review h3 { margin:0 0 6px; }
-.experience-review [role=status]:empty { display:none; }
     .agent-policy { border:1px solid var(--line); border-radius:12px; padding:16px 20px; background:var(--raised); margin-bottom:24px; }
     .agent-policy h2 { font-size:15px; line-height:22px; }
     .agent-policy p { margin:6px 0 0; }
@@ -570,6 +573,16 @@ ul.portrait-object-list li::before {
     .agent-consent-meta:empty { display:none; }
     .agent-import-types { display:grid; gap:12px; }
     .agent-import-choice { display:flex; align-items:center; gap:8px; width:fit-content; }
+    #skill-install-dialog { width:min(480px,calc(100vw - 32px)); }
+    #skill-install-name { overflow-wrap:anywhere; }
+    #skill-install-targets:not(:empty) { margin:16px 0; border:1px solid var(--line); border-radius:10px; }
+    #skill-install-targets label { width:100%; padding:12px 14px; cursor:pointer; overflow-wrap:anywhere; }
+    #skill-install-targets label:has(input:disabled) { cursor:default; }
+    #skill-install-targets label:has(input:enabled):hover { background:var(--raised); }
+    #skill-install-targets label > span:not(.badge) { color:var(--color-text-primary); font-size:14px; }
+    #skill-install-targets label + label { border-top:1px solid var(--line); }
+    #skill-install-targets .source-icon { width:24px; height:24px; }
+    #skill-install-targets .badge { margin-left:auto; flex-shrink:0; }
     .agent-import-paths { max-height:100px; overflow:auto; white-space:pre-line; }
     .agent-import-projects input[type=search] { margin:12px 0 8px; }
     .agent-import-roots { max-height:190px; overflow:auto; margin:8px 0; }
@@ -688,9 +701,22 @@ ul.portrait-object-list li::before {
     <div><h1 id="memory-page-title" data-i18n="memoryLibrary">记忆仓库</h1><p id="memory-page-description" class="muted" data-i18n="allMyMemoriesHint">汇总所有记忆来源，按需筛选与管理。</p></div>
     <div class="memory-heading-actions">
       <button id="refresh" class="quiet toolbar-action" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13a9 9 0 1 0-6 7m6-12v5h-5"/></svg><span data-i18n="refreshOverview">刷新</span></button>
-      <button id="run-dreaming" class="pill-button" type="button" hidden data-i18n="dreamingRun">闲时整理</button>
+      <div id="organize" class="organize" hidden>
+        <button id="organize-toggle" class="pill-button" type="button" aria-expanded="false" aria-controls="organize-options" data-i18n="dreamingRun">整理记忆</button>
+        <div id="organize-options" class="filter-panel" role="group" aria-labelledby="organize-toggle" hidden>
+          <button id="run-dreaming" type="button" hidden aria-labelledby="organize-facts" aria-describedby="organize-facts-hint">
+            <strong id="organize-facts" data-i18n="organizeFacts">事实与偏好</strong>
+            <small id="organize-facts-hint" data-i18n="organizeFactsHint">合并重复信息，更新过时的个人偏好、项目知识等内容。</small>
+          </button>
+          <button id="run-experience-dreaming" type="button" hidden aria-labelledby="organize-experience" aria-describedby="organize-experience-hint">
+            <strong id="organize-experience" data-i18n="experienceOrganize">任务经验</strong>
+            <small id="organize-experience-hint" data-i18n="experienceOrganizeHint">合并相似的解决方法，淘汰失效经验。</small>
+          </button>
+        </div>
+      </div>
     </div>
   </div>
+  <div id="experience-dreaming-status" class="muted small" role="status" hidden></div>
   <div id="dreaming-controls" class="dreaming-controls" hidden>
     <span id="dreaming-status" class="muted small" role="status"></span>
     <button id="dreaming-changes" class="link small" type="button" aria-controls="dreaming-results" aria-expanded="false" hidden data-i18n="dreamingChanges">查看本次变化</button>
@@ -736,6 +762,7 @@ ul.portrait-object-list li::before {
             <button type="button" data-status="archived" aria-pressed="false" data-i18n="archived">已归档</button>
             <button type="button" data-status="superseded" aria-pressed="false" data-i18n="correctionHistory">纠正历史</button>
             <button type="button" data-status="forgotten" aria-pressed="false" data-i18n="forgotten">已遗忘</button>
+            <button type="button" id="generated-skills" aria-pressed="false" data-i18n="generatedSkills" hidden>生成的技能</button>
           </div>
           <span id="memory-count" class="list-count" role="status" data-i18n="loadingMemories">正在加载记忆…</span>
           <div id="page-update" class="row small muted" hidden>
@@ -743,7 +770,7 @@ ul.portrait-object-list li::before {
             <button id="page-start" class="link" type="button" data-i18n="viewFromStart">从头查看</button>
           </div>
         </div>
-        <div class="list-controls">
+        <div class="list-controls" id="memory-controls">
           <label class="row small"><input id="select-page" type="checkbox"><span data-i18n="selectPage">选择本页</span></label>
           <button id="filter-toggle" class="quiet filter-toggle" type="button" aria-controls="more-filters" aria-expanded="false">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18l-7 8v6l-4 2v-8Z"/></svg><span data-i18n="filters">筛选</span><span id="filter-count"></span>
@@ -763,6 +790,14 @@ ul.portrait-object-list li::before {
             <div id="tier-filter" class="filter-field"><label for="tier" data-i18n="memoryTierLabel">认知层级</label><select id="tier"><option value="*" data-i18n="allTiers">全部层级</option></select></div>
             <div id="class-filter" class="filter-field"><label for="memory-class" data-i18n="memoryClassLabel">记忆分类</label><select id="memory-class"><option value="*" data-i18n="allClasses">全部分类</option></select></div>
             <div id="experience-category-field" class="filter-field" hidden><label for="experience-category" data-i18n="experienceCategory">经验类别</label><select id="experience-category"><option value="*" data-i18n="allClasses">全部分类</option></select></div>
+            <div id="skill-age-field" class="filter-field" hidden>
+              <label for="skill-days" data-i18n="skillCreated">生成时间</label>
+              <select id="skill-days">
+                <option value="0" data-i18n="skillAnyTime">不限时间</option>
+                <option value="7" data-i18n="skillWeek">最近 7 天</option>
+                <option value="30" data-i18n="skillMonth">最近 30 天</option>
+              </select>
+            </div>
             <button id="reset-filters" class="link" type="button" data-i18n="resetFilters">重置筛选</button>
           </div>
         </div>
@@ -884,6 +919,7 @@ ul.portrait-object-list li::before {
       <div id="agent-import-types" class="agent-import-types"></div>
       <p id="agent-import-profile-notice" class="muted" data-i18n="agentImportProfileNotice" hidden>本次选择包含用户画像，可能含个人信息。</p>
     </div>
+    <p id="agent-import-tools" class="muted" data-i18n="agentImportTools" hidden></p>
     <p id="agent-import-egress" class="muted"></p>
     <p id="agent-import-summary" role="status"></p>
     <p id="agent-import-background" class="muted" data-i18n="agentImportBackground" hidden>关闭弹窗后，导入会在后台继续。</p>
@@ -902,7 +938,7 @@ ul.portrait-object-list li::before {
     <tr><td data-i18n="overview">记忆概览</td><td><code>POST /v1/list</code></td><td><code>overview</code> · <code>lifecycle_counts</code><br><span data-i18n="sourcesOverview">来源应用数统计所有可见记录中已标注的应用。来源分布统计有效记忆，日期按浏览器时区统计全部状态的写入。</span></td></tr><tr><td data-i18n="sourcesBatchActions">复制 / 导出 / 批量遗忘</td><td><code>/v1/get, /v1/delete</code></td><td data-i18n="sourcesBatchActionsHint">只处理本页所选记录；复制和导出前重新读取详情，导出 JSON 不含页面内部记录标识。遗忘逐条调用接口并报告部分失败。</td></tr><tr><td data-i18n="sourcesListAndFilters">记忆列表与筛选</td><td><code>POST /v1/list</code></td><td><code>items / count / snapshot</code><span data-i18n="sourcesListPagination">；筛选后计数、再分页；</span><code>sources / agents / projects / memory_classes</code><span data-i18n="sourcesListFacets"> 来自完整授权集合。</span></td></tr>
     <tr><td data-i18n="sourceApps">来源应用</td><td><code>/v1/list, /v1/get</code></td><td><code>source</code> ← <code>system_metadata.source_app</code><span data-i18n="sourcesMissingSource">；缺失显示“未标注来源”。</span></td></tr>
     <tr><td data-i18n="sourcesAgentAndProject">Agent / 项目</td><td><code>/v1/list, /v1/get</code></td><td><code>agent</code> ← <code>scope.agent</code><span data-i18n="sourcesNextField">；</span><code>agent_label</code><span data-i18n="sourcesAgentLabel"> 是显示名称。</span><code>project</code><span data-i18n="sourcesProjectFrom"> ← 文档记忆的 </span><code>system_metadata.project</code><span data-i18n="sourcesProjectDirect">（直传）或 </span><code>coords.project</code><span data-i18n="sourcesProjectFromRouter">（router 回写），空值显示“跨项目 / 未标注”。</span></td></tr>
-    <tr><td data-i18n="experiences">经验记忆</td><td><code>/v1/experience_list, /v1/experience_get</code></td><td data-i18n="sourcesExperiences">从打开页面时绑定的经验空间读取当前有权查看的有效经验。</td></tr>
+    <tr><td data-i18n="experiences">经验记忆</td><td><code>/v1/experience_list, /v1/experience_get</code></td><td data-i18n="sourcesExperiences">从绑定的经验空间读取有权查看的经验。合并前的旧经验可在「已遗忘」中查看。</td></tr>
     <tr><td data-i18n="sourcesQuickFilters">内容快捷筛选</td><td><code>POST /v1/list</code></td><td><span data-i18n="sourcesTeamFilter">团队记忆使用 </span><code>memory_class=team_memory</code><span data-i18n="sourcesProfileFilter">。用户画像使用 </span><code>memory_class=user_profile</code><span data-i18n="sourcesKnowledgeFilter">。项目知识使用 </span><code>memory_class ∈ {long_term_memory, project_memory}, tier=semantic</code><span data-i18n="sourcesExperienceFilter">。经验记忆使用 </span><code>memory_type=experience</code><span data-i18n="sourcesShortcutScope">。其他筛选条件继续生效。</span></td></tr><tr><td data-i18n="sourcesTierAndClass">层级 / 记忆分类</td><td><code>/v1/list, /v1/get</code></td><td><code>tier</code> ← <code>MemoryTier.value</code><span data-i18n="sourcesTierCount">；筛选项对应六个认知层级。</span><code>memory_class</code> ← <code>system_metadata.memory_class</code><span data-i18n="sourcesNextField">；</span><code>memory_classes</code><span data-i18n="sourcesCustomClasses"> 来自授权集合，支持自定义分类。层级 archival 与生命周期 archived 是不同维度。</span></td></tr>
     <tr><td data-i18n="sourcesDetailAndTime">完整详情与时间</td><td><code>POST /v1/get</code></td><td><span data-i18n="sourcesFreshDetails">每次重读 </span><code>segments / lifecycle / tags / source_ref / supersedes / temporal.t_ingest</code><span data-i18n="sourcesIngestTime">；时间来自 </span><code>temporal.t_ingest</code><span data-i18n="sourcesIngestTimeExplanation">，不是文件修改时间。</span></td></tr>
     <tr><td data-i18n="sourcesMutations">新增 / 纠正 / 遗忘</td><td><code>/v1/add, /v1/update, /v1/delete</code></td><td><span data-i18n="sourcesMutationScope">新增提交正文、Agent 和可选项目；宿主可绑定实际 Agent 范围。纠正与遗忘通过 </span><code>scope</code><span data-i18n="sourcesAnd"> 和 </span><code>unit_id</code><span data-i18n="sourcesMutationPermission"> 定位，服务端再次检查归属和权限。纠正创建 SUPERSEDE 新版；遗忘使用 FORGET。</span></td></tr>
@@ -931,6 +967,22 @@ ul.portrait-object-list li::before {
   <div class="dialog-header"><h2 id="experience-detail-title" data-i18n="experienceDetail">经验详情</h2><button id="close-experience-detail" type="button" class="quiet" data-i18n-label="closeExperienceDetail">×</button></div>
   <div id="experience-detail" class="detail-pane" aria-live="polite"></div>
 </dialog>
+<dialog id="skill-install-dialog" aria-labelledby="skill-install-title" aria-describedby="skill-install-status">
+  <div class="dialog-header">
+    <h2 id="skill-install-title" data-i18n="skillInstall">安装到 Agent</h2>
+    <button id="skill-install-close" class="quiet" type="button" data-i18n-label="closeDialog">×</button>
+  </div>
+  <div class="dialog-body">
+    <strong id="skill-install-name"></strong>
+    <div id="skill-install-targets"></div>
+    <p id="skill-install-status" class="small muted" role="status"></p>
+  </div>
+  <div class="dialog-footer">
+    <button id="skill-install-cancel" class="pill-button" type="button"></button>
+    <button id="skill-install-all" class="emphasis pill-button" type="button" hidden></button>
+    <button id="skill-install-confirm" class="emphasis pill-button" type="button" hidden></button>
+  </div>
+</dialog>
 <aside id="task-memory-drawer" class="detail-drawer task-drawer" role="dialog" aria-labelledby="task-drawer-title" hidden>
   <div class="dialog-header"><div id="task-drawer-heading" class="row"><h2 id="task-drawer-title"></h2></div><button id="close-task-drawer" type="button" class="quiet" aria-label="关闭记忆详情" data-i18n-label="closeMemoryDetail">&#215;</button></div>
   <div id="task-drawer-body" class="detail-pane" aria-live="polite"></div>
@@ -950,10 +1002,9 @@ const messages = {
   projectKnowledge: ["项目知识", "Project Knowledge"],
   experiences: ["经验记忆", "Experience Memory"],
   experiencesHint: ["当前经验空间中的可复用做法和环境事实", "Reusable practices and environment facts from the current experience space."],
-  sourcesExperiences: ["从打开页面时绑定的经验空间读取当前有权查看的有效经验。", "Active experiences you can read in the space bound to this portal."],
+  sourcesExperiences: ["从绑定的经验空间读取有权查看的经验。合并前的旧经验可在「已遗忘」中查看。", "Experiences you can read in the bound space. Find the original entries from a merge under Forgotten."],
   taskFeedback: ["任务反馈", "Task feedback"],
-  myFeedback: ["我的评价", "My assessment"],
-  experienceEmptyHint: ["此入口展示有效经验，可调整筛选条件。","This view shows active experiences. Try adjusting the filters."],
+  experienceEmptyHint: ["可切换记忆状态或调整筛选条件。","Try another status or adjust the filters."],
   taskOutcome: ['任务结果','Task outcome'],
   backToExperience: ['← 返回经验详情','← Back to experience'],
   relatedSkills: ["关联技能","Related skills"],
@@ -967,10 +1018,45 @@ const messages = {
   skillApproved: ["已通过","Approved"],
   skillTrial: ["试用中","Trial"],
   skillDraft: ["草稿","Draft"],
+  generatedSkills: ["生成的技能","Generated skills"],
+  skillCount: [n => `${n} 个技能`, n => `${n} ${n === 1 ? 'skill' : 'skills'}`],
+  skillAnyTime: ["不限时间","Any time"],
+  skillWeek: ["最近 7 天","Last 7 days"],
+  skillMonth: ["最近 30 天","Last 30 days"],
+  noGeneratedSkills: ["暂无生成的技能","No generated skills yet"],
+  generateSkillsHint: ["开启技能生成后，整理任务经验时生成的技能草稿会显示在这里。","When skill generation is enabled, drafts created from task experience appear here."],
+  noMatchingSkills: ["没有匹配的技能","No matching skills"],
+  searchSkills: ["搜索技能名称或描述","Search skill names or descriptions"],
+  skillDetail: ["技能详情","Skill details"],
+  closeSkillDetail: ["关闭技能详情","Close skill details"],
+  skillCreated: ["生成时间","Generated"],
+  skillCopied: ["已复制 SKILL.md","SKILL.md copied"],
+  skillDownload: ["下载 ZIP","Download ZIP"],
+  skillInstall: ["安装到 Agent","Install to agents"],
+  skillInstallAll: [n=>'一键安装（'+n+' 个）',n=>'Install all ('+n+')'],
+  skillInstallConfirm: [n=>'安装所选（'+n+' 个）',n=>'Install selected ('+n+')'],
+  skillInstallHint: ["一键安装到所有可安装的客户端，或勾选后只安装到所选客户端。不会覆盖同名技能。其他项目也可能使用，断开接入后仍会保留。","Install on all available clients or select individual clients. Existing skills are never overwritten. Other projects may use installed copies, which remain after disconnection."],
+  skillInstallCount: [(n,total)=>'已安装 '+n+'/'+total,(n,total)=>'Installed on '+n+' of '+total],
+  skillInstallAllDone: ["已在全部已接入的客户端安装此版本。","This version is installed on all connected clients."],
+  skillInstallView: ["查看安装状态","View installation status"],
+  skillInstallNone: ["暂无可新增安装的客户端。已保留现有文件。","No additional clients are available. Existing files were left unchanged."],
+  skillInstallEmpty: ["暂无可安装的客户端。请在「Agent 接入」中确认连接，之后重新打开技能详情。","No eligible clients. Check Agent connections and reopen the skill details."],
+  skillInstallDsh: ["DSH（桌面版和 Web 共用）","DSH (shared by Desktop and Web)"],
+  skillInstalling: ["正在安装…","Installing…"],
+  skillInstalled: ["已安装","Installed"],
+  skillSame: ["已安装","Already installed"],
+  skillConflict: ["同名已存在，未覆盖","Name taken · skipped"],
+  skillUnavailable: ["连接不可用","Unavailable"],
+  skillFailed: ["安装失败","Failed"],
+  skillInstallDone: ["在客户端新对话中指定技能名即可尝试使用。如未显示，请刷新技能列表或重启客户端。","Try mentioning the skill in a new chat. If missing, refresh the skill list or restart the client."],
+  skillInstallChanged: ["技能已变化或已移除。请重新打开详情核对。","The skill changed or was removed. Reopen its details to review."],
+  skillInstallInvalid: ["请检查技能文件格式和安装目标，重新打开详情后再试。","Check the skill format and selected clients, then reopen the details and retry."],
+  skillInstallCheck: ["请检查目标客户端的连接和技能目录，确认后重试。","Check the client connection and skill directory before retrying."],
+  skillInstallUnknown: ["无法确认安装结果，请先查看客户端的技能列表。","Installation could not be confirmed. Check the client’s skill list first."],
+  skillImportHint: ["下载后可在 Swarm 的技能页面手动导入 ZIP。","To use this skill, import the ZIP on the Swarm Skills page."],
   feedbackHelpful: ["有帮助", "Helpful"],
   feedbackNeutral: ["中性", "Neutral"],
   feedbackHarmful: ["有害", "Harmful"],
-  feedbackClear: ["撤回评价", "Withdraw assessment"],
   experienceDetail: ["经验详情", "Experience details"],
   closeExperienceDetail: ["关闭经验详情", "Close experience details"],
   searchExperiences: ["搜索经验正文", "Search experience content"],
@@ -1119,6 +1205,8 @@ const messages = {
   agentImportProfile: ["用户画像", "User profile"],
   agentImportProfileNotice: ["本次选择包含用户画像，可能含个人信息。", "Your selection includes a user profile that may contain personal information."],
   agentImportDaily: ["记忆日志", "Memory logs"],
+  agentImportTools: ["提取经验时会读取对话中的工具调用和执行结果。", "Experience extraction reads tool calls and their results from the chat."],
+  agentImportTotals: [(ordinary, experience) => `新增普通记忆 ${ordinary} 条，经验记忆 ${experience} 条`, (ordinary, experience) => `Added ${ordinary} ordinary memories and ${experience} experience entries`],
   agentImportSessions: ["从历史对话提取记忆", "Extract memories from chat history"],
   agentImportSources: ["来源路径", "Source paths"],
   agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
@@ -1206,9 +1294,27 @@ const messages = {
   activityTableEmpty: ["所选范围内暂无写入记录", "No additions in this range"],
   profileSummaryTitle: ["记忆摘要", "Memory Summary"],
   dreamingChanges: ["查看本次变化", "View latest changes"],
-  dreamingRun: ["闲时整理", "Organize now"],
+  dreamingRun: ["整理记忆", "Organize memories"],
+  organizeFacts: ["事实与偏好", "Facts and preferences"],
+  organizeFactsHint: ["合并重复信息，更新过时的个人偏好、项目知识等内容。", "Merge duplicates and update outdated preferences and project information."],
+  experienceOrganize: ["任务经验", "Task experience"],
+  experienceOrganizeHint: ["合并相似的解决方法，淘汰失效经验。", "Merge similar solutions and retire outdated ones."],
+  experienceOrganizing: ["正在整理当前空间的经验…", "Organizing experiences in this space…"],
+  experienceOrganized: [
+    (count,merged,retired)=>`已整理 ${count} 条经验，合并 ${merged} 组，淘汰 ${retired} 条`,
+    (count,merged,retired)=>`Reviewed ${count} experiences · ${merged} groups merged · ${retired} retired`
+  ],
+  experienceUnchanged: ["本次没有需要整理的新经验或反馈", "No new experiences or feedback to process"],
+  experienceSkillsSaved: [
+    count=>`本次整理生成了 ${count} 个技能草稿，已保存至本地。请查看后再决定是否导入。`,
+    count=>`Saved ${count} new skill ${count===1?'draft':'drafts'} locally. Review before importing.`
+  ],
+  copySkillDirectory: ["复制目录路径", "Copy folder path"],
+  skillDirectoryCopied: ["目录路径已复制。", "Folder path copied."],
+  copySkillDirectoryManually: ["请手动复制目录路径。", "Copy the folder path manually."],
+  experienceOrganizeFailed: ["经验整理未完成，请稍后重试", "Experience organization did not finish. Try again later."],
   dreamingIdle: ["记忆整理 · 空闲", "Memory organization · Idle"],
-  dreamingRunning: ["正在整理记忆…", "Organizing memories…"],
+  dreamingRunning: ["正在整理事实与偏好…", "Organizing facts and preferences…"],
   dreamingSkipped: ["本轮跳过，用户仍在使用", "Skipped while the user was active"],
   dreamingUnchanged: ["已完成，无需调整", "Completed, no changes needed"],
   dreamingChangesCount: [count => `${count} 处变化`, count => `${count} changes`],
@@ -1845,6 +1951,11 @@ function memoryViewOf(unit){
 async function listMemories({offset=0,limit=50,...personal}={}){
   if(isBoundExperience()&&personal.memory_type==='experience'){
     const {query,source,agent,project,lifecycle}=personal;
+    if(skillView){
+      const days=Number($('skill-days').value);
+      const data=await request('experience_skills',{offset,limit,query,...(days?{days}:{})});
+      return {...data,items:data.items.map(item=>({...item,ref:JSON.stringify({skill:item.name})}))};
+    }
     const category=selectionValue('experience-category')||'';
     const data=await request('experience_list',{offset,limit,query,source,agent,project,lifecycle,category});
     return {...data,items:data.items.map(experienceRow)};
@@ -1854,7 +1965,11 @@ async function listMemories({offset=0,limit=50,...personal}={}){
 }
 async function fetchRecord(ref){
   const target=JSON.parse(ref);
-  if(target.experience)return experienceRow(await request('experience_get',{unit_id:target.experience}));
+  if(target.skill){
+    const {name,description,created_at,content}=await request('experience_skill',{name:target.skill});
+    return {name,description,created_at,content};
+  }
+  if(target.experience)return experienceRow(await request('experience_get',target.experience));
   return memoryViewOf(await request('get',target));
 }
 function forgetRecord(ref){
@@ -1919,10 +2034,43 @@ function fillOptions(id,options,label){
   el.value=previous;
 }
 function setFilterValue(id,value,label){const el=$(id);if(![...el.options].some(o=>o.value===value))el.add(option(label||value,value));el.value=value;}
-let experienceDetailRequest=0;
+let experienceDetailRequest=0, skillView=false, memoryQuery='';
+function setSkillView(enabled){
+  if(skillView===enabled)return;
+  clearTimeout(filterTimer);
+  const input=$('memory-filter');
+  if(enabled)memoryQuery=input.value;
+  input.value=enabled?'':memoryQuery;
+  setText(input,msg(enabled?'searchSkills':'searchMemories'),'aria-label');
+  setText(input,msg(enabled?'searchSkills':'textSearchPlaceholder'),'placeholder');
+  skillView=enabled;
+  $('generated-skills').setAttribute('aria-pressed',String(enabled));
+  $('more-filters').classList.toggle('skill-filters',enabled);
+  $('skill-age-field').hidden=!enabled;
+  $('skill-days').value='0';
+  $('export-with-source').hidden=$('forget-selected').hidden=enabled;
+  setMemoryFiltersOpen(false);
+}
 function isBoundExperience(){return activeTab==='experience'&&experienceBound;}
+const experienceCategories = new Map([
+  ['external-service-automation', ['外部服务自动化', 'External service automation']],
+  ['documents-office-and-records', ['文档与办公记录', 'Documents, office and records']],
+  ['data-analytics-and-visualization', ['数据分析与可视化', 'Data analytics and visualization']],
+  ['software-engineering-devops', ['软件工程与运维', 'Software engineering and DevOps']],
+  ['security-privacy-and-risk', ['安全、隐私与风险', 'Security, privacy and risk']],
+  ['media-multimodal-and-creative', ['媒体、多模态与创作', 'Media, multimodal and creative work']],
+  ['science-engineering-modeling', ['科学与工程建模', 'Science and engineering modeling']],
+  ['search-research-and-knowledge', ['检索、调研与知识', 'Search, research and knowledge']],
+  ['embodied-simulation-and-interactive-tasks', ['具身仿真与交互任务', 'Embodied simulation and interactive tasks']],
+  ['skill-agent-meta-workflows', ['技能与智能体工作流', 'Skill and agent workflows']],
+  ['other', ['其他', 'Other']],
+]);
+function experienceCategoryLabel(key) {
+  const labels = experienceCategories.get(key);
+  return labels ? () => labels[language === 'en' ? 1 : 0] : key;
+}
 function experienceRow(item){
-  return {...item,boundExperience:true,experience:true,ref:JSON.stringify({experience:item.id}),
+  return {...item,boundExperience:true,experience:true,ref:JSON.stringify({experience:{unit_id:item.id,lifecycle:item.lifecycle}}),
     lifecycle:item.lifecycle||'active',created_at:item.updated_at};
 }
 
@@ -1933,54 +2081,179 @@ function closeExperienceDetail() {
 
 const reactionSymbols={helpful:'☺',neutral:'⊖',harmful:'☹'};
 const feedbackLabels={helpful:'feedbackHelpful',neutral:'feedbackNeutral',harmful:'feedbackHarmful'};
-function renderExperienceFeedback(root,unitId,feedback,sequence){
-  root.replaceChildren();
-  if(!feedback.can_rate)return;
-  const row=node('div',undefined,'experience-rating');
-  const status=node('p',undefined,'muted');
-  status.setAttribute('role','status');
-  const choices={...feedbackLabels};
-  if(feedback.mine)choices.clear='feedbackClear';
-  for(const [value,label] of Object.entries(choices)){
-    const control=button(msg(label),async()=>{
-      for(const el of row.children)el.disabled=true;
-      try{
-        const updated=await request('experience_rate',{unit_id:unitId,choice:value});
-        if(sequence===experienceDetailRequest)renderExperienceFeedback(root,unitId,updated,sequence);
-      }catch(error){
-        if(sequence===experienceDetailRequest)setText(status,errorText(error));
-      }finally{
-        for(const el of row.children)el.disabled=false;
-      }
-    },'rating-choice');
-    if(value!=='clear'){
-      const icon=node('span',reactionSymbols[value],'reaction-icon');
-      icon.setAttribute('aria-hidden','true');
-      control.replaceChildren(icon,node('span',msg(label)));
-    }
-    if(value!=='clear')control.setAttribute('aria-pressed',String(feedback.mine===value));
-    row.append(control);
-  }
-  root.append(node('h3',msg('myFeedback')),row,status);
+
+function renderSkillRow(row,item) {
+  const open=button('',()=>showExperienceDetail(null,item.name),'card-open');
+  open.append(node('span',item.name,'memory-title'),node('span',item.description,'memory-preview'));
+  const meta=node('div',undefined,'memory-meta');
+  meta.append(node('span',msg('skillCreated')),node('span',timeLabel(item.created_at)));
+  row.append(open,meta);
 }
 
-async function showExperienceDetail(unitId) {
+const skillInstallBadges={
+  installed:['skillInstalled','green'],already_installed:['skillSame','green'],
+  conflict:['skillConflict','amber'],unavailable:['skillUnavailable','amber'],
+  failed:['skillFailed','red'],
+};
+function skillOnClient(client) {
+  return ['installed','already_installed'].includes(client.install_status);
+}
+function skillInstallBadge(state) {
+  const [key,tone]=skillInstallBadges[state]||skillInstallBadges.failed;
+  return node('span',msg(key),'badge '+tone);
+}
+
+function showSkillInstall(item,updateSummary) {
+  const dialog=$('skill-install-dialog'), list=$('skill-install-targets');
+  const confirm=$('skill-install-confirm'), all=$('skill-install-all');
+  const cancel=$('skill-install-cancel'), close=$('skill-install-close'), status=$('skill-install-status');
+  setText($('skill-install-name'),item.name);
+  cancel.disabled=close.disabled=false;
+  cancel.onclick=close.onclick=()=>dialog.close();
+  dialog.oncancel=event=>{if(cancel.disabled)event.preventDefault();};
+  list.replaceChildren();
+  const rows=item.install_targets.map(client=>{
+    const title=client.host==='dsh'?msg('skillInstallDsh'):agentDisplayName(client);
+    const {label,input,text}=agentImportChoice(title,skillOnClient(client),updateActions);
+    label.replaceChildren(input,sourceIcon(client.host),text);
+    input.disabled=client.install_status!=='available';
+    if(input.disabled)label.append(skillInstallBadge(client.install_status));
+    list.append(label);
+    return {label,input,client};
+  });
+  const available=rows.filter(row=>!row.input.disabled);
+  const selected=()=>available.filter(row=>row.input.checked);
+  function updateActions(){
+    const count=selected().length;
+    all.hidden=all.disabled=!available.length||count>0;
+    confirm.hidden=confirm.disabled=count===0;
+    setText(all,msg('skillInstallAll',available.length));
+    setText(confirm,msg('skillInstallConfirm',count));
+  }
+  updateActions();
+  setText(cancel,msg(available.length?'cancel':'closeDialog'));
+  const hint=!rows.length?'skillInstallEmpty':available.length?'skillInstallHint':
+    item.install_targets.every(skillOnClient)?'skillInstallAllDone':'skillInstallNone';
+  setText(status,msg(hint));
+  all.onclick=()=>{if(!all.disabled)return install(available);};
+  confirm.onclick=()=>{if(!confirm.disabled)return install(selected());};
+  async function install(choices){
+    if(!choices.length||cancel.disabled)return;
+    all.disabled=confirm.disabled=cancel.disabled=close.disabled=true;
+    for(const row of available)row.input.disabled=true;
+    for(const row of choices)row.input.checked=true;
+    setText(status,msg('skillInstalling'));
+    try {
+      const {results}=await request('experience_skill_install',{
+        name:item.name,revision:item.revision,targets:choices.map(row=>row.client.target),
+      });
+      for(const {client,label,input} of choices){
+        client.install_status=results[client.target]||'failed';
+        input.checked=skillOnClient(client);
+        label.append(skillInstallBadge(client.install_status));
+      }
+      updateSummary();
+      setText(status,msg(choices.every(row=>skillOnClient(row.client))?'skillInstallDone':'skillInstallCheck'));
+    } catch(error) {
+      const changed=error.status===409||error.status===404;
+      setText(status,msg(changed?'skillInstallChanged':error.status===400?'skillInstallInvalid':'skillInstallUnknown'));
+    } finally {
+      cancel.disabled=close.disabled=false;
+      confirm.hidden=all.hidden=true;
+      setText(cancel,msg('agentImportDone'));
+      cancel.focus();
+    }
+  }
+  showDialog('skill-install-dialog');
+}
+
+function renderSkillDetail(root,item) {
+  const intro=node('header',undefined,'experience-intro');
+  const actions=node('div',undefined,'row');
+  const feedback=node('span',undefined,'small muted');
+  feedback.setAttribute('role','status');
+  const source=node('details');
+  source.append(node('summary','SKILL.md'),node('pre',item.content,'experience-copy mono'));
+  const copy=button(msg('copyContent'),async()=>{
+    try{
+      await navigator.clipboard.writeText(item.content);
+      setText(feedback,msg('skillCopied'));
+    }catch{
+      source.open=true;
+      setText(feedback,msg('copyMemoryFailed'));
+    }
+  },'quiet small');
+  const download=button(msg('skillDownload'),()=>{
+    const bytes=Uint8Array.from(atob(item.zip),c=>c.charCodeAt(0));
+    downloadFile(new Blob([bytes],{type:'application/zip'}),item.name+'.zip');
+  },item.install_targets?'small':'emphasis small');
+  actions.append(copy,download);
+  if(item.install_targets){
+    const summary=node('span',undefined,'badge green');
+    const install=button(msg('skillInstall'),async()=>{
+      const sequence=experienceDetailRequest;
+      install.disabled=true;
+      setText(feedback,'');
+      try {
+        const fresh=await request('experience_skill',{name:item.name});
+        if(sequence!==experienceDetailRequest)return;
+        if(fresh.revision!==item.revision||!fresh.install_targets){
+          setText(feedback,msg('skillInstallChanged'));
+          return;
+        }
+        item.install_targets=fresh.install_targets;
+        updateSummary();
+        showSkillInstall(item,updateSummary);
+      } catch {
+        setText(feedback,msg('skillInstallCheck'));
+      } finally {
+        install.disabled=false;
+      }
+    },'emphasis small');
+    function updateSummary(){
+      const total=item.install_targets.length, count=item.install_targets.filter(skillOnClient).length;
+      summary.hidden=!count;
+      setText(summary,msg('skillInstallCount',count,total));
+      setText(install,msg(count&&count===total?'skillInstallView':'skillInstall'));
+    }
+    updateSummary();
+    actions.append(install,summary);
+  }
+  actions.append(feedback);
+  intro.append(node('div',joinText([msg('skillCreated'),timeLabel(item.created_at)],' · '),'experience-byline'),
+    node('h2',item.name,'experience-title'),node('p',item.description,'experience-copy'),
+    node('p',msg('skillImportHint'),'small muted'),actions);
+  root.replaceChildren(intro);
+  // Only render the writer's Markdown sections. All generated text stays in text nodes.
+  const body=item.content.replace(/^[\s\S]*?\n---\n/,'').trim();
+  for(const section of body.split(/^## /m)){
+    const [heading,...lines]=section.trim().split('\n');
+    if(heading.startsWith('# '))continue;
+    root.append(node('h3',heading),node('p',lines.join('\n').trim(),'experience-copy'));
+  }
+  root.append(source);
+}
+
+async function showExperienceDetail(ref,skillName) {
   const sequence = ++experienceDetailRequest;
+  setText($('experience-detail-title'),msg(skillName?'skillDetail':'experienceDetail'));
+  setText($('close-experience-detail'),msg(skillName?'closeSkillDetail':'closeExperienceDetail'),'aria-label');
   const root = $('experience-detail');
+  root.scrollTop=0;
   root.replaceChildren(node('p',msg('readingDetail'),'detail-empty'));
   showDialog('experience-dialog');
   try {
-    const item = await request('experience_get',{unit_id:unitId});
+    const item = skillName ? await request('experience_skill',{name:skillName}) : await fetchRecord(ref);
     if (sequence!==experienceDetailRequest) return;
+    if (skillName) return renderSkillDetail(root,item);
     const intro=node('header',undefined,'experience-intro');
     const byline=node('div',undefined,'experience-byline');
-    if(item.category)byline.append(node('span',item.category,'experience-category-tag'));
+    if(item.lifecycle!=='active')byline.append(memoryStatusBadge(item,'memory'));
+    if(item.source)byline.append(node('span',experienceSourceLabel(item.source)));
+    if(item.category)byline.append(node('span',experienceCategoryLabel(item.category),'experience-category-tag'));
     if(item.updated_at)byline.append(node('span',joinText([msg('experienceUpdated'),timeLabel(item.updated_at)],' · ')));
-    const content=(item.content||'').trim();
-    const firstLine=content.split('\n',1)[0].trim();
-    const title=item.title || (firstLine.length<=80?firstLine:titleOf(item)) || titleOf(item);
-    const body=firstLine===title?content.slice(content.indexOf(firstLine)+firstLine.length).trim():content;
-    intro.append(byline,node('h2',title,'experience-title'));
+    const body=(item.content||'').trim();
+    intro.append(byline,node('h2',titleOf(item),'experience-title'));
     if(body)intro.append(node('p',body,'experience-copy'));
     root.replaceChildren(intro);
     if(item.condition||item.capability){
@@ -2001,7 +2274,7 @@ async function showExperienceDetail(unitId) {
     if(item.sources?.length||item.parents?.length)root.append(node('h3',msg('experienceSources')));
     const related=(label,title,display)=>{
       const link=button(joinText([msg(label),title],' · '),()=>{
-        root.replaceChildren(button(msg('backToExperience'),()=>showExperienceDetail(unitId),'link'),
+        root.replaceChildren(button(msg('backToExperience'),()=>showExperienceDetail(ref),'link'),
           node('h3',title,'detail-heading'));
         display();
         root.firstElementChild?.focus();
@@ -2041,11 +2314,6 @@ async function showExperienceDetail(unitId) {
         root.append(node('p',skill.content,'detail-body'));
       });
     }
-    if(item.feedback?.can_rate){
-      const feedback=node('section',undefined,'experience-review');
-      renderExperienceFeedback(feedback,unitId,item.feedback,sequence);
-      root.append(feedback);
-    }
   } catch (error) {
     if (sequence===experienceDetailRequest) root.replaceChildren(node('p',errorText(error),'detail-empty'));
   }
@@ -2075,7 +2343,13 @@ function resetMemoryFilters(){
 const memoryTopics={memories:'all',team:'team',profile:'profile',knowledge:'knowledge',experience:'experience',video:'video'};
 function isMemoryView(name){return Object.hasOwn(memoryTopics,name);}
 function renderNavigation(name){
+  if(name!==activeTab&&!experienceRunning()&&!dreamingBusy)organizedKind='';
   activeTab=name;
+  setOrganizeOpen(false);
+  if(!isMemoryView(name))resetExperienceActivity();
+  syncOrganizeControls();
+  setSkillView(false);
+  $('generated-skills').hidden=true;
   const panel=isMemoryView(name)?'memories':name;
   if(panel==='memories')memoryView=name;
   for(const id of ['overview','memories','tasks','agents','settings']){
@@ -2100,6 +2374,9 @@ function syncTopicShortcut(){
   setText($('memory-page-description'),fixed?preset.description:msg(filtered?'filteredMemoryHint':'allMyMemoriesHint'));
 }
 // The wildcard is reserved for the All Apps option. Escape literal leading stars in source names.
+function experienceSourceLabel(source) {
+  return source === 'jiuwenswarm' ? 'JiuwenSwarm' : agentName({host:source});
+}
 function sourceOptionValue(source) { return source.startsWith('*') ? '*' + source : source; }
 function selectionValue(id) {
   const value = $(id).value;
@@ -2128,6 +2405,12 @@ function updateSelection(){
   $('forget-selected').disabled=batchBusy||memoryLoading||!rows.memories.filter(item=>checked.has(item.ref)).every(item=>item.lifecycle==='active'&&!item.experience);
 }
 function renderEmptyMemories(root){
+  if(skillView){
+    const filtered=$('memory-filter').value.trim()||Number($('skill-days').value);
+    emptyState(root,msg(filtered?'noMatchingSkills':'noGeneratedSkills'),
+      msg(filtered?'searchSkills':'generateSkillsHint'));
+    return;
+  }
   if(memoryView==='team'||(memoryView==='experience'&&!isBoundExperience())){
     emptyState(root,msg(memoryView==='team'?'noTeamMemories':'noExperienceMemories'),msg('noTopicMatchesHint'));
     return;
@@ -2163,21 +2446,23 @@ function cards(target,items){
     return;
   }
   for(const item of items){
-    const row=node('article',undefined,'memory-row'),title=titleOf(item);row.dataset.ref=item.ref;
+    const skill=kind==='memories'&&skillView;
+    const row=node('article',undefined,'memory-row'),title=skill?item.name:titleOf(item);row.dataset.ref=item.ref;
     if(kind==='memories'){row.classList.add('selectable');const label=node('label',undefined,'row-select'),check=batchControl(node('input'));check.type='checkbox';check.checked=checked.has(item.ref);setText(check,msg('selectRecord',title),'aria-label');check.onchange=()=>{if(check.checked)checked.add(item.ref);else checked.delete(item.ref);updateSelection();};label.append(check);row.append(label);}
-    const open=button('',()=>item.boundExperience?showExperienceDetail(item.id):selectMemory(item,kind),'card-open');setText(open,msg('viewRecord',title),'aria-label');
+    if(skill){renderSkillRow(row,item);root.append(row);continue;}
+    const open=button('',()=>item.boundExperience?showExperienceDetail(item.ref):selectMemory(item,kind),'card-open');setText(open,msg('viewRecord',title),'aria-label');
     const heading=node('span',undefined,'row');heading.append(node('span',title,'memory-title'),memoryStatusBadge(item,'memory',true));
-    if(item.category)heading.append(node('span',item.category,'badge'));
+    if(item.category)heading.append(node('span',experienceCategoryLabel(item.category),'badge'));
     if(item.has_skills)heading.append(node('span',msg('hasSkills'),'badge blue'));
     open.append(heading, node('span', item.content || '', 'memory-preview'));
     const meta=node('div',undefined,'memory-meta');
     appendCollectiveBadges(meta,item);
-    if(item.source||!item.destination)meta.append(node('span',msg('memoryMetadata',msg('app'),item.source||msg('sourceUnknown'))));
+    if(item.source||!item.destination)meta.append(node('span',msg('memoryMetadata',msg('app'),item.source && item.experience ? experienceSourceLabel(item.source) : item.source||msg('sourceUnknown'))));
     if((item.agent_label||item.agent)&&item.destination!=='agent')meta.append(node('span',msg('memoryMetadata','Agent',item.agent_label||item.agent)));
     if(item.project)meta.append(node('span',msg('memoryMetadata',msg('project'),item.project)));
     if(item.tier)meta.append(node('span',msg('tierBadge',tierLabels.get(item.tier)||item.tier)));
     if(item.memory_class)meta.append(node('span',msg('classBadge',classLabels.get(item.memory_class)||item.memory_class)));
-    if(item.experience){
+    if(item.experience&&item.lifecycle==='active'){
       const counts=node('span',undefined,'experience-reactions');
       for(const [key,label] of Object.entries(feedbackLabels)){
         const value=item.counts?.[key]??'—';
@@ -2280,10 +2565,11 @@ function memoryPageRequest(direction){
   return {offset:0,page_anchor:{[direction]:key}};
 }
 async function loadMemories(reset=false,direction=null){
+  const activityVersion=experienceEpoch;
   $('dreaming-results').hidden=true;
   $('dreaming-changes').setAttribute('aria-expanded','false');
   const sequence=++memoryRequest;memoryLoading=true;$('memory-list').inert=true;$('memory-list').setAttribute('aria-busy','true');checked.clear();updateSelection();closeDetail();
-  for(const b of document.querySelectorAll('[data-status]')){const active=b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
+  for(const b of document.querySelectorAll('[data-status]')){const active=!skillView&&b.dataset.status===$('lifecycle').value;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));}
   syncTopicShortcut();if(reset){offset=0;snapshot=null;memoryPage=0;}notifyMemoryView();
   $('page-update').hidden=true;
   setText($('memory-count'),msg('loadingMemories'));$('previous').disabled=true;$('next').disabled=true;
@@ -2297,21 +2583,8 @@ async function loadMemories(reset=false,direction=null){
       ...(memoryType?{memory_type:memoryType}:{}),
     });
     if(sequence!==memoryRequest)return;
-    if(isBoundExperience())fillOptions('experience-category',(data.categories||[]).map(v=>[v,v]),msg('allClasses'));
     offset=data.offset??page.offset;
-    $('page-update').hidden=!page.page_anchor||snapshot===data.snapshot||!data.count;
-    $('page-start').hidden=offset===0;
-    total=data.count;snapshot=data.snapshot;checked.clear();cards('memory-list',data.items);
-    const sourceOptions=(data.sources||[]).map(v=>[sourceOptionValue(v),v||msg('sourceUnknown')]);
-    fillOptions('source',sourceOptions,msg('allApps'));
-    fillOptions('search-source',sourceOptions,msg('allApps'));
-    fillOptions('agent',(data.agents||[]).map(([value,label])=>[value,label||value||msg('noAgent')]),msg('allAgents'));
-    fillOptions('project',(data.projects||[]).map(v=>[v,v||msg('projectUnspecified')]),msg('allProjects'));
-    fillOptions('tier',[...tierLabels].map(([value,label])=>[value,joinText([label,value],' · ')]),msg('allTiers'));
-    fillOptions('memory-class',(data.memory_classes||[]).map(v=>{
-      const label=classLabels.get(v);
-      return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
-    }),msg('allClasses'));
+    total=data.count;
     const end=offset+data.items.length;
     let totalPages=Math.ceil(total/pageSize);
     // 锚点翻页的偏移量随增删漂移，页码按浏览顺序计数，并按实际返回范围校正边界和中间窗口。
@@ -2325,18 +2598,42 @@ async function loadMemories(reset=false,direction=null){
       memoryPage=Math.max(1,Math.min(totalPages-2,memoryPage));
     }
     const currentPage=total?memoryPage+1:0;
-    setText($('memory-count'),msg('memoryCount',total));$('memory-pager').hidden=!total;setText($('page-info'),msg('pageSummary',currentPage,totalPages));
+    $('memory-pager').hidden=!total;setText($('page-info'),msg('pageSummary',currentPage,totalPages));
     $('previous').disabled=offset===0;$('next').disabled=end>=total;
+    setText($('memory-count'),msg(skillView?'skillCount':'memoryCount',total));
+    if(direction&&isMemoryView(activeTab)&&searchMode==='text'){
+      $('memory-toolbar').focus({preventScroll:true});
+      $('memory-toolbar').scrollIntoView?.({block:'start'});
+    }
+    if(skillView){
+      setText($('filter-count'),Number($('skill-days').value)?msg('filterCount',1):'');
+      cards('memory-list',data.items);
+      return true;
+    }
+    if(isBoundExperience()){
+      $('generated-skills').hidden=!data.can_view_skills;
+      if(activityVersion===experienceEpoch&&!experienceSubmitting)renderExperienceActivity(data.dreaming??null);
+      fillOptions('experience-category',(data.categories||[]).map(v=>[v,experienceCategoryLabel(v)]),msg('allClasses'));
+    }
+    $('page-update').hidden=!page.page_anchor||snapshot===data.snapshot||!data.count;
+    $('page-start').hidden=offset===0;
+    snapshot=data.snapshot;checked.clear();cards('memory-list',data.items);
+    const sourceOptions=(data.sources||[]).map(v=>[sourceOptionValue(v),v && memoryView==='experience' ? experienceSourceLabel(v) : v||msg('sourceUnknown')]);
+    fillOptions('source',sourceOptions,msg('allApps'));
+    fillOptions('search-source',sourceOptions,msg('allApps'));
+    fillOptions('agent',(data.agents||[]).map(([value,label])=>[value,label||value||msg('noAgent')]),msg('allAgents'));
+    fillOptions('project',(data.projects||[]).map(v=>[v,v||msg('projectUnspecified')]),msg('allProjects'));
+    fillOptions('tier',[...tierLabels].map(([value,label])=>[value,joinText([label,value],' · ')]),msg('allTiers'));
+    fillOptions('memory-class',(data.memory_classes||[]).map(v=>{
+      const label=classLabels.get(v);
+      return [v,label?joinText([label,v],' · '):v||msg('uncategorized')];
+    }),msg('allClasses'));
     const filterIds=['source','agent','project'];
     if(isBoundExperience())filterIds.push('experience-category');
     if(memoryView==='memories')filterIds.push('tier','memory-class');
     const activeFilters=filterIds.filter(id=>selectionValue(id)!==null).length+($('lifecycle').value!=='*'?1:0);
     setText($('filter-count'),activeFilters?msg('filterCount',activeFilters):'');
     syncTopicShortcut();updateSelection();
-    if(direction&&isMemoryView(activeTab)&&searchMode==='text'){
-      $('memory-toolbar').focus({preventScroll:true});
-      $('memory-toolbar').scrollIntoView?.({block:'start'});
-    }
     return true;
   }catch(e){
     if(sequence!==memoryRequest)return false;
@@ -3470,7 +3767,7 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
       return $('submit-agent-import').onclick();
     });
   }
-  if (host && (result.created_memories || result.added || result.updated || result.already_imported)) {
+  if (host && (result.created_memories || result.created_experiences || result.added || result.updated || result.already_imported)) {
     details.append(button(msg('agentImportView'), () => {
       $('agent-import-dialog').close();
       return openMemoryFilter('active', host);
@@ -3484,7 +3781,9 @@ function canRetryAgentImport(job) {
 }
 
 function selectedAgentImportTypes(selection) {
-  return selection.inputs.filter(input => input.checked).map(input => input.value);
+  const types = selection.inputs.filter(input => input.checked).map(input => input.value);
+  if (types.includes('session_turn') && selection.options?.types?.includes('trajectory')) types.push('trajectory');
+  return types;
 }
 
 function canReextractEmptySessions(selection) {
@@ -3515,7 +3814,9 @@ function showAgentImportResult(selection, job) {
   } else if (job.state === 'changed' || job.state === 'interrupted') {
     setText($('agent-import-summary'), agentImportJobLabel(job));
   } else {
-    const result = job.created_memories ? msg('agentImportSaved', job.created_memories)
+    const result = Number.isInteger(job.created_experiences) && (job.created_memories || job.created_experiences)
+      ? msg('agentImportTotals', job.created_memories, job.created_experiences)
+      : job.created_memories ? msg('agentImportSaved', job.created_memories)
       : job.updated ? msg('agentImportUpdated')
         : job.created_memories === 0 ? msg('agentImportNone') : agentImportJobLabel(job);
     const remainder = job.failed || job.unprocessed ? msg('agentImportWithFailures')
@@ -3540,6 +3841,7 @@ function updateAgentImportControls() {
   const job = selection?.job;
   const loading = !!selection?.sending;
   $('agent-import-options').hidden = !!job;
+  $('agent-import-tools').hidden = !!job || !selection || !selectedAgentImportTypes(selection).includes('trajectory');
   $('agent-import-egress').hidden = !!job && !selection.plan;
   $('cancel-agent-import').hidden = !!job && !selection.plan;
   $('agent-import-profile-notice').hidden = !selection || (selection.plan && selection.reextractPlan)
@@ -3643,7 +3945,9 @@ async function runAgentImport(reextract = null) {
       const result = await request('agent_import', {
         action: 'preview', source_key: selection.target, source_id: selection.options.source_id,
         ...(!retry && selection.rootInputs.length ? {root_ids: rootIds} : {}),
-        ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
+        ...(retry ? {retry_job_id: selection.job.job_id} : reextract ? {
+          reextract, ...(selected.includes('trajectory') ? {types:['session_turn','trajectory']} : {}),
+        } : {types: selected}),
       });
       if (agentImportSelection !== selection) return;
       showAgentImportShared(result);
@@ -3780,7 +4084,8 @@ async function switchTab(name,load=true){
   notice('');closeDetail();clearTimeout(filterTimer);renderNavigation(name);
   if(previousTab!==name&&(isMemoryView(previousTab)||isMemoryView(name)))resetMemoryFilters();
   closeExperienceDetail();
-  if(name==='experience'){
+  // The experience list includes its permissions. Other views only need the activity metadata.
+  if(isMemoryView(name)){
     try{await browserReady;}
     catch{
       if(activeTab===name)notice(msg('bootstrapFailed'),true);
@@ -3788,6 +4093,9 @@ async function switchTab(name,load=true){
     }
   }
   if(activeTab!==name)return;
+  if(isMemoryView(name)&&name!=='experience'&&experienceBound&&experienceActivity===undefined){
+    updateExperienceActivity(false);
+  }
   $('browse-results').hidden=searchMode!=='text'||name==='video';
   $('experience-category-field').hidden=!isBoundExperience();
   if(name==='video'){++memoryRequest;syncTopicShortcut();notifyMemoryView();return;}
@@ -3828,7 +4136,18 @@ function setSearchMode(mode,reload=true){
 $('mode-text').onclick=()=>setSearchMode('text');$('mode-semantic').onclick=()=>setSearchMode('semantic');
 $('refresh').onclick=()=>{notice('');if(memoryView==='video'){notifyMemoryView();return;}return loadMemories(true);};for(const id of ['source','agent','project','tier','memory-class','lifecycle'])$(id).onchange=()=>{clearTimeout(filterTimer);notice('');loadMemories(true);};
 $('memory-filter').oninput=()=>{clearTimeout(filterTimer);if(memoryView==='video'){filterTimer=setTimeout(()=>notifyMemoryView(),250);return;}if(searchMode==='text')filterTimer=setTimeout(()=>loadMemories(true),250);else{++searchRequest;$('search-submit').disabled=false;setText($('search-count'),msg('queryChanged'));$('search-list').replaceChildren();closeDetail();}};
-$('reset-filters').onclick=async()=>{notice('');resetMemoryFilters();if(memoryView==='video'){notifyMemoryView();return;}await loadMemories(true);};
+$('skill-days').onchange=()=>{clearTimeout(filterTimer);return loadMemories(true);};
+$('reset-filters').onclick=async()=>{
+  notice('');
+  if(skillView){
+    $('skill-days').value='0';
+    $('memory-filter').value='';
+    return $('skill-days').onchange();
+  }
+  resetMemoryFilters();
+  if(memoryView==='video'){notifyMemoryView();return;}
+  await loadMemories(true);
+};
 $('previous').onclick=()=>loadMemories(false,'before');
 $('next').onclick=()=>loadMemories(false,'after');
 $('page-start').onclick=()=>loadMemories(true);
@@ -3966,7 +4285,8 @@ $('close-detail').onclick=closeDetail;
 $('detail-dialog').addEventListener('cancel',closeDetail);
 $('page-size').onchange=()=>{pageSize=Number($('page-size').value);loadMemories(true);};
 for(const [id,grid]of [['view-list',false],['view-grid',true]])$(id).onclick=()=>{$('memory-list').classList.toggle('grid-view',grid);$('view-list').setAttribute('aria-pressed',String(!grid));$('view-grid').setAttribute('aria-pressed',String(grid));};
-for(const b of document.querySelectorAll('[data-status]'))b.onclick=()=>{$('lifecycle').value=b.dataset.status;loadMemories(true);};
+$('generated-skills').onclick=()=>{setSkillView(true);return loadMemories(true);};
+for(const b of document.querySelectorAll('[data-status]'))b.onclick=()=>{setSkillView(false);$('lifecycle').value=b.dataset.status;return loadMemories(true);};
 $('select-page').onchange=()=>{checked.clear();if($('select-page').checked)for(const item of rows.memories)checked.add(item.ref);cards('memory-list',rows.memories);updateSelection();};
 $('clear-selection').onclick=()=>{checked.clear();cards('memory-list',rows.memories);updateSelection();};
 $('forget-selected').onclick=()=>{
@@ -3976,6 +4296,12 @@ $('forget-selected').onclick=()=>{
   setText($('forget-title'),msg('forgetSelectedQuestion',count));
   setText($('forget-content'),joinText([msg('forgetBatchDetails',count),'',...items.map(titleOf)],'\n'));
 };
+function downloadFile(blob,filename){
+  const url=URL.createObjectURL(blob),link=node('a');
+  link.href=url;link.download=filename;
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 function markdownWithSource(item) {
   const status = lifecycleLabels.get(item.lifecycle) || msg('statusUnknown');
   // Keep an application label on one line and outside Markdown link or HTML syntax.
@@ -3992,24 +4318,18 @@ function markdownWithSource(item) {
 }
 async function exportSelected(format){
   if(batchBusy)return;const items=rows.memories.filter(item=>checked.has(item.ref));if(!items.length)return;
+  const skills=skillView;
   setBatchBusy(true);
   try{const fresh=[];for(const item of items)fresh.push(await fetchRecord(item.ref));
     const text = format === 'json'
       ? JSON.stringify(fresh.map(({ref, ...item}) => item), null, 2)
       : fresh.map(format === 'with-source' ? markdownWithSource : item => item.content || '').join('\n\n---\n\n');
-    const count=msg('memoryCount',fresh.length);
+    const count=msg(skills?'skillCount':'memoryCount',fresh.length);
     if(format==='copy'){await navigator.clipboard.writeText(text);notice(msg('memoriesCopied',count));}
     else {
       const type = format === 'json' ? 'application/json' : 'text/markdown';
       const suffix = format === 'with-source' ? '-with-source.md' : format === 'json' ? '.json' : '.md';
-      const url = URL.createObjectURL(new Blob([text], {type:type + ';charset=utf-8'}));
-      const link = node('a');
-      link.href = url;
-      link.download = 'memories-' + new Date().toISOString().slice(0, 10) + suffix;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadFile(new Blob([text],{type:type+';charset=utf-8'}),(skills?'skills-':'memories-')+new Date().toISOString().slice(0,10)+suffix);
       notice(msg('memoriesExported', count));
     }
   }catch(e){notice(msg('copyExportError',errorText(e)),true);}
@@ -4376,6 +4696,137 @@ let profileUpdating = false;
 let profileSizeObserver;
 let profileActiveCount = null;
 let dreamingActivity = null;
+let experienceTimer, experienceEpoch=0, experienceSubmitting=false;
+// Undefined until checked, null when the host has no experience organization permission.
+let experienceActivity, organizedKind='';
+
+function setOrganizeOpen(open){
+  $('organize-options').hidden=!open;
+  $('organize-toggle').setAttribute('aria-expanded',String(open));
+}
+
+function closeOrganizeMenu(){
+  setOrganizeOpen(false);
+  $('organize-toggle').focus();
+}
+
+$('organize-toggle').onclick=()=>setOrganizeOpen($('organize-options').hidden);
+$('organize').addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&!$('organize-options').hidden){
+    event.preventDefault();
+    closeOrganizeMenu();
+  }
+});
+function dismissOrganizeMenu(event){
+  if(!$('organize-options').hidden&&!$('organize').contains(event.target))setOrganizeOpen(false);
+}
+document.addEventListener('click',dismissOrganizeMenu);
+document.addEventListener('focusin',dismissOrganizeMenu);
+
+function experienceRunning(){
+  return experienceSubmitting||['pending','running'].includes(experienceActivity?.status);
+}
+
+function syncOrganizeControls(){
+  const facts=$('run-dreaming'), experience=$('run-experience-dreaming');
+  facts.hidden=!dreamingActivity?.available;
+  facts.disabled=dreamingBusy||Boolean(dreamingActivity?.active);
+  experience.hidden=!experienceBound||!experienceActivity;
+  experience.disabled=experienceRunning();
+  $('organize').hidden=!isMemoryView(activeTab)||(facts.hidden&&experience.hidden);
+  if($('organize').hidden)setOrganizeOpen(false);
+  const showExperience=organizedKind?organizedKind==='experience':isBoundExperience();
+  $('experience-dreaming-status').hidden=experience.hidden||
+    (!experience.disabled&&(!showExperience||experienceActivity.status==='idle'));
+  $('dreaming-controls').hidden=facts.hidden||(showExperience&&!facts.disabled&&!experience.hidden);
+  if($('dreaming-controls').hidden){
+    $('dreaming-results').hidden=true;
+    $('dreaming-changes').setAttribute('aria-expanded','false');
+  }
+}
+
+function resetExperienceActivity() {
+  ++experienceEpoch;
+  experienceSubmitting=false;
+  experienceActivity=undefined;
+  organizedKind='';
+  clearTimeout(experienceTimer);
+  $('experience-dreaming-status').replaceChildren();
+}
+
+function skillSaveNotice(count,directory) {
+  const row=node('div',undefined,'dreaming-controls');
+  row.append(node('span',msg('experienceSkillsSaved',count)));
+  if(directory){
+    const feedback=node('span');
+    const copy=button(msg('copySkillDirectory'),async()=>{
+      try{
+        await navigator.clipboard.writeText(directory);
+        feedback.replaceChildren(node('span',msg('skillDirectoryCopied')));
+      }catch{
+        feedback.replaceChildren(node('span',msg('copySkillDirectoryManually')),
+          node('code',directory,'mono'));
+      }
+    },'link small');
+    row.append(copy,feedback);
+  }
+  return row;
+}
+
+function renderExperienceActivity(run) {
+  const status=$('experience-dreaming-status');
+  experienceActivity=run;
+  ++experienceEpoch;
+  clearTimeout(experienceTimer);
+  syncOrganizeControls();
+  status.replaceChildren();
+  if(!run)return;
+  if(experienceRunning()){
+    status.append(node('span',msg('experienceOrganizing')));
+    if(!experienceSubmitting)experienceTimer=setTimeout(()=>updateExperienceActivity(false),2000);
+    return;
+  }
+  if(run.status==='idle')return;
+  const result=run.status!=='succeeded' ? msg('experienceOrganizeFailed')
+    : run.participating ? msg('experienceOrganized',run.participating,run.merged,run.retired)
+    : msg('experienceUnchanged');
+  status.append(node('span',joinText([msg(run.automatic?'dreamingAutomatic':'dreamingManual'),
+    relativeRunTime(run.at),result],' · ')));
+  if(run.status==='succeeded'&&run.skills_created>0){
+    status.append(skillSaveNotice(run.skills_created,run.skill_directory));
+  }
+}
+
+async function updateExperienceActivity(start) {
+  if(!experienceBound||!isMemoryView(activeTab)||experienceSubmitting)return;
+  const previous=experienceActivity;
+  if(start){
+    if(!previous||experienceRunning())return;
+    organizedKind='experience';
+    experienceSubmitting=true;
+    renderExperienceActivity({status:'pending'});
+  }
+  const epoch=++experienceEpoch;
+  try{
+    const run=await request(start?'experience_consolidate':'experience_activity');
+    if(epoch!==experienceEpoch)return;
+    experienceSubmitting=false;
+    renderExperienceActivity(run);
+    if((start||previous)&&isBoundExperience()&&!experienceRunning())await loadMemories(true);
+  }catch(error){
+    if(epoch!==experienceEpoch)return;
+    experienceSubmitting=false;
+    const denied=[403,404].includes(error.status);
+    renderExperienceActivity(denied?null:previous&&{status:'idle'});
+    if(start||previous)notice(errorText(error),true);
+  }
+}
+
+$('run-experience-dreaming').onclick=()=>{
+  closeOrganizeMenu();
+  return updateExperienceActivity(true);
+};
+
 let dreamingBusy = false;
 let dreamingRequest = 0;
 let dreamingRun = null;
@@ -4395,15 +4846,12 @@ function dreamingFailure(job) {
 }
 
 function renderDreamingActivity() {
-  const {available, active, latest, completed} = dreamingActivity || {};
-  const hidden = !available || isBoundExperience();
-  $('dreaming-controls').hidden = hidden;
-  $('run-dreaming').hidden = hidden;
-  $('run-dreaming').disabled = dreamingBusy || Boolean(active);
+  const {active, latest, completed} = dreamingActivity || {};
+  syncOrganizeControls();
   const count = completed?.changes.length || 0;
   const changes = $('dreaming-changes');
   changes.hidden = !count;
-  if (hidden || !count) {
+  if (!count) {
     $('dreaming-results').hidden = true;
     changes.setAttribute('aria-expanded','false');
   }
@@ -4411,6 +4859,7 @@ function renderDreamingActivity() {
     : completed?.deferred_count ? msg('dreamingDeferred',completed.deferred_count)
     : msg('dreamingUnchanged');
   const last = completed && joinText([
+    msg('organizeFacts'),
     msg(completed.automatic ? 'dreamingAutomatic' : 'dreamingManual'),
     relativeRunTime(completed.finished_at || completed.at), result,
   ],' · ');
@@ -4455,14 +4904,16 @@ async function performDreamingRun() {
 }
 
 $('run-dreaming').onclick=async()=>{
-  if(dreamingBusy)return;
+  closeOrganizeMenu();
+  if(dreamingBusy||dreamingActivity?.active)return;
+  organizedKind='facts';
   dreamingBusy=true;
   renderDreamingActivity();
   try{
     const job = await requestDreamingRun();
     if (job.profile_updated) await loadProfileSummary();
     if (job.status !== 'succeeded') throw portalError(dreamingFailure(job));
-    await loadMemories(true);
+    if(isMemoryView(activeTab)&&activeTab!=='video'&&!isBoundExperience())await loadMemories(true);
   }catch(error){
     notice(errorText(error),true);
   }finally{

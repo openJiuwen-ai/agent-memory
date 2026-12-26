@@ -10,6 +10,8 @@ import {
   CONTEXT_CLOSE,
   CONTEXT_NAME,
   CONTEXT_OPEN,
+  collectTurnEvent,
+  completedSteps,
   createPlugin,
   ensureService,
   pickTurnMessages,
@@ -178,4 +180,60 @@ test("install token can be resolved uniquely without an explicit id", () => {
   const home = makeHome();
   assert.equal(readInstallToken(home, "", {}), "token-1");
   assert.equal(readInstallToken(home, "missing", {}), "");
+});
+
+test("Cordis keeps only completed non-memory calls from the current user turn", () => {
+  const events = [];
+  const input = "a".repeat(2200) + "utf-8-sig";
+  const result = "runner\n" + "x".repeat(6000) + "8 passed";
+  for (const event of [
+    {type: "user/message", data: {source: {kind: "user"}, content: "run"}},
+    {type: "tool/call", data: {turn: 5, callId: "old", name: "bash"}},
+    {type: "tool/result", data: {turn: 5, callId: "old", output: "stale"}},
+    {type: "tool/call", data: {turn: 6, callId: "m", name: "agent_memory_search"}},
+    {type: "tool/result", data: {turn: 6, message: {toolCallId: "m", content: "memory"}}},
+    {type: "tool/call", data: {turn: 6, callId: "r", name: "pwsh", arguments: input}},
+    {type: "tool/result", data: {turn: 6, message: {toolCallId: "r", content: result}}},
+    {type: "assistant/message", data: {turn: 6, message: {content: "done"}}},
+  ]) collectTurnEvent(events, event, "6");
+  assert.deepEqual(pickTurnMessages(events), {prompt: "run", answer: "done"});
+  assert.deepEqual(completedSteps(events), [{tool: "pwsh", input, result, error: false}]);
+  collectTurnEvent(events, {type: "user/message", source: "user", text: "next"}, "6");
+  assert.deepEqual(pickTurnMessages(events), {prompt: "next", answer: ""});
+  assert.deepEqual(completedSteps(events), []);
+});
+
+test("Cordis drops orphan results but preserves the final failure in a long turn", () => {
+  const events = [];
+  const add = (type, data) => collectTurnEvent(events, {type, data}, "1");
+  add("user/message", {source: "user", text: "run"});
+  for (let i = 0; i < 201; i++) {
+    const callId = String(i);
+    add("tool/call", {name: "bash", arguments: {}, callId});
+    add("tool/result", {message: {
+      toolCallId: callId, content: [{type: "text", text: callId}], isError: i === 200,
+    }});
+  }
+  add("assistant/message", {text: "done"});
+  assert.deepEqual(pickTurnMessages(events), {prompt: "run", answer: "done"});
+  const steps = completedSteps(events);
+  assert.equal(steps.length, 199);
+  assert.deepEqual(steps.at(-1), {tool: "bash", input: "{}", result: "200", error: true});
+  collectTurnEvent(events, {type: "turn/start", data: {turn: 2}}, "2");
+  assert.deepEqual(events, []);
+});
+
+test("DSH bounds long UTF-8 logs without dropping the exit envelope or test summary", () => {
+  const command = "pytest";
+  const events = [
+    { type: "tool/call", data: { callId: "a", name: "bash", arguments: {command} } },
+    { type: "tool/result", data: { callId: "a", exitCode: 0, command,
+      output: "start" + "日志🧪".repeat(70000) + "8 passed" } },
+  ];
+  const steps = completedSteps(events);
+  assert.ok(Buffer.byteLength(JSON.stringify(steps)) <= 640 * 1024);
+  const result = JSON.parse(steps[0].result);
+  assert.equal(result.exitCode, 0);
+  assert.ok(result.output.startsWith("start") && result.output.endsWith("8 passed"));
+  assert.equal(result.output, Buffer.from(result.output).toString());
 });

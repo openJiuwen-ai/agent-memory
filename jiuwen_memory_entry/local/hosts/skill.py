@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Install the shared Jiuwen Memory skill into supported agent harnesses."""
+"""Install the shared connector skill and user-selected, standalone skill documents."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import hashlib
 import json
 import os
 import re
+import stat
+import tempfile
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -43,30 +46,36 @@ def _source_path() -> Path:
     )
 
 
+def skill_directory(host: str, root: Path, profile: str) -> Path:
+    """Resolve the same skill library for connection setup and manual installation."""
+    if host == "hermes":
+        from jiuwen_memory_entry.local.hosts.hermes import _is_root_profile
+
+        if not _is_root_profile(profile):
+            if profile in {".", ".."} or Path(profile).name != profile:
+                raise ValueError("invalid Hermes profile")
+            root = root / "profiles" / profile
+    elif host not in {"codex", "dsh", "workbuddy"}:
+        raise ValueError("unsupported skill host")
+    return root / "skills"
+
+
 def _skill_paths(install: HostInstall) -> list[Path]:
     if install.host == "codex":
         from jiuwen_memory_entry.local.hosts.codex import codex_home
 
-        return [codex_home() / "skills" / SKILL_NAME / "SKILL.md"]
-    if install.host == "dsh":
+        home = codex_home()
+    elif install.host == "dsh":
         from jiuwen_memory_entry.local.hosts.dsh import _profile_dirs, dsh_home
 
         if not _profile_dirs(install.profile):
             raise ValueError("no DSH profiles found for the Jiuwen Memory skill")
-        return [dsh_home() / "skills" / SKILL_NAME / "SKILL.md"]
-    if install.host == "hermes":
-        from jiuwen_memory_entry.local.hosts.hermes import (
-            _is_root_profile,
-            hermes_home,
-        )
+        home = dsh_home()
+    elif install.host == "hermes":
+        from jiuwen_memory_entry.local.hosts.hermes import hermes_home
 
-        base = hermes_home()
-        if _is_root_profile(install.profile):
-            return [base / "skills" / SKILL_NAME / "SKILL.md"]
-        return [
-            base / "profiles" / install.profile / "skills" / SKILL_NAME / "SKILL.md"
-        ]
-    if install.host == "workbuddy":
+        home = hermes_home()
+    elif install.host == "workbuddy":
         from jiuwen_memory_entry.local.hosts.workbuddy import workbuddy_instance
 
         instance = workbuddy_instance(
@@ -75,8 +84,94 @@ def _skill_paths(install: HostInstall) -> list[Path]:
             project_root=install.project_root,
         )
         home = Path(instance["config_root"])
-        return [home / "skills" / SKILL_NAME / "SKILL.md"]
-    raise ValueError(f"{install.host} has no supported skill directory")
+    else:
+        raise ValueError(f"{install.host} has no supported skill directory")
+    return [skill_directory(install.host, home, install.profile) / SKILL_NAME / "SKILL.md"]
+
+
+def generated_skill_header_valid(item: dict) -> bool:
+    """Only publish the writer's metadata, never extra host directives in a changed file."""
+    header, end, _ = item["content"].partition("\n---\n")
+    lines = header.splitlines()
+    if not end or lines[:4] != [
+        "---",
+        "name: " + json.dumps(item["name"], ensure_ascii=False),
+        "description: " + json.dumps(item["description"], ensure_ascii=False),
+        "tools:",
+    ]:
+        return False
+    try:
+        return all(
+            line.startswith("  - ") and isinstance(json.loads(line[4:]), str)
+            for line in lines[4:]
+        )
+    except ValueError:
+        return False
+
+
+def skill_install_status(library: Path, name: str, content: str) -> str:
+    """Inspect a single known destination without creating files or following links."""
+    if name == SKILL_NAME or len(name) > 64 or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name):
+        return "conflict"
+    if re.fullmatch(r"con|prn|aux|nul|com[0-9]|lpt[0-9]", name):
+        return "conflict"
+    folder = library / name
+    path = folder / "SKILL.md"
+    try:
+        if not library.is_absolute() or not library.is_dir() or library.resolve() != library:
+            return "unavailable"
+        try:
+            directory = folder.lstat()
+        except FileNotFoundError:
+            return "available"
+        if not stat.S_ISDIR(directory.st_mode) or folder.resolve() != folder:
+            return "conflict"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return "conflict"
+        data = content.encode("utf-8")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(data):
+            return "conflict"
+        if path.resolve() != path or path.read_bytes() != data:
+            return "conflict"
+        return "already_installed"
+    except (OSError, RuntimeError, ValueError):
+        return "unavailable"
+
+
+def install_skill_document(library: Path, name: str, content: str) -> str:
+    """Publish a standalone copy without taking ownership of existing files or directories."""
+    status = skill_install_status(library, name, content)
+    if status != "available":
+        return status
+    folder = library / name
+    path = folder / "SKILL.md"
+    try:
+        folder.mkdir(mode=0o700)
+    except FileExistsError:
+        return "conflict"
+    # Publish a complete file without replacing a concurrent creator. No ownership manifest:
+    # the user's copy survives disconnection and is never tracked as a connector resource.
+    temporary = None
+    installed = False
+    try:
+        with tempfile.NamedTemporaryFile(dir=library, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content.encode("utf-8"))
+        if folder.resolve(strict=True) != folder:
+            return "unavailable"
+        os.link(temporary, path)
+        installed = True
+        return "installed"
+    except FileExistsError:
+        return "conflict"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        if not installed:
+            with suppress(OSError):
+                folder.rmdir()
 
 
 def _digest(content: bytes) -> str:

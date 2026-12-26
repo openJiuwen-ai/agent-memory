@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -251,6 +251,21 @@ UPDATE/SUPERSEDE 和个人对话关联 NOOP 目标时只能引用当前候选自
 
 `Appraisal(proceed, data)`：`proceed` 为假时本次写入到此结束——不抽取、也不调
 `finalize`；`data` 类型由实现定义，经 `ExtractContext.appraisal` 传给抽取算子。
+
+经验评价器复核工具报错后判为成功或部分成功时，`Appraisal.data.verdict.evidence_msgs`
+依次记录规则未匹配的报错下标和一条支持结论的后续工具结果下标。下标从 0 开始，
+对应 `record.messages` 原始顺序。经验抽取器据此在预算不足时优先保留判定引用的结果和相关调用。
+
+经验提炼的 `memory_api.globals.experience.extraction_input_tokens` 为可选正整数，缺省 32768。
+预算覆盖系统提示、任务信息、脱敏后的执行轨迹与能力列表，另在预算内预留 64 个 token 用于消息封装。
+经验提炼与普通对话记忆提取共用 8192 个 token 的输出上限，重试沿用本次上限。
+若模型声明正整数 `context_window`，输入和输出合计不得超过该窗口。窗口至少 16384 时为输出预留 8192。
+更小的窗口优先给输入留出最多 8192，提炼输出至少预留 2048。输入组装后可用剩余空间增加输出，最多 8192。
+任务判定（含反馈判定）、归因、经验修正和分类的单次输出上限均为 4096，重试沿用相同上限。这些调用显式传入输出上限，优先于 `llm_max_tokens`。
+优先使用模型的 `count_tokens`，没有有效计数时按 UTF-8 字节数保守估算。完整输入能放下时不截取。
+否则先缩短长返回，再缩短参数，尽量保留请求和最终回答。仍超限时将配对的调用和结果作为整体取舍，
+按原顺序展示并标记省略。必要信息仍无法放下时抛出 `ValidationError`，不发出超限请求。
+此预算不改变任务判定、归因和经验修正的输入规则。
 
 Evolver 接线不变量：`appraise` 异常冒泡（不进抽取、不收尾）；抽取异常先
 `finalize(units, appraisal, None)` 再 raise；`finalize` 自身异常不抛（只记
@@ -683,7 +698,10 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 进度仅在整理、归纳及落盘正常完成后写入同一 message_store 的
 `/experience/consolidation/progress`，保存版本、已处理输入/本轮产物 ID、有害归因事件键与成功时间。
 整理开始后并发写入的条目和归因事件不在本轮快照，不会被误确认；合并产物不会再次触发新增门控。
-失败/部分失败不推进进度；待处理作者清除标记豁免新增门控，不能等待新经验才执行。
+内置 ExperienceCurator 的合并判定只处理含待判断 ID 的相似组。统计、淘汰、竞争与技能维护仍使用完整候选。
+失败或部分失败时保留上次成功快照。在同一 Scope 的 `/experience/consolidation/reviewed`
+单独记录已完成判断的新增 ID、本轮合并产物 ID 与待重试组的成员 ID，不存正文。
+下次手动或定时整理可据此恢复，整轮成功提交后清理该记录。待重试轮次与待处理作者清除均豁免新增门控。
 普通 CONSOLIDATE 及其他 mode 保持原行为，周期注册间隔不在本次变更范围。
 相关决策见 [Evolver 阶段编排](../features/construction/F15-staged-evolver.md)。
 
@@ -695,6 +713,10 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 普通记忆巩固和目录长期摘要分别由 `MemoryConsolidationProducer` 和 `LongTermSummaryProducer`
 装配。API 绑定权限与执行范围，Job 经选中的 Evolver 执行已授权操作。缺少绑定时构建失败。
 巩固的候选、配对、归簇及写回均按完整 Scope 与 ID 定位。模型使用局部编号。
+普通记忆合并判定、经验整理的簇判定、长期摘要与用户画像合并共用
+`globals.consolidation_max_tokens`，默认每次请求最多输出 16384 token，可配置为正整数。
+内置长期摘要和画像合并组件的同名参数优先于全局整理配置。实际请求与重试使用同一批次
+的输出上限，优先于通用 `llm_max_tokens`，不修改共享模型配置。窗口限制见 S08。
 同一归属与共享边界内，普通记忆可跨来源 Agent、会话、类型、类别、业务标注和事件时间比较。
 日记按日期单独归簇。情景记忆事件时间不同时不得按正文直接去重。写回时复核类别、有效期和业务标注。
 可替换算子在每次提交后更新共享任务结果，供取消或异常时回显此前的条目变更及摘要路径。
@@ -714,7 +736,10 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 非默认项目日记与长期记忆可参与个人画像。本人项目和团队非日记条目可复用个人巩固授权，保留逐条读取检查，排除明确标记为其他作者的材料。群体日记不参与个人画像。无新增证据时仅尝试重排，无效结果保留原画像和游标。
 
 - `CONSOLIDATE` — 冲突消解（近重复融合/矛盾标记失效）
-- `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator
+- `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator。
+  `CurateOutcome` 记录合并组数和淘汰条数。成功组的参与条数、合并组数、淘汰条数通过
+  `EvolveResult.experience_counts` 交给任务层。未完成组单独计数，不推进该组进度。
+  `skills_created` 只累计本轮成功新建的 `SKILL.md` 文件。同名跳过、未通过发布检查和仅入索引的产物不计数。
 - `CONFLICT_CONSOLIDATE` — Schema 属性记忆的簇内冲突巩固（需注入 `ConflictConsolidator`，未注入空跑）
 - `FORGET` — 清理无需继续保留的 SUPERSEDED 旧版本，标记为 FORGOTTEN 并退出检索
 - `HIERARCHY` — 显式创建或重建父节点及双向包含边
@@ -875,6 +900,10 @@ LLM 的修改型判定（UPDATE/SUPERSEDE）必须绑定具体已有单元：判
 `curator` 命名空间的 `default` 实例；两者皆无即不接线，普通 CONSOLIDATE 直接升华，
 现有行为不变）。经验专用 EXPERIENCE_CONSOLIDATE 明确要求装配 Curator。
 
+经验整理可通过 `curator.<实例名>.params.curator_max_tokens` 单独指定正整数，
+缺省时读取 `globals.curator_max_tokens`。两处均未设置时使用合并判定的 `consolidation_max_tokens`，
+默认 16384。模型通用的 `llm_max_tokens` 不覆盖该上限。
+
 | 方法 | 签名 | 语义 |
 |------|------|------|
 | `curate` | `(units: list[MemoryUnit]) -> list[MemoryUnit]` | CONSOLIDATE 升华**之前**调用：整理本轮读入的条目，返回参与后续归纳的条目；失败轮返回空列表（本轮不归纳） |
@@ -883,14 +912,15 @@ LLM 的修改型判定（UPDATE/SUPERSEDE）必须绑定具体已有单元：判
 接线不变量：`curate` 异常冒泡（不进升华）；返回集是「参与归纳」的条目，非
 经验类型的条目不得混入。整理器筛选有效经验并按实际 `org + space` 分组，
 不要求预先列举空间；范围仍受任务候选、空间授权及逐桶检查约束。
-技能生成由 `globals.experience.skill` 控制（默认 false），`skill_release` 为
-manual / auto，`repro_unit` 为 auto / user / trajectory；auto 逐实际空间运行时解析。
-旧版 `curated_spaces` 仅兼容逐空间技能与计数策略覆盖，不再限制整理范围。运行摘要条目
+启用经验后，`globals.experience.skill` 默认为 `true`，显式设为 `false` 可关闭技能生成。
+旧版 `curated_spaces` 中省略 `skill` 的空间继承全局开关，显式布尔值覆盖全局设置。
+`skill_release` 仍为 manual / auto（默认 manual），`repro_unit` 为 auto / user / trajectory，auto 逐实际空间运行时解析。
+旧版空间配置不限制整理范围。运行摘要条目
 `memory_type=experience` + `EPISODIC` + 标签 `run-summary`，只写本体不建索引，
 编辑者用 `list` 按 `memory_type` 与标签列出。
 
-整理流程与失败隔离的分层语义（第 0/1 步失败本轮中止；第 2-6、8 步失败记
-运行摘要跳过；簇级失败只跳过该簇）、按作者清除协议（space 删除回调写
+整理流程与失败隔离的分层语义（第 0/1 步失败中止该空间，后续步骤失败记录运行摘要并继续其他步骤，
+簇级失败只跳过该簇，经验专用模式将该空间标为未完成）、按作者清除协议（space 删除回调写
 `/experience/erased-authors/{摘要}` 标记 → 下一轮聚合之前删该作者事件、退休「只剩
 该作者复现」的条目、删标记；统计随聚合全量重算）的决策与取舍见
 [经验记忆与技能沉淀](../features/construction/F14-experience-memory-and-skill.md)。按作者清除的
@@ -1055,9 +1085,12 @@ Evolver 的可选能力 `hierarchy_profile(kind) -> HierarchyComposeProfile | No
 
 ### 文档模式的技能文件输出
 
-配置 `skill_files` 的文档构建器将通过自动试用检查的技能交给宿主技能库，
-只创建新的 `SKILL.md`；后续记忆条目更新、删除和索引重建不管理该文件。
-该装配下，技能归纳丢弃未通过自动试用检查的产物。
+配置 `skill_files` 的文档构建器只创建新的 `SKILL.md`，后续记忆更新、删除和索引重建不管理该文件。
+默认只写入试用或已批准的技能。Local 在技能归纳和文件写入两处同时启用 `drafts_only`，
+仅写入供人工查看的草稿，跳过自动试用的独立复现数量要求，保留来源轨迹、脱敏和危险操作检查。
+草稿目录不提供已发布技能的按名读取。Local 写入器在草稿 YAML 头中以注释记录组织与空间的摘要。
+`iter_skill_drafts` 仅从宿主提供的目录读取标记匹配、名称一致的文档，跳过链接、超过 256 KiB 或缺失标记的文件。
+调用方先核实空间和权限。预览、复制、导出均移除内部注释。
 
 ### IndexBuilder 写入模式声明
 

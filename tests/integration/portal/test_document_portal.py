@@ -286,7 +286,7 @@ def test_http_profile_prefetch_is_owner_bound(tmp_path, built_component):
             )
             store.add(owner, [unit])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda messages: _summary_reply(json.loads(messages[-1].content)),
+            chat=lambda messages, **_options: _summary_reply(json.loads(messages[-1].content)),
         ))
         personal = Scope(org=owner.org, user=owner.user)
         summary.summarize_documents(
@@ -443,7 +443,7 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
             system_metadata=collective_landing_metadata("team", team, shareable=True),
         )])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda _: rule,
+            chat=lambda _, **_options: rule,
         ))
         summary.summarize_documents(
             owner, [owner], collective_document_path("team", team),
@@ -722,7 +722,10 @@ def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_do
             unit = MemoryUnit(
                 id="lesson", scope=scope, tier=MemoryTier.PROCEDURAL,
                 segments=[Segment(content="Validate the report before exporting")],
-                system_metadata={"memory_type": "experience", "category": "reports"},
+                system_metadata={
+                    "memory_type": "experience", "category": "reports",
+                    ("md_title" if write_document else "title"): "Report checks",
+                },
             )
             await asyncio.to_thread(store.add, scope, [unit])
             utility = UtilityStore(engine.kv)
@@ -754,13 +757,25 @@ def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_do
             assert link, provider.portal_status
             browser = await asyncio.to_thread(Browser, link)
             assert browser.shared is write_document
-            status, page = await asyncio.to_thread(browser.call, "experience_list", {})
+            status, catalog = await asyncio.to_thread(
+                browser.call, "agent_connections", {"action": "status"},
+            )
+            assert status == 200 and catalog["availability"] == "unsupported", catalog
+            status, _ = await asyncio.to_thread(
+                browser.call, "agent_connections", {"action": "scan"},
+            )
+            assert status == 403, "SDK Portal cannot scan local clients"
+            status, page = await asyncio.to_thread(
+                browser.call, "experience_list", {"query": "checks"},
+            )
             assert status == 200 and page["available"]
             assert [item["id"] for item in page["items"]] == [unit.id]
+            assert page["items"][0]["title"] == "Report checks"
             target = {"unit_id": unit.id}
             with patch.object(api, "_authorize", side_effect=authorize_source):
                 status, detail = await asyncio.to_thread(browser.call, "experience_get", target)
             assert status == 200 and detail["content"] == unit.content
+            assert detail["title"] == "Report checks"
             assert [(item["task"], item["session"]) for item in detail["sources"]] == [
                 ("visible-task", "visible-task-session"),
             ]
@@ -1216,7 +1231,7 @@ def test_long_term_summary_preserves_unreadable_sources_but_clears_deleted_ones(
     with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
         unit = runtime.api.add("Use Markdown", owner, security=security)[0]
         store = built_component(MemoryEngine).document_store
-        model = SimpleNamespace(chat=lambda messages: "保留 Markdown 格式。")
+        model = SimpleNamespace(chat=lambda messages, **_options: "保留 Markdown 格式。")
         summary = LongTermMemorySummary(store, lambda: model)
 
         def generate():
@@ -1982,12 +1997,12 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
 
     def respond(_model, messages, **options):
         nonlocal attempts
+        assert options["max_tokens"] == 16384, "合并、长期摘要与画像的请求和重试共用整理额度"
         payload = json.loads(messages[-1].content)
         if "new_memories" in payload:
             return "## 偏好\n" + "\n".join(payload["new_memories"])
         if "未来仍值得查阅" in messages[0].content:
             return "NO_MEMORY"
-        assert "max_tokens" not in options
         attempts += 1
         if attempts == 1:
             raise LLMServiceError(empty_response=True, empty_content=True)
@@ -2718,7 +2733,8 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
         def read(self, scope, source, authorize_read, access):
             return {"body": "", "revision": ""}
 
-    def merge(_model, messages):
+    def merge(_model, messages, *, max_tokens):
+        assert max_tokens == 16384
         assert json.loads(messages[-1].content)["new_memories"]
         documents.wait()
         calls.append(("profile", owner))

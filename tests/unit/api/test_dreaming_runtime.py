@@ -36,13 +36,14 @@ def test_profile_model_selection(settings, monkeypatch):
     register_constructors()
     models = []
 
-    def track_chat(model, _messages):
+    def track_chat(model, _messages, *, max_tokens):
+        assert max_tokens == 7000
         models.append(model)
         return "Lead with the conclusion."
 
     monkeypatch.setattr(EchoLLM, "chat", track_chat)
     ctx = AssemblyContext.from_dict({
-        "globals": {"memory_consolidation": settings},
+        "globals": {"memory_consolidation": settings, "consolidation_max_tokens": 7000},
         "llm": {"default": "echo", "profile": "echo"},
     })
     merger = _build_profile_merge(ctx)

@@ -44,6 +44,8 @@ HTTP 和 SDK 使用 `open_config_overlay` 定位配置库。文件路径由可�
 内置 SDK 适配器的 Portal 装配辅助函数只供仓库内接线。页面请求由已有公开 API 处理。
 私有 `_should_write_document` 重导出现有配置归一函数，供内置适配器判断文档流程装配，
 不新增 MemoryAPI 方法，也不公开底层配置对象。
+私有 `_scrub_trajectory_messages` 供内置接入层在计算轨迹摘要前复用内核的消息清洗规则。
+私有 `_is_verification_command` 供同一接入层复用构建侧的验证命令规则，评价时仍独立复核。
 
 USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐个 WRITE 鉴权后
 注入内部 `_authorized_profile_scopes`；外部传入该键时拒绝，边界以 S02 为准。
@@ -108,6 +110,8 @@ API 边界保护路由预览、查询文本/上下文和批量回显；更新准
 拒绝重复绑定；还原回调只在 API 对象内部接线，不纳入 MemoryAPI 契约或机器路由。
 
 ## 行为铁律
+
+- 经验整理与个人摘要按模式、范围隔离近期任务。经验整理在同一目标范围内防止重复提交，设置调度就绪条件前先检查整理权限。
 
 - `write_ops.py` 只在个人文档单条写入完成身份与权限校验后读取系统绑定的 `document.direct_kind`。禁止通过来源标签、同步归属键或用户参数选择原文分类。回执和返回结果均剥除瞬态键。
 

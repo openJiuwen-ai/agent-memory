@@ -1,7 +1,7 @@
 """ExperienceAppraiser：轨迹沉淀八步中的第 1-5 步与第 8 步（mem2.0 §2.2）。
 
 重点覆盖：重复检查的状态机（新轨迹 / done 补报 / processing 冲突 / 超时重试）、
-证据等级表的取级顺序（external > user_feedback > tool_error > model_only，高等级
+证据等级表的取级顺序（external > user_feedback > tool_verified > tool_error > model_only，高等级
 不被低等级覆盖）、归因事件的落盘、finalize 的收尾与失败路径。LLM 用 ScriptedLLM
 按调用序编排——各步的调用次数本身就是被测行为（规则级判定不应调模型）。
 """
@@ -803,6 +803,21 @@ class TestFeedbackBackfill:
 # ====================================================================== #
 
 
+def _retry_messages(tool="runner", command="run tests in another environment", result="117 passed"):
+    messages = [{"role": "user", "content": "Fix the test environment and run the suite"}]
+    for key, name, args, output in (
+        ("a", "mcp_exec_command", "pytest --old", "Access denied"),
+        ("b", tool, command, result),
+    ):
+        messages.extend([
+            {"role": "assistant", "tool_calls": [
+                {"id": key, "function": {"name": name, "arguments": json.dumps({"command": args})}},
+            ]},
+            {"role": "tool", "tool_call_id": key, "content": output, "is_error": key == "a"},
+        ])
+    return [*messages, {"role": "assistant", "content": "All tests passed"}]
+
+
 class TestOutcomeEvidenceLadder:
     @staticmethod
     def test_external_score_high_is_success():
@@ -815,15 +830,13 @@ class TestOutcomeEvidenceLadder:
         assert verdict.evidence == EVIDENCE_EXTERNAL, "证据等级 external"
         assert verdict.judged_by == JUDGED_BY_EXTERNAL, "判定方式 external"
 
-    @staticmethod
-    def test_external_score_partial():
-        kv = _kv()
+    @pytest.mark.parametrize("messages", [None, _retry_messages()], ids=["alone", "after-retry"])
+    def test_external_score_partial(self, messages):
         llm = ScriptedLLM()
-        unit = _request_unit(tool_call_count=1, external=0.5)
-        appraisal = _appraiser(kv, llm).appraise([unit])
-        assert appraisal.data.verdict.outcome == OUTCOME_PARTIAL, (
-            "external 中间值判部分成功"
-        )
+        unit = _request_unit(messages=messages, tool_call_count=2, external=0.5)
+        verdict = _appraiser(_kv(), llm).appraise([unit]).data.verdict
+        assert verdict.outcome == OUTCOME_PARTIAL and verdict.evidence == EVIDENCE_EXTERNAL
+        assert not llm.calls, "外部评分优先于恢复判断"
 
     @staticmethod
     def test_external_score_zero_is_failure():
@@ -868,6 +881,82 @@ class TestOutcomeEvidenceLadder:
         assert verdict.judged_by == JUDGED_BY_RULE, "规则判定不调模型"
         assert verdict.evidence_msgs == [2], "依据消息下标记入判定"
         assert llm.calls == [], "tool_error 级不调模型"
+
+    @pytest.mark.parametrize(("evidence", "outcome"), [
+        (EVIDENCE_TOOL_VERIFIED, OUTCOME_SUCCESS),
+        (EVIDENCE_MODEL_ONLY, OUTCOME_SUCCESS),
+        (EVIDENCE_MODEL_ONLY, OUTCOME_PARTIAL),
+    ])
+    def test_recovery_keeps_error_and_cites_the_retry(self, evidence, outcome):
+        if evidence == EVIDENCE_TOOL_VERIFIED:
+            command = "python -m pytest --basetemp=build/tests"
+            result = json.dumps({"command": command, "exit_code": 0, "output": "117 passed"})
+            messages = _retry_messages("mcp_exec_command", command, result)
+            citation = {"verified_result_index": 4}
+        else:
+            messages = _retry_messages()
+            progress = [{"role": "assistant", "content": "progress"}] * 22
+            messages = [messages[0], *progress, *messages[1:-1], *progress, messages[-1]]
+            citation = {"recovery_result_index": 26}
+        llm = ScriptedLLM([json.dumps({"outcome": outcome, **citation})])
+        unit = _request_unit(messages=messages, tool_call_count=2)
+        data = _appraiser(_kv(), llm).appraise([unit]).data
+        verdict = data.verdict
+        assert (verdict.evidence, verdict.outcome, verdict.judged_by) == (
+            evidence, outcome, JUDGED_BY_MODEL,
+        )
+        assert verdict.evidence_msgs == [i for i, m in enumerate(messages) if m["role"] == "tool"]
+        assert data.worth_extracting and data.record.messages[verdict.evidence_msgs[0]]["is_error"]
+        assert len(llm.calls) == 1
+        trace = llm.calls[0][1].content
+        assert "Access denied" in trace and "117 passed" in trace
+
+    @pytest.mark.parametrize("response", [
+        {"outcome": "failure"},
+        {"outcome": "success"},
+        {"outcome": "success", "recovery_result_index": 2},
+        {"outcome": "success", "verified_result_index": 4},
+        {"outcome": "partial", "recovery_result_index": True},
+        {"outcome": "unknown", "recovery_result_index": 4},
+    ])
+    def test_unrelated_inspection_or_invalid_citation_keeps_failure(self, response):
+        messages = _retry_messages("read_file", "README.md", "Project description")
+        llm = ScriptedLLM([json.dumps(response)])
+        unit = _request_unit(messages=messages, tool_call_count=2)
+        verdict = _appraiser(_kv(), llm).appraise([unit]).data.verdict
+        assert len(llm.calls) == 1
+        assert verdict.outcome == OUTCOME_FAILURE
+        assert verdict.evidence == EVIDENCE_TOOL_ERROR and verdict.evidence_msgs == [2]
+
+    @pytest.mark.parametrize("result", [
+        "", '{"exit_code": 1}', '{"exit_code": false}', '{"background": true}',
+        '{"status": "running"}', '{"is_error": true}',
+    ])
+    def test_no_usable_later_result_keeps_rule_failure(self, result):
+        self._assert_unresolved(_retry_messages(result=result))
+
+    @pytest.mark.parametrize("duplicate", [None, 3, 4], ids=["unpaired", "call", "result"])
+    def test_missing_or_ambiguous_retry_cannot_prove_recovery(self, duplicate):
+        messages = _retry_messages()
+        if duplicate is None:
+            messages[4]["tool_call_id"] = "missing"
+        else:
+            messages.insert(duplicate, messages[duplicate])
+        self._assert_unresolved(messages)
+
+    def test_verification_before_last_error_cannot_override_it(self):
+        result = json.dumps({"command": "pytest", "exit_code": 0})
+        messages = _retry_messages("mcp_exec_command", "pytest", result)
+        messages[1:5] = messages[3:5] + messages[1:3]
+        self._assert_unresolved(messages, error_index=4)
+
+    @staticmethod
+    def _assert_unresolved(messages, error_index=2):
+        llm = ScriptedLLM()
+        unit = _request_unit(messages=messages, tool_call_count=2)
+        verdict = _appraiser(_kv(), llm).appraise([unit]).data.verdict
+        assert verdict.evidence == EVIDENCE_TOOL_ERROR and verdict.judged_by == JUDGED_BY_RULE
+        assert verdict.evidence_msgs == [error_index] and not llm.calls
 
     @staticmethod
     def test_model_only_falls_through_to_llm():
@@ -928,12 +1017,14 @@ class TestAttribution:
 
     @staticmethod
     def test_no_retrieved_no_skill_still_skips():
-        """未配技能空间时轨迹里的 skill_tool 调用不触发归因（未开启）。"""
+        """显式关闭技能时，即使有同名已发布技能也不触发归因。"""
         kv = _kv()
+        _seed_skill(kv, "deploy-config")
         llm = ScriptedLLM([json.dumps({"outcome": "success"})])
         unit = _request_unit(messages=_skill_messages(), tool_call_count=6)
-        appraisal = _appraiser(kv, llm).appraise([unit])
-        assert appraisal.data.attribution == {}, "未配技能空间不归因"
+        policy = ExperienceConfig(default_space=EXPERIENCE_SPACE, skill=False)
+        appraisal = _appraiser(kv, llm, experience=policy).appraise([unit])
+        assert appraisal.data.attribution == {}, "关闭技能时不归因"
         assert len(llm.calls) == 1, "只有成败判定一次调用"
 
     @staticmethod
@@ -1107,7 +1198,7 @@ class TestSkillAttribution:
             }),
         ])
         unit = _request_unit(messages=_skill_messages(), tool_call_count=6)
-        appraisal = _appraiser(kv, llm, experience=_skill_enabled_config()).appraise([unit])
+        appraisal = _appraiser(kv, llm).appraise([unit])
 
         assert appraisal.data.attribution == {"skill:deploy-config:1": "helpful"}, (
             "技能按 skill:{名}:{版本} 键归因"
@@ -1261,12 +1352,15 @@ class TestWorthExtracting:
     def _appraise(kv, llm, **kwargs) -> Appraisal:
         return _appraiser(kv, llm).appraise([_request_unit(**kwargs)])
 
-    def test_tool_call_count_reaches_threshold(self):
-        appraisal = self._appraise(
-            _kv(), ScriptedLLM([json.dumps({"outcome": "success"})]),
-            messages=_retrieved_messages(), tool_call_count=5,
-        )
-        assert appraisal.data.worth_extracting is True, "调用数达阈值值得提炼"
+    @pytest.mark.parametrize(("count", "threshold", "expected"), [
+        (1, None, False), (2, None, False), (3, None, True), (5, None, True), (3, 5, False),
+    ])
+    def test_tool_call_count_reaches_threshold(self, count, threshold, expected):
+        options = {} if threshold is None else {"tool_call_threshold": threshold}
+        llm = ScriptedLLM([json.dumps({"outcome": "success"})])
+        unit = _request_unit(messages=_retrieved_messages(), tool_call_count=count)
+        appraisal = _appraiser(_kv(), llm, **options).appraise([unit])
+        assert appraisal.data.worth_extracting is expected, "按配置门槛判断，默认 3 次"
 
     def test_external_score_present(self):
         appraisal = self._appraise(
@@ -1374,14 +1468,6 @@ class TestWorthExtracting:
         assert appraisal.data.verdict.evidence == (
             EVIDENCE_TOOL_VERIFIED if expected else EVIDENCE_MODEL_ONLY
         )
-
-    def test_none_of_four_not_worth(self):
-        appraisal = self._appraise(
-            _kv(), ScriptedLLM([json.dumps({"outcome": "success"})]),
-            messages=_retrieved_messages(), tool_call_count=1,
-        )
-        assert appraisal.data.worth_extracting is False, "四条都不满足不值得提炼"
-
 
 # ====================================================================== #
 # 重试、超时与失败状态

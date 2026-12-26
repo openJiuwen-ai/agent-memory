@@ -8,7 +8,7 @@
 # （milvus/es/redis）参照 config_template.yml 的对应段覆盖 kv_store /
 # vector_store / fulltext_store 即可，经验链路不感知后端。
 #
-# 经验特性见 docs/features/construction/F11-experience-memory-and-skill.md
+# 经验特性见 docs/features/construction/F14-experience-memory-and-skill.md
 # 与 docs/features/retrieval/F10-experience-retrieval.md。
 
 # ---- 真实模型（经验链路的判定/归因/提炼都要真实 LLM；不配则 echo 桩，仅供联调）----
@@ -31,7 +31,7 @@ globals:
     # own 沿用写入空间（是否私有取决于该空间的归属/权限）；也可指定空间名。
     default_space: shared-experience
     # 自动整理实际经验空间，无需列举项目或用户空间。
-    skill: false                   # 是否生成技能，默认关闭
+    skill: true                    # 默认生成技能，设为 false 可关闭
     skill_release: manual          # manual / auto
     repro_unit: auto               # auto / user / trajectory
 
@@ -96,7 +96,7 @@ dedup:
       embedder: default
       tier_filter: true
 
-# ---- 技能归纳算子（F11：evolver.experience 的 abstractor 引用它）----
+# ---- 技能归纳算子（F14：evolver.experience 的 abstractor 引用它）----
 abstractor:
   skill:
     target: skill

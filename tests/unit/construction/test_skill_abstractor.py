@@ -3,7 +3,7 @@
 
 覆盖：dedup_products 契约、分组（分桶/连边约束/切开）、条件检查
 （五条件）、幂等（确定性条目 id）、生成全链路（草稿字段）、校验（技能名/
-脱敏/命令覆盖）、SKILL.md 渲染、auto 发布附加条件、运行摘要补写、配置
+脱敏）、SKILL.md 渲染、auto 发布附加条件、运行摘要补写、配置
 降级。
 
 模型与向量化用替身驱动：ScriptedLLM 按序返回预置 JSON，TagEmbedder 按正文
@@ -416,10 +416,9 @@ def _make_abstractor(
         kv=kv,
         embedder=embedder,
         llm=llm,
-        # 经验落点空间开启技能沉淀（v3 §2.5：技能草稿与来源经验同空间）。
+        # 生成草稿的完整链路使用默认技能开关。
         experience=ExperienceConfig(
             default_space=EXP_SPACE,
-            skill=True,
             skill_release=release,
             repro_unit=repro_unit,
         ),
@@ -760,6 +759,9 @@ class TestGenerationFlow:
         assert metadata["author_agent"] == ""
         assert "w" in metadata["induction_batch"], "批次标签形如 2026w41"
         assert draft.content.startswith("---\n"), "SKILL.md 以 YAML 头开头"
+        prompt = llm.calls[0][0].content
+        assert "不同客户端" in prompt and "通用能力" in prompt and "必要依赖" in prompt
+        assert "不要编造" in prompt
         for section in ("## 适用场景", "## 前置条件", "## 步骤", "## 常见失败与处置"):
             assert section in draft.content, f"缺正文节 {section}"
 
@@ -861,7 +863,7 @@ class TestGenerationFlow:
         store = UtilityStore(kv)
         entries = []
         for index in range(25):
-            # 各占一个类别桶 → 25 组；步骤纯中文（无命令候选）绕开命令覆盖
+            # 各占一个类别桶，共 25 组
             entry = _tip(f"e{index}", category=f"cat{index}", cluster="clusterA")
             entries.append(entry)
             _repro(store, f"e{index}", f"d{index}a", f"t{index}a")
@@ -924,7 +926,7 @@ class TestTrajectorySelection:
 
 
 class TestValidation:
-    """第 4 步校验：技能名、脱敏、命令覆盖。"""
+    """第 4 步检查技能名和脱敏。"""
 
     @staticmethod
     def test_unique_skill_name_rules():
@@ -953,46 +955,6 @@ class TestValidation:
             kv, llm=llm, embedder=TagEmbedder(), identifiers=["alice"]
         )
         assert abstractor.abstract(entries) == []
-
-    @staticmethod
-    def test_command_coverage_ok_with_trajectory():
-        """步骤命令能在选出轨迹的工具调用中找到 → 通过。"""
-        kv = InMemoryKVStore()
-        store = UtilityStore(kv)
-        entries = _seed_qualifying_group(kv, store)
-        llm = ScriptedLLM([
-            _skill_json(steps=("复制配置", "运行 `python app.py`")),
-        ])
-        abstractor = _make_abstractor(kv, llm=llm, embedder=TagEmbedder())
-        assert len(abstractor.abstract(entries)) == 1, "`python app.py` 在轨迹参数中"
-
-    @staticmethod
-    def test_command_coverage_fails_on_fabricated_commands():
-        """编造的命令过半 → 命令覆盖检查不通过，丢弃。"""
-        kv = InMemoryKVStore()
-        store = UtilityStore(kv)
-        entries = _seed_qualifying_group(kv, store)
-        llm = ScriptedLLM([
-            _skill_json(steps=(
-                "运行 `terraform apply`", "运行 `kubectl rollout undo`",
-            )),
-        ])
-        abstractor = _make_abstractor(kv, llm=llm, embedder=TagEmbedder())
-        assert abstractor.abstract(entries) == [], "两条编造命令 0 命中"
-
-    @staticmethod
-    def test_command_coverage_falls_back_to_entries():
-        """轨迹都读不到时与组内经验的执行动作比对。"""
-        from jiuwen_memory.construction.abstractor_impl.skill_abstractor import (
-            _command_coverage_ok,
-        )
-
-        entries = [_tip("e1", action="复制 config.example 为 config.yaml")]
-        records = [(ReproductionEvent(author="d1", trajectory_id="t1"), None)]
-        ok = _command_coverage_ok(
-            ["复制 `config.example` 为正式配置"], records, entries
-        )
-        assert ok, "命令是组内 action 的子串 → 命中"
 
 
 class TestRenderSkillMd:
@@ -1064,20 +1026,26 @@ class TestAutoRelease:
         assert drafts[0].tags == ["trial"], "auto 满足附加条件 → 试用"
 
     @staticmethod
-    @pytest.mark.parametrize("approved", [False, True])
-    def test_file_only_outputs_only_skills_that_pass_automatic_release_checks(approved):
+    @pytest.mark.parametrize(
+        ("drafts_only", "repro_unit", "risky", "expected"),
+        [(False, "user", False, ["trial"]), (False, "user", True, []),
+         (True, "trajectory", False, ["draft"]), (True, "user", False, ["draft"]),
+         (True, "trajectory", True, [])],
+    )
+    def test_skill_file_release_policy(drafts_only, repro_unit, risky, expected):
         kv = InMemoryKVStore()
         store = UtilityStore(kv)
         entries = _seed_qualifying_group(kv, store)
-        steps = ("运行 `python app.py`",) if approved else (
+        steps = ("运行 `python <入口脚本> --debug`",) if not risky else (
             "用 `rm -rf /` 清理", "运行 `python app.py`",
         )
         abstractor = _make_abstractor(
             kv, llm=ScriptedLLM([_skill_json(steps=steps)]),
             embedder=TagEmbedder(), release="manual", publish_files_only=True,
+            drafts_only=drafts_only, repro_unit=repro_unit,
         )
         products = abstractor.abstract(entries)
-        assert [product.tags for product in products] == ([["trial"]] if approved else [])
+        assert [product.tags for product in products] == ([expected] if expected else [])
 
     @staticmethod
     def test_auto_falls_back_to_draft_on_risky_operation():
@@ -1318,13 +1286,14 @@ class TestDegradation:
 
     @staticmethod
     def test_skill_disabled_space_returns_empty():
-        """经验落点空间未声明 ``skill: true``（技能沉淀未开启）→ 返回空。"""
+        """显式关闭技能生成时，即使经验满足归纳条件也不生成草稿。"""
         kv = InMemoryKVStore()
+        entries = _seed_qualifying_group(kv, UtilityStore(kv))
         abstractor = _make_abstractor(
-            kv, llm=ScriptedLLM([]), embedder=TagEmbedder(),
-            experience=ExperienceConfig(default_space=EXP_SPACE),
+            kv, llm=ScriptedLLM([_skill_json()]), embedder=TagEmbedder(),
+            experience=ExperienceConfig(default_space=EXP_SPACE, skill=False),
         )
-        assert abstractor.abstract([_tip("e1")]) == []
+        assert abstractor.abstract(entries) == []
 
     @staticmethod
     def test_empty_input_returns_empty():

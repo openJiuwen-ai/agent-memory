@@ -1,7 +1,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Limit browser credentials to the Portal's subset of the existing HTTP API."""
 
+import hashlib
+from base64 import b64encode
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from jiuwen_memory.api import (
     MD_TITLE_KEY,
@@ -9,6 +15,7 @@ from jiuwen_memory.api import (
     PERSONAL_PROJECT_SPACE,
     ConflictError,
     Context,
+    DisclosureLevel,
     EvolveMode,
     LifecycleState,
     NotFoundError,
@@ -19,6 +26,7 @@ from jiuwen_memory.api import (
     UnsupportedCapabilityError,
     UpdateMode,
     ValidationError,
+    iter_skill_drafts,
     new_request_context,
     read_personal_record,
     read_shared_project_record,
@@ -41,7 +49,11 @@ _PROFILE_SUMMARY_ALIASES = {
 PROFILE_SUMMARY_VERBS = frozenset({
     *_PROFILE_SUMMARY_ALIASES, *_PROFILE_SUMMARY_ALIASES.values(), "evolve", "job_status",
 })
-EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
+EXPERIENCE_VERBS = {
+    "experience_list", "experience_get", "experience_rate",
+    "experience_consolidate", "experience_activity", "experience_skills", "experience_skill",
+    "experience_skill_install",
+}
 AGENT_IMPORT_VERB = "agent_import"
 BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | TASK_MEMORY_VERBS | {
     "list", "search", "add", "get", "update", "batch_update", "delete", "agent_connections",
@@ -70,7 +82,10 @@ def portal_task_space(value):
 
 def _experience_item(unit):
     metadata = unit.system_metadata
-    details = {}
+    title = metadata.get(MD_TITLE_KEY)
+    if not isinstance(title, str) or not title.strip():
+        title = metadata.get("title")
+    details = {"title": title.strip() if isinstance(title, str) else ""}
     for key in ("category", "condition", "capability", "action"):
         value = metadata.get(key)
         details[key] = value if isinstance(value, str) else ""
@@ -87,11 +102,11 @@ def _experience_item(unit):
     }
 
 
-def _is_experience(unit, scope):
-    return (
-        unit.scope == scope
-        and unit.lifecycle is LifecycleState.ACTIVE
-        and unit.system_metadata.get("memory_type") == "experience"
+def _is_experience(unit, scope, lifecycle):
+    if unit.scope != scope or (lifecycle is not None and unit.lifecycle.value != lifecycle):
+        return False
+    return unit.system_metadata.get("memory_type") == "experience" and "run-summary" not in (
+        unit.tags or ()
     )
 
 
@@ -126,14 +141,15 @@ def _related_skills(api, scope, entry_ids, security, *, detail=False):
             return related
 
 
-def _experience_units(api, scope, security):
+def _experience_units(api, scope, security, lifecycle):
     seen = set()
     start = 0
     total = None
     while total is None or start < total:
         page = api.list(
             scope, security=security, offset=start, limit=_MAX_EXPERIENCES - start,
-            memory_types=["experience"], filters={"lifecycle": "active"},
+            memory_types=["experience"],
+            filters={"lifecycle": lifecycle} if lifecycle is not None else None,
         )
         if page.count > _MAX_EXPERIENCES:
             raise UnsupportedCapabilityError(
@@ -149,36 +165,47 @@ def _experience_units(api, scope, security):
         if not page.items and start < total:
             raise ConflictError(message="could not obtain a complete experience list")
         for unit in page.items:
-            if _is_experience(unit, scope):
+            if _is_experience(unit, scope, lifecycle):
                 yield unit
 
 
-def _list_experiences(api, payload, scope: Scope, security):
-    allowed = {"query", "category", "offset", "limit", "source", "agent", "project", "lifecycle"}
-    if payload.keys() - allowed:
+def _experience_page(payload, *filters):
+    if payload.keys() - {"query", "offset", "limit", *filters}:
         raise ValidationError("unsupported experience list fields")
     offset, limit = payload.get("offset", 0), payload.get("limit", 20)
-    query, category = payload.get("query", ""), payload.get("category", "")
+    query = payload.get("query", "")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValidationError("invalid experience list options")
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
         raise ValidationError("invalid experience list options")
-    if not isinstance(query, str) or not isinstance(category, str):
+    if not isinstance(query, str) or len(query) > 500:
         raise ValidationError("invalid experience list options")
-    if len(query) > 500 or len(category) > 128:
+    return offset, limit, query.strip().casefold()
+
+
+def _list_experiences(api, payload, scope: Scope, security):
+    offset, limit, needle = _experience_page(
+        payload, "category", "source", "agent", "project", "lifecycle",
+    )
+    category = payload.get("category", "")
+    if not isinstance(category, str) or len(category) > 128:
         raise ValidationError("invalid experience list options")
-    facets = {name: payload.get(name) for name in ("source", "agent", "project", "lifecycle")}
+    facets = {name: payload.get(name) for name in ("source", "agent", "project")}
     if any(value is not None and not isinstance(value, str) for value in facets.values()):
         raise ValidationError("invalid experience filters")
-    items = [_experience_item(unit) for unit in _experience_units(api, scope, security)]
+    lifecycle = payload.get("lifecycle", "active")
+    if lifecycle is not None and lifecycle not in tuple(LifecycleState):
+        raise ValidationError("invalid experience lifecycle")
+    items = [
+        _experience_item(unit) for unit in _experience_units(api, scope, security, lifecycle)
+    ]
     agents = sorted({item["agent"] for item in items if item["agent"]})
     categories = sorted({item["category"] for item in items if item["category"]})
-    needle = query.strip().casefold()
     matches = []
     for item in items:
         if category and item["category"] != category:
             continue
-        if needle not in item["content"].casefold():
+        if needle not in item["title"].casefold() and needle not in item["content"].casefold():
             continue
         if any(value is not None and item[name] != value for name, value in facets.items()):
             continue
@@ -186,8 +213,9 @@ def _list_experiences(api, payload, scope: Scope, security):
     matches.sort(key=lambda item: (item["updated_at"] or "", item["id"]), reverse=True)
     end_offset = offset + limit
     visible = matches[offset:end_offset]
-    skills = _related_skills(api, scope, [item["id"] for item in visible], security)
-    for item in visible:
+    active = [item for item in visible if item["lifecycle"] == "active"]
+    skills = _related_skills(api, scope, [item["id"] for item in active], security)
+    for item in active:
         item["has_skills"] = bool(skills[item["id"]])
         try:
             _, counts = api.experience_counts(item["id"], scope, security=security)
@@ -205,19 +233,106 @@ def _list_experiences(api, payload, scope: Scope, security):
     }
 
 
-def _read_experience(api, verb, payload, security, experience_space):
+def _experience_activity(activity):
+    """Expose aggregate results and the Local host's directory for newly saved skills."""
+    run = activity.get("active") or activity.get("latest")
+    if not run:
+        return {"status": "idle"}
+    job = run["job"]
+    counts = job.detail.get("experience_counts") or {}
+    result = {
+        "status": job.status.value,
+        "at": run["at"],
+        "automatic": run["automatic"],
+        **{key: counts.get(key, 0) for key in ("participating", "merged", "retired")},
+    }
+    if job.status.value == "succeeded" and counts.get("skills_created", 0) > 0:
+        result["skills_created"] = counts["skills_created"]
+        if activity.get("skill_directory"):
+            result["skill_directory"] = activity["skill_directory"]
+    return result
+
+
+def _generated_skills(api, verb, payload, security, scope, dreaming, agents):
+    activity = dreaming(security, scope) if dreaming else {}
+    if not activity.get("skill_directory"):
+        raise PermissionDeniedError("Generated skills are unavailable")
+    api.list(scope, security=security, memory_types=["experience"], limit=1)
+    directory = Path(activity["skill_directory"])
+    if verb == "experience_skills":
+        offset, limit, needle = _experience_page(payload, "days")
+        days = payload.get("days", 0)
+        if type(days) is not int or days not in (0, 7, 30):
+            raise ValidationError("invalid skill creation time filter")
+        since = datetime.now(UTC) - timedelta(days=days) if days else None
+        items = [
+            item for item in iter_skill_drafts(directory, scope)
+            if (needle in item["name"] or needle in item["description"].casefold())
+            and (since is None or datetime.fromisoformat(item["created_at"]) >= since)
+        ]
+        items.sort(key=lambda item: (item["created_at"], item["name"]), reverse=True)
+        return {"items": items[offset:offset + limit], "count": len(items)}
+
+    installing = verb == "experience_skill_install"
+    keys = {"name", "revision", "targets"} if installing else {"name"}
+    if payload.keys() != keys or not isinstance(payload["name"], str):
+        raise ValidationError("expected a skill name")
+    item = next(iter_skill_drafts(directory, scope, payload["name"]), None)
+    if item is None:
+        raise NotFoundError("skill", payload["name"])
+    revision = hashlib.sha256(item["content"].encode()).hexdigest()
+    if installing:
+        if agents is None:
+            raise PermissionDeniedError("Local operator required")
+        if payload["revision"] != revision:
+            raise ConflictError(message="Skill changed since preview")
+        return agents.install_skill(scope, item, payload["targets"])
+    if agents is not None:
+        item.update(revision=revision, install_targets=agents.skill_targets(scope, item))
+    # The download always matches the inspected version and contains no sibling files.
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr(f"{item['name']}/SKILL.md", item["content"])
+    return {**item, "zip": b64encode(buffer.getvalue()).decode("ascii")}
+
+
+def _read_experience(api, verb, payload, security, experience_space, dreaming=None, agents=None):
     if not experience_space:
         raise NotFoundError("portal_experience_space")
     if not isinstance(payload, dict):
         raise ValidationError("experience request must be an object")
     scope = Scope(org=security.auth.actor.org, space=experience_space)
+    if verb in {"experience_skills", "experience_skill", "experience_skill_install"}:
+        return _generated_skills(api, verb, payload, security, scope, dreaming, agents)
     if verb == "experience_list":
-        return _list_experiences(api, payload, scope, security)
+        result = _list_experiences(api, payload, scope, security)
+        if dreaming is not None:
+            try:
+                activity = dreaming(security, scope)
+                result["dreaming"] = _experience_activity(activity)
+                result["can_view_skills"] = bool(activity.get("skill_directory"))
+            except (PermissionDeniedError, UnsupportedCapabilityError):
+                pass  # Read-only installations still have access to the experience list.
+        return result
+    if verb in {"experience_consolidate", "experience_activity"}:
+        if payload:
+            raise ValidationError("Experience consolidation takes no browser arguments")
+        if dreaming is None:
+            raise PermissionDeniedError("Experience consolidation is unavailable")
+        return _experience_activity(dreaming(security, scope, run=verb == "experience_consolidate"))
     unit_id = payload.get("unit_id")
     rating = verb == "experience_rate"
-    fields = {"unit_id", "choice"} if rating else {"unit_id"}
-    if payload.keys() != fields or not isinstance(unit_id, str) or not unit_id:
+    fields = {"unit_id", "choice"} if rating else {"unit_id", "lifecycle"}
+    if payload.keys() - fields or not isinstance(unit_id, str) or not unit_id:
         raise ValidationError("invalid experience detail or rating fields")
+    lifecycle = payload.get("lifecycle", "active")
+    if lifecycle != "active":
+        if lifecycle not in tuple(LifecycleState):
+            raise ValidationError("invalid experience lifecycle")
+        unit = api.get(unit_id, scope, security=security)
+        if not _is_experience(unit, scope, lifecycle):
+            raise NotFoundError("memory_unit", unit_id)
+        return _experience_item(unit)
     choice = payload.get("choice", "read")
     if rating and choice not in ("helpful", "neutral", "harmful", "clear"):
         raise ValidationError("invalid personal experience feedback")
@@ -327,16 +442,40 @@ def _with_personal_space(payload, write_scope):
     return updated
 
 
-def invoke_agent_mcp(api, verb, payload, security, *, source_app: str, write_scope=None):
+def invoke_agent_mcp(
+    api, verb, payload, security, *, source_app: str, write_scope=None, experience_space=None,
+):
     """Limit installed HTTP clients to the owner's personal memory operations."""
+    if not isinstance(payload, dict):
+        raise ValidationError("invalid Portal Agent request")
+    if verb == "search" and payload.keys() == {"query", "memory_type"}:
+        query = payload["query"]
+        if not experience_space or payload["memory_type"] != "experience":
+            raise ValidationError("invalid Portal Agent request")
+        if not isinstance(query, str) or not query.strip():
+            raise ValidationError("invalid Portal Agent request")
+        scope = Scope(org=security.auth.actor.org, space=experience_space)
+        return to_jsonable(api.search(
+            query, Context(scope, {"memory_type": "experience"}), security=security,
+            filters={"system_metadata.memory_type": "experience",
+                     "system_metadata.is_credential": {"ne": "true"}},
+            top_k=5, disclosure=DisclosureLevel.L2,
+        ))
+    if verb == "submit_experience":
+        from jiuwen_memory_entry.local.sync.readers.trajectory import experience_write
+
+        scope = _add_scope(security.auth.actor, write_scope, None)
+        write = experience_write(source_app, payload)
+        units = api.add(scope=scope, security=security, **write)
+        return {"created": len(units)}
     if verb == "status" and payload == {}:
         return {"status": "ok"}
-    if verb == "add" and isinstance(payload, dict) and payload.keys() == {"content"}:
+    if verb == "add" and payload.keys() == {"content"}:
         return invoke_browser_api(
             api, "add", {**payload, "scope": {}}, security=bind_document_write(security, "agent"),
             source_app=source_app, write_scope=write_scope,
         )
-    if verb == "search" and isinstance(payload, dict) and payload.keys() == {"query"}:
+    if verb == "search" and payload.keys() == {"query"}:
         return invoke_browser_api(
             api, "search", {**payload, "context": {"extensions": {"personal": {}}}},
             security=security, write_scope=write_scope,
@@ -395,7 +534,7 @@ def invoke_browser_api(
     experience_space=None,
     task_memory_scope=None,
     configuration=None,
-    agent_connections=None, source_app="portal",
+    agent_connections=None, source_app="portal", experience_dreaming=None,
 ):
     """Apply browser request restrictions before calling the public memory API."""
     if verb not in BROWSER_VERBS:
@@ -415,7 +554,9 @@ def invoke_browser_api(
     if verb in CONFIG_VERBS:
         return invoke_configuration(configuration, verb, payload, security)
     if verb in EXPERIENCE_VERBS:
-        return _read_experience(api, verb, payload, security, experience_space)
+        return _read_experience(
+            api, verb, payload, security, experience_space, experience_dreaming, agent_connections,
+        )
 
     if verb in PROFILE_SUMMARY_VERBS:
         verb = _PROFILE_SUMMARY_ALIASES.get(verb, verb)

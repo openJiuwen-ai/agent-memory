@@ -134,7 +134,14 @@ from jiuwen_memory.config.document_flag import (
     should_write_document as _should_write_document,  # noqa: F401
 )
 from jiuwen_memory.construction import EvolveMode
+from jiuwen_memory.construction.experience import (
+    is_verification_command as _is_verification_command,  # noqa: F401
+)
+from jiuwen_memory.construction.experience import (
+    scrub_messages as _scrub_trajectory_messages,  # noqa: F401
+)
 from jiuwen_memory.construction.hierarchy_composer import HierarchyComposeOptions
+from jiuwen_memory.construction.index_builder_impl.skill_file_output import iter_skill_drafts
 from jiuwen_memory.control import (
     AddReceipt,
     BackgroundJobStartResult,
@@ -181,6 +188,7 @@ from .access_security import (
     build_configured_security_runtime,
     build_dev_authenticator,
     fixed_personal_owner,
+    personal_space_runtime,
     register_trusted_principal,
 )
 from .collective import (
@@ -259,6 +267,7 @@ __all__ = [
     "ReceiptStatus",
     "read_personal_record",
     "read_shared_project_record",
+    "iter_skill_drafts",
     "SHARED_PROJECT_SEARCH_HEADER",
     "merge_ranked_results",
     "shared_project_filters",
@@ -299,6 +308,7 @@ __all__ = [
     "register_trusted_principal",
     "covers_owner",
     "build_configured_security_runtime",
+    "personal_space_runtime",
     # 数据模型（common.type_def）
     "Scope",
     "Context",

@@ -11,9 +11,8 @@
 3. **生成**：每组选至多 5 条来源轨迹（成功的、证据等级高的、新的优先，
    每个用户先各取一条）读出，连同组内经验、已有技能名、``prev`` 的
    SKILL.md 交模型，每组一次调用，按七项分项输出。
-4. **校验**：技能名规则（仍重名加序号）、脱敏检查（命中即丢弃）、命令覆盖
-   检查（步骤命令 ≥ 一半能在选出轨迹的工具调用中找到）。通过后渲染
-   SKILL.md、装成技能草稿返回。
+4. **校验**：检查技能名（重名加序号），渲染 SKILL.md 后检查脱敏。
+   命中主体标识的技能直接丢弃。
 
 三种输入里只有经验条目经入参 ``units`` 传入；复现事件在 ``abstract`` 内部扫
 ``/utility/`` 前缀取得，来源轨迹按复现事件所记的键点读——系统特权：只点读
@@ -78,6 +77,7 @@ from jiuwen_memory.construction.experience import (
     risky_operation_hit,
     tool_call_digest,
 )
+from jiuwen_memory.construction.experience_consolidation import record_skill_failure
 
 if TYPE_CHECKING:
     from jiuwen_memory.construction.router import SpaceNaming
@@ -105,11 +105,6 @@ RUN_SUMMARY_TAG = "run-summary"
 TIP_KEYS = ("condition", "capability", "action")
 # RELEASE_* / REPRO_UNIT_* 的取值域定义在 ``construction/experience.py``
 # （部署配置的解析处，v3 §2），本模块按本空间的配置取值。
-
-# 步骤命令的提取：反引号片段优先（模型写步骤时命令自然用反引号包裹），
-# 无反引号时退到英文 token——纯中文描述性步骤提不出候选，覆盖检查通过。
-_COMMAND_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
-_COMMAND_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\\/=-]*")
 
 
 # -- 内部数据类 ---------------------------------------------------------- #
@@ -174,6 +169,7 @@ class SkillAbstractor(Abstractor):
         trajectories_per_group: int = TRAJECTORIES_PER_GROUP,
         max_attempts: int = MAX_ATTEMPTS,
         publish_files_only: bool = False,
+        drafts_only: bool = False,
     ) -> None:
         self._utility = UtilityStore(kv)
         self._trajectories = TrajectoryStore(kv)
@@ -191,7 +187,8 @@ class SkillAbstractor(Abstractor):
         self._max_groups = int(max_groups)
         self._trajectories_per_group = int(trajectories_per_group)
         self._max_attempts = max(1, int(max_attempts))
-        self._publish_files_only = bool(publish_files_only)
+        self._publish_files_only = bool(publish_files_only or drafts_only)
+        self._drafts_only = drafts_only
 
     def operator_type(self) -> OperatorType:
         return OperatorType.ABSTRACTOR
@@ -350,7 +347,7 @@ class SkillAbstractor(Abstractor):
                     prev = skill
 
         # 草稿允许同一作者提供证据，包括应用本组经验后的工具验证。
-        # 独立复现门槛在 _auto_ok 中判断。
+        # 独立复现门槛只决定能否自动试用。
         # 至少 1 条可靠成功，且成功比例达标。
         successes = [e for e in events if e.outcome == OUTCOME_SUCCESS]
         strong = [
@@ -440,17 +437,15 @@ class SkillAbstractor(Abstractor):
         if self._identifiers and desensitization_hit(content, self._identifiers):
             logger.info("SkillAbstractor: desensitization hit, drop %s", name)
             return None
-        if not _command_coverage_ok(generated.steps, records, group.entries):
-            logger.info("SkillAbstractor: command coverage check failed, drop %s", name)
-            return None
 
         tag = "draft"
-        if (round_.release == RELEASE_AUTO or self._publish_files_only) and self._auto_ok(
-            round_, group, content, trajectories_read
-        ):
-            tag = "trial"
-        if self._publish_files_only and tag == "draft":
-            return None
+        if round_.release == RELEASE_AUTO or self._publish_files_only:
+            safe = trajectories_read > 0 and risky_operation_hit(content) is None
+            eligible = safe and (self._drafts_only or self._enough_reproductions(round_, group))
+            if self._publish_files_only and not eligible:
+                return None
+            if eligible and not self._drafts_only:
+                tag = "trial"
         return _draft_unit(
             round_=round_,
             group=group,
@@ -524,16 +519,12 @@ class SkillAbstractor(Abstractor):
         logger.warning(
             "SkillAbstractor: generation failed after %d attempts", self._max_attempts
         )
+        record_skill_failure()
         return None
 
-    def _auto_ok(
-        self, round_: _Round, group: _Group, content: str, trajectories_read: int
-    ) -> bool:
-        """auto 发布的附加条件（§2.5.5）：复现更多、读到了轨迹、无危险操作。"""
-        if trajectories_read < 1:
-            return False
-        if risky_operation_hit(content) is not None:
-            return False
+    @staticmethod
+    def _enough_reproductions(round_: _Round, group: _Group) -> bool:
+        """只统计未使用本组经验的独立复现。"""
         entry_ids = {u.id for u in group.entries}
         independent = [e for e in group.events if not (set(e.retrieved_ids) & entry_ids)]
         if round_.repro_unit == REPRO_UNIT_TRAJECTORY:
@@ -760,58 +751,6 @@ def _parse_llm_json(response: str) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _step_commands(steps: list[str]) -> list[str]:
-    """提取步骤中的候选命令：反引号片段优先，无则退到英文 token。"""
-    commands: list[str] = []
-    for step in steps:
-        text = str(step)
-        found = [m.strip() for m in _COMMAND_BACKTICK_RE.findall(text) if m.strip()]
-        if not found:
-            found = [w for w in _COMMAND_WORD_RE.findall(text) if len(w) >= 2]
-        commands.extend(found)
-    return commands
-
-
-def _command_coverage_ok(
-    steps: list[str],
-    records: list[tuple[ReproductionEvent, ExecutionTrajectoryRecord | None]],
-    entries: list[MemoryUnit],
-) -> bool:
-    """命令覆盖检查（§2.5.3）：步骤命令 ≥ 一半能在证据中找到。
-
-    证据优先取选出轨迹的工具调用（``(工具名, 主要参数)``）；一组选出的
-    轨迹都读不到时，改与组内经验的执行动作比对（条件动作的 action 段与
-    正文）。提取不出候选命令（纯描述性步骤）时无从检查，视为通过。
-    """
-    commands = _step_commands(steps)
-    if not commands:
-        return True
-    evidence: list[tuple[str, str]] = []
-    for _event, record in records:
-        if record is not None:
-            evidence.extend(tool_call_digest(record.messages))
-    if not evidence:
-        for unit in entries:
-            metadata = unit.system_metadata
-            action = str(metadata.get("action", "")).strip()
-            if action:
-                evidence.append(("", action))
-            if unit.content:
-                evidence.append(("", unit.content))
-    hits = sum(1 for command in commands if _command_found(command, evidence))
-    return hits * 2 >= len(commands)
-
-
-def _command_found(command: str, evidence: list[tuple[str, str]]) -> bool:
-    """候选命令命中证据：等于工具名，或是某次调用的主要参数的子串。"""
-    for name, primary in evidence:
-        if command == name:
-            return True
-        if primary and command in primary:
-            return True
-    return False
-
-
 def _render_skill_md(skill: _GeneratedSkill, name: str) -> str:
     """渲染 SKILL.md（§2.5.4）：YAML 头 + 正文四节。
 
@@ -955,6 +894,11 @@ def _build_prompt(
         '"steps": ["步骤1", "步骤2"], '
         '"failures": ["常见失败与处置"]}',
         "凑不出可执行流程时输出 {}。",
+        "技能应能被不同客户端识别和复用。名称概括任务，描述写清触发场景、输入和预期结果。",
+        "步骤用操作目的、执行方法和验收标准表达。对等的工具用通用能力描述，"
+        "例如写“在终端运行测试，核对退出码和测试结果”，不要求调用特定客户端的命令工具。",
+        "保留有证据的具体命令、参数、失败处置和必要依赖。确实依赖特定平台时写明前置条件，"
+        "不要假设其他客户端有同名工具。tools 仅列实际需要的工具，不虚构替代品。",
         "步骤中出现的命令必须来自来源轨迹的工具调用或组内经验，不要编造。",
         "不要在输出中出现具体用户名、路径主目录等主体相关信息。",
     ])
@@ -1003,4 +947,5 @@ def _build(config):
         space_naming=space_naming_of(config),
         max_attempts=config.get("skill_max_attempts", MAX_ATTEMPTS),
         publish_files_only=config.get("publish_files_only", False),
+        drafts_only=config.get("drafts_only", False),
     )

@@ -85,6 +85,19 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
     yield memory_home
 
 
+def test_personal_space_does_not_enroll_another_user_or_agent():
+    manager = FakeSpaceManager(exists=True)
+    owner = Scope(org="local", space="personal", user="alice")
+    manager.get = lambda org, space: SpaceInfo(org=org, space=space, owners=[owner])
+    port = LocalSpaceMaintenance(manager, lambda *_: None)
+    for actor in (Scope(org="local", user="bob"), Scope(org="local", agent="client")):
+        with pytest.raises(ValidationError):
+            port.ensure_membership("local", "personal", actor, owner_only=True)
+    result = port.ensure_membership("local", "personal", owner, owner_only=True)
+    assert result["member"] == "owner"
+    assert not manager.added
+
+
 def test_ensure_membership_uses_one_time_secret_and_audits(home):
     actor = Scope(org="local", agent="codex-install")
 

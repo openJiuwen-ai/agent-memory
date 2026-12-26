@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterable, Iterator
 from datetime import datetime
+from itertools import tee
 from pathlib import Path
 
 import zstandard
 
 from jiuwen_memory_entry.local.hosts.dsh import dsh_home
-from jiuwen_memory_entry.local.sync.access import AccessDenied
-from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
-from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, older_than
+from jiuwen_memory_entry.local.sync.access import MAX_SESSION_BYTES, AccessDenied
+from jiuwen_memory_entry.local.sync.model import ImportItem, ScanResult, SourceFile
+from jiuwen_memory_entry.local.sync.readers import (
+    _source,
+    dialogue_items,
+    finish_scan,
+    jsonl_events,
+    scan_jsonl_sessions,
+)
 
 _VERSION = re.compile(r"session\.v(\d+)\.jsonl\.zstd$")
-_MAX_SESSION_BYTES = 16 * 1024 * 1024
+_MAX_SESSION_BYTES = MAX_SESSION_BYTES
 _COMPRESSED_CHUNK_BYTES = 256
 
 
@@ -61,37 +67,73 @@ def _text(payload: dict) -> str:
     return ""
 
 
-def _turns(raw: bytes) -> Iterator[str]:
-    user = ""
-    assistant = ""
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = event.get("type")
-        payload = event.get("payload")
-        if not isinstance(payload, dict):
-            data = event.get("data")
-            payload = data if isinstance(data, dict) else event
-        if kind == "user/message":
-            source = payload.get("source") or event.get("source")
-            if isinstance(source, dict):
-                source = source.get("kind")
-            if isinstance(source, str) and source.lower() in {"user", "human", "external"}:
-                user = _text(payload)
-                assistant = ""
-        elif kind in ("assistant/message", "assistant/final", "assistant"):
-            assistant = _text(payload) or assistant
-        elif kind == "turn/end":
+def _dialogues(events) -> Iterator[str]:
+    """Preserve ordinary turn numbering, including the final open dialogue."""
+    user = assistant = ""
+    for event in events:
+        if event.get("role") == "user":
+            user = event["content"]
+            assistant = ""
+        elif event.get("role") == "assistant":
+            assistant = event["content"] or assistant
+        elif event.get("type") in ("task_complete", "turn_aborted"):
             if user and assistant:
                 yield f"user: {user}\nassistant: {assistant}"
-            user = ""
-            assistant = ""
+            user = assistant = ""
     if user and assistant:
         yield f"user: {user}\nassistant: {assistant}"
+
+
+def _tool_output(data: dict, message: dict):
+    """Only a structured foreground result can attest to a DSH command's exit."""
+    text = _text(message)
+    for part in (data.get("value"), data.get("result"), message, data):
+        if not isinstance(part, dict) or part.get("kind", "foreground") != "foreground":
+            continue
+        if "exitCode" in part or "exit_code" in part:
+            return {**part, "output": text}
+    return text or data.get("result", data.get("output"))
+
+
+def _trajectory_events(raw: bytes):
+    from .trajectory import explicit_failure
+
+    for event in jsonl_events(raw.decode("utf8", errors="replace").splitlines()):
+        if not event:
+            yield {}
+            continue
+        kind = event.get("type")
+        data = event.get("payload")
+        if not isinstance(data, dict):
+            data = event.get("data", event)
+        if not isinstance(data, dict):
+            continue
+        if kind == "session":
+            yield {"type": "session", "id": event.get("id")}
+        elif kind == "turn/start":
+            yield {"type": "task_started"}
+        elif kind == "user/message":
+            source = data.get("source") or event.get("source")
+            if isinstance(source, dict):
+                source = source.get("kind")
+            if isinstance(source, str) and source.lower() in ("user", "human", "external"):
+                yield {"type": "message", "role": "user", "content": _text(data)}
+        elif kind == "tool/call":
+            yield {"type": kind, "callId": data.get("callId"), "name": data.get("name"),
+                   "arguments": data.get("arguments")}
+        elif kind == "tool/result":
+            msg = data.get("message", data)
+            if isinstance(msg, dict):
+                yield {"type": kind, "callId": msg.get("toolCallId") or data.get("callId"),
+                       "output": _tool_output(data, msg),
+                       "is_error": explicit_failure(msg) or explicit_failure(data)}
+        elif kind in ("assistant/message", "assistant/final", "assistant"):
+            yield {"type": "message", "role": "assistant", "content": _text(data)}
+        elif kind == "turn/end":
+            reason = data.get("reason")
+            if isinstance(reason, dict):
+                reason = reason.get("kind")
+            yield {"type": "task_complete" if reason in (None, "completed") else "turn_aborted"}
 
 
 class DshReader:
@@ -119,84 +161,47 @@ class DshReader:
             version = match.group(1) if match else "unknown"
             raise ValueError(f"unsupported DSH session format v{version}")
         raw = _decompress_session(zstandard.ZstdDecompressor(), source.path.read_bytes())
-        collection = source.path.as_posix()
-        return [
-            ImportItem(
-                kind="session_turn",
-                text=text,
-                source_key=f"dsh:{collection}#turn:{turn}",
-                locator=f"{collection}#{turn + 1}",
-            )
-            for turn, text in enumerate(_turns(raw))
-        ]
+        turns = _dialogues(_trajectory_events(raw))
+        return list(dialogue_items(turns, "dsh", source.path.as_posix()))
 
     @staticmethod
     def scan(access, *, types, since, limit):
         return _scan_dsh(access, types=types, since=since, limit=limit)
 
 
-def _scan_dsh(access, *, types, since, limit):
-    from jiuwen_memory_entry.local.sync.model import ItemId, RangeKey, ScanResult
+def _session_items(raw, collection, root, types):
+    from .trajectory import session_items
 
+    events = _trajectory_events(raw)
+    if "trajectory" in types:
+        events, evidence = tee(events) if "session_turn" in types else ((), events)
+        yield from session_items(evidence, "dsh", collection, root, types)
+    if "session_turn" in types:
+        yield from dialogue_items(_dialogues(events), "dsh", collection, root)
+
+
+def _scan_dsh(access, *, types, since, limit):
     result = ScanResult()
-    if "session_turn" not in types:
+    if not types & {"session_turn", "trajectory"}:
         return result
     decompressor = zstandard.ZstdDecompressor()
-    count = 0
+
+    def load(path, *, kind):
+        match = _VERSION.search(path.name)
+        if match is None or match.group(1) != "4":
+            raise ValueError("unsupported DSH session version")
+        before = len(access.truncated)
+        data = access.open_bytes(path, kind=kind)
+        if len(access.truncated) != before:
+            raise AccessDenied("truncated DSH session")
+        try:
+            return _decompress_session(decompressor, data)
+        except zstandard.ZstdError as exc:
+            raise ValueError("cannot decompress") from exc
+
     for root in access.roots:
-        for path in sorted((root / "sessions").glob("*/session-*/session.v*.jsonl.zstd")):
-            key = RangeKey(str(root), "session_turn")
-            result.complete.setdefault(key, True)
-            if limit is not None and count >= limit:
-                result.complete[key] = False
-                continue
-            match = _VERSION.search(path.name)
-            if match is None or match.group(1) != "4":
-                result.complete[key] = False
-                result.skipped.append((str(path), "unsupported DSH session version"))
-                continue
-            try:
-                if older_than(path.stat().st_mtime, since):
-                    result.complete[key] = False
-                    continue
-                truncated_before = len(access.truncated)
-                data = access.open_bytes(path, kind="session_turn")
-                if len(access.truncated) != truncated_before:
-                    result.complete[key] = False
-                    continue
-            except AccessDenied:
-                result.complete[key] = False
-                continue
-            except OSError:
-                result.complete[key] = False
-                result.skipped.append((str(path), "session file unreadable"))
-                continue
-            try:
-                raw = _decompress_session(decompressor, data)
-            except ValueError as exc:
-                result.complete[key] = False
-                result.skipped.append((str(path), str(exc)))
-                continue
-            except zstandard.ZstdError:
-                result.complete[key] = False
-                result.skipped.append((str(path), "cannot decompress"))
-                continue
-            # Identity must come from the file itself: a global counter renumbers later
-            # sessions when an earlier one changes, which rewrites and deletes the
-            # wrong turns. ``collection`` keeps same-named files in other session
-            # directories apart.
-            collection = path.relative_to(root).as_posix()
-            for turn, text in enumerate(_turns(raw)):
-                if limit is not None and count >= limit:
-                    result.complete[key] = False
-                    break
-                result.items.append(
-                    ImportItem(
-                        item_id=ItemId("session_turn", collection, f"turn:{turn}"),
-                        text=text,
-                        locator=f"{collection}#{turn + 1}",
-                        root=str(root),
-                    )
-                )
-                count += 1
+        scan_jsonl_sessions(
+            access, root, (root / "sessions").glob("*/session-*/session.v*.jsonl.zstd"),
+            result=result, types=types, since=since, limit=limit, load=load, read=_session_items,
+        )
     return finish_scan(access, result)

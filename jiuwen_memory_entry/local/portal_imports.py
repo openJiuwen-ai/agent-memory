@@ -52,6 +52,7 @@ from jiuwen_memory_entry.local.sync.ledger import (
 from jiuwen_memory_entry.local.sync.model import SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged, SyncPlan
 from jiuwen_memory_entry.local.sync.readers import READERS
+from jiuwen_memory_entry.local.turns import captured_experiences
 
 logger = logging.getLogger(__name__)
 _WINDOWS_STORAGE = sys.platform == "win32"
@@ -105,6 +106,7 @@ class _Preview:
     truncated_sources: frozenset[str]
     retry_writes: dict[str, str] | None = None
     reextract: str | None = None
+    reextract_types: frozenset[str] = frozenset({"session_turn"})
     prior_grant: SyncGrant | None = None
 
 
@@ -346,6 +348,7 @@ class PortalAgentImports:
     def __init__(
         self, home, target, api, authorize, *, memory_settings=None, configuration=None,
         activity=None, shared_scope: Scope | None = None, readers=None,
+        experience_enabled=False,
     ):
         self._home = home
         self._http = target
@@ -361,6 +364,7 @@ class PortalAgentImports:
         self._authorize = authorize
         self._memory_settings = memory_settings
         self._configuration = configuration
+        self._experience_enabled = experience_enabled
         self._db = home.data_dir / "portal-import" / "local_sync.db"
         self._ledger_db = (
             home.data_dir / "local_sync.db" if self._shared_import else self._db
@@ -484,6 +488,16 @@ class PortalAgentImports:
         )[:32]
         return replace(grant, grant_id=stable_id, version=1)
 
+    def _source(self, key):
+        source = self._http.source_roots(self._home, key)
+        if source is None or not self._experience_enabled:
+            return source
+        if source.host not in READERS:
+            return source
+        if "session_turn" in source.types and "trajectory" not in source.types:
+            return replace(source, types=(*source.types, "trajectory"))
+        return source
+
     def request(self, payload, write_security, write_scope, *, management_security=None):
         if not self.matches_scope(write_scope):
             raise PermissionDeniedError(message="Portal is bound to a different memory scope")
@@ -513,7 +527,7 @@ class PortalAgentImports:
             return {"job": self._job_view(job)}
         if action == "apply":
             return self._apply(key, payload.get("plan_id"), security)
-        sources = self._http.source_roots(self._home, key)
+        sources = self._source(key)
         if sources is None:
             if action == "options":
                 try:
@@ -543,13 +557,13 @@ class PortalAgentImports:
         if "reextract" in payload:
             mode = payload["reextract"]
             has_sessions = bool(roots) and "session_turn" in types
-            if (
-                "types" in payload or mode not in ("without_output", "with_output")
-                or not has_sessions
-            ):
+            selected = payload.get("types", ["session_turn"])
+            valid = selected in (["session_turn"], ["session_turn", "trajectory"])
+            available = has_sessions and valid and set(selected).issubset(types)
+            if mode not in ("without_output", "with_output") or not available:
                 raise ValidationError("expected an available conversation re-extraction mode")
             return self._preview(
-                sources, roots, frozenset({"session_turn"}), security, reextract=mode,
+                sources, roots, frozenset(selected), security, reextract=mode,
             )
         requested = payload.get("types")
         valid_selection = (
@@ -558,6 +572,8 @@ class PortalAgentImports:
         )
         if not valid_selection or not roots:
             raise ValidationError("select supported Agent memory types")
+        if "trajectory" in requested and "session_turn" not in requested:
+            raise ValidationError("trajectory import requires session authorization")
         return self._preview(sources, roots, frozenset(requested), security)
 
     def job_snapshot(self, source_keys, *, limit=20) -> tuple[dict, list[dict]]:
@@ -762,6 +778,7 @@ class PortalAgentImports:
         report, _ = self._run(
             install, grant, security, expected_grant=current,
             retry_writes=retry_writes, reextract=reextract,
+            reextract_types=types,
         )
         summary = _summary(report)
         egress = self._egress(security)
@@ -793,6 +810,7 @@ class PortalAgentImports:
                 plan, grant, frozenset(report.replacements), summary, egress,
                 frozenset(report.truncated_sources),
                 retry_writes=retry_writes, reextract=reextract,
+                reextract_types=types,
                 prior_grant=current,
             )
         response = {
@@ -830,7 +848,7 @@ class PortalAgentImports:
                 return {"job": self._job_view(previous)}
             preview = self._plans.get(plan_id)
             self._check_pending(source_key, preview)
-        sources = self._http.source_roots(self._home, source_key)
+        sources = self._source(source_key)
         if sources is None:
             raise ConflictError(message=_SOURCE_CHANGED)
         with self._lock:
@@ -926,7 +944,7 @@ class PortalAgentImports:
 
     def _run(
         self, install: ImportSource, grant, security, *, expected_grant=None, plan=None,
-        retry_writes=None, reextract=None,
+        retry_writes=None, reextract=None, reextract_types=frozenset({"session_turn"}),
     ):
         reading = plan is None
         stopped_by_close = False
@@ -974,9 +992,18 @@ class PortalAgentImports:
                     _StrictStorageLedger(ledger, self._storage_guard)
                     if self._strict_storage else ledger
                 )
+                captured = {}
+                if self._shared_import and "trajectory" in grant.types:
+                    captured = captured_experiences(
+                        self._home.data_dir / "local_turns.db",
+                        self._import_scope.org, self._import_scope.space,
+                    )
                 engine = SyncEngine(
                     self._api, engine_ledger, receipt_epoch=self._api.receipt_epoch,
+                    captured=captured,
                     write_scope=self._import_scope,
+                    # Use the bound installation's identity, never the source application.
+                    ordinary_user=self._scope.user if self._shared_import else None,
                     check_target_outputs=True, isolate_unconfirmed=True,
                     retry_writes=retry_writes, reextract=reextract,
                     lock_path=(None if reading else
@@ -986,7 +1013,7 @@ class PortalAgentImports:
                 manual_grant = replace(
                     ledger_grant, mirror_deletes=False,
                     types=(
-                        frozenset({"session_turn"})
+                        reextract_types & ledger_grant.types
                         if reextract is not None else ledger_grant.types
                     ),
                 )
@@ -1019,7 +1046,7 @@ class PortalAgentImports:
                 operation="write",
             ):
                 raise PlanChanged("import authorization changed while queued")
-            sources = self._http.source_roots(self._home, install.install_id)
+            sources = self._source(install.install_id)
             if self._closed:
                 self._finish_job(job_id, "interrupted")
                 return
@@ -1059,6 +1086,7 @@ class PortalAgentImports:
                 install, preview.grant, security,
                 expected_grant=preview.grant, plan=preview.plan,
                 retry_writes=preview.retry_writes, reextract=preview.reextract,
+                reextract_types=preview.reextract_types,
             )
             if stopped_by_close:
                 self._finish_stopped_job(job_id, report)
@@ -1441,6 +1469,7 @@ class PortalAgentImports:
                 else:
                     counts["unprocessed"] += 1
             created = set()
+            experiences = set()
             if completed:
                 for row in db.execute(
                     "SELECT s.grant_id, s.root, s.item_id, o.unit_id "
@@ -1454,12 +1483,17 @@ class PortalAgentImports:
                         f"{row['grant_id']}|{ledger_target}|{row['root']}|{row['item_id']}"
                     )
                     if key in completed:
-                        created.add(row["unit_id"])
+                        outputs = (
+                            experiences if row["item_id"].startswith("trajectory|") else created
+                        )
+                        outputs.add(row["unit_id"])
             return {
                 **counts,
                 "processed": len(manifest) - counts["unprocessed"],
                 "retryable": counts["failed"],
                 "created_memories": len(created),
+                **({"created_experiences": len(experiences)}
+                   if any("|trajectory|" in key for key in manifest) else {}),
             }
 
 

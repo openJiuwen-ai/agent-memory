@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -427,6 +427,10 @@ KV 租约，按租约竞争处理，不抢占或改写该记录。切换锁协�
 `JobInfo.detail` 与取消异常的 detail 由字符串键和 JSON 值组成。巩固的归档 ID、暂缓 ID、
 摘要路径和变更记录使用数组。原有计数及通用演进 ID 字段继续沿用字符串格式。
 周期任务的 `last_run_detail` 为以上结构序列化后的 JSON 字符串。取消回执仅将实际发布或条目提交计入部分写入。
+
+经验整理的 `JobInfo.detail.experience_counts` 汇总各组 `participating`、`merged`、`retired` 和
+`skills_created`（本轮新建技能文件数），缺项按零计。任务明细不记录本机目录。
+整理算子报告未完成时，`incomplete` 记录未完成的组数，任务状态为 `FAILED`，可重试。空跑成功且不计数。
 
 普通记忆巩固沿用 EvolveJob 和 API 绑定的授权操作。控制层先完成所有目标的条目判定与写回，成功后才调度目录摘要和个人画像。各阶段内置模型调用最多三个并发，同一组目标与嵌套批次共享工作线程。条目阶段在锁内确认进度，释放锁后再生成文档。条目阶段失败或取消时不确认进度，文档阶段失败不回退条目进度。
 

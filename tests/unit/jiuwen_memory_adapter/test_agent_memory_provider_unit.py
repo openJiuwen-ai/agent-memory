@@ -2929,7 +2929,11 @@ class TestExperienceDefaultConfig:
         exp = cfg["globals"]["experience"]
         assert exp["default_space"] == "p_agent-memory", "经验落点随参数渲染"
         assert "curated_spaces" not in exp, "默认装配不再生成空间清单"
-        assert exp["skill"] is False, "技能生成独立控制，默认关闭"
+        assert exp["skill"] is True, "启用经验后默认生成技能"
+        config = _amp._merge_config_over_default(
+            {"globals": {"experience": {"skill": False}}}, experience_space="p_agent-memory",
+        )
+        assert config["globals"]["experience"]["skill"] is False
 
     @pytest.mark.parametrize("capabilities", [[], ["bash"], ["unrelated-tool"]])
     def test_search_experience_does_not_filter_by_capabilities(self, capabilities):

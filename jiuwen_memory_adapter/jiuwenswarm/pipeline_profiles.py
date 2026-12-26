@@ -8,6 +8,17 @@ from typing import Any
 DOCUMENT_FACT = "document_fact"
 
 
+def experience_consolidation_candidate() -> dict[str, Any]:
+    return {
+        "type": "predicate",
+        "filters": {
+            "lifecycle": "active",
+            "system_metadata.memory_type": "experience",
+            "tier": {"in": ["semantic", "procedural"]},
+        },
+    }
+
+
 def _component(config: dict, section: str, reference: str | dict, target: str) -> dict:
     raw = reference if isinstance(reference, dict) else config.get(section, {}).get(reference, {})
     result = deepcopy(raw) if isinstance(raw, dict) else {"target": raw}
@@ -148,3 +159,47 @@ def configure_video_pipeline(
     profiles["video"] = {
         "index_builder": "default", "retriever": "default", "evolver": "video",
     }
+
+
+def configure_local_experience(
+    memory: dict[str, Any], data_dir, *, space="own", drafts_only: bool = False,
+) -> None:
+    """Share the SDK experience profile without replacing the local document pipeline."""
+    from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
+        _agent_default_config,
+        _configure_experience_document,
+    )
+    from jiuwen_memory_adapter.jiuwenswarm.experience_author_key import (
+        _load_or_create_key,
+    )
+
+    profiles = memory["pipeline"]["default"]["params"]["profiles"]
+    if "experience" in profiles:
+        return
+    defaults = _agent_default_config(experience_space=space)
+    defaults["globals"]["write_document"] = True
+    _configure_experience_document(
+        defaults, {}, skills_dir=str(data_dir / "skills"), skill_capabilities=None,
+    )
+    if drafts_only:
+        defaults["abstractor"]["experience_skill"]["params"]["drafts_only"] = True
+        defaults["constructor"]["experience"]["params"]["skill_files"]["drafts_only"] = True
+    policy = memory["globals"].setdefault("experience", {})
+    for key, value in defaults["globals"]["experience"].items():
+        policy.setdefault(key, value)
+    for section in ("appraiser", "extractor", "retriever", "constructor", "dedup",
+                    "evolver", "curator", "abstractor"):
+        for name, spec in defaults[section].items():
+            if name in {"experience", "experience_skill"}:
+                memory.setdefault(section, {}).setdefault(name, spec)
+    stores = memory["store_manager"]["default"]["params"]["domain_stores"]
+    stores["default"].setdefault("experience_partition", "ordinary")
+    stores.setdefault("experience", defaults["store_manager"]["default"]["params"]
+                      ["domain_stores"]["experience"])
+    modes = memory["engine"]["default"].setdefault("params", {}).setdefault("mode_evolvers", {})
+    modes.setdefault("experience_consolidate",
+                     defaults["engine"]["default"]["params"]["mode_evolvers"]["experience_consolidate"])
+    profiles["experience"] = defaults["pipeline"]["default"]["params"]["profiles"]["experience"]
+    params = memory["appraiser"]["experience"].setdefault("params", {})
+    if not params.get("author_key") and not memory["globals"].get("author_key"):
+        params["author_key"] = _load_or_create_key(data_dir / ".experience-author.key")

@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -450,6 +450,8 @@ Worker 启动的 AM 服务子进程进入停服后最多收尾 30 秒。重载�
 本机 Hook 用连接、项目、宿主会话和轮次标识召回及写入。有效任务绑定进入任务接续，确认未绑定进入普通召回。
 
 `capture=off` 只召回，`task` 写已绑定任务，`all` 也写未绑定轮次。写入使用召回阶段冻结的目标，目标变化时拒绝写入。任务创建、绑定和解绑经 `continuity_task`；Hook 请求无需传入 `continuity`。
+
+Local 第三方 Hook 由绑定 Swarm 用户的 Portal 接入后，普通未绑定任务轮次可用该用户作为作者，资源 `scope.user` 取该用户，`scope.agent` 保留来源安装的 Agent。服务在召回时冻结用户，写入和恢复时校验同空间的安装、凭据及归属，普通写入仍须通过来源安装与目标用户的写权限检查。客户端不能指定作者。未建立关联的轮次继续使用安装主体，不追溯已有数据。任务和经验沿用原安装身份。
 
 Swarm 插件的普通场景保留 Work、Code 和 Team 策略。已认证的 `/local/status` 只返回当前请求身份及其安装项目；没有安装记录的受信凭据返回空项目。本机 Team 管理只允许已连接的 Swarm 项目所有者操作该项目中的团队成员，且不把管理权限授予长期安装令牌。其他宿主及通用 HTTP 接入不继承这项能力。
 

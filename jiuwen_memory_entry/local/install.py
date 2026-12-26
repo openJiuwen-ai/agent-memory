@@ -108,6 +108,7 @@ class Installation:
     takeover: dict = field(default_factory=dict)
     mcp_check: str = ""
     disconnected_profiles: tuple[str, ...] = ()
+    ordinary_owner_id: str = ""
     replacement_record_ids: tuple[str, ...] = ()
     worker_scoped: bool = False
     swarm_restore: bool = False
@@ -427,6 +428,7 @@ def _installation_from_record(install_id: str, data: dict) -> Installation:
         takeover=dict(data.get("takeover") or {}),
         mcp_check=str(data.get("mcp_check", "")),
         disconnected_profiles=tuple(data.get("disconnected_profiles") or ()),
+        ordinary_owner_id=str(data.get("ordinary_owner_id") or ""),
         replacement_record_ids=tuple(data.get("replacement_record_ids") or ()),
         worker_scoped=data.get("worker_scoped") is True,
         swarm_restore=data.get("swarm_restore") is True,
@@ -632,6 +634,7 @@ def step_install_id(
             install = replace(
                 previous,
                 state=STATE_INSTALLING,
+                ordinary_owner_id="",
                 sync={},
                 mcp_check="",
                 hooks=initial_hooks,
@@ -1487,6 +1490,7 @@ def connect(
             install = _update_record(
                 home, install, state=STATE_INSTALLING, disconnected_profiles=(),
                 worker_scoped=temporary, swarm_pending="", swarm_restore=False,
+                ordinary_owner_id="",
                 replacement_record_ids=replacement_record_ids,
                 bridge_interpreter=sys.executable if temporary else "",
             )
@@ -1763,6 +1767,7 @@ def finish_disconnect(
     _update_record(
         home, install,
         state=STATE_DISCONNECTED,
+        ordinary_owner_id=install.ordinary_owner_id if suspend and install.swarm_restore else "",
         entries=[_entry_record(e) for e in kept],
         instance=install_instance_ref(install),
         disconnected_profiles=tuple(r.profile for r in covered if r.profile),

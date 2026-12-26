@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-TYPES = frozenset({"profile", "fact", "daily_log", "session_turn"})
+TYPES = frozenset({"profile", "fact", "daily_log", "session_turn", "trajectory"})
 
 
 @dataclass

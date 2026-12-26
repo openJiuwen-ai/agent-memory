@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable, Iterable
 from datetime import datetime
@@ -10,10 +11,15 @@ from pathlib import Path
 from typing import Protocol
 
 from jiuwen_memory_entry.local.capture_filter import strip_closed_context_blocks
-from jiuwen_memory_entry.local.sync.access import MAX_READ_BYTES, TRUNCATED_FILE_REASON
+from jiuwen_memory_entry.local.sync.access import (
+    MAX_READ_BYTES,
+    TRUNCATED_FILE_REASON,
+    AccessDenied,
+)
 from jiuwen_memory_entry.local.sync.model import (
     ImportItem,
     ItemId,
+    RangeKey,
     ScanResult,
     SourceFile,
 )
@@ -66,12 +72,71 @@ def older_than(moment: float | datetime, since: datetime | None) -> bool:
     return wall < since
 
 
+def dialogue_items(texts: Iterable[str], host: str, collection: str, root: str = ""):
+    """Keep the original read() keys and zero-based scan IDs for numbered dialogues."""
+    for turn, text in enumerate(texts):
+        yield ImportItem(
+            item_id=ItemId("session_turn", collection, f"turn:{turn}") if root else None,
+            kind="session_turn", source_key=f"{host}:{collection}#turn:{turn}",
+            text=text, locator=f"{collection}#{turn + 1}", root=root,
+        )
+
+
+def jsonl_events(lines):
+    for raw_line in lines:
+        try:
+            event = json.loads(raw_line)
+        except (ValueError, RecursionError):
+            yield {}
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+def scan_jsonl_sessions(access, root, paths, *, result, types, since, limit, read, load=None):
+    """Check grants and limits once per JSONL file, keeping only fully read files."""
+    kind = "session_turn" if "session_turn" in types else "trajectory"
+    key = RangeKey(str(root), kind)
+    load = load or access.session_lines
+    for path in sorted(paths):
+        result.complete.setdefault(key, True)
+        if limit is not None and len(result.items) >= limit:
+            result.complete[key] = False
+            break
+        try:
+            if older_than(path.stat().st_mtime, since):
+                result.complete[key] = False
+                continue
+            try:
+                source = load(path, kind=kind)
+            except ValueError as exc:
+                result.complete[key] = False
+                result.skipped.append((str(path), str(exc)))
+                continue
+            # A relative path keeps identically named sessions in different directories apart.
+            items = list(read(
+                source, collection=path.relative_to(root).as_posix(), root=str(root), types=types,
+            ))
+        except AccessDenied:
+            result.complete[key] = False
+            continue
+        except OSError:
+            result.complete[key] = False
+            result.skipped.append((str(path), "session file unreadable"))
+            continue
+        if limit is not None and len(items) > limit - len(result.items):
+            result.complete[key] = False
+            items = items[:limit - len(result.items)]
+        result.items.extend(items)
+
+
 def finish_scan(access, result: ScanResult) -> ScanResult:
     if access.truncated:
         for key in result.complete:
             result.complete[key] = False
     issues = [*result.skipped, *access.skipped]
-    issues.extend((path, TRUNCATED_FILE_REASON) for path in access.truncated)
+    reasons = getattr(access, "truncation_reasons", {})
+    issues.extend((path, reasons.get(path, TRUNCATED_FILE_REASON)) for path in access.truncated)
     result.skipped = list(dict.fromkeys(issues))
     return result
 

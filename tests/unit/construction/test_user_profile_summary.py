@@ -16,6 +16,31 @@ from jiuwen_memory.storage.security import StorageAccessContext
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize(("configured", "expected"), [(None, 16384), (6000, 6000)])
+def test_profile_retries_with_consolidation_budget(configured, expected, monkeypatch):
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", lambda _: None)
+    model = Mock(output_token_limit=4096, context_window=None)
+    model.chat.side_effect = ["", "偏好中文。"]
+    merger = LLMProfileMerge(lambda: model, max_tokens=configured)
+    assert merger.merge("", ["中文交流。"]) == "偏好中文。"
+    assert [call.kwargs["max_tokens"] for call in model.chat.call_args_list] == [expected, expected]
+    assert model.output_token_limit == 4096
+
+
+def test_profile_reserves_space_for_previous_body_and_evidence():
+    model = Mock(context_window=16384, output_token_limit=4096, count_tokens=len)
+    model.chat.return_value = "偏好中文。"
+    merger = LLMProfileMerge(lambda: model)
+    assert merger.merge("旧画像" * 2500, ["中文交流。" * 400]) == "偏好中文。"
+    messages = model.chat.call_args.args[0]
+    remaining = model.context_window - sum(len(message.content) for message in messages) - 64
+    assert 0 < remaining < model.context_window // 2
+    assert model.chat.call_args.kwargs["max_tokens"] == remaining
+    with pytest.raises(ValidationError, match="context window"):
+        merger.merge("", ["测" * 16384])
+    model.chat.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "output", ["##", "# 用户画像", "## 用户画像", "用户画像\n---", "-", "1.", "<!-- note -->"],
 )
