@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const htmlPath = process.argv[2];
+const htmlPath = process.argv[2] || path.resolve(__dirname, '../../../jiuwen_memory_entry/portal/index.html');
 const html = fs.readFileSync(htmlPath, 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 assert.doesNotMatch(html, /id="tab-search"/);
@@ -115,7 +115,14 @@ function setup(handler, listHandler, {
   history={state:null,replaceState(state){this.state=state;}},
   profileHandler=async () => response({available:false}),
   dreamingHandler=async () => response({jobs: [], changes: []}),
-  storage=memoryStorage(), timers={setTimeout,clearTimeout},
+  storage=memoryStorage(), timers={
+    setTimeout(callback, delay) {
+      const timer = setTimeout(callback, delay);
+      // Expiring a notice must not keep the test process alive after all checks finish.
+      return delay === 10000 ? timer.unref() : timer;
+    },
+    clearTimeout,
+  },
 } = {}) {
   const copied=[];
   const windowEvents = {};
@@ -3200,10 +3207,15 @@ async function agentImportRetryConflictReturnsToSelection(conflictAt) {
   await page.get('agent-cards').children[0].children.flatMap(child => child.children)
     .find(child => child.textContent === '导入历史记忆').onclick();
   const details = page.get('agent-import-job');
+  const fact = page.get('agent-import-types').querySelector('input');
+  fact.checked = false;
+  fact.onchange();
   await details.children[0].children.find(child => child.textContent === '重试失败项').onclick();
   assert.equal(calls.at(-1).action, 'options');
   assert.equal(page.get('agent-import-options').hidden, false);
   assert.equal(page.get('submit-agent-import').textContent, '授权读取并预览');
+  assert.equal(page.get('agent-import-types').querySelector('input').checked, false,
+    'preserve an explicit empty selection when the user had a form');
   assert.doesNotMatch(details.textContent, /重试失败项/);
 }
 
@@ -3427,7 +3439,7 @@ async function agentImportShowsBusyBeforeStatusRefresh() {
     assert.equal(body.action, 'apply');
     holdRefresh = true;
     return response({error:'AgentImportBusyError'}, false, 409);
-  });
+  }, undefined, {timers:{setTimeout() {}, clearTimeout() {}}});
   await page.run("switchTab('agents')");
 
   const buttons = page.get('agent-cards').children.map(row =>
@@ -3454,6 +3466,23 @@ async function agentImportShowsBusyBeforeStatusRefresh() {
   assert.match(page.get('agent-import-error').textContent, /请等待当前任务完成/);
   assert.equal(page.get('agent-import-status').hidden, true,
     'an empty target-scoped list does not clear the global busy result');
+  holdRefresh = false;
+  state.import_jobs['dsh-import'] = {
+    job_id:'other-tab', install_id:'dsh-import', state:'queued', queue_position:2,
+  };
+  await page.run('loadAgents()');
+  assert.equal(submit.disabled, true, 'the same source was queued while the preview was open');
+  assert.match(page.get('agent-import-error').textContent, /请等待当前任务完成/);
+  assert.equal(submit.textContent, '确认导入');
+  state.import_jobs = {};
+  await page.run('loadAgents()');
+  check.checked = false;
+  check.onchange();
+  assert.equal(page.get('agent-import-error').textContent, '');
+  state.import_jobs = {'dsh-import':{job_id:'next', install_id:'dsh-import', state:'queued'}};
+  await page.run('loadAgents()');
+  assert.equal(page.get('agent-import-wait').hidden, false);
+  assert.match(page.get('agent-import-wait').textContent, /请等待当前任务完成/);
 }
 
 async function agentStartupDoesNotReplayOldFailures() {
@@ -3594,6 +3623,63 @@ async function agentNoticesExpireWithoutLosingProgress() {
     'expiring a prior failure must not overwrite a newer request error');
 }
 
+async function agentImportConflictFindsQueuedJob(terminal) {
+  const client = {host:'hermes', status:'connected', found:true, target:'hermes',
+    import_target:'hermes', history_importable:true};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
+    history_import:true, import_tasks:[]};
+  const queued = {job_id:'new-job', install_id:'hermes', state:'queued', queue_position:2,
+    started_at:1796697958};
+  let poll;
+  let errorDuringRefresh;
+  const timers = {
+    setTimeout(callback, delay) { if (delay === 800) poll = callback; return callback; },
+    clearTimeout(callback) { if (poll === callback) poll = null; },
+  };
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    if (body.action === 'options') {
+      if (state.import_tasks.length) errorDuringRefresh = page.get('agent-import-error').textContent;
+      return response({source_id:'source', roots:['root'], types:['fact','session_turn'],
+        job:state.import_tasks[0]});
+    }
+    if (body.retry_job_id === queued.job_id) return response({error:'ConflictError'}, false, 409);
+    if (body.action === 'preview') return response({plan_id:'old-plan', added:1, egress:[]});
+    assert.equal(body.action, 'apply');
+    state.import_tasks = [queued];
+    return response({error:'ConflictError'}, false, 409);
+  }, undefined, {timers});
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].querySelectorAll('button')
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(submit.textContent, '确认导入');
+  await submit.onclick();
+  assert.equal(errorDuringRefresh, '', 'wait for the active job lookup before reporting a change');
+  assert.equal(page.get('agent-import-error').textContent, '');
+  assert.equal(page.get('agent-import-options').hidden, true);
+  assert.equal(submit.textContent, '排队中');
+  assert.equal(submit.disabled, true);
+  assert.ok(poll, 'a job first seen in the options response needs polling');
+  state.import_tasks = [{...queued, state:terminal, retryable:terminal === 'changed' ? 0 : 1}];
+  await poll();
+  if (terminal === 'changed') {
+    assert.match(page.get('agent-import-summary').textContent, /请重新预览/);
+    assert.equal(submit.textContent, '重新加载选项');
+  } else {
+    assert.equal(submit.textContent, '重试失败项');
+  }
+  assert.equal(submit.disabled, false);
+  await submit.onclick();
+  assert.equal(page.get('agent-import-options').hidden, false);
+  const choices = page.get('agent-import-types').querySelectorAll('input');
+  assert.deepEqual(choices.map(input => [input.value, input.checked]),
+    [['fact', true], ['session_turn', false]]);
+  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.disabled, false);
+}
+
 async function agentImportQueuesAnotherSourceWhileOneRuns() {
   const clients = [
     {host:'codex', variant:'', status:'connected', found:true, target:'codex-import',
@@ -3604,14 +3690,17 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   const running = {
     job_id:'c'.repeat(32), install_id:'codex-import', state:'running', processed:3, unprocessed:2,
   };
+  const waiting = {
+    job_id:'a'.repeat(32), install_id:'hermes-import', state:'queued', queue_position:2,
+  };
   const queued = {
-    job_id:'b'.repeat(32), install_id:'dsh-import', state:'queued', queue_position:2,
+    job_id:'b'.repeat(32), install_id:'dsh-import', state:'queued', queue_position:3,
     processed:0, unprocessed:4,
   };
   const state = {
     availability:'ready', clients, scanned:true, busy:false, issues:[],
     history_import:true, import_jobs:{'codex-import':running},
-    import_tasks:[running],
+    import_tasks:[running, waiting],
   };
   let poll;
   const timers = {
@@ -3626,13 +3715,14 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
     assert.equal(verb, 'agent_import');
     assert.equal(body.source_key, 'dsh-import');
     if (body.action === 'options') {
-      return response({roots:['dsh'], types:['session_turn'], source_id:'source'});
+      const job = state.import_tasks.find(task => task.install_id === body.source_key);
+      return response({roots:['dsh'], types:['session_turn'], source_id:'source', job});
     }
     if (body.action === 'preview') {
       return response({plan_id:queued.job_id, added:4, updated:0, egress:[]});
     }
     assert.equal(body.action, 'apply');
-    state.import_tasks = [running, queued];
+    state.import_tasks = [running, waiting, queued];
     return response({job:queued});
   }, undefined, {timers});
   await page.run("switchTab('agents')");
@@ -3646,19 +3736,44 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   check.onchange();
   const submit = page.get('submit-agent-import');
   await submit.onclick();
+  assert.equal(submit.textContent, '确认导入');
+  assert.equal(submit.disabled, false, 'another source can join an existing queue');
   await submit.onclick();
 
   const tasks = page.get('agent-import-tasks');
   assert.equal(tasks.hidden, false);
-  assert.equal(tasks.children.length, 2);
+  assert.equal(tasks.children.length, 3);
   assert.match(tasks.children[0].textContent, /Codex.*已处理 3 项，待处理 2 项/);
-  assert.match(tasks.children[1].textContent, /DSH.*排队中 · 第 2 位/);
+  assert.match(tasks.children[2].textContent, /DSH.*排队中 · 第 3 位/);
   assert.equal(submit.textContent, '排队中');
   assert.equal(submit.disabled, true);
   assert.equal(page.get('agent-import-job').hidden, true, 'a queued batch has no result details');
 
+  const reopen = async () => {
+    page.get('agent-import-dialog').close();
+    const button = page.get('agent-cards').children[1].querySelectorAll('button')
+      .find(child => child.textContent === '导入历史记忆');
+    assert.equal(button.disabled, false);
+    await button.onclick();
+    assert.equal(page.get('agent-import-options').hidden, true);
+    assert.equal(submit.disabled, true);
+  };
+  await reopen();
+  assert.equal(submit.textContent, '排队中');
+  assert.match(page.get('agent-import-summary').textContent, /排队中 · 第 3 位/);
+  state.import_tasks = [{...queued, state:'running', processed:1, unprocessed:3}];
+  await poll();
+  assert.equal(submit.textContent, '正在导入');
+  assert.match(page.get('agent-import-summary').textContent, /已处理 1 项，待处理 3 项/);
+  await reopen();
+  assert.equal(submit.textContent, '正在导入');
+
   const completed = {...queued, state:'complete', processed:4, unprocessed:0, created_memories:4};
   state.import_jobs = {'dsh-import':{...queued, state:'running', queue_position:1}};
+  state.import_tasks = [{...queued, job_id:'next-in-another-tab'}, completed];
+  await poll();
+  assert.match(page.get('agent-import-summary').textContent, /已导入 4 条记忆/);
+  assert.equal(submit.textContent, '完成');
   state.import_tasks = [completed];
   await poll();
   assert.match(page.get('agent-import-summary').textContent, /已导入 4 条记忆/);
@@ -3780,6 +3895,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await agentImportShowsBusyBeforeStatusRefresh();
   await agentStartupDoesNotReplayOldFailures();
   await agentNoticesExpireWithoutLosingProgress();
+  for (const terminal of ['changed', 'interrupted']) await agentImportConflictFindsQueuedJob(terminal);
   await agentImportQueuesAnotherSourceWhileOneRuns();
   await agentImportKeepsShowingDshProgressAfterClosingDialog(false);
   await agentImportKeepsShowingDshProgressAfterClosingDialog(true);

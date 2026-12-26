@@ -135,6 +135,10 @@ def _importable_result(state: str, memory_roots: tuple[str, ...], importable: ob
     return state == "found" and bool(memory_roots) and bool(importable)
 
 
+class SourceProbeError(RuntimeError):
+    """A source probe failure with a log-safe reason, without paths or worker output."""
+
+
 @dataclass(frozen=True)
 class ImportSource:
     """A source resolved by the host probe, with its ledger key."""

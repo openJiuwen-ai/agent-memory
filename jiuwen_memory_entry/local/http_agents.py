@@ -128,7 +128,8 @@ class HttpAgentTarget:
             tokens.close()
 
     @staticmethod
-    def source_roots(home: MemoryHome, source_key: str):
+    def source_roots(home: MemoryHome, source_key: str, *, raise_on_failure: bool = False):
+        """The in-process probe already propagates failures without a subprocess wrapper."""
         from jiuwen_memory_entry.local.portal_catalog import import_sources
         from jiuwen_memory_entry.local.scan import load_scan_grant, probe_all
 

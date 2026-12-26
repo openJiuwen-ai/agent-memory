@@ -78,7 +78,7 @@ def test_portal_shutdown_after_first_real_sync_write_preserves_result(
     monkeypatch.setattr(
         HttpAgentTarget,
         "source_roots",
-        lambda _target, _home, key: source if key == source_key else None,
+        lambda _target, _home, key, **_kwargs: source if key == source_key else None,
     )
     monkeypatch.setitem(portal_imports.READERS, "codex", Reader)
 
