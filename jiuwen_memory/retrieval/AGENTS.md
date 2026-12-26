@@ -82,6 +82,7 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 ## 行为铁律
 
 绝对日期及相对日、周、月、年查询默认采用部署进程的本地日历，各边界分别换算为 UTC。自动时序检索回退识别的相对日历窗口、绝对日期和年月范围与自动查询的日、月、年精度属性共用部署本地日界。显式时序查询保留原始时间边界。
+自动时序检索使用完整 ISO 日期范围，允许两端分别按月或日给出。主解析器保留范围原文，避免单日过滤提前排除其他日期。
 
 - **明文拒绝不可降级**：扩展、rollup、多模态及 Schema Temporal 的容错分支必须继续传播 PlaintextDataError，由 API 返回明确错误，不吞成缺失节点或成功空结果。
 - `SimpleQueryParser` 的改写与查询向量化捕获点原样传播 OpenAI SDK `RateLimitError`；改写捕获点将 `upstream_status == 429` 的 `LLMServiceError` 转为领域 `RateLimitedError`。普通改写故障回退原 query，普通向量化故障保留词法召回。
