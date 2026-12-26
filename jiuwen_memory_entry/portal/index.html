@@ -2808,22 +2808,13 @@ function agentImportRows() {
   return Object.values(agentState?.import_jobs || {});
 }
 
-function agentImportLatest(target) {
-  if (Array.isArray(agentState?.import_tasks) && agentState.import_tasks.length) {
-    return agentState.import_tasks.find(job => job.install_id === target);
-  }
-  return agentState?.import_jobs?.[target];
-}
-
 function agentImportForTarget(target) {
   return agentImportRows().find(job =>
     job.install_id === target && ['queued', 'running'].includes(job.state));
 }
 
-function activeAgentImport(target = null) {
-  if (agentImportApplying && (!target || agentImportApplying === target)) return agentImportApplying;
-  return agentImportRows().find(job =>
-    job.state === 'running' && (!target || job.install_id === target))?.install_id || null;
+function activeAgentImport(target) {
+  return Boolean(target) && (agentImportApplying === target || !!agentImportForTarget(target));
 }
 
 function agentImportProgress(job) {
@@ -2997,10 +2988,9 @@ function renderAgents() {
   grid.replaceChildren(...clients.map(client => agentCard(client, working)));
   if ($('agent-import-dialog').open) {
     const selection = agentImportSelection;
-    const job = agentImportLatest(selection?.target);
-    if (job && selection?.job?.job_id === job.job_id
-        && ['queued', 'running'].includes(selection.job.state)) {
-      showAgentImportResult(selection, job);
+    if (['queued', 'running'].includes(selection?.job?.state)) {
+      const job = agentImportRows().find(row => row.job_id === selection.job.job_id);
+      if (job) showAgentImportResult(selection, job);
     }
     updateAgentImportControls();
   }
@@ -3416,6 +3406,7 @@ function clearAgentImportPreview(selection) {
 function agentImportTypesChanged() {
   const selection = agentImportSelection;
   if (!selection || selection.sending || activeAgentImport(selection.target)) return;
+  selection.busyNotice = false;
   clearAgentImportPreview(selection);
   showImportEgress(selection.options.egress || []);
   setText($('agent-import-error'), '');
@@ -3528,12 +3519,8 @@ function showAgentImportResult(selection, job) {
 function updateAgentImportControls() {
   const selection = agentImportSelection;
   const types = $('agent-import-types');
-  const running = !!activeAgentImport(selection?.target);
+  const running = activeAgentImport(selection?.target);
   const waiting = $('agent-import-wait');
-  if (running && selection?.busyNotice) {
-    selection.busyNotice = false;
-    setText($('agent-import-error'), '');
-  }
   waiting.hidden = !running || !!(selection?.sending || selection?.job || selection?.busyNotice);
   setText(waiting, waiting.hidden ? '' : msg('agentImportBusy'));
   const submit = $('submit-agent-import');
@@ -3571,11 +3558,13 @@ async function showAgentImport(client, name) {
   return loadAgentImportOptions(selection);
 }
 
-async function loadAgentImportOptions(selection, selected) {
+async function loadAgentImportOptions(selection) {
+  const selected = selection.inputs.length ? new Set(selectedAgentImportTypes(selection)) : undefined;
   const previous = selection.rootInputs?.length
     ? new Set(selection.rootInputs.filter(input => input.checked).map(input => input.value)) : null;
   selection.rootInputs = [];
   selection.sending = true;
+  selection.busyNotice = false;
   selection.optionsFailed = false;
   selection.options = null;
   selection.inputs = [];
@@ -3588,6 +3577,12 @@ async function loadAgentImportOptions(selection, selected) {
     if (agentImportSelection !== selection) return;
     selection.options = data;
     showAgentImportShared(data);
+    if (['queued', 'running'].includes(data.job?.state)) {
+      showAgentImportResult(selection, data.job);
+      // Options can discover a job started in another tab before status polling begins.
+      if (agentImportForTarget(selection.target)?.job_id !== data.job.job_id) return loadAgents();
+      return;
+    }
     if (data.roots.length) {
       if (selection.host === 'dsh') {
         $('agent-import-sources').append(node('p', msg('agentImportDshShared'), 'muted'));
@@ -3618,12 +3613,11 @@ async function runAgentImport(reextract = null) {
   const submit = $('submit-agent-import');
   if (!selection || submit.disabled) return;
   if (agentImportPrimaryAction(selection) === 'agentImportReloadOptions') {
-    const selected = selection.options ? new Set(selectedAgentImportTypes(selection)) : undefined;
     selection.job = null;
     clearAgentImportPreview(selection);
     setText($('agent-import-error'), '');
     setText($('agent-import-summary'), msg('agentWorking'));
-    return loadAgentImportOptions(selection, selected);
+    return loadAgentImportOptions(selection);
   }
   const retry = canRetryAgentImport(selection.job) && !selection.retryUnavailable;
   if (selection.job && !selection.plan && !retry) return $('agent-import-dialog').close();
@@ -3706,8 +3700,11 @@ async function runAgentImport(reextract = null) {
       selection.job = null;
       selection.retryUnavailable = false;
       clearAgentImportPreview(selection);
-      setText($('agent-import-error'), msg('agentImportChanged'));
-      await loadAgentImportOptions(selection, new Set(selected));
+      setText($('agent-import-summary'), msg('agentWorking'));
+      await loadAgentImportOptions(selection);
+      if (agentImportSelection === selection && !selection.job && !selection.optionsFailed) {
+        setText($('agent-import-error'), msg('agentImportChanged'));
+      }
     } else if (error.code === 'AgentImportStorageError') {
       setText($('agent-import-error'), msg('agentImportStorage'));
     } else {

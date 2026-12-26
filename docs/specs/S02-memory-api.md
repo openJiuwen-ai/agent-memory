@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -358,7 +358,7 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 |---|---|---|
 | `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
 | `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
-| `apply` | `plan_id` | `job`；重复确认返回同一任务 |
+| `apply` | `plan_id` | `job`，重复确认同一计划返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
 Windows Local 导入目标的存储权限与路径类型检查属于接口可用性条件。存储不可用时，
@@ -390,11 +390,13 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
 
-同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源键
-与目标范围已有待办时拒绝重复确认，同一 `plan_id` 重放返回已有批次。入队即创建 `queued`
+同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队。
+同一 `plan_id` 重放返回已有批次。同一来源键与目标范围已有待办时，确认其他计划优先返回
+`AgentImportBusyError`（409），包括等待热重载期间。入队即创建 `queued`
 批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
-来源范围和授权、目标范围、来源归属及去向；目标撤权或失效置为 `interrupted`，来源范围或
-去向变化置为 `changed`。进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
+来源范围和授权、目标范围、来源归属及去向。目标撤权或失效、本机来源探测失败或响应无效时，
+任务置为 `interrupted`。探测确认来源消失、范围变化或复核发现去向变化时，任务置为 `changed`。
+进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
 置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。Portal 请求断开会
 设置待执行热重载；服务等待共享 FIFO 队列全部清空后才关闭旧运行时，并用 `reload_deferred`
 明确返回等待状态。进程退出仍沿用关闭规则，不等待热重载。

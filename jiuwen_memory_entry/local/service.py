@@ -1958,8 +1958,13 @@ class _LocalAgentImportTarget:
         finally:
             store.close()
 
-    def source_roots(self, home: MemoryHome, source_key: str):
-        from jiuwen_memory_entry.local.portal_catalog import ImportSource
+    def source_roots(self, home: MemoryHome, source_key: str, *, raise_on_failure: bool = False):
+        from jiuwen_memory_entry.local.portal_catalog import ImportSource, SourceProbeError
+
+        def failed(reason: str, cause: Exception | None = None):
+            if raise_on_failure:
+                raise SourceProbeError(f"source probe failed: {reason}") from cause
+            return None
 
         try:
             run = self.child_runner or subprocess.run
@@ -1976,24 +1981,29 @@ class _LocalAgentImportTarget:
                 timeout=60,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return failed(type(exc).__name__, exc)
         if completed.returncode:
-            return None
+            return failed(f"exit code {completed.returncode}")
         try:
             result = json.loads(completed.stdout)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            return failed("invalid JSON", exc)
+        if not isinstance(result, dict):
+            return failed("invalid source response")
+        # The worker returns {} only after a successful scan with no matching source.
+        if not result:
             return None
-        if not isinstance(result, dict) or result.get("install_id") != source_key:
-            return None
+        if result.get("install_id") != source_key:
+            return failed("invalid source response")
         host = result.get("host")
         if not isinstance(host, str) or host not in HOSTS:
-            return None
+            return failed("invalid source host")
         roots, types = result.get("roots"), result.get("types")
         projects = result.get("workbuddy_projects", [])
         for values in (roots, types, projects):
             if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
-                return None
+                return failed("invalid source fields")
         return ImportSource(source_key, host, tuple(roots), tuple(types), tuple(projects))
 
 
