@@ -17,9 +17,10 @@ from collections.abc import Mapping, Set
 from datetime import datetime
 from typing import Any, get_args, get_origin
 
-from jiuwen_memory.api import TRACE_OVERRIDE_KEY, MemoryAPI, ValidationError
+from jiuwen_memory.api import TRACE_OVERRIDE_KEY, ValidationError
 from jiuwen_memory_entry.core.api_contract import (
     api_method_names,
+    contract_method,
     method_contract,
     transient_metadata_fields,
 )
@@ -191,7 +192,7 @@ def build_document(config, *, auth_mode: str = "required") -> dict[str, Any]:
         raise ValidationError("static OpenAPI generation supports delivered API-key profiles only")
     paths = {}
     for verb in sorted(api_method_names()):
-        method = getattr(MemoryAPI, verb)
+        method = contract_method(verb)
         summary = (inspect.getdoc(method) or verb).splitlines()[0]
         paths[f"/v1/{verb}"] = {"post": _operation(verb, summary, body=request_schema(verb))}
     paths["/v1/read_config"] = {"post": _operation("read_config", "读取配置", body=_object({}))}

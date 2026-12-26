@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/ingest/ |
-| 最近一次修订日期 | 2026-12-14 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联资产流程特性 | docs/features/ingest/F02-assets-ingestor-boundary.md |
 
@@ -181,3 +181,32 @@ Ingestor 本身不访问 PolicyManager。Engine 在 hierarchy.enabled 关闭或�
 已有合法占位符，不扩大正数长度上限、不丢字；单个跨度超过上限时明确拒绝。替代 Ingestor
 应遵守同一切分约束，避免跨 unit 拆开后使落盘识别失去完整线索。
 本轮只支持 inline TEXT/CODE；URI、原模态资产在规约前拒绝。配置及隔离契约见 S10。
+
+## 直接媒体写入
+
+图片、音频、视频沿 add -> Engine.write -> Ingest 一次编排。Ingest 在规约前执行
+已配置的 local_media_preflight，不修改调用方 RawPayload；规约器内部保留可信副本读取。
+结构化结果由 structured_modalities 声明，不参与字符预切分。
+
+## 图片直接摄入
+
+图片与其他媒体共用 add/write；Ingest 在 normalize 之前执行完整 Scope 的本机句柄准入、
+字节/像素/格式预算校验，并创建 request-local ImageInput。调用方 metadata、模态标签、
+image_* 标识均不能授予读文件权限。Normalizer 只消费可信 bytes，不打开路径。
+NormalizationResult 声明按次 format/schema；结构化包络整体交付，不用 JSON 内容猜测格式。
+原始 .xlsx/.xls 走 DOCUMENT（须另配解析器），表格截图走 IMAGE。
+
+
+## 音频直接写入与 KV 证据
+
+音频准入在已鉴权 add 的 Ingest 写流程中执行，只将可信 AudioInput 交给规约器；结构化 audio-envelope/v1 按次整体交付，不经过通用 8000 字符切分。
+
+
+## 音频上传与 Portal 播放
+
+音频 bytes 上传通过私有 audio_upload 能力交给已鉴权 add。Ingest 仅在 URI、完整 Scope 与能力一致时消费 bytes，校验实际容器、大小与时长；伪造 audio-upload URI 或 metadata 不能读取文件。准入临时目录按次清理，结构化转录包络整体交付。
+
+
+## 多模态 revision 扩展边界
+
+图片上传按完整 Scope 绑定可信字节输入；metadata 不授予本机文件读取权限。revision 快照准备通过类型化 ImageRevisionPort.prepare_image_snapshot。

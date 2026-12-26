@@ -21,6 +21,7 @@ def register_plugins() -> None:
     import_optional("jiuwen_memory.common.tokenizer.tokenizer_impl")
     import_optional("jiuwen_memory.common.normalizer.normalizer_impl")
     import_optional("jiuwen_memory.common.embedder.embedder_impl")
+    import_optional("jiuwen_memory.common.vision_embedder")
     import_optional("jiuwen_memory.common.chunker.chunker_impl")
     import_optional("jiuwen_memory.common.feature_extractor.feature_extractor_impl")
     import_optional("jiuwen_memory.common.reranker.reranker_impl")

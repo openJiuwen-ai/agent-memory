@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -1169,3 +1169,22 @@ URL 不接受本机路径，文件定位仅依赖生成的资源 ID、清单版�
 受管视频副本只来自已鉴权且通过本地媒体准入的文件句柄。跨 Scope 目录递归覆盖必须拒绝，不能以共享媒体根代替准入。资源清单使用完整 Scope 绑定，图片交付重新检查当前记忆权限、生命周期和版本。资源租约禁止其他 SDK 进程重置活动写入；不确定提交记录需对账且不得到期销毁源副本。
 
 SDK/shared Portal 沿已有提供方身份与页签会话转发资源查询，图片使用带会话头的 fetch 和有界 IPC 交付；会话令牌不进入图片 URL。缺会话、用户归属不符或已遗忘记录不能读取图片。共享页面退出不销毁借用的记忆实例。
+
+### 图片同源写入与原件读取
+
+图片 add 的 WRITE 仅允许新增。对已有来源，Ingest 在复用正文前按当前 MemoryUnit 快照检查 READ，换图额外检查 UPDATE，并保留原作者归属。单条及批量写均使用请求级授权绑定，缺失绑定时拒绝复用。原件读取先执行完整 Scope 的 READ，再校验正文 media_revision 与生效版本，最后读取 KV bytes；KV key 不授予权限。
+
+### 图片上传与卡片授权
+
+图片 bytes 仅由已认证宿主绑定到当前请求、完整 Scope 和 upload URI；Ingest 校验格式、大小、像素及可信输入。浏览器自报 metadata、Scope 或模态不构成本机文件准入。Swarm 聊天只接受服务端确认属于当前会话上传目录的常规单链接文件，远端 HTTP 能力不因此继承宿主文件权限。
+原件和压缩预览都先核验 READ、完整 Scope、生命周期及正文 media_revision，再读取当前 KV 版本；预览使用已认证二进制路由和 no-store，不公开物理 KV key，页签令牌不进入 URL。
+
+
+## 音频直接写入与 KV 证据
+
+音频证据和原件先通过有效记忆 READ、完整 Scope、生命周期与已发布分析身份检查；读取后再次复核。KV key、媒体引用和伪造 metadata 不授予访问权限。未保留原件时不返回播放入口。
+
+
+## 音频上传与 Portal 播放
+
+浏览器音频上传复用 Portal 认证、完整 Scope、Origin 与唯一 Content-Length 校验，拒绝 Transfer-Encoding；上传正文上限 32 MiB。私有 bytes 能力只由可信 SDK 入口创建，不接受客户端路径。原件播放以有效音频事项的 READ 和已发布版本为锚点，KV key 不授予权限。共享 IPC 使用有界信封，浏览器只接收二进制。Swarm 同源代理精确开放音频路由，CSP 只允许同源/blob 媒体。

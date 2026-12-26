@@ -158,7 +158,7 @@ def test_automatic_decision_is_not_a_read_grant():
         "md_filename": "MEMORY.md", "old_text": "a", "new_text": PHONE,
     }),
     ("agent_memory_video_submit", {"uri": "file:///demo.mp4"}),
-    ("agent_memory_video_status", {"job_id": "fixture"}),
+    ("agent_memory_video_submit", {"uri": "file:///fixture.mp4"}),
     ("team_memory_write", {"content": PHONE}),
     ("team_memory_edit", {
         "name": "MEMORY.md", "target": "team", "old_text": "a", "new_text": PHONE,

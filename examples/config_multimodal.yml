@@ -1,8 +1,18 @@
+# 图片、视频、音频统一配置；SDK/HTTP 均加载 memory_api，直接 add 返回真实结果。
+# 先创建 MEDIA_IMPORT_ROOT（完整 Scope 的准入根）和 MEDIA_DATA_ROOT（持久数据）。
+# 文本语义模型 LLM_*；图片 IMAGE_*；视频 VIDEO_*；共用转写 ASR_*；文本向量 EMBEDDER_*。
+# ASR 默认 token_plan（URL 以 /api/v1 结尾）；可将两个 target 改 openai_transcription / dashscope_filetrans。
+# IMAGE_CLIP_PATH 为预先下载的本地模型，IMAGE_CLIP_REVISION 固定版本；向量维度须与模型匹配。
+# 普通记忆默认 KV；图片始终为单图 KV revision，音频附件/可选原件始终为 scoped KV。
+# 音频 retain_original 默认 false；Portal 上传会显式保留原件。MP3/M4A 和视频需要 ffmpeg/ffprobe。
+# 远端 Provider（如 Jiuwen Swarm）连接本服务时走 /v1/media 上传协议：客户端经
+# POST /v1/media/capabilities 认证能力发现决定注册哪些 submit 工具，上传的真实字节经
+# 预约→PUT→add 交付。服务端视频可用性还要求调用方完整五轴 scope 命中
+# local_media_roots 的 scope（org/user 与认证身份一致；agent/session 由部署双方对齐）。
+# 普通正文如需 Markdown：将 globals.write_document 改 true、constructor.text.target 改 document，
+# 并按文档存储契约配置 markdown_store.default(local) 与 shadow_index / store_manager，
+# 不修改图片 revision 包装和音频 audio_evidence 包装。不宣称支持原始 Excel 解析。
 memory_api:
-  globals:
-    ingest_max_workers: 1
-    ingest_max_pending_jobs: 2
-
   normalizer:
     default:
       target: routing
@@ -18,44 +28,97 @@ memory_api:
               llm_port: video_text
               vlm_port: video_vision
               vlm_max_inline_video_bytes: 52428800
-              temp_root: /tmp/agent-memory-video
-              # 服务端预先创建此目录；只允许落点 Scope 精确匹配的媒体导入。
-              # 按实际部署修改 org/user/space/agent/session 和 root；省略维度表示空串。
+              temp_root: ${MEDIA_DATA_ROOT}/video-work
               local_media_roots:
-                - scope: {org: local, user: developer}
-                  root: /tmp/agent-memory-imports/local/developer
-
+              - scope:
+                  org: local
+                  user: developer
+                root: ${MEDIA_IMPORT_ROOT}
+          image:
+            target: image
+            params:
+              vlm_port: image_vision
+              max_tokens: 16384
+              max_content_bytes: 524288
+          audio:
+            target: audio
+            params:
+              asr_port: audio
+              asr_chunk_seconds: 600
+              max_transcript_bytes: 16777216
+              max_utterances: 100000
+              max_envelope_bytes: 65536
+              allow_partial: false
   asr:
     video:
-      target: dashscope_filetrans
+      target: token_plan
       params:
-        asr_model: qwen3-asr-flash-filetrans
-        asr_base_url: ${DASHSCOPE_ASR_BASE_URL}
-        asr_api_key: ${DASHSCOPE_API_KEY}
+        asr_model: ${ASR_MODEL}
+        asr_base_url: ${ASR_BASE_URL}
+        asr_api_key: ${ASR_API_KEY}
         config_namespace: asr.video
-
+    audio:
+      target: token_plan
+      params:
+        asr_model: ${ASR_MODEL}
+        asr_base_url: ${ASR_BASE_URL}
+        asr_api_key: ${ASR_API_KEY}
+        config_namespace: asr.audio
   llm:
     video_text:
       target: openai
       params:
-        llm_model: qwen-text
-        llm_base_url: http://127.0.0.1:8000/v1
-        llm_api_key: dummy
+        llm_model: ${LLM_MODEL}
+        llm_base_url: ${LLM_BASE_URL}
+        llm_api_key: ${LLM_API_KEY}
         llm_temperature: 0.0
         config_namespace: llm.video_text
     video_vision:
       target: openai
       params:
-        llm_model: qwen-vl
-        llm_base_url: http://127.0.0.1:8100/v1
-        llm_api_key: dummy
+        llm_model: ${VIDEO_MODEL}
+        llm_base_url: ${VIDEO_BASE_URL}
+        llm_api_key: ${VIDEO_API_KEY}
         llm_temperature: 0.0
         config_namespace: llm.video_vision
-
+    image_vision:
+      target: openai
+      params:
+        llm_model: ${IMAGE_MODEL}
+        llm_base_url: ${IMAGE_BASE_URL}
+        llm_api_key: ${IMAGE_API_KEY}
+        llm_temperature: 0.0
+        config_namespace: llm.image_vision
+    default:
+      target: openai
+      params:
+        llm_model: ${LLM_MODEL}
+        llm_base_url: ${LLM_BASE_URL}
+        llm_api_key: ${LLM_API_KEY}
+        llm_temperature: 0.0
+        config_namespace: llm.default
+    audio_text:
+      target: openai
+      params:
+        llm_model: ${LLM_MODEL}
+        llm_base_url: ${LLM_BASE_URL}
+        llm_api_key: ${LLM_API_KEY}
+        llm_temperature: 0.0
+        config_namespace: llm.audio_text
   extractor:
+    image:
+      target: image_memory
     video:
       target: video_memory
-
+    audio:
+      target: audio_memory
+      params:
+        llm_port: audio_text
+        max_window_chars: 12000
+        max_windows: 128
+        max_items: 32
+        max_model_response_bytes: 1048576
+        max_semantic_bytes: 2097152
   retriever:
     multimodal:
       target: multimodal
@@ -64,7 +127,6 @@ memory_api:
         clip_top_k: 10
         event_top_k: 10
         rrf_k: 60
-
   evolver:
     video:
       target: orchestrating
@@ -77,8 +139,14 @@ memory_api:
         graph_store: default
         dedup: default
         llm: default
-        layer_annotator: null  # 视频 profile 显式禁用 L0/L1 标注，对齐 多模态 F05（CLM/ELM 用 memory_level 区分层级）
-
+        layer_annotator: null
+    audio:
+      target: orchestrating
+      params:
+        extractor: audio
+        index_builder: audio
+        dedup_extract: false
+        layer_annotator: null
   pipeline:
     default:
       target: metadata
@@ -87,6 +155,7 @@ memory_api:
         fallback: default
         routes:
           video: video
+          audio: audio
         profiles:
           default:
             index_builder: default
@@ -98,3 +167,94 @@ memory_api:
             retriever: multimodal
             evolver: video
             classifier: default
+          audio:
+            index_builder: audio
+            evolver: audio
+            retriever: default
+            classifier: default
+  globals:
+    write_document: false
+    watch_document: false
+    graph_enabled: false
+    layers_index_enabled: false
+    image_ingest:
+      max_bytes: 20000000
+      max_pixels: 40000000
+      local_media_roots:
+      - scope:
+          org: local
+          user: developer
+        root: ${MEDIA_IMPORT_ROOT}
+    audio_media_limits: {}
+    embedder_dim: 1024
+  kv_store:
+    default:
+      target: media_revision
+      params:
+        delegate: media
+    media:
+      target: sqlite
+      params:
+        db_path: ${MEDIA_DATA_ROOT}/memory.sqlite3
+        fixed_path: true
+  constructor:
+    default:
+      target: image_revision
+      params:
+        delegate: text
+        embedder: default
+        vision_embedder: image
+        extractor: image
+        media_kv_store: media
+        media_limits:
+          max_value_bytes: 1048576
+          chunk_bytes: 262144
+          max_asset_bytes: 20000000
+          max_revision_bytes: 24000000
+    text:
+      target: hybrid
+      params:
+        embedder: default
+        chunker: default
+    audio:
+      target: audio_evidence
+      params:
+        delegate: default
+  vision_embedder:
+    image:
+      target: clip
+      params:
+        model_path: ${IMAGE_CLIP_PATH}
+        revision: ${IMAGE_CLIP_REVISION}
+        dimension: 512
+        device: cpu
+  engine:
+    default:
+      target: agent
+      params:
+        ingestor: default
+        retriever: default
+        evolver: default
+        index_builder: default
+        scheduler: default
+        lifecycle: default
+        pipeline: default
+        audio_ingest:
+          retain_original: false
+          timeout_seconds: 1800
+          local_media_roots:
+          - scope:
+              org: local
+              user: developer
+            root: ${MEDIA_IMPORT_ROOT}
+          max_bytes: 134217728
+          max_duration_seconds: 14400
+          reserve_bytes: 67108864
+  embedder:
+    default:
+      target: openai
+      params:
+        embedder_model: ${EMBEDDER_MODEL}
+        embedder_base_url: ${EMBEDDER_BASE_URL}
+        embedder_api_key: ${EMBEDDER_API_KEY}
+        embedder_dim: 1024

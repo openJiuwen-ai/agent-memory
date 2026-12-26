@@ -302,6 +302,8 @@ def test_http_revision_conflict_is_not_an_unknown_write(monkeypatch):
         def handle_request(request):
             if request.url.path == "/healthz":
                 return httpx.Response(200, json={})
+            if request.url.path == "/v1/media/capabilities":
+                return httpx.Response(404, json={})
             return httpx.Response(409, json=responses.pop(0))
 
         monkeypatch.setattr(

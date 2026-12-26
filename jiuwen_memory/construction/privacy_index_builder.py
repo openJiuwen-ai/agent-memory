@@ -24,6 +24,18 @@ logger = get_logger(__name__)
 
 
 class PrivacyIndexBuilder(IndexBuilder):
+    def supports_audio_items(self) -> bool:
+        return self._delegate.supports_audio_items()
+
+    def audio_projection(self):
+        return self._delegate.audio_projection()
+
+    def image_revision_port(self):
+        return self._delegate.image_revision_port()
+
+    def owns_commit_boundary(self, units):
+        return self._delegate.owns_commit_boundary(units)
+
     def __init__(self, delegate: IndexBuilder, privacy: PrivacyProtection) -> None:
         self._delegate, self._privacy = delegate, privacy
 

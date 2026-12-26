@@ -28,6 +28,7 @@ jiuwen-memory = "jiuwen_memory_entry.local.cli:main"
 anthropic = ["anthropic>=0.120.2,<3"]
 dev = [
     "anthropic>=0.120.2,<3",
+    "Pillow>=10.3",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
     "markdown-it-py>=3,<5",
@@ -55,6 +56,7 @@ embed = [
     "transformers>=4.39,<5",
 ]
 multimodal = [
+    "Pillow>=10.3",
     "dashscope>=1.24.0",
     # video_asr 归一化经 HTTP 拉取转写结果（函数级惰性 import）。
     "requests>=2.31",
@@ -115,6 +117,7 @@ agent = [
 [dependency-groups]
 dev = [
     "anthropic>=0.120.2,<3",
+    "Pillow>=10.3",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
     "markdown-it-py>=3,<5",

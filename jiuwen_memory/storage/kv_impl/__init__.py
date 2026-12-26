@@ -9,6 +9,7 @@ from jiuwen_memory.common._import_support import import_optional
 from jiuwen_memory.storage.kv import KvProducer
 
 import_optional(".in_memory_kv_store", __name__)
+import_optional(".media_revision_kv", __name__)
 import_optional(".sqlite_kv_store", __name__)
 import_optional(".redis_kv", __name__)
 import_optional(".encrypted_kv_store", __name__)

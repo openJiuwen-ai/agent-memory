@@ -35,7 +35,6 @@ import pytest
 import yaml
 
 from jiuwen_memory.api import (
-    ConflictError,
     Context,
     Modality,
     Surface,
@@ -73,6 +72,12 @@ from agent_memory_provider import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def anyio_backend():
+    """Use CI's AnyIO plugin with the asyncio backend, without pytest-asyncio."""
+    return "asyncio"
 
 
 class _DelegatingClient:
@@ -986,38 +991,35 @@ async def _assert_text_only_memory_works(provider: AgentMemoryMemoryProvider) ->
     ({"supports_video_ingest": lambda: False}, ""),
     ({"supports_video_ingest": lambda: True}, "http://127.0.0.1:8137"),
 ])
-def test_video_tools_require_sdk_callable_capability(monkeypatch, capabilities, base_url):
+def test_video_tools_require_callable_capability_on_sdk_and_http(
+    monkeypatch, capabilities, base_url,
+):
     provider = AgentMemoryMemoryProvider(
         base_url=base_url,
         security_provider=_security_provider(ApiScope(org="tenant", user="user")),
     )
     monkeypatch.setattr(provider, "_client", SimpleNamespace(**capabilities))
-    assert {schema["name"] for schema in provider.get_tool_schemas()} == {
+    expected = {
         "agent_memory_search", "agent_memory_conclude", "agent_memory_read_md_file",
         "agent_memory_edit_md_file", "agent_memory_delete_md_file",
     }
+    capability = capabilities.get("supports_video_ingest")
+    if callable(capability) and capability():
+        expected.add("agent_memory_video_submit")
+    assert {schema["name"] for schema in provider.get_tool_schemas()} == expected
 
 
 @pytest.mark.parametrize("advertised", [None, "true", False, True])
-def test_work_http_video_capability_and_job_details(monkeypatch, advertised):
+def test_work_http_video_requires_authenticated_capability(monkeypatch, advertised):
     import httpx
-
-    calls = []
 
     def respond(request):
         if request.url.path == "/healthz":
-            return httpx.Response(200, json={"video_ingest": advertised})
-        calls.append(request.url.path)
+            return httpx.Response(200, json={"video_ingest": True})
+        assert request.url.path == "/v1/media/capabilities"
         assert request.headers["Authorization"] == "Bearer test-only"
-        body = json.loads(request.content)
-        assert body["scope"]["user"] == "owner"
-        assert body["scope"]["session"] == "caller"
         return httpx.Response(200, json={
-            "id": body["job_id"], "mode": "ingest" if body["job_id"] == "job" else "extract",
-            "status": "failed", "detail": {
-                "unit_ids": "a,b", "partial_write": "true", "retry_requires_reconciliation": "true",
-                "error": "private backend diagnostic",
-            },
+            "protocol": 1, "media": {"video": {"available": advertised}},
         })
 
     async def run():
@@ -1029,20 +1031,11 @@ def test_work_http_video_capability_and_job_details(monkeypatch, advertised):
         provider = AgentMemoryMemoryProvider(
             base_url="https://memory.test", api_key="test-only", identity_user="owner",
         )
-        tool = "agent_memory_video_status"
-        assert tool not in provider.system_prompt_block()
         try:
             await provider.initialize(user_id="caller")
-            assert (tool in provider.system_prompt_block()) is (advertised is True)
-            result = json.loads(await provider.handle_tool_call(tool, {"job_id": "job"}))
-            if advertised is not True:
-                assert result["success"] is False and not calls
-                return
-            assert result["unit_ids"] == ["a", "b"]
-            assert result["partial_write"] and result["retry_requires_reconciliation"]
-            assert "private" not in result["error"]
-            denied = json.loads(await provider.handle_tool_call(tool, {"job_id": "other"}))
-            assert denied["success"] is False and "unit_ids" not in denied
+            names = {item["name"] for item in provider.get_tool_schemas()}
+            assert ("agent_memory_video_submit" in names) is (advertised is True)
+            assert "agent_memory_video_status" not in names
         finally:
             await provider.shutdown()
 
@@ -1259,7 +1252,7 @@ class TestSdkMode:
             runtime = provider.runtime
             assert runtime is not None
             assert ("agent_memory_video_submit" in schemas) is enabled
-            assert ("agent_memory_video_status" in schemas) is enabled
+            assert "agent_memory_video_status" not in schemas
             early = await provider.handle_tool_call("agent_memory_video_submit", {"uri": uri})
             assert json.loads(early) == {"success": False, "error": "provider not initialized"}
             await provider.initialize(user_id="user", scope_id="tenant", session_id="")
@@ -1298,21 +1291,12 @@ class TestSdkMode:
                 submission = json.loads(await provider.handle_tool_call(
                     "agent_memory_video_submit", submit_args,
                 ))
-                job_id = submission["job_id"]
-                repeated = json.loads(await provider.handle_tool_call(
-                    "agent_memory_video_submit", submit_args,
-                ))
-                assert repeated["job_id"] == job_id and repeated["reused"]
-                async with asyncio.timeout(10):
-                    while True:
-                        status = json.loads(await provider.handle_tool_call(
-                            "agent_memory_video_status", {"job_id": job_id},
-                        ))
-                        if status["status"] not in {"pending", "running"}:
-                            break
-                        await asyncio.sleep(0.02)
+                assert submission["success"] is True
+                assert "job_id" not in submission
+                status = submission
                 assert status["status"] == "succeeded", status
-                assert len(status["unit_ids"]) == 2
+                assert len(status["unit_ids"]) == status["written"] == 2
+                assert not provider._client._api._ingest_jobs._jobs
                 document = json.loads(await provider.handle_tool_call(
                     "agent_memory_read_md_file", {"md_filename": "MEMORY.md", **project},
                 ))
@@ -1324,20 +1308,22 @@ class TestSdkMode:
                 markdown = md_path.read_text(encoding="utf-8")
                 assert "A corgi chases a ball" in markdown
 
-                def conflict(*_args, **_kwargs):
-                    raise ConflictError(
-                        "ingest_payload", "fixture", f"previous ingest job {job_id}",
-                    )
+                async def partial_failure(*_args, **_kwargs):
+                    error = TimeoutError("Video processing timed out")
+                    error.unit_ids = tuple(status["unit_ids"])
+                    error.partial_write = True
+                    error.retry_requires_reconciliation = True
+                    raise error
 
-                monkeypatch.setattr(provider._client._api, "submit_ingest", conflict)
+                monkeypatch.setattr(provider._client._api, "add_async", partial_failure)
                 blocked = json.loads(await provider.handle_tool_call(
                     "agent_memory_video_submit", submit_args,
                 ))
                 assert blocked["success"] is False
-                assert blocked["code"] == "video_ingest_conflict"
-                assert job_id in blocked["error"] and "reconcile" in blocked["error"]
-                assert "agent_memory_video_status" in blocked["error"]
-                assert "new file URI" in blocked["error"]
+                assert blocked["error_type"] == "TimeoutError"
+                assert blocked["unit_ids"] == status["unit_ids"]
+                assert blocked["partial_write"] and blocked["retry_requires_reconciliation"]
+                assert "job_id" not in blocked
             finally:
                 await provider.shutdown()
 
@@ -3993,7 +3979,7 @@ class TestCredentialIsolationAndProfileOverflow:
             llm=MockLLM(responses=['{"decision": "noop"}']),
             prompt_registry=PromptRegistry({"consolidate": {"p": "judge"}}),
         )
-        # pylint: disable=protected-access
+        # pylint: disable=protected-access,huawei-protected-access
         decisions = dyn._consolidate_step([cred_unit])
         assert decisions[0].decision is DedupDecision.ADD
 
@@ -4073,7 +4059,7 @@ class TestCredentialIsolationAndProfileOverflow:
         """端到端回归：project='default' 会话写出的收件人与凭据可在本项目预取/显式检索命中。"""
         import agent_memory_provider as adapter
 
-        # pylint: disable=protected-access
+        # pylint: disable=protected-access,huawei-protected-access
         offline_config = adapter._agent_default_config
         # pylint: enable=protected-access
 
@@ -4534,7 +4520,7 @@ class TestCredentialIsolationAndProfileOverflow:
         provider = AgentMemoryMemoryProvider(
             collective_coordinates={"project": "alpha"},
         )
-        # pylint: disable=protected-access
+        # pylint: disable=protected-access,huawei-protected-access
         provider._session_id = ""
         provider._initialized = True
         provider._client = _CollectiveStubClient()
@@ -4744,3 +4730,31 @@ def test_http_model_failures_do_not_block_reads(explicit, failure, caplog):
         assert "api_key=<redacted>" in warnings[0]
     assert "test-secret" not in caplog.text
     assert "private upstream body" not in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.anyio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_managed_http_video_waits_for_add_and_preserves_outcome(monkeypatch, failed):
+    import httpx
+
+    client = _HttpClient("http://memory.test", managed_http=True)
+    monkeypatch.setattr(client, "_ensure_capabilities", lambda: {"video": True})
+    outcome = ({"error": "WriteIncompleteError", "message": "incomplete", "unit_ids": ["one"],
+                "partial_write": True, "retry_requires_reconciliation": True}
+               if failed else [{"id": "one"}, {"id": "two"}])
+    post = AsyncMock(return_value=httpx.Response(409 if failed else 200, json=outcome))
+    monkeypatch.setattr(client, "_post", post)
+    result = await client.submit_video(
+        "file:///uploads/clip.mp4", SimpleNamespace(user="u", agent="a", session="s", space=""),
+        project="p",
+    )
+    assert result["success"] is (not failed)
+    if failed:
+        assert result["unit_ids"] == ["one"]
+        assert result["partial_write"] and result["retry_requires_reconciliation"]
+    else:
+        assert result["written"] == 2 and result["unit_ids"] == ["one", "two"]
+    assert post.call_args.args == ("/v1/add",)
+    assert post.call_args.kwargs["json"]["source"] == "video"
+    assert "job_id" not in result

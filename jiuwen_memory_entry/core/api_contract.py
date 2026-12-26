@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """JSON contracts for MemoryAPI calls and HTTP configuration management.
 
-HTTP and CLI expose every public ``MemoryAPI`` method under the same name.
+HTTP and CLI expose core abstract methods and explicit media queries.
 This module derives accepted fields, defaults and Python target types from the
 ``MemoryAPI`` signature so the transport cannot silently grow a second API.
 Authenticated ``security`` is the sole parameter that never comes from JSON.
@@ -25,10 +25,12 @@ from typing import Any, get_args, get_origin, get_type_hints
 
 from jiuwen_memory.api import (
     TRACE_OVERRIDE_KEY,
+    AudioResourceService,
     ManagedConfiguration,
     MemoryAPI,
     RequestSecurityContext,
     TraceLevel,
+    UnsupportedCapabilityError,
     ValidationError,
     begin_api_trace,
     end_trace,
@@ -91,15 +93,29 @@ _INTERNAL_TRANSPORT_PARAMETERS = {
 }
 
 
-def api_method_names() -> frozenset[str]:
-    """Return the public abstract methods exposed by HTTP and CLI.
+def _audio_evidence(api, *, unit_id, scope, security):
+    resources = api.media_resources
+    if resources is None:
+        raise UnsupportedCapabilityError("audio_evidence", "audio", type(api).__name__)
+    return resources.audio.evidence(unit_id, scope, security=security)
 
-    Only abstract ``MemoryAPI`` methods are transport verbs. Declared optional
-    capabilities (``supports_operation_receipt`` and its family) are non-abstract
-    defaults, so they never become transport verbs; the receipt probe is an
-    in-process port and must not be reachable from a remote caller.
-    """
-    return frozenset(MemoryAPI.__abstractmethods__)
+
+# Explicit JSON extensions only. Never reflect upload or original-byte methods.
+_MEDIA_VERBS = {"audio_evidence": (AudioResourceService.evidence, _audio_evidence)}
+
+
+def api_method_names() -> frozenset[str]:
+    """Core abstract verbs plus explicitly registered media queries."""
+    return MemoryAPI.__abstractmethods__.union(_MEDIA_VERBS)
+
+
+def contract_method(verb: str):
+    """One signature source for request decoding and OpenAPI."""
+    if verb in _MEDIA_VERBS:
+        return _MEDIA_VERBS[verb][0]
+    if verb not in MemoryAPI.__abstractmethods__:
+        raise ValidationError(f"unknown MemoryAPI method: {verb!r}")
+    return getattr(MemoryAPI, verb)
 
 
 def is_known_verb(verb: str) -> bool:
@@ -110,9 +126,7 @@ def is_known_verb(verb: str) -> bool:
 @cache
 def method_contract(verb: str) -> MethodContract:
     """Build the transport contract for one public ``MemoryAPI`` method."""
-    if not is_known_verb(verb):
-        raise ValidationError(f"unknown MemoryAPI method: {verb!r}")
-    method = getattr(MemoryAPI, verb)
+    method = contract_method(verb)
     return MethodContract(
         name=verb,
         signature=inspect.signature(method),
@@ -186,28 +200,6 @@ def video_payload_id(project: str, uri: str) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
-def _prepare_work_video(api: Any, arguments: dict[str, Any], security: Any) -> None:
-    # Generic background imports own their IDs and perform admission in the worker.
-    metadata = arguments.get("system_metadata") or {}
-    uri = arguments["content"]
-    if metadata.get("pipeline") != "video" or not uri.startswith("file:///"):
-        return
-    project = str(metadata.get("project") or "")
-    wire_id = video_payload_id(project, uri)
-    identifiers = (arguments["payload_id"], arguments["source_ref"], metadata.get("payload_id"))
-    if any(value != wire_id for value in identifiers):
-        return
-
-    canonical = api.prepare_video_ingest(
-        uri, arguments["scope"], security=security, project=project,
-    )
-    payload_id = video_payload_id(project, canonical)
-    arguments.update(
-        content=canonical, payload_id=payload_id, source_ref=payload_id,
-        system_metadata={**metadata, "payload_id": payload_id},
-    )
-
-
 async def _await_api_result(result: Awaitable[Any]) -> Any:
     return await result
 
@@ -232,9 +224,13 @@ def invoke_api(
             "method": verb, "fields": sorted(payload) if isinstance(payload, dict) else [],
         }, level=TraceLevel.DEBUG)
         arguments = parse_request(verb, payload, allow_internal=allow_internal)
-        if verb == "submit_ingest" and arguments["source"] == "video":
-            _prepare_work_video(api, arguments, security)
-        result = getattr(api, verb)(**arguments, security=security)
+        if (verb in {"job_status", "job_cancel"}
+                and str(arguments.get("job_id", "")).startswith("ing_")):
+            raise ValidationError("legacy ingest jobs are SDK-only; use add for media writes")
+        if verb in _MEDIA_VERBS:
+            result = _MEDIA_VERBS[verb][1](api, **arguments, security=security)
+        else:
+            result = getattr(api, verb)(**arguments, security=security)
         if method_contract(verb).is_async:
             if not inspect.isawaitable(result):
                 raise TypeError(f"MemoryAPI.{verb} did not return an awaitable")

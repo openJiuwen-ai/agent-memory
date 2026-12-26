@@ -373,7 +373,9 @@ def invalid_security(request):
     return security, registry
 
 
-@pytest.mark.parametrize("entry", sorted(MemoryAPI.__abstractmethods__))
+@pytest.mark.parametrize(
+    "entry", sorted(MemoryAPI.__abstractmethods__ | {"audio_evidence", "audio_original"})
+)
 def test_every_public_entry_rejects_before_business_access(
     api, monkeypatch, invalid_security, entry
 ):
@@ -457,7 +459,12 @@ def test_every_public_entry_rejects_before_business_access(
         "targets": [ALICE],
         "member": MALLORY if entry == "remove_space_member" else SpaceMember(scope=MALLORY),
     }
-    method = getattr(api, entry)
+    if entry == "audio_evidence":
+        method = api.media_resources.audio.evidence
+    elif entry == "audio_original":
+        method = api.media_resources.audio.original
+    else:
+        method = getattr(api, entry)
     kwargs = {}
     missing = object()
     for name, param in signature(method).parameters.items():

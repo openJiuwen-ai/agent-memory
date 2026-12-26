@@ -61,7 +61,6 @@ from jiuwen_memory.control import (
     Channel,
     DeleteMode,
     DeleteSelector,
-    IngestSubmission,
     JobInfo,
     MemoryListResult,
     MemoryPatch,
@@ -76,9 +75,10 @@ from jiuwen_memory.control import (
     UpdateSelector,
 )
 from jiuwen_memory.control.application.personal_memory import PersonalPage, PersonalSearchResult
-from jiuwen_memory.control.video_resources import VideoResourceService
 from jiuwen_memory.retrieval import DisclosureLevel, RetrievalResult
 from jiuwen_memory.storage.collective_members import Dimension, Member, MemberStatus
+
+from .media_resources import MediaResourceService
 
 
 class MemoryAPI(ABC):
@@ -451,6 +451,11 @@ class MemoryAPI(ABC):
         个人汇总通过 ``extensions["personal"]`` 显式启用并省略 scope，返回 PersonalPage。
         """
 
+    @property
+    def media_resources(self) -> MediaResourceService | None:
+        """Optional media operations, separate from the core JSON contract."""
+        return None
+
     @abstractmethod
     def get(
         self,
@@ -630,20 +635,6 @@ class MemoryAPI(ABC):
         避免 DoS（队列被无权限请求占满）。后台实际写入仍保留一次鉴权作防御层。
         """
 
-    @property
-    def video_resources(self) -> VideoResourceService | None:
-        """Optional scope-authorized native video resource service for trusted hosts."""
-        return None
-
-    @property
-    def video_embedding_configured(self):
-        """Whether this runtime has an embedding configuration for new video ingestion."""
-        return getattr(self, "_video_embedding_configured", False)
-
-    def supports_video_ingest(self) -> bool:
-        """Whether the explicit local-video ingest route is fully assembled."""
-        return False
-
     def supports_conditional_delete(self) -> bool:
         """Whether ``DeleteSelector.expected_digests`` is compared atomically."""
         return False
@@ -688,35 +679,6 @@ class MemoryAPI(ABC):
     def receipt_evicted(self, operation_id: str, *, security: RequestSecurityContext) -> bool:
         """Whether this subject's receipt was evicted by the capacity cap, not never written."""
         raise UnsupportedCapabilityError("operation_receipt", operation_id, type(self).__name__)
-
-    def prepare_video_ingest(
-        self, uri: str, scope: Scope, *, security: RequestSecurityContext, project: str,
-    ) -> str:
-        """Authorize local video ingest and return its canonical URI before queueing."""
-        raise UnsupportedCapabilityError("local_ingest", "video", type(self).__name__)
-
-    @abstractmethod
-    def submit_ingest(
-        self,
-        content: str,
-        scope: Scope,
-        source: Modality,
-        *,
-        security: RequestSecurityContext,
-        payload_id: str,
-        source_ref: str,
-        assets: list[str] | None = None,
-        tags: list[str] | None = None,
-        system_metadata: dict[str, MetadataValueType] | None = None,
-        user_metadata: dict[str, MetadataValueType] | None = None,
-        occurred_at: datetime | None = None,
-        event_time: datetime | None = None,
-    ) -> IngestSubmission:
-        """受鉴权的长耗时摄入入队。本层先做 WRITE 鉴权，再委托 Control 任务控制器；
-        调用方拿不到 ``IngestJobController``。后台 ``add`` 仍再鉴权一次，并原样接收
-        ``occurred_at`` 作为消息发生时间——该字段属于消息时间轴，不借 metadata 旁路传递。
-        ``event_time`` 是含时区的事件时间，入队前校验，避免错误只在后台任务里才暴露。
-        """
 
     @abstractmethod
     def job_status(

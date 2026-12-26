@@ -988,11 +988,50 @@ POST 支持 `{version, models: {vision: {enabled: false}}}`，asr 同理；完�
 
 停用保留连接与加密凭据，阻止新视频准入和规约。视频解析需要同时启用视频理解及 ASR，
 已进入规约并持有客户端快照的任务继续使用原快照；既有卡片和图片读取不受影响。
-页面采用紧凑配置列表与弹窗内独立保存，不合并主模型保存。取消弹窗不修改已保存配置；
-保存冲突不提升旧表单的提交版本，需关闭后重新打开并核对最新配置。Key 不回填，保存失败保留当前输入。
+页面采用图片理解、视频理解、音频理解、Embedding 四张内联卡片，各自保存，不合并主模型保存。
+保存冲突保留草稿，须主动重新读取核对最新配置。Key 不回填，保存失败保留当前输入。
 
 首次配置时若尚无活动视频目标且非瞬时装配，允许持久化视频和 ASR 连接，保留 video_requires_restart=true；不报告热应用成功。无目标时启停仍拒绝，前端保留禁用的开关并提示重启。
 
 视频资源实现由 `video_resources` 命名空间声明（默认实例 target=local），以 `globals.video_resources` 选择具名实例（缺省 default）或内联 target/params。宿主工厂的可选 config 使用相同选择语义；目录、身份及准入配置只由可信宿主注入，不接收浏览器指定实现。未知实现拒绝装配，不降级为 local。
 
 资源插件提供独立装配端口：prepare 在规约装配前准备配置并声明是否启用，build 在依赖就绪后交付服务。默认本地目录推导与导入根处理只属于 local 插件；其他实现无需配置本地归档目录。
+
+## 图片 KV 版本装配
+
+`globals.image_ingest`（也可在 ingestor.params 显式配置）接收 local_media_roots、max_bytes、
+max_pixels，准入只在 Ingest 执行。`normalizer: image` 需要 vlm_port，支持 max_tokens 和
+max_content_bytes，不再接受 max_items 或隐式缩图参数 max_edge。
+
+主 constructor 选 image_revision，delegate 指向普通文字/视频构建器；embedder 和
+vision_embedder 使用具名共享实例，media_kv_store 指向物理 KV。默认真源 KV 必须为
+media_revision 视图，其 delegate 指向同一物理 KV，避免两份不同正文真源。
+media_limits 包含 max_value_bytes、chunk_bytes、max_asset_bytes、max_revision_bytes；
+allow_volatile 仅测试显式启用。云端可选 postgres + fixed_connection=true，使用 deploy
+客户端依赖；固定连接不等于已验证某个部署的容量或持久性策略。
+
+vision_embedder.clip 使用固定本地 model_path/revision/dimension，文字查询不静默截断。
+变更向量空间须重建，不能混用旧空间。配置样例见 examples/config_multimodal.yml，统一声明图片、视频、音频路由及独立具名端口；图片 OCR 不宣称 Excel
+原件解析，也不将图片版本正文写入两套 Markdown/KV 真源。
+
+当前正则隐私插件未声明图片 revision 支持；装配时显式拒绝，不绕过已有隐私写入边界。图片 revision 的正文和媒体以 KV 为唯一真源；普通 Markdown 文档可共用同一 DomainStore，图片不复制到 Markdown/shadow。列表、计数及生命周期操作合并两类真源后统一过滤和分页。
+
+### 图片模型与 Swarm 配置同步
+
+专用 settings 的 models 包含 image、vision、asr 及宿主显式开放的 embedding，分别对应图片理解、视频理解、音频理解和 Embedding。image 不接受 enabled；保存后 image_requires_restart=true，重启后应用，不重解析历史图片。四项共用凭据加密、统一 CAS 和独立表单，普通模型列表不重复展示 image_vision/video_vision。
+Swarm `models.vision` 透传 image_*，`models.video` 透传 video_*，`models.audio` 透传 asr_*；各来源指纹独立。宿主对应配置改变后更新 Portal；未变化时保留 Portal 的独立覆盖。Portal 不反写 Swarm。图片需要 image_clip_path 或 IMAGE_CLIP_PATH；缺失时保留普通记忆并关闭图片能力。托管服务复用原 content.sqlite3；已有自定义持久 KV 通过视图继续使用，不能无迁移切库。
+
+
+## 音频直接写入与 KV 证据
+
+音频使用 normalizer.audio 的 asr_port、extractor.audio_memory 的 llm_port、constructor.audio_evidence 和显式 audio pipeline。audio_ingest 控制本地准入/时长/字节/retain_original（默认 false）；audio_media_limits 包含 max_value_bytes（默认 1 MiB）、chunk_bytes（256 KiB）、max_asset_bytes（128 MiB）、max_revision_bytes（160 MiB），分别限制单值、块、单附件/原件及双附件与保留原件的总量；allow_volatile 仅测试显式开启。示例以固定 SQLite KV 持久化，云端可使用支持 CAS 的现有 KV 后端。
+
+音频 audio_ingest.timeout_seconds（默认 1800 秒）从准入开始覆盖 ASR 各块、语义抽取及构建的累计耗时，不按阶段重置；可用已发布转录继续重试。总超时与取消通过同一写入异常和对账信息传播。协作式取消先排空正在进行的有界厂商调用，再清理本次临时目录，不返回模态任务回执。
+
+
+Swarm 在 ASR 连接完整时追加 audio normalizer/profile，复用具名 ASR 厂商算子及默认文本模型；不替换图片/视频或经验 profile。自动装配使用独立持久 audio_media KV，engine.audio_ingest.kv_store 指向同一证据后端。配置不完整或导入根无效时保留普通记忆并关闭音频能力。Swarm 音频配置在宿主重新装配后应用；不宣称沿用视频专有热更新器即可更新独立音频规约器。
+
+
+## 多模态 revision 扩展边界
+
+image_revision 构建器支持 extractor 具名引用，目标 Extractor 必须声明 structured IMAGE 能力；不配置图片构建器时不强加图片模型或编码空间依赖。

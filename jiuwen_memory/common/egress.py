@@ -71,7 +71,7 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "chunker": frozenset({"fixed_window", "recursive"}),
     "classifier": frozenset({"keyword", "llm"}),
     "config_source": frozenset({"dict", "overlay", "yaml_defaults"}),
-    "constructor": frozenset({"document"}),
+    "constructor": frozenset({"document", "image_revision"}),
     "content_packer": frozenset({"adaptive", "default"}),
     "dedup": frozenset({"keyword", "project_team", "shadow", "vector"}),
     "discloser": frozenset({"structured", "truncating"}),
@@ -80,7 +80,7 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "extractor": frozenset(
         {
             "agent_llm", "document_fact", "dynamic_llm", "entity_schema", "experience",
-            "keyword", "llm", "team_llm", "video_memory",
+            "keyword", "llm", "team_llm", "video_memory", "image_memory",
         }
     ),
     "feature_extractor": frozenset({"hanlp", "keyword", "spacy"}),
@@ -91,7 +91,8 @@ _BUILTIN_LOCAL: dict[str, frozenset[str]] = {
     "lifecycle": frozenset({"kv"}),
     "long_term_summary": frozenset({"llm"}),
     "memory_consolidation": frozenset({"clustered"}),
-    "normalizer": frozenset({"passthrough", "routing", "video"}),
+    "vision_embedder": frozenset({"clip"}),
+    "normalizer": frozenset({"passthrough", "routing", "video", "image"}),
     "policy": frozenset({"dict", "loopback"}),
     "query_parser": frozenset({"simple"}),
     "retriever": frozenset({"multimodal", "pipeline"}),

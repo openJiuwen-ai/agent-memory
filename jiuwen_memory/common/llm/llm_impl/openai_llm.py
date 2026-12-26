@@ -188,7 +188,24 @@ class OpenAILLM(LLM):
 
         started_at = time.monotonic()
         try:
-            response = self.client.chat.completions.create(**create_kwargs)
+            response_limit = options.get("max_response_bytes")
+            if response_limit is None:
+                response = self.client.chat.completions.create(**create_kwargs)
+            else:
+                from jiuwen_memory.common.errors import ValidationError
+                from jiuwen_memory.common.ingest_cancellation import check_ingest_cancelled
+                if type(response_limit) is not int or response_limit <= 0:
+                    raise ValidationError("invalid model response budget")
+                with self.client.chat.completions.with_streaming_response.create(
+                    **create_kwargs
+                ) as incoming:
+                    body = bytearray()
+                    for chunk in incoming.iter_bytes(chunk_size=65536):
+                        check_ingest_cancelled()
+                        if len(body) + len(chunk) > response_limit:
+                            raise ValidationError("model response exceeds byte budget")
+                        body.extend(chunk)
+                    response = openai.types.chat.ChatCompletion.model_validate_json(bytes(body))
         except openai.APITimeoutError as exc:
             logger.error(
                 "OpenAILLM chat timed out: model=%s elapsed=%.3fs timeout=%.3fs "
@@ -270,7 +287,7 @@ class OpenAILLM(LLM):
         """先合并 Provider 默认值，再让显式调用参数覆盖。"""
         create_kwargs.update(self._provider_request_options())
         for key, value in options.items():
-            if key in ("temperature", "max_tokens") or value is None:
+            if key in ("temperature", "max_tokens", "max_response_bytes") or value is None:
                 continue
             if (
                 key == "extra_body"

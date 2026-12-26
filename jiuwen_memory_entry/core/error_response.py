@@ -35,6 +35,8 @@ _HTTP_ERROR_POLICIES = {
     "RateLimitedError": (429, True, "too many requests"),
     "RateLimitError": (429, True, "too many requests"),
     "LLMServiceError": (502, False, None),
+    "TimeoutError": (504, False, "Media write timed out."),
+    "IngestCancelled": (409, False, "Media write cancelled."),
     "LLMTimeoutError": (504, False, "Memory model request timed out."),
     "BackendError": (503, True, "service temporarily unavailable"),
     "TaskMemoryBudgetError": (422, False, "task memory read limit exceeded"),
@@ -134,5 +136,10 @@ def error_response(error: object, detail: object = "") -> tuple[int, dict[str, o
             value = getattr(detail, field, _UNSET)
             if value is not _UNSET:
                 body[field] = value
+    outcome = detail if hasattr(detail, "partial_write") else error
+    for field in ("unit_ids", "partial_write", "retry_requires_reconciliation"):
+        value = getattr(outcome, field, _UNSET)
+        if value is not _UNSET:
+            body[field] = value
     retry_after = _RETRY_AFTER_SECONDS if retryable and status == 429 else None
     return status, body, retry_after

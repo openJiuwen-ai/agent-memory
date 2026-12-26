@@ -128,6 +128,7 @@ def test_main_closes_server_if_transport_lifespan_is_never_entered(
 # 工具名 → (MemoryAPI 方法名, 代表性最小合法 payload)。payload 同时锁「形状可过
 # parse_request」——工具转发给 _invoke 的键名集合必须与这里给出的契约一致。
 TOOL_CASES: dict[str, tuple[str, dict[str, Any]]] = {
+    "memory_audio_evidence": ("audio_evidence", {"unit_id": "u1", "scope": SCOPE}),
     "memory_read_md_file": (
         "read_md_file",
         {"context": {"scope": SCOPE}, "md_filename": "USER.md", "line_range": [1, 2]},
@@ -255,21 +256,6 @@ TOOL_CASES: dict[str, tuple[str, dict[str, Any]]] = {
     "memory_check_write": (
         "check_write",
         {"scope": SCOPE, "tags": ["t"], "system_metadata": {"k": "v"}, "user_metadata": {"k": "v"}},
-    ),
-    "memory_submit_ingest": (
-        "submit_ingest",
-        {
-            "content": "doc",
-            "scope": SCOPE,
-            "source": "text",
-            "payload_id": "p1",
-            "source_ref": "file:///tmp/a.pdf",
-            "assets": ["file:///tmp/a.pdf"],
-            "tags": ["doc"],
-            "system_metadata": {"k": "v"},
-            "user_metadata": {"k": "v"},
-            "occurred_at": "2026-06-17T10:30:00+00:00",
-        },
     ),
     "memory_job_status": ("job_status", {"job_id": "j1"}),
     "memory_job_cancel": ("job_cancel", {"job_id": "j1"}),
@@ -542,7 +528,7 @@ def test_mcp_rejects_misplaced_kernel_config_before_assembly(monkeypatch) -> Non
 
 def test_required_mode_assembles_configured_api_key_runtime(monkeypatch) -> None:
     # 白盒回归需验证私有装配真源/故障注入；不为测试扩充公共接口。
-    # pylint: disable=protected-access
+    # pylint: disable=protected-access,huawei-protected-access
     key = "mcp-configured-root-test-key"
     config = mcp_main.load_config(
         [
@@ -581,7 +567,7 @@ def test_required_mode_assembles_configured_api_key_runtime(monkeypatch) -> None
 
 def test_mcp_default_required_has_no_implicit_dev_fallback(monkeypatch) -> None:
     # 白盒回归需验证私有装配真源/故障注入；不为测试扩充公共接口。
-    # pylint: disable=protected-access
+    # pylint: disable=protected-access,huawei-protected-access
     monkeypatch.delenv(_AUTH_MODE_ENV, raising=False)
     monkeypatch.setattr(sys, "argv", ["mcp"])
     server = _build_server()
@@ -594,7 +580,7 @@ def test_mcp_default_required_has_no_implicit_dev_fallback(monkeypatch) -> None:
 def test_verify_audit_parameters_reach_persistent_chain(tmp_path, monkeypatch) -> None:
     """上游完整工具参数经真实认证、API 与 SQLite provider 完成增量验证。"""
     # 只替换模块持有的 Server，使工具使用本测试的持久链；不替换授权或 provider。
-    # pylint: disable=protected-access
+    # pylint: disable=protected-access,huawei-protected-access
     from tests.integration.test_audit_integrity_flow import _sqlite_cfg
 
     memory_config = _sqlite_cfg(str(tmp_path / "mcp.sqlite3"))._data
@@ -692,7 +678,7 @@ def test_mcp_dev_binding_has_no_environment_bypass(
     kernel, monkeypatch, host, expected_status
 ) -> None:
     # 白盒回归需验证私有装配真源/故障注入；不为测试扩充公共接口。
-    # pylint: disable=protected-access
+    # pylint: disable=protected-access,huawei-protected-access
     monkeypatch.setenv("JIUWEN_MEMORY_MCP_ALLOW_DEV_NON_LOOPBACK", "true")
     monkeypatch.setenv("MCP_HOST", host)
     monkeypatch.setattr(mcp_main, "_TRANSPORT", "http")
@@ -929,14 +915,9 @@ def test_list_tools_schema_excludes_ctx() -> None:
             assert default == parameter.default, f"{tool.name}.{name} schema default drifted"
 
 
-def test_submit_ingest_schema_preserves_flat_required_and_optional_arguments() -> None:
+def test_legacy_ingest_tool_is_not_exposed() -> None:
     tools = asyncio.run(mcp_main.mcp.list_tools())
-    tool = next(tool for tool in tools if tool.name == "memory_submit_ingest")
-    schema = tool.inputSchema or {}
-    expected = {"content", "scope", "source", "payload_id", "source_ref"}
-    optional = {"assets", "tags", "system_metadata", "user_metadata", "occurred_at", "event_time"}
-    assert set(schema.get("properties", {})) == expected | optional
-    assert set(schema.get("required", [])) == expected
+    assert "memory_submit_ingest" not in {tool.name for tool in tools}
 
 
 # --- F. 协议编组层：FastMCP.call_tool 真实调用路径 ------------------------------- #

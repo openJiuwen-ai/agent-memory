@@ -258,6 +258,11 @@ class PostgresKVStore(PgStoreBase, LeaseRenewingKVStore, ConditionalKV):
     def supports_compare_and_swap() -> bool:
         return True
 
+    @property
+    def persistent_atomic_records(self) -> bool:
+        """A fixed PostgreSQL namespace supports durable per-record publication."""
+        return self._config_source is None
+
     def compare_and_swap(self, scope, key, expected, value) -> bool:
         if expected is None:
             if value is None:
@@ -610,5 +615,5 @@ def _build(config):
         connect_timeout=Factory.cfg_get(config, "connect_timeout", 10.0),
         application_name=Factory.cfg_get(config, "application_name", "agent_memory"),
         auto_create_schema=Factory.cfg_get(config, "auto_create_schema", True),
-        config_source=kv_config_source(),
+        config_source=None if config.get("fixed_connection", False) else kv_config_source(),
     )

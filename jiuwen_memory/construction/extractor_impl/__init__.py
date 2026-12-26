@@ -18,3 +18,7 @@ import_optional(".team_llm_extractor", __name__)
 import_optional(".experience_extractor", __name__)
 
 __all__ = ["ExtractorProducer"]
+
+import_optional(".image_memory_extractor", __name__)
+
+import_optional(".audio_memory_extractor", __name__)

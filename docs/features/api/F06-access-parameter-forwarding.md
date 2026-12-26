@@ -77,10 +77,10 @@ HTTP / CLI / MCP 对字段集合与合法性的判定一致：`MemoryAPI` 签名
 `handler` 侧对 `mode` 等字段同样以 `payload.get(...) is not None` 判定缺省，
 因此空串（显式给值）与键缺失（走缺省）会得到不同结果。行为见 G2。
 
-### 5. 视频摄入的 `occurred_at` 走 `submit_ingest` 参数
+### 5. 视频摄入的 `occurred_at` 由写入入口转发
 
-`occurred_at` 属于消息发生时间，因此扩展 `MemoryAPI.submit_ingest` 与 MCP 工具
-`memory_submit_ingest` 的签名，由后台 `add` 原样接收。**不借 metadata 旁路传递**。
+`occurred_at` 属于消息发生时间，由 MCP 工具 `memory_add` 和 HTTP 写入入口直接传给
+`MemoryAPI.add`，不借 metadata 旁路传递。
 
 MCP 工具侧该参数注解为 `str | None`，与本仓既有约定一致：FastMCP 会把客户端 ISO
 字符串 coerce 成 `datetime` 对象再进工具函数，而共享契约的 JSON 边界只接受 ISO 字符串。
@@ -112,7 +112,7 @@ MCP 工具侧该参数注解为 `str | None`，与本仓既有约定一致：Fas
 - `tests/unit/jiuwen_memory_entry/test_legacy_contract_coverage.py`：legacy 覆盖锁本体，
   并对「宣称为已支持而未透传」「键名拼错」「契约参数漏登记」「路由未分类」「补上透传后
   gap 行未删」五类漂移做过负向验证。
-- `tests/unit/api/test_submit_ingest_occurred_at.py`：`occurred_at` 经任务控制器转发到 `add`。
+- `tests/unit/api/test_handler_identity_split.py` 覆盖 `add` 的时间转发和非法时间拒绝。
 - `tests/unit/jiuwen_memory_entry/test_mcp.py`：工具参数与契约的一致性锁。
 - `python -m pytest -q -p no:cacheprovider tests/unit/jiuwen_memory_entry tests/unit/api`
 - `python -m pytest -q -p no:cacheprovider -m unit tests/unit`

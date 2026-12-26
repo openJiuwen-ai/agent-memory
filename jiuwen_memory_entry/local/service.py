@@ -232,6 +232,31 @@ class _LocalHttpServer(HttpServer):
         self.write_captured_task_document = getattr(runtime, "write_captured_task_document", None)
         self._search_recall_executor = RecallExecutor()
 
+    def authorize_media_scope(self, security, scope, project=None):
+        """Keep every media operation inside the live installation and project."""
+        installed_project, _install_id, spec = self.scene_install(security)
+        if spec.name != "jiuwenswarm":
+            raise PermissionDeniedError("media tools require a JiuwenSwarm installation")
+        actor = security.auth.actor
+        if scope is None:
+            scope = asdict(replace(actor, space=installed_project))
+        if scope.get("space") != installed_project or project not in (None, "", installed_project):
+            raise PermissionDeniedError("media upload is outside the installed project")
+        for axis in ("org", "user", "agent", "session"):
+            value = getattr(actor, axis)
+            if value and scope.get(axis) != value:
+                raise PermissionDeniedError("media upload is outside the installed identity")
+        # The owner check requires exact space equality. Bind only the verified
+        # install project, preserving the token's identity and session restrictions.
+        scoped = new_request_context(
+            replace(security.auth, actor=replace(actor, space=installed_project)),
+            surface=security.surface,
+            peer=security.peer,
+            attributes=security.attributes,
+            request_id=security.request_id,
+        )
+        return scope, scoped
+
     def close(self, *, wait=True):
         self._search_recall_executor.close(wait=True)
         super().close(wait=wait)

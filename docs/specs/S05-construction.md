@@ -1153,3 +1153,28 @@ Team 具名抽取器实现同一 `Extractor` 契约。输入为本轮瞬态来�
 ## 群体日程抽取
 
 Team 的第一阶段 daily 候选包括已确认项目日程、计划及当日事实进展，单段 user/agent/assistant 来源足够，不依赖助手重述、已完成交付或跨任务价值。计划只表示安排成立，不能标为已经完成。抽取的证据和来源校验保持不变；裸确认、推测和明确不记忆内容继续排除。显式保存日记的确定性写入契约见 S02「群体文档入口」，不以降低模型采样温度替代可靠写入。
+
+## 图片构建与提交边界
+
+ImageMemoryExtractor 将 image-content/v2 的一份 content 交付为一条 EPISODIC 单元，
+保留完整 OCR/表格/不确定性和源 provenance；不创建语义项、实体图或区域向量。
+ImageIndexBuilder 先准备文字与整图向量、原件、分析附件和来源记录，后单 CAS 发布。
+`IndexBuilder.owns_commit_boundary(units)` 缺省 false；明确接管的构建器在真正发布前
+标记提交不确定性，成功后登记稳定 ID。现有其他构建器保持 build 前标记的行为。
+
+IndexBuilder.image_revision_port() 为可选图片准备/读取/召回端口，缺省 None；SchemaPropertyIndexingBuilder 与 PrivacyIndexBuilder 必须显式转发该端口和提交边界声明，不能由 Control 解包实现私有属性。
+
+
+## 音频直接写入与 KV 证据
+
+EvidenceItemIndexBuilder 只为音频项级身份服务，不依赖 image_item_id。发布清单确认后核对 audio_asset_id/audio_analysis_id/audio_item_id、稳定 unit_id 和完整 Scope；域提交失败记录索引修复状态，修复保留原 ID。
+
+
+## 多模态 revision 扩展边界
+
+图片 Extractor 使用 ExtractorProducer.dep 装配并声明 structured IMAGE。image_revision_port 返回 ImageRevisionPort 或 None，公开 prepare_image_snapshot、recall、original；Control 不访问内部属性。supported_write_modes_for(operation, modality) 声明图片 build 仅 ALL、update 支持 ALL/FORWARD_ONLY/RETRIEVAL_ONLY。后者重新生成双向量并 CAS 发布。正文与附件同版本发布，FORWARD_ONLY 也保留一致附件；remove HARD 写墓碑，SOFT 不额外删除。音频写前校验失败 FAILED，写入开始且真源无法确认 UNKNOWN，完整身份匹配才 COMMITTED，索引错误保留 error。
+
+
+## 媒体检视整改边界
+
+音频事项构建器的 HARD remove 调用注入证据服务的 purge，再委托原构建器移除正文与索引；不得只移除事项而留下媒体明文。SOFT 不清理附件。图片 remove 复用注入媒体存储，不重新实例化具体 KV 实现。

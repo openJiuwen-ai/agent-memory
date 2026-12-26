@@ -273,3 +273,7 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 
 检索 trace 使用 common 的三级过滤与局部捕获；PipelineRetriever 与多模态分支共用预算，
 多模态直接线程池逐次复制 context，轨迹按既有分支编排顺序合并。
+
+## 图片流水线约束
+
+`image_results.py` 使用普通结果做图像/文字融合，不创建 image_groups/image_details。图片候选只来自生效 revision；文字、整图向量和原件必须与正文版本一致。

@@ -21,7 +21,7 @@ FastMCP 工具函数需要面向模型的 docstring 与显式运行时类型注�
 
 ## 决策
 
-1. **工具集与 `MemoryAPI` 全量对齐（38/38）**，命名 `memory_<method>`：与 HTTP/CLI
+1. **工具集与共享契约对齐**，命名 `memory_<method>`，与 HTTP/CLI
    共享同一套 `api_contract` 参数校验（`parse_request`）与调用桥（`invoke_api`），
    MCP 面只做协议翻译、零业务编排。工具参数模型另收紧为 `extra=forbid`，使契约外字段
    与前两条路径同口径报错（见 api/F07 决策 1）——FastMCP 的 `ArgModelBase` 默认
@@ -30,18 +30,13 @@ FastMCP 工具函数需要面向模型的 docstring 与显式运行时类型注�
    而同步 `MemoryAPI` 方法在 api 层内部用 `asyncio.run` 桥接协程——两者相遇必抛
    "cannot be called from a running event loop"。执行体放入工作线程（无运行中循环，
    内部桥接照常工作），结果经 await 回流事件循环。
-3. **`submit_ingest` 保留扁平协议**：工具签名为扁平业务参数 + `ctx`（FastMCP 框架
-   注入的传输上下文，不进模型可见 Schema）。G.FNM.03（单工具入参数阈值 5）在
-   工具集与 `MemoryAPI` 契约全量对齐（决策 1）后按工具逐个超出（submit_ingest
-   9 个、batch_add 9 个、add 8 个）——契约对齐优先于参数数量指标，模型侧靠
-   docstring 的参数说明与 JSON 形状示例消化参数量；该阈值继续作为**新增**工具的
-   设计约束。不改变公开请求形状 `{"content", "scope", ...}`。
+3. **写入使用扁平协议**。媒体也经 `memory_add` 写入。框架注入的 `ctx` 不进入模型可见的参数结构，客户端直接取得写入结果。
 4. **认证 fail-closed**：`JIUWEN_MEMORY_MCP_AUTH_MODE`（required | dev，默认
    required）。`required` 未装配生产认证器时业务调用全部拒绝；`dev` 使用固定
    `local/developer` USER 测试身份、仅允许回环绑定，ROOT 须显式配置。身份只经
    `auth_middleware.authenticated`（`Surface.MCP`）注入 `security`，payload 中的
    `security/identity/actor` 等保留字段在契约边界直接拒绝。
-5. **契约锁测试**：`test_mcp.py` 对 46 个工具锁「工具签名参数 **==** 契约参数
+5. **契约锁测试**：`test_mcp.py` 对暴露的工具锁「工具签名参数 **==** 契约参数
    （全量相等）、代表性 payload 可过 `parse_request`」，防止工具签名与 API 签名
    漂移。全量相等锁是 as_of 漂移的教训——此前的「子集 + 必填覆盖」锁会放行可选
    参数静默缺失，MCP 客户端经工具 schema 感知不到该参数；任何参数差异都必须
@@ -55,8 +50,7 @@ FastMCP 工具函数需要面向模型的 docstring 与显式运行时类型注�
 | 方案 | 原因 |
 |------|------|
 | 像 HTTP/CLI 一样从 `MemoryAPI` 反射生成 MCP 工具 | FastMCP 要求显式装饰器函数与面向模型的 docstring（模型凭它选工具填参），反射无法生成模型可读描述；`Context` 注入还要求保留运行时注解对象 |
-| `submit_ingest` 用 dataclass 参数袋压参（6 → 2） | 会把公开请求从扁平改成嵌套 `{"args": {...}}`——FastMCP 按函数签名生成客户端可见参数结构，协议形状随之改变，既有 MCP 调用方全部失配（S09 第 14 条兼容要求）；仅为「参数数量」指标付出破坏公开协议的代价不成立。契约锁测试同步失败也证明该改动与契约冲突 |
-| `submit_ingest` 维持 6 参数且不做任何豁免说明 | 静态检查报警无法闭环；豁免必须有依据——`ctx` 是框架注入参数、不是业务参数，理由已注释在工具定义处 |
+| 另设媒体提交和轮询工具 | 会与统一写入入口的完成语义冲突，调用方须额外维护任务状态 |
 | dev 模式绕过 MemoryAPI 授权判定 | 所有请求仍经过同一 API 授权点；PR1 仅在显式固定 DEV 且用户未配置身份映射、security/permission 时，由入口临时注入 allow_all，PR2 接通角色闸门后删除 |
 | 只装配 Runtime、不显式传递限流与 workload_guard | `authenticated` 的保护组件是显式参数，省略即不生效；PR1 已将共享 Runtime 的限流、并发预算和审计显式传入，stdio 无远端 peer 时不传限流 |
 | `as_of`/`occurred_at` 用 `datetime \| None` 注解 | FastMCP/pydantic 会把客户端 ISO 字符串 coerce 成 `datetime` 对象再进工具函数，而共享契约 `parse_request` 的 `_decode` 只接受 ISO 8601 字符串（JSON 边界无 datetime 类型）——对象在契约边界即被拒。注解用 `str \| None`，ISO 字符串原样进 payload、由契约层 `fromisoformat` 解码，与 HTTP 路径完全一致（代码处有同义注释） |
@@ -92,20 +86,16 @@ _invoke_blocking：credentials_for_transport → authenticated(Surface.MCP) → 
 
 ### 工具与参数
 
-工具集覆盖 `MemoryAPI` 的 46 个公开方法，共 48 个方法；来源隔离和解除隔离仅保留在 SDK、HTTP 和 CLI。命名规则
-`memory_<method>`：数据面 12 个（add/add_async/batch_add/batch_add_async/
-search/list/get/update/batch_update/delete/read_md_file/edit_md_file）、任务与摄入 5 个（evolve/check_write/
-submit_ingest/job_status/job_cancel）、管理面 3 个（admin_get/set/all）、
-治理面 4 个（inspect/trace/audit/verify_audit）、授权 2 个（grant/revoke）、
-接续 3 个（continuity_task/continuity_relation/continuity_recover）、Space 管理 13 个（create/get/list/update/archive/delete_space、export_space、
-space_usage、get/set_space_policy、list/add/remove_space_member）、群体记忆成员治理 4 个（初始化名册、添加、移除和查询成员）。成员治理沿用 MemoryAPI 的鉴权与审计。
+工具名由 `memory_` 加共享契约的动词组成。注册集合以 `api_method_names()` 为准，
+排除仅用于 SDK、HTTP 和 CLI 的来源隔离与解除隔离操作。音频时间证据由
+`memory_audio_evidence` 提供，原件字节不通过 MCP 工具交付。成员治理沿用内核鉴权与审计。
 
 - 参数名与 `MemoryAPI` 签名严格一致（`unit_id`/`top_k`/`with_trajectory`…），
   请求形状全部为扁平 `{"参数名": 值}`；`scope` 为对象
   `{"org","user","agent","session","space"}`，五维可给空串。
-- **已暴露工具的参数与契约对齐**：46 个工具的签名参数集合与
-  `MemoryAPI` 契约完全相等——此前按「模型对话场景」精选缓发的可选参数
-  （add/batch_add/submit_ingest/check_write 的 metadata 族与 source/occurred_at/
+- **已暴露工具的参数与契约对齐**：工具的签名参数集合与
+  共享契约完全相等——此前按「模型对话场景」精选缓发的可选参数
+  （add/batch_add/check_write 的 metadata 族与 source/occurred_at/
   assets/stream_id、search 的 filters/disclosure、list 的 memory_types/extensions/
   filters、evolve 的 channel、list_spaces 的 status/limit/cursor、delete_space 的
   mode、verify_audit 的 4 个参数）已全部补齐。时间类参数（`as_of`/`occurred_at`）
@@ -183,7 +173,7 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev npx @modelcontextprotocol/inspector \
   python jiuwen_memory_entry/mcp_server/__main__.py
 ```
 
-**第 2 步——确认工具清单**：连接后在 Tools 页看到 46 个 `memory_*` 工具
+**第 2 步——确认工具清单**：连接后在 Tools 页看到 `memory_*` 工具
 （等价于协议层的 `tools/list`）。
 
 **第 3 步——写入**：在 `memory_add` 表单填 `content = 我喜欢喝咖啡`、
@@ -220,7 +210,7 @@ config（启动时位置参数传 config.yml，叠加规则同 CLI）。
   结束一个后另一个继续写入、全部结束后新会话继续写入；断言应用启动时后台只启动一次，
   会话结束不关闭内核，应用退出时才关闭一次。另用替身内核验证应用启动失败与异常退出
   的清理。不依赖外部服务或凭据。
-- `pytest tests/unit/jiuwen_memory_entry/test_mcp.py`（覆盖 38 工具契约锁
+- `pytest tests/unit/jiuwen_memory_entry/test_mcp.py`（覆盖工具契约锁
   （全量相等）+ 旧字段/身份字段拒绝 + 失闭与 Surface.MCP 注入 + 功能闭环含
   evolve→job_status 与 consolidate→trace 血缘链 + get/search 的 as_of valid-time
   回溯 + list memory_types / search filters 收敛 + Schema 无 ctx 泄漏 +
@@ -228,7 +218,7 @@ config（启动时位置参数传 config.yml，叠加规则同 CLI）。
   非二元/非整数行范围拒绝及编辑错误传播）
 - `pytest tests/unit/jiuwen_memory_entry/test_mcp_transport_security.py`（5 用例）
 - `ruff check` 通过
-- 行为抽检：`memory_submit_ingest` 扁平协议经真实 FastMCP `call_tool` 调用成功并
+- 行为抽检：`memory_add` 扁平协议经真实 FastMCP `call_tool` 调用成功并
   正确转发 API 参数；旧协议字段（`tenant_id`/`item_id`/`k`/`hard`）在契约边界
   拒绝——旧协议失败是预期安全行为，非缺陷
 
@@ -251,6 +241,6 @@ config（启动时位置参数传 config.yml，叠加规则同 CLI）。
 
 ## JiuwenSwarm 连接器接入（2026-11-25 更新）
 
-连接器通过内核 MCP 的 Streamable HTTP 接入，启动方式见上文「启动方式」。`tools/list` 返回 46 个工具，包含群体成员治理工具 `memory_init_collective_dimension`、`memory_add_collective_members`、`memory_remove_collective_members` 和 `memory_list_collective_members`，继续沿用 `MemoryAPI` 的鉴权。
+连接器通过内核 MCP 的 Streamable HTTP 接入，启动方式见上文「启动方式」。`tools/list` 返回已注册工具，包含群体成员治理工具 `memory_init_collective_dimension`、`memory_add_collective_members`、`memory_remove_collective_members` 和 `memory_list_collective_members`，继续沿用 `MemoryAPI` 的鉴权。
 
 内核 MCP 不注册 `memory_quarantine_source` 和 `memory_release_source`，避免模型在读取不可信内容后误操作来源隔离。管理员仍可通过 SDK、HTTP 或 CLI 操作，权限要求仍为 `MANAGE_SPACE`。其余工具仍按各自权限执行，面向模型的连接器应使用最小权限凭据。

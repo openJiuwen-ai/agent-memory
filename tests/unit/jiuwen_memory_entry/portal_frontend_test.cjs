@@ -1565,7 +1565,7 @@ async function topicShortcutsResetFilters(){
   const page=setup(async action=>{throw Error(action);},async body=>{if(body.limit===20)requests.push(body);return response({items:[],count:0,snapshot:'s',sources:[],agents:[],projects:[],tiers:[],memory_classes:[]});});
   await new Promise(resolve=>setImmediate(resolve));
   await page.run("switchTab('memories')");
-  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-video"[^>]*>视频记忆<\/button>/);
+  assert.match(html, /id="topic-experience"[^>]*>经验记忆<\/button>\s*<button id="topic-multimodal"[^>]*>多模态记忆<\/button>/);
   const fixedTopics=[['team','team_memory',null,undefined],['profile','user_profile',null,undefined],
     ['knowledge',['long_term_memory','project_memory'],'semantic',undefined],['experience',null,null,'experience']];
   const seedFilters="setFilterValue('source','my-app');setFilterValue('agent','my-agent');setFilterValue('project','my-project');$('experience-category').value='lesson';$('lifecycle').value='forgotten';$('memory-filter').value='keyword';setFilterValue('memory-class','custom-class');setFilterValue('tier','working');setFilterValue('search-source','my-app');$('top-k').value='37';offset=40;snapshot='old'";
@@ -1597,8 +1597,8 @@ async function topicShortcutsResetFilters(){
   await page.run("switchTab('memories')");assert.equal(page.get('tier-filter').hidden,false);assert.equal(page.get('class-filter').hidden,false);
   page.run("setFilterValue('source','my-app');$('memory-filter').value='stale';$('lifecycle').value='forgotten'");
   const requestsBeforeVideo = requests.length;
-  await page.get('topic-video').onclick();
-  assert.equal(page.run('activeTab'),'video');assert.equal(page.get('topic-video')['aria-pressed'],'true');
+  await page.get('topic-multimodal').onclick();
+  assert.equal(page.run('activeTab'),'multimodal');assert.equal(page.get('topic-multimodal')['aria-pressed'],'true');
   assert.equal(page.get('tab-memories')['aria-selected'],'true','video topic keeps the memory library selected');
   assert.equal(page.get('browse-results').hidden,true,'video topic hides document memory list');
   assert.equal(page.get('search-modes').hidden,true,'video topic hides semantic search toggle');
@@ -1916,7 +1916,7 @@ async function dedicatedVideoSettingsHideOnlyTheDuplicateReadonlyCard() {
   page.run('videoModelSettingsAvailable=true;renderSettings()');
   assert.equal(page.get('settings-list').children.length,1,'dedicated video editor replaces duplicate readonly card');
   page.run("fields.find(item=>item.key==='llm.video_vision.target').writable=true;renderSettings()");
-  assert.equal(page.get('settings-list').children.length,2,'an independently writable model must stay visible');
+  assert.equal(page.get('settings-list').children.length,1,'dedicated video settings replace the generic video model card');
 }
 
 async function profileSummaryDisplaysAndEditsWithoutLosingConflictingDraft() {

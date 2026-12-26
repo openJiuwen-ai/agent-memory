@@ -303,7 +303,8 @@ class _Kernel:
 
     def _close_owned(self) -> None:
         errors = []
-        videos = getattr(self.api, "video_resources", None)
+        media = self.api.media_resources
+        videos = media.video.archive if media is not None else None
         if videos is not None:
             try:
                 videos.close()
@@ -1406,17 +1407,18 @@ def _assemble_kernel(
         executor=executor,
         merge_extract_default=_merge_extract_default(ctx),
     )
-    api._video_embedding_configured = ctx.globals["_video_embedding_configured"]  # pylint: disable=protected-access
+    video = api.media_resources.video
+    video.embedding_configured = ctx.globals["_video_embedding_configured"]
     if video_enabled:
         from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
             VideoModelUpdates,
         )
 
-        api._video_resources = video_factory.build(  # pylint: disable=protected-access
+        video.archive = video_factory.build(
             updates=VideoModelUpdates(ctx),
         )
         with _assembly_lifecycle(ctx) as lifecycle:
-            lifecycle.failure_cleanup.append(api.video_resources.close)
+            lifecycle.failure_cleanup.append(video.archive.close)
     _reject_routing_without_space_authorization(api)
     watchdog: Watchdog | None = None
     has_shadow = storage.has_shadow_index()

@@ -33,8 +33,8 @@ SimpleIngestor 对非结构化规约结果通过共享 PrivacyProtection.split_i
    `RawPayload.system_metadata` / `user_metadata` 分别复制到 `MemoryUnit`，不合并、
    不彼此 fallback。系统侧四个 hierarchy 叶提示消费为结构，用户侧同名键原样保留。
 
-1. **接入层不落盘**  
-   `Ingestor.ingest` 返回 `list[MemoryUnit]` 后，真源写入与索引构建全部由 `construction` 层调用 `storage` 完成。本层禁止 import storage。
+1. **不提交记忆本体或索引**
+   `Ingestor.ingest` 返回 `list[MemoryUnit]` 后，本体写入与索引构建由 `construction` 调用 `storage` 完成。音频准入与转录通过注入能力准备未发布 KV 证据，本层不直接 import storage。
 
 2. **投影可重建**  
    `MemoryUnit.content` 是 `MemoryUnit.assets` 的可重建派生。换了更好的规约模型（OCR/ASR/caption）后，拿原件重跑 Normalizer 即可重建投影。
@@ -63,13 +63,13 @@ SimpleIngestor 对非结构化规约结果通过共享 PrivacyProtection.split_i
 | 模态 | 规约方式 |
 |------|----------|
 | 图片 | 图片描述（caption）+ 图中文字（OCR） |
-| 音频 | 语音转写文字稿（ASR） |
+| 音频 | 可信 AudioInput → 带转录引用的结构化包络，完整交付多事项抽取 |
 | 视频 | 关键画面描述 + 字幕/转录 |
 | 代码 | 已是 UTF-8 的源码文本可直通；代码文件需解析型 Normalizer |
 | 文档 | PDF/Office 等原件由专用 Normalizer 解析正文 |
 | 对话 | 基本为原文，做整理 |
 
-收益：下游分词/向量化/建索引/检索只处理 `content` 这一份文字，不必关心记忆原来是图还是录音。
+结构化媒体包络先由专用构建算子解析，再向普通分词、向量化与检索交付正文；证据和原件由独立授权接口读取。
 
 ## 与其他子目录的边界
 
@@ -107,3 +107,20 @@ SimpleIngestor 对非结构化规约结果通过共享 PrivacyProtection.split_i
 11. 叶区间比较复用 common/time_utils.as_utc；补齐与解析保留输入时间表示。
 
 SimpleIngestor 优先写入 payload.event_time，正文提取的日期按部署本地零点换算为 UTC；正文推导 t_event 时写内核标记 `t_event_from_content="true"`（内核保留键、不向派生传播）；所有分片继承同一 t_event；不解析接续信封；普通 payload.occurred_at 仍写 t_message；并经模块级带锁单调 UTC 时钟保证同进程跨实例与超长分片的 `t_ingest` 严格递增（F16）。
+
+## 媒体直接写入约束
+
+图片/音频/视频统一直接 add；HTTP/MCP 不创建摄入任务。旧 submit_ingest 仅为
+2026-12-17 至下一次破坏性版本发布的 SDK 废弃兼容接口，不属于新总体链路。
+SimpleIngestor 在 normalize 前调用已配置的 local_media_preflight，以副本 URI 交给规约器。
+
+## 图片流水线约束
+
+`image_input.py` 在写流程创建可信 ImageInput，local_media_roots 完整 Scope 精确匹配；SimpleIngestor 先准入再读取受信来源快照，Normalizer 不获得任意文件能力。规约结果按次 format 声明整体交付，图片结构化包络不能按 8000 字符切分。
+
+- 图片浏览器上传由私有 ContextVar 绑定 bytes、规范 URI 和完整 Scope，再经 ImageAdmission 校验；不能由 metadata 构造授权。静态 JPEG/PNG/WebP 兼容缺少 n_frames 的格式实现。
+
+
+## 音频流水线
+
+SimpleIngestor 在 normalize 前执行音频写请求绑定的准入闭包，再将 AudioInput 交给规约器；不根据 JSON 内容猜格式。准入及转录附件可通过注入能力暂存 scoped KV，不在接入层提交记忆本体或索引。

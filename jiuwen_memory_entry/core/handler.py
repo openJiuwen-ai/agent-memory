@@ -18,7 +18,6 @@ from __future__ import annotations
 import dataclasses
 import os
 import sys
-import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
@@ -450,63 +449,6 @@ def _ensure_video_chain(srv) -> None:
         raise ValidationError("video ingest requires a configured video evolver")
 
 
-def _submit_video(srv, payload: Body, *, scope: Scope, security: RequestSecurityContext) -> Body:
-    """Submit a video write through the Control-managed ingest queue."""
-    uri = str(_require(payload, "uri")).strip()
-    if not uri:
-        raise ValidationError("missing required field: 'uri'")
-    _ensure_video_chain(srv)
-    payload_id = str(payload.get("payload_id") or uuid.uuid4())
-    raw_system_metadata = payload.get("system_metadata")
-    raw_user_metadata = payload.get("user_metadata")
-    if raw_system_metadata is not None and not isinstance(raw_system_metadata, dict):
-        raise ValidationError("system_metadata must be an object")
-    if raw_user_metadata is not None and not isinstance(raw_user_metadata, dict):
-        raise ValidationError("user_metadata must be an object")
-    system_metadata = dict(raw_system_metadata or {})
-    user_metadata = dict(raw_user_metadata or {})
-    system_metadata.update({"infer": "true", "pipeline": "video", "payload_id": payload_id})
-    requested_assets = payload.get("assets")
-    # 非 list 的畸形 assets（字符串/对象）必须报错：旧实现静默降级为空列表，
-    # 请求 200 成功但附加资产全部丢失。
-    if requested_assets is not None and not isinstance(requested_assets, list):
-        raise ValidationError("assets must be a list")
-    extras = requested_assets or []
-    assets = [uri, *(str(item) for item in extras if str(item) != uri)]
-
-    # P1-2: 提交前完成 WRITE 鉴权 + 输入合法性校验，后台 add() 仍保留一次鉴权作防御层。
-    # 无权限请求在此被拒（PermissionDeniedError → 403），不进队列，避免占满 worker。
-    submission = srv.api.submit_ingest(
-        uri,
-        scope,
-        Modality.VIDEO,
-        security=security,
-        payload_id=payload_id,
-        source_ref=uri,
-        assets=assets,
-        tags=payload.get("tags"),
-        system_metadata=system_metadata,
-        user_metadata=user_metadata,
-        # 消息发生时间统一走 ``occurred_at``，不塞进 system_metadata（下游 add 不会
-        # 把 metadata 里的同名字段当作消息时间，且会污染元数据命名空间）。
-        occurred_at=_parse_occurred_at(payload.get("occurred_at"), name="add occurred_at"),
-        event_time=_parse_occurred_at(payload.get("event_time"), name="add event_time"),
-    )
-    job = submission.job
-    return {
-        "ok": True,
-        "op": "add",
-        "accepted": True,
-        "job_id": job.id,
-        "video_id": payload_id,
-        "status": job.status,
-        "reused": submission.reused,
-        "feedback_message": (
-            "已返回该视频现有的处理任务。" if submission.reused else "视频处理任务已提交。"
-        ),
-    }
-
-
 def _ingest_job_status(srv, job, *, security: RequestSecurityContext) -> Body:
     """Adapt a Control ingest job to the shared job response shape."""
     scope = job.scope
@@ -557,7 +499,13 @@ def _add(srv, request: DispatchRequest) -> Body:
         Modality, payload.get("source", payload.get("modality", "text")), name="source"
     )
     if modality == Modality.VIDEO:
-        return _submit_video(srv, payload, scope=scope, security=security)
+        payload = dict(payload)
+        payload.setdefault("content", payload.get("uri"))
+        if not payload.get("content"):
+            raise ValidationError("missing required field: content")
+        _ensure_video_chain(srv)
+        if payload.get("assets") is not None and not isinstance(payload["assets"], list):
+            raise ValidationError("assets must be a list")
     # metadata 透传：infer 等调用级开关经 metadata 下推到引擎（engine.write 从
     # metadata["infer"]=="true" 判定是否同步走 evolve(EXTRACT) 抽取派生记忆）。
     # JSON 标量原样透传（不 str 化）：数值/布尔要保持原生类型才能在索引里建
@@ -570,6 +518,8 @@ def _add(srv, request: DispatchRequest) -> Body:
         raise ValidationError("system_metadata must be an object")
     if raw_user_metadata is not None and not isinstance(raw_user_metadata, dict):
         raise ValidationError("user_metadata must be an object")
+    if modality == Modality.VIDEO and payload.get("payload_id"):
+        raw_system_metadata = {**(raw_system_metadata or {}), "payload_id": payload["payload_id"]}
     occurred_at = _parse_occurred_at(payload.get("occurred_at"), name="add occurred_at")
     units = srv.api.add(
         _require(payload, "content"),

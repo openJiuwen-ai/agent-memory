@@ -90,6 +90,10 @@ class MemoryCommandService:
                 original = outcome.error_obj
                 if isinstance(original, AgentMemoryError):
                     raise original
+                if isinstance(original, TimeoutError) and source in {
+                    Modality.IMAGE, Modality.AUDIO, Modality.VIDEO,
+                }:
+                    raise original
                 # 异常链只出现在日志/traceback 里，不回显给调用方。
                 raise AgentMemoryError(outcome.error) from original
             return outcome.units
