@@ -1252,6 +1252,73 @@ async function rowActionsUseFreshLifecycleAndContent() {
   assert.match(page.get('notice').textContent,/已不再有效/);
 }
 
+async function correctionPreviewHighlightsOnlyChanges() {
+  const before = '自 1 月起，每晚 650 元。\n<条款> A & B';
+  const after = '自 2 月起，每晚 605 元。\n<条款> A & B';
+  const writes = [];
+  const page = setup(async (action, body) => {
+    if (action === 'get') return response({...unit(before), lifecycle:'active'});
+    assert.equal(action, 'update');
+    writes.push(body.patch);
+    return response({message:'retry'}, false, 500);
+  });
+  await page.run("openCorrection({ref:recordKey({},'r')})");
+  const submit = () => page.run("$('correction-form').onsubmit({preventDefault(){}})");
+  const input = page.get('new-memory');
+  const preview = page.get('correction-preview');
+  const blocks = () => preview.children.filter(el => el.className.startsWith('preview-block'));
+  const marks = (block, tag) => block.children.filter(el => el.tag === tag).map(el => el.textContent);
+  await submit();
+  assert.match(page.get('memory-dialog-error').textContent, /尚未更改/);
+  input.value = after;
+  await submit();
+  assert.deepEqual(blocks().map(el => el.textContent), [before, after]);
+  assert.deepEqual(marks(blocks()[0], 'del'), ['1', '650']);
+  assert.deepEqual(marks(blocks()[1], 'ins'), ['2', '605']);
+  page.get('language-toggle').onclick();
+  assert.match(preview.textContent, /Removed/);
+  assert.match(preview.textContent, /Added/);
+  assert.deepEqual(blocks().map(el => el.textContent), [before, after]);
+  page.get('memory-back').onclick();
+  assert.equal(input.value, after);
+  input.value = after.replace('605', '650');
+  await submit();
+  assert.deepEqual(marks(blocks()[1], 'ins'), ['2']);
+  assert.equal(writes.length, 0);
+  await submit();
+  assert.deepEqual(writes, [{content: input.value}]);
+  assert.equal(page.get('memory-dialog').open, true);
+  assert.deepEqual(blocks().map(el => el.textContent), [before, input.value]);
+}
+
+async function correctionPreviewPreservesLinesAndFallsBackToFullText() {
+  const page = setup(async () => response({...unit('A\r\nA\r\nB'), lifecycle:'active'}));
+  await page.run("openCorrection({ref:recordKey({},'r')})");
+  const preview = page.get('correction-preview');
+  assert.equal(page.get('new-memory').value, 'A\nA\nB');
+  for (const [draft, removed, added] of [
+    ['A\nB', 'A\n', ''],
+    ['A\nA\n\nB', '', '\n'],
+    ['A\nA\n<em>👩‍💻</em>\nB', '', '<em>👩‍💻</em>\n'],
+    ['长'.repeat(50000), '', ''],
+  ]) {
+    page.get('new-memory').value = draft;
+    await page.run("$('correction-form').onsubmit({preventDefault(){}})");
+    const blocks = preview.children.filter(el => el.className.startsWith('preview-block'));
+    assert.deepEqual(blocks.map(el => el.textContent), ['A\nA\nB', draft]);
+    const tags = blocks.flatMap(block => block.children).filter(el => el.tag);
+    assert.deepEqual(tags.map(el => el.textContent), [removed, added].filter(Boolean));
+    if (!removed && !added) assert.match(preview.textContent, /仅显示全文/);
+    page.get('memory-back').onclick();
+  }
+  assert.equal(page.run("correctionChanges('A '.repeat(1500), 'B!'.repeat(1500))"), null);
+  page.run('Intl.Segmenter = undefined');
+  page.get('new-memory').value = 'short draft';
+  await page.run("$('correction-form').onsubmit({preventDefault(){}})");
+  assert.match(preview.textContent, /仅显示全文/);
+  assert.ok(preview.textContent.includes('short draft'));
+}
+
 async function modalDuplicateSubmission() {
   let release, writes = 0;
   const page = setup(async (action,body) => {
@@ -3824,6 +3891,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await expiredReferenceOffersListRefresh();
   await expiredSessionStopsPortalActions();
   await sharedPageManagesBothInstances();
+  await correctionPreviewHighlightsOnlyChanges();
+  await correctionPreviewPreservesLinesAndFallsBackToFullText();
   await modalDuplicateSubmission();
   assert.match(html, /agentCleanupIncomplete:/);
   assert.match(html, /cleanup_incomplete:'agentCleanupIncomplete'/);
