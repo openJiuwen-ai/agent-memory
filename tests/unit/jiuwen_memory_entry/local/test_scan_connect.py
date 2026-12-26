@@ -28,6 +28,7 @@ from jiuwen_memory_entry.local.install import (
     Installation,
     InstanceRef,
 )
+from jiuwen_memory_entry.local.portal_catalog import probe_target
 from jiuwen_memory_entry.local.scan import (
     MANUAL_AFTER_FAILURES,
     SCAN_IGNORE_RESTORE_FAILED,
@@ -562,6 +563,7 @@ def test_unconfirmed_replacement_stops_before_connect(home, connect, monkeypatch
 
     assert outcome.state == "needs_confirmation"
     assert outcome.confirmation == {
+        "target": probe_target("codex", {"config_root": str(tmp_path / "only")}),
         "items": [{
             "layer": "mcp",
             "path": str(tmp_path / "config.toml"),
@@ -571,6 +573,41 @@ def test_unconfirmed_replacement_stops_before_connect(home, connect, monkeypatch
         "replacement_token": "b" * 64,
     }
     assert connect.calls == []
+
+
+def test_background_auto_connect_prompts_without_counting_a_failure(
+    home, connect, monkeypatch, tmp_path
+):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem
+
+    instance = {"config_root": str(tmp_path / "codex")}
+    checked = install_module.ReplacementCheck(
+        (
+            ReplacementItem(
+                "mcp",
+                str(tmp_path / "codex/config.toml"),
+                "jiuwen-memory",
+                {"url": "http://old"},
+            ),
+        ),
+        token="c" * 64,
+    )
+    monkeypatch.setattr(install_module, "replacement_check", lambda *a, **k: checked)
+
+    (outcome,) = connect_results(
+        home,
+        [_found("codex", instance)],
+        background=True,
+        check_replacements=True,
+    )
+
+    assert outcome.state == "needs_confirmation"
+    assert outcome.issue == "replacement_required"
+    assert outcome.confirmation["target"] == probe_target("codex", instance)
+    assert outcome.confirmation["replacement_token"] == "c" * 64
+    assert connect.calls == []
+    grant = load_scan_grant(home)
+    assert not grant.failures and not grant.manual
 
 
 def test_multiple_disconnected_records_use_the_same_confirmation_flow(

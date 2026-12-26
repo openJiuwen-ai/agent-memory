@@ -1069,6 +1069,181 @@ def test_enable_on_empty_machine_starts_service_and_records_scan(home, monkeypat
     assert read_snapshot(home) == result["snapshot"]
 
 
+def test_enable_requests_confirmation_before_replacing_old_configuration(
+    home, tmp_path, monkeypatch
+):
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    instance = {"config_root": str(root.resolve())}
+    target = probe_target("codex", instance)
+    report = ScanReport([
+        ProbeResult(
+            "codex", instance, (str(config),), (str(root),), ("fact",), "found",
+        ),
+    ], [], [])
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _grant: report)
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.discovery.ensure_service", lambda _home: None,
+    )
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    fake_connect, calls = connect_double(
+        home, instance=instance, install_id="codex-new", require_snapshot=True,
+    )
+    monkeypatch.setattr(install, "connect", fake_connect)
+
+    first = portal_agents.run_action(home, "enable", "")
+
+    assert first["issues"] == ["replacement_required"]
+    confirmation = first["confirmation"]
+    assert confirmation["host"] == "codex"
+    assert confirmation["target"] == target
+    assert [item["name"] for item in confirmation["items"]] == ["jiuwen-memory"]
+    assert calls == [] and not list(home.installs_dir.glob("*/install.json"))
+    grant = load_scan_grant(home)
+    assert grant.auto_connect and not grant.failures and not grant.manual
+
+    completed = portal_agents.run_action(
+        home,
+        "connect",
+        target,
+        replace_confirmed=True,
+        replacement_token=confirmation["replacement_token"],
+    )
+
+    assert completed["issues"] == [] and "confirmation" not in completed
+    ((_host, options),) = calls
+    assert [item.name for item in options["replacements"]] == ["jiuwen-memory"]
+
+
+def test_saved_auto_scan_surfaces_replacement_confirmation(home):
+    root = home.root.parent / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    before = config.read_bytes()
+    instance = {"config_root": str(root.resolve())}
+    save_snapshot(home, {
+        "at": 1,
+        "instances": [{"host": "codex", "instance": instance, "state": "found"}],
+    })
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    status = manager.request({}, None)
+
+    confirmation = status["confirmation"]
+    assert confirmation["host"] == "codex"
+    assert confirmation["target"] == probe_target("codex", instance)
+    assert [item["name"] for item in confirmation["items"]] == ["jiuwen-memory"]
+    assert len(confirmation["replacement_token"]) == 64
+    assert config.read_bytes() == before
+    assert not list(home.installs_dir.glob("*/install.json"))
+
+
+def test_saved_auto_scan_uses_grant_host_home_without_process_environment(
+    home, tmp_path, monkeypatch
+):
+    for name in ("JIUWEN_CODEX_HOME", "CODEX_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    root = tmp_path / "custom-codex"
+    root.mkdir()
+    config = root / "config.toml"
+    config.write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    instance = {"config_root": str(root.resolve())}
+    save_snapshot(home, {
+        "at": 1,
+        "instances": [{"host": "codex", "instance": instance, "state": "found"}],
+    })
+    save_scan_grant(home, ScanGrant(
+        allowed=True,
+        auto_connect=True,
+        host_homes={"JIUWEN_CODEX_HOME": str(root)},
+    ))
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    status = manager.request({}, None)
+
+    assert status["confirmation"]["host"] == "codex"
+    assert status["confirmation"]["target"] == probe_target("codex", instance)
+    assert status["confirmation"]["items"][0]["name"] == "jiuwen-memory"
+    assert "JIUWEN_CODEX_HOME" not in os.environ
+    assert "CODEX_HOME" not in os.environ
+    assert config.read_text(encoding="utf-8").endswith('http://old.example/mcp"\n')
+
+
+def test_saved_auto_scan_skips_invalid_candidate_and_checks_next(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import ReplacementItem
+
+    codex = tmp_path / "stale-codex"
+    hermes = tmp_path / "hermes"
+    save_snapshot(home, {
+        "at": 1,
+        "instances": [
+            {
+                "host": "codex",
+                "instance": {"config_root": str(codex)},
+                "state": "found",
+            },
+            {
+                "host": "hermes",
+                "instance": {"config_root": str(hermes), "profile": ""},
+                "state": "found",
+            },
+        ],
+    })
+    save_scan_grant(home, ScanGrant(
+        allowed=True,
+        auto_connect=True,
+        host_homes={
+            "JIUWEN_CODEX_HOME": str(codex),
+            "JIUWEN_HERMES_HOME": str(hermes),
+        },
+    ))
+    checked = install.ReplacementCheck(
+        (
+            ReplacementItem(
+                "mcp",
+                str(hermes / "config.yaml"),
+                "jiuwen-memory",
+                {"url": "http://old.example/mcp"},
+            ),
+        ),
+        token="d" * 64,
+    )
+
+    def replacement_check(_home, host, _ref, **_kwargs):
+        if host == "codex":
+            raise ValidationError("host configuration directory changed; scan again")
+        return checked
+
+    monkeypatch.setattr(install, "replacement_check", replacement_check)
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+
+    status = manager.request({}, None)
+
+    assert status["clients"]
+    assert status["confirmation"]["host"] == "hermes"
+    assert status["confirmation"]["items"] == [{
+        "layer": "mcp",
+        "path": str(hermes / "config.yaml"),
+        "name": "jiuwen-memory",
+        "action": "replace",
+    }]
+
+
 def test_worker_failure_releases_busy_and_disable_wins(home, monkeypatch):
     manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
     workers = []

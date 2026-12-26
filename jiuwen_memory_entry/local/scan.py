@@ -971,7 +971,9 @@ def _connect_one(
         )
     replacements = ()
     checked_token = ""
-    if check_replacements and not background:
+    if check_replacements:
+        from jiuwen_memory_entry.local.portal_catalog import probe_target
+
         try:
             ref = InstanceRef(result.host, **result.instance)
             checked = replacement_check(
@@ -1001,6 +1003,7 @@ def _connect_one(
                     "existing memory access configuration requires confirmation",
                     "replacement_required",
                     confirmation={
+                        "target": probe_target(result.host, result.instance),
                         "items": [item.public() for item in checked.items],
                         "replacement_token": checked.token,
                     },

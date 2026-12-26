@@ -472,7 +472,7 @@ class Browser:
         assert code == 200, data
         return data
 
-    def _wait_for_agent_action(self, action, result):
+    def wait_for_agent_action(self, action, result):
         deadline = time.monotonic() + 100
         while result["busy"]:
             assert time.monotonic() < deadline, f"{action} did not finish"
@@ -489,10 +489,10 @@ class Browser:
         return result
 
     def perform(self, action, *, expected_issues=(), confirm_replacement=False, **kwargs):
-        result = self._wait_for_agent_action(action, self.agents(action, **kwargs))
+        result = self.wait_for_agent_action(action, self.agents(action, **kwargs))
         if confirm_replacement and result["issues"] == ["replacement_required"]:
             token = result["confirmation"]["replacement_token"]
-            result = self._wait_for_agent_action(
+            result = self.wait_for_agent_action(
                 action,
                 self.agents(action, replace=True, replacement_token=token, **kwargs),
             )
@@ -1184,9 +1184,9 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert Browser(selected.base).post("/portal/agent-mcp/list", {}, **headers)[0] == 404
 
         other_card = other.perform(
-            "enable", expected_issues=["connect_failed:codex:host_config_conflict"]
+            "enable", expected_issues=["replacement_required"]
         )["codex", ""]
-        assert other_card["status"] == "failed"
+        assert other_card["status"] == "available"
         assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"] == {
             "jiuwen-memory": launch,
         }
@@ -2482,9 +2482,18 @@ def test_portal_replaces_codex_settings_after_local_service_is_redeployed(tmp_pa
         browser.bootstrap(operator_url(home))
         target = browser.perform("scan")[key]["target"]
         before = config.read_bytes(), hooks.read_bytes()
-        browser.perform("connect", target=target, expected_issues=["replacement_required"])
+        automatic = browser.wait_for_agent_action("enable", browser.agents("enable"))
+        assert automatic["issues"] == ["replacement_required"]
+        assert automatic["confirmation"]["host"] == "codex"
+        assert automatic["confirmation"]["target"] == target
         assert (config.read_bytes(), hooks.read_bytes()) == before
-        new = browser.perform("connect", target=target, confirm_replacement=True)[key]
+        assert not list(home.installs_dir.glob("*/install.json"))
+        new = browser.perform(
+            "connect",
+            target=target,
+            replacement_token=automatic["confirmation"]["replacement_token"],
+            replace=True,
+        )[key]
         assert new["status"] == "connected" and new["target"] != old["target"]
         actual = tomllib.loads(config.read_text(encoding="utf-8"))
         assert actual["model"] == "keep"
