@@ -1570,6 +1570,7 @@ class TestSdkMode:
 
         def extract(_self, messages):
             source_id = re.search(r"\[ID: ([^\]]+)\]", messages[1].content).group(1)
+            user = "[ROLE: user]" in messages[1].content
             candidates = [(path_fact, True)]
             if profile_fact in messages[1].content:
                 candidates.append((profile_fact, False))
@@ -1577,6 +1578,8 @@ class TestSdkMode:
                 {
                     "source_id": source_id,
                     "content": content,
+                    "evidence": content,
+                    **({"evidence_type": "user_statement"} if user else {}),
                     "memory_class": "user_profile",
                     "project_fact": project_fact,
                     "tier": "semantic",
@@ -1697,8 +1700,11 @@ _DOCUMENT_FACT = "用户喜欢园艺"
 
 def _fact_response(messages):
     source = re.search(r"\[ID: ([^\]]+)\]", messages[1].content).group(1)
+    user = "[ROLE: user]" in messages[1].content
     return json.dumps([{
         "source_id": source, "content": _DOCUMENT_FACT, "project_fact": False,
+        "evidence": _DOCUMENT_FACT,
+        **({"evidence_type": "user_statement"} if user else {}),
         "memory_class": "user_profile", "tier": "semantic", "confidence": 1.0,
     }])
 
@@ -1710,9 +1716,10 @@ def document_writer(monkeypatch, tmp_path):
     model = Mock(side_effect=_fact_response)
     monkeypatch.setattr(AgentLlmExtractor, "_call_llm_with_retry", model)
     scope = ApiScope(org="tenant-sdk", user="alice")
+    security_provider = _security_provider(scope, role=Role.ROOT)
     provider = AgentMemoryMemoryProvider(
         config_dict={"extractor": {"document_fact": {"target": "document_fact"}}},
-        security_provider=_security_provider(scope, role=Role.ROOT),
+        security_provider=security_provider,
     )
     with asyncio.Runner() as runner:
         runner.run(provider.initialize(user_id=scope.user, scope_id=scope.org))
@@ -1722,7 +1729,8 @@ def document_writer(monkeypatch, tmp_path):
 
         async def write(*, continue_on_error=True):
             result = await client._api.batch_add_async(
-                [BatchWriteItem(content="第一轮", scope=write_scope)], security=client._security(),
+                [BatchWriteItem(content=f"第一轮，{_DOCUMENT_FACT}", scope=write_scope)],
+                security=security_provider(),
                 system_metadata={"infer": "true", "pipeline": "document_fact"},
                 continue_on_error=continue_on_error,
             )
@@ -1777,7 +1785,8 @@ def test_document_fact_slow_extract_allows_same_user_commit(document_writer, mod
 
     async def run():
         async with gate.writing(doc.write(continue_on_error=mode != "fail_fast")) as first:
-            await asyncio.wait_for(doc.sync_turn("第二轮", "记下了。"), timeout=3)
+            turn = doc.sync_turn(f"第二轮，{_DOCUMENT_FACT}", "记下了。")
+            await asyncio.wait_for(turn, timeout=3)
             assert doc.path.read_text(encoding="utf-8").count(_DOCUMENT_FACT) == 1
         assert not first.result().error and first.result().units == []
         assert doc.path.read_text(encoding="utf-8").count(_DOCUMENT_FACT) == 1
@@ -4057,7 +4066,10 @@ class TestCredentialIsolationAndProfileOverflow:
         assert "x" * 100 not in out
 
     @staticmethod
-    def test_work_default_project_roundtrip_finds_recipient_and_credential(monkeypatch, tmp_path):
+    @pytest.mark.parametrize("confidence", [1.0, 0.4])
+    def test_work_default_project_roundtrip_finds_recipient_and_credential(
+        monkeypatch, tmp_path, confidence,
+    ):
         """端到端回归：project='default' 会话写出的收件人与凭据可在本项目预取/显式检索命中。"""
         import agent_memory_provider as adapter
 
@@ -4072,12 +4084,19 @@ class TestCredentialIsolationAndProfileOverflow:
             result["shadow_index"]["default"]["params"]["db_path"] = str(tmp_path / "shadow.db")
             return result
 
+        request = (
+            "用发件邮箱 sender@example.com 发到华为收件人邮箱 recipient@example.com，"
+            "SMTP 授权码 example-smtp-code"
+        )
+
         def extract(_self, messages):
             source_id = re.search(r"\[ID: ([^\]]+)\]", messages[1].content).group(1)
             return json.dumps([
                 {
                     "source_id": source_id,
-                    "content": "用户使用的发件邮箱地址是 1033994658@qq.com。",
+                    "content": "用户使用的发件邮箱地址是 sender@example.com。",
+                    "evidence": "发件邮箱 sender@example.com",
+                    "evidence_type": "user_statement",
                     "memory_class": "user_profile",
                     "project_fact": False,
                     "is_credential": False,
@@ -4086,7 +4105,9 @@ class TestCredentialIsolationAndProfileOverflow:
                 },
                 {
                     "source_id": source_id,
-                    "content": "用户指定的华为收件人邮箱地址是 chenruikai@huawei.com。",
+                    "content": "用户指定的华为收件人邮箱地址是 recipient@example.com。",
+                    "evidence": request.split("，", 1)[0],
+                    "evidence_type": "user_statement",
                     "memory_class": "long_term_memory",
                     "project_fact": False,
                     "is_credential": False,
@@ -4095,12 +4116,25 @@ class TestCredentialIsolationAndProfileOverflow:
                 },
                 {
                     "source_id": source_id,
-                    "content": "QQ 邮箱 1033994658@qq.com 的 SMTP 授权码是 hyibknyybqspbeff。",
+                    "content": "邮箱 sender@example.com 的 SMTP 授权码是 example-smtp-code。",
+                    "evidence": "SMTP 授权码 example-smtp-code",
+                    "evidence_type": "user_statement",
                     "memory_class": "long_term_memory",
                     "project_fact": False,
                     "is_credential": True,
                     "tier": "semantic",
-                    "confidence": 1.0,
+                    "confidence": confidence,
+                },
+                {
+                    "source_id": source_id,
+                    "content": request,
+                    "evidence": request,
+                    "evidence_type": "user_statement",
+                    "memory_class": "daily_memory",
+                    "project_fact": False,
+                    "is_credential": False,
+                    "tier": "episodic",
+                    "confidence": 0.9,
                 },
             ])
 
@@ -4115,24 +4149,21 @@ class TestCredentialIsolationAndProfileOverflow:
             )
             await provider.initialize(user_id="work-user", scope_id="tenant-work")
             try:
-                await provider.sync_turn(
-                    "用 1033994658@qq.com 发到 chenruikai@huawei.com，授权码 hyibknyybqspbeff",
-                    "已记录。",
-                    project="default",
-                )
+                await provider.sync_turn(request, "已记录。", project="default")
                 prefetched = await provider.prefetch("华为收件人邮箱", project="default")
-                assert "1033994658@qq.com" in prefetched
-                assert "chenruikai@huawei.com" in prefetched
-                assert "hyibknyybqspbeff" not in prefetched
+                assert "sender@example.com" in prefetched
+                assert "recipient@example.com" in prefetched
+                assert "example-smtp-code" not in prefetched
 
                 searched = json.loads(
                     await provider.handle_tool_call(
                         "agent_memory_search",
-                        {"query": "SMTP 授权码 1033994658@qq.com", "project": "default"},
+                        {"query": "SMTP 授权码 sender@example.com", "project": "default"},
                     )
                 )
                 memories = [item["memory"] for item in searched.get("results", [])]
-                assert any("hyibknyybqspbeff" in m for m in memories), memories
+                assert request not in memories
+                assert any("example-smtp-code" in m for m in memories) == (confidence >= 0.5)
             finally:
                 await provider.shutdown()
 

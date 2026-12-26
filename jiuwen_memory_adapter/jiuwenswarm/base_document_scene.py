@@ -32,6 +32,17 @@ class ProjectSharedSearchClient(Protocol):
         ...
 
 
+@runtime_checkable
+class WorkPrefetchClient(Protocol):
+    def supports_work_prefetch_policy(self) -> bool:
+        ...
+
+    async def search_work_prefetch_default(
+        self, query: str, scope: Any, *, filters: dict,
+    ) -> list[dict]:
+        ...
+
+
 def supports_project_shared_search(client: object) -> bool:
     return (
         isinstance(client, ProjectSharedSearchClient)
@@ -151,12 +162,19 @@ class BaseDocumentScene:
         top_k,
         filters,
         include_project_shared=False,
+        work_prefetch_default=False,
     ):
-        """Use the explicit shared read capability declared by the client."""
+        """Preserve shared scope first. A failed policy request is never retried here."""
         if include_project_shared and supports_project_shared_search(client):
             return await client.search_project_shared(
                 query, scope, top_k=top_k, filters=filters,
             )
+        if work_prefetch_default:
+            supports = getattr(client, "supports_work_prefetch_policy", None)
+            if callable(supports) and supports() is True:
+                if not isinstance(client, WorkPrefetchClient):
+                    raise NotImplementedError("Missing Work prefetch policy implementation")
+                return await client.search_work_prefetch_default(query, scope, filters=filters)
         return await client.search(query, scope, top_k=top_k, filters=filters)
 
     @classmethod

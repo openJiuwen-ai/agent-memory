@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 
 # 绝对日期共享规则：查询侧解析时间窗与写入侧抽取事件时间用同一份正则，
@@ -104,6 +106,130 @@ def epoch_ms(value: datetime) -> int:
     return int(as_utc(value).timestamp() * 1000)
 
 
+_MONTH_NAMES = (
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+)
+ENGLISH_MONTHS = {
+    alias: number for number, name in enumerate(_MONTH_NAMES, 1) for alias in (name, name[:3])
+}
+ENGLISH_MONTHS["sept"] = 9
+ENGLISH_MONTH_PATTERN = "|".join(sorted(ENGLISH_MONTHS, key=len, reverse=True))
+# “next year may ...” 常表示可能性，不据此缩窄到五月。
+_RELATIVE_MONTH = rf"(?!may\b)(?:{ENGLISH_MONTH_PATTERN})\b\.?"
+_DAYS = {
+    "前天": -2, "day before yesterday": -2, "昨天": -1, "昨日": -1, "yesterday": -1,
+    "今天": 0, "今日": 0, "刚才": 0, "刚刚": 0, "today": 0, "just now": 0,
+    "明天": 1, "day after tomorrow": 2, "tomorrow": 1,
+}
+_OFFSETS = {"上上": -2, "上": -1, "去": -1, "last": -1, "下下": 2, "下": 1, "明": 1, "next": 1}
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_WEEKDAY = "|".join(_WEEKDAYS)
+_DAY_PATTERN = "|".join(word if not word.isascii() else rf"\b{word}\b" for word in _DAYS)
+# 先匹配具体星期和月日，避免将 “last week on Friday” 再拆成 “last week”。
+_RELATIVE = re.compile(
+    rf"(?P<day>{_DAY_PATTERN})"
+    rf"|\blast\s+(?P<previous>{_WEEKDAY})\b"
+    r"|(?<![上下])(?P<direction>上上?|下下?|本|这)(?:个?星期|周)(?P<weekday>[一二三四五六日天末])?"
+    r"|\b(?P<week>last|next|this) week"
+    rf"(?:(?P<end>end)|(?:\s+on)?\s+(?P<name>{_WEEKDAY})|(?!\s+on\b))\b"
+    r"|(?P<month>上|下|这|本)个?月(?:\s*(?P<number>\d{1,2})[号日])?"
+    rf"|(?P<year>去|今|明)年(?:[{re.escape(YEAR_MONTH_SEPARATORS)}\s]*"
+    r"(?P<ym>\d{1,2})\s*月(?:\s*(?P<ymd>\d{1,2})[号日])?)?"
+    rf"|\b(?:(?P<before>{_RELATIVE_MONTH})\s*(?:,\s*)?(?:of\s+)?)?"
+    r"(?P<english>last|next|this)\s+(?P<unit>month|year)\b"
+    rf"(?:\s*(?:,\s*)?(?:in\s+)?(?P<after>{_RELATIVE_MONTH}))?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RelativeTime:
+    """同一指代可有不同原文，匹配来源时只比较日历单位、偏移及指定日。"""
+
+    phrase: str = field(compare=False)
+    unit: str
+    offset: int
+    day: int | None = None  # 星期从周一 0 起，月内日从 1 起
+    month: int | None = None  # 相对年指定的月份
+
+    @property
+    def precision(self) -> str:
+        """实体属性的最小精度。周和周末没有指定某一天时按月校验。"""
+        if self.unit == "day" or self.day is not None:
+            return "day"
+        if self.unit == "year" and self.month is None:
+            return "year"
+        return "month"
+
+    def start(self, observed: date) -> date:
+        """返回日历起点。调用方决定是否保留整段、降低精度或仅用起点索引。"""
+        if self.unit == "day":
+            return observed + timedelta(days=self.offset)
+        if self.unit == "last_weekday":
+            days_back = (observed.weekday() - (self.day or 0)) % 7 or 7
+            return observed - timedelta(days=days_back)
+        if self.unit in {"week", "weekend"}:
+            weekday = 5 if self.unit == "weekend" else self.day or 0
+            return observed + timedelta(weeks=self.offset, days=weekday - observed.weekday())
+        day = 1 if self.day is None else self.day
+        if self.unit == "month":
+            return _month_start(observed, self.offset).replace(day=day)
+        return date(observed.year + self.offset, 1 if self.month is None else self.month, day)
+
+
+def _relative_time(match: re.Match[str]) -> RelativeTime:
+    phrase = match.group()
+    if match["day"]:
+        return RelativeTime(phrase, "day", _DAYS[phrase.casefold()])
+    if match["previous"]:
+        return RelativeTime(phrase, "last_weekday", -1, _WEEKDAYS.index(match["previous"].lower()))
+    prefix = match["direction"] or match["english"] or match["week"] or phrase[0]
+    offset = _OFFSETS.get(prefix.lower(), 0)
+    if match["english"]:
+        unit = match["unit"].lower()
+        name = (match["before"] or match["after"] or "").lower().rstrip(".")
+        month = ENGLISH_MONTHS.get(name) if unit == "year" else None
+        return RelativeTime(phrase, unit, offset, month=month)
+    if match["year"]:
+        month = int(match["ym"]) if match["ym"] else None
+        day = int(match["ymd"]) if match["ymd"] else None
+        return RelativeTime(phrase, "year", offset, day, month)
+    if match["month"]:
+        number = match["number"]
+        return RelativeTime(phrase, "month", offset, int(number) if number else None)
+    if match["end"] or match["weekday"] == "末":
+        return RelativeTime(phrase, "weekend", offset)
+    day = None
+    if match["weekday"]:
+        day = "一二三四五六日".index(match["weekday"].replace("天", "日"))
+    elif match["name"]:
+        day = _WEEKDAYS.index(match["name"].lower())
+    return RelativeTime(phrase, "week", offset, day)
+
+
+def relative_times(text: str) -> list[RelativeTime]:
+    """按原文顺序返回互不重叠的时间指代，不隐式取当前日期。"""
+    return [_relative_time(match) for match in _RELATIVE.finditer(text)]
+
+
+# 仅用于检查时间信息是否丢失。以下原文提示不参与日期推算。
+_TIME_HINT = re.compile(
+    rf"\b(?:tonight|(?:next|this)\s+(?:{_WEEKDAY})|"
+    r"(?:\d+|one|two|three|four|five|six|seven)\s+"
+    r"(?P<unit>day|week|month|year)s?\s+ago)\b", re.IGNORECASE | re.ASCII,
+)
+
+
+def relative_time_markers(text: str) -> Iterator[tuple[str, str]]:
+    """返回需保留的相对时间原文及最低精度，含无法安全推算具体日期的提示。"""
+    for item in relative_times(text):
+        yield item.phrase, item.precision
+    for match in _TIME_HINT.finditer(text):
+        unit = (match["unit"] or "day").lower()
+        yield match.group(), "month" if unit == "week" else unit
+
+
 def first_absolute_date(text: str, now: datetime) -> datetime | None:
     """返回首个绝对日期的零点，月粒度取该月第一天。"""
     match = first_absolute_date_match(text, now)
@@ -123,7 +249,14 @@ def first_absolute_date_match(text: str, now: datetime) -> tuple[datetime, bool]
       unit 只有一个 ``t_event``，其余日期的拆分归 EXTRACT 链路，跨度建模归时间树
       结构，此处不展开。
     """
-    tzinfo = now.tzinfo or UTC
+    return next(absolute_date_matches(text, now), None)
+
+
+def absolute_date_matches(
+    text: str, now: datetime | None,
+) -> Iterator[tuple[datetime, bool]]:
+    """没有时间基准时只接受显式年份，供单一日期校验和首个日期选择共用。"""
+    tzinfo = (now.tzinfo if now else None) or UTC
     matches: list[tuple[int, re.Match[str]]] = []
     for pattern in _ABSOLUTE_DATE_PATTERNS:
         matches.extend((match.start(), match) for match in pattern.finditer(text))
@@ -132,22 +265,117 @@ def first_absolute_date_match(text: str, now: datetime) -> tuple[datetime, bool]
     matches.sort(key=lambda pair: pair[0])
     full_date_end = 0
     for position, match in matches:
+        # “2025年的5月7日”中的月日只是完整日期的一部分。
+        if match.end() <= full_date_end:
+            continue
         month_only = match.re is _ABSOLUTE_MONTH_PATTERN
         if month_only:
-            if match.end() <= full_date_end:
-                continue
             year, month = match.groups()
-            if year is None and _has_year_prefix(text, position):
-                continue
             day = "1"
         else:
             # 即使日期非法，也不能把其中的月份重新解释为裸月。
-            full_date_end = max(full_date_end, match.end())
+            full_date_end = match.end()
             *years, month, day = match.groups()
             year = years[0] if years else None
+        if year is None:
+            if now is None or _has_year_prefix(text, position):
+                continue
+            year = now.year
         try:
-            start = datetime(int(year) if year else now.year, int(month), int(day), tzinfo=tzinfo)
-            return start, month_only
+            yield datetime(int(year), int(month), int(day), tzinfo=tzinfo), month_only
         except ValueError:
             continue
+
+
+def _month_start(observed: date, offset: int) -> date:
+    year, month = divmod(observed.month - 1 + offset, 12)
+    return date(observed.year + year, month + 1, 1)
+
+
+def next_month(start: datetime) -> datetime:
+    """给定月初，返回下月月初。"""
+    day = _month_start(start.date(), 1)
+    return start.replace(year=day.year, month=day.month, day=1)
+
+
+_ROLLING_ZH = r"(?:最近|过去|近)\s*(\d+)\s*(天|日|周|星期)"
+_ROLLING_EN = r"\b(?:last|past)\s+(\d+)\s+(days?|weeks?)\b"
+# 同时命中多个时间词时，沿用日、周、月、年的优先级。
+_WINDOW_ORDER = (
+    ("day", -2), ("day", -1), ("day", 0),
+    ("week", -2), ("week", -1), ("week", 0),
+    ("month", -1), ("month", 1), ("month", 0),
+    ("year_month", 0), ("year", -1), ("year", 1), ("year", 0),
+)
+
+
+def relative_time_window(
+    text: str, now: datetime, *, local_calendar: bool, extended: bool = False,
+) -> tuple[datetime, datetime, str] | None:
+    """滚动窗口按实际时长，日历按当地零点。扩展查询还支持英文和未来月份、年份。"""
+    pattern = f"{_ROLLING_ZH}|{_ROLLING_EN}" if extended else _ROLLING_ZH
+    match = re.search(pattern, text, re.IGNORECASE)
+    if match:
+        try:
+            amount, unit = (value for value in match.groups() if value is not None)
+            count = int(amount)
+            days = count * 7 if unit.casefold() in {"周", "星期", "week", "weeks"} else count
+            return now - timedelta(days=days), now, "datetime"
+        except (ValueError, OverflowError):
+            # 数字或日期越界时继续尝试日历表达式。
+            pass
+
+    wall = now.astimezone().replace(tzinfo=None) if local_calendar else now
+    try:
+        window = _calendar_window(text, wall, extended)
+    except (ValueError, OverflowError):
+        return None
+    if window is None:
+        return None
+    start, end, precision = window
+    if local_calendar:
+        start = local_calendar_boundary(start)
+        if end is not None:
+            end = local_calendar_boundary(end)
+    # 本周、本月、今年截至原始时刻，避免夏令时回拨时重复转换。
+    return start, end if end is not None else now, precision
+
+
+def _calendar_window(
+    text: str, now: datetime, extended: bool,
+) -> tuple[datetime, datetime | None, str] | None:
+    periods: dict[tuple[str, int], RelativeTime] = {}
+    for item in relative_times(text):
+        if not extended and item.phrase.isascii():
+            continue
+        if item.phrase.casefold() in {"just now", "刚才", "刚刚"}:
+            continue
+        # 指定周几、月内日仍查整周、整月；相对年带合法月份则只查该月。
+        if item.month is not None and 1 <= item.month <= 12:
+            periods.setdefault(("year_month", 0), item)
+        elif extended or item.offset <= 0:
+            unit = "week" if item.unit == "weekend" else item.unit
+            periods.setdefault((unit, item.offset), item)
+
+    for unit, offset in _WINDOW_ORDER:
+        period = periods.get((unit, offset))
+        if period is None:
+            continue
+        if unit == "year_month":
+            period = replace(period, day=None)
+        else:
+            period = replace(period, unit=unit, day=None, month=None)
+        day = period.start(now.date())
+        start = now.replace(
+            year=day.year, month=day.month, day=day.day, hour=0, minute=0, second=0, microsecond=0,
+        )
+        if unit == "day":
+            return start, start + timedelta(days=1), "day"
+        if offset == 0 and unit != "year_month":
+            return start, None, "datetime"
+        if unit == "week":
+            return start, start + timedelta(days=7), "day"
+        if unit in {"month", "year_month"}:
+            return start, next_month(start), "month"
+        return start, start.replace(year=start.year + 1), "year"
     return None

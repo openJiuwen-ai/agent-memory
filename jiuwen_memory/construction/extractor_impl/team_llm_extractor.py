@@ -18,7 +18,11 @@ from jiuwen_memory.common.type_def import (
     Temporal,
 )
 from jiuwen_memory.construction.base import ExtractContext
-from jiuwen_memory.construction.common import build_prompt_id_map, resolve_prompt_id
+from jiuwen_memory.construction.common import (
+    build_prompt_id_map,
+    resolve_prompt_id,
+    source_evidence,
+)
 from jiuwen_memory.construction.extractor import ExtractorProducer
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import build_agent_extractor
 from jiuwen_memory.construction.extractor_impl.document_fact_extractor import DocumentFactExtractor
@@ -205,7 +209,8 @@ def parse_candidates(
             dropped["disallowed_destination"] += 1
             continue
 
-        if evidence.strip() not in source.content:
+        evidence = source_evidence(source, evidence)
+        if not evidence:
             dropped["evidence_mismatch"] += 1
             continue
 
@@ -227,7 +232,7 @@ def parse_candidates(
                 dropped["non_user_role"] += 1
                 continue
             # Retain the actual statement so generated elaboration cannot become a user fact.
-            content = evidence.strip()
+            content = evidence
             selection = source.system_metadata.get("source_selection")
             if selection:
                 if content != source.content.strip():

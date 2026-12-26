@@ -554,6 +554,14 @@ def test_role_view_discovers_ordinary_memories_under_project_space(tmp_path):
         runtime.close(wait=True)
 
 
+_OTHER_PROJECT_TURN = "proj-b nebula gamma-secret architecture"
+_NEBULA_DAILY = "nebula daily progress checkpoint recorded via hook"
+_NEBULA_RULE = "nebula long term storage requires postgres16"
+_NEBULA_PROFILE = "nebula user prefers concise table answers"
+_NEBULA_CREDENTIAL = "nebula api secret token sk-live-9999"
+_NEBULA_TURN = "\n".join((_NEBULA_DAILY, _NEBULA_RULE, _NEBULA_PROFILE, _NEBULA_CREDENTIAL))
+
+
 @pytest.fixture
 def swarm_hooks(tmp_path, monkeypatch):
     import json
@@ -579,13 +587,16 @@ def swarm_hooks(tmp_path, monkeypatch):
             user_msg = str(getattr(messages[-1], "content", messages[-1]))
             match = re.search(r"\[ID:\s*([^\]]+)\]", user_msg)
             src_id = match.group(1).strip() if match else "1"
-            if "proj-b" in user_msg or "gamma-secret" in user_msg:
+            if "gamma-secret" in user_msg:
+                fact = _OTHER_PROJECT_TURN if _OTHER_PROJECT_TURN in user_msg else "gamma-secret"
                 return json.dumps([
                     {
                         "source_id": src_id,
+                        "evidence_type": "user_statement",
                         "target": "fact",
                         "title": "其他项目架构",
-                        "content": "nebula gamma-secret belongs strictly to proj-b",
+                        "content": fact,
+                        "evidence": fact,
                         "memory_class": "long_term_memory",
                         "tier": "semantic",
                         "confidence": 1.0,
@@ -594,36 +605,44 @@ def swarm_hooks(tmp_path, monkeypatch):
             return json.dumps([
                 {
                     "source_id": src_id,
+                    "evidence_type": "user_statement",
                     "target": "fact",
                     "title": "日常进展",
-                    "content": "nebula daily progress checkpoint recorded via hook",
+                    "content": _NEBULA_DAILY,
+                    "evidence": _NEBULA_DAILY,
                     "memory_class": "daily_memory",
                     "tier": "episodic",
                     "confidence": 1.0,
                 },
                 {
                     "source_id": src_id,
+                    "evidence_type": "user_statement",
                     "target": "fact",
                     "title": "长期存储约束",
-                    "content": "nebula long term storage requires postgres16",
+                    "content": _NEBULA_RULE,
+                    "evidence": _NEBULA_RULE,
                     "memory_class": "long_term_memory",
                     "tier": "semantic",
                     "confidence": 1.0,
                 },
                 {
                     "source_id": src_id,
+                    "evidence_type": "user_statement",
                     "target": "fact",
                     "title": "个人偏好",
-                    "content": "nebula user prefers concise table answers",
+                    "content": _NEBULA_PROFILE,
+                    "evidence": _NEBULA_PROFILE,
                     "memory_class": "user_profile",
                     "tier": "semantic",
                     "confidence": 1.0,
                 },
                 {
                     "source_id": src_id,
+                    "evidence_type": "user_statement",
                     "target": "fact",
                     "title": "访问凭据",
-                    "content": "nebula api secret token sk-live-9999",
+                    "content": _NEBULA_CREDENTIAL,
+                    "evidence": _NEBULA_CREDENTIAL,
                     "memory_class": "long_term_memory",
                     "tier": "semantic",
                     "is_credential": True,
@@ -687,7 +706,7 @@ def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_se
         RecallRequest(
             host_session_id="sess_ord_a",
             turn_id="turn-a1",
-            prompt="nebula storage uses postgres16 and concise tables",
+            prompt=_NEBULA_TURN,
             project="proj-a",
             scene=scene_ord_a,
         ),
@@ -698,7 +717,7 @@ def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_se
         CaptureRequest(
             host_session_id="sess_ord_a",
             turn_id="turn-a1",
-            prompt="nebula storage uses postgres16 and concise tables",
+            prompt=_NEBULA_TURN,
             answer="Noted nebula daily progress and postgres16 storage rule.",
             project="proj-a",
         ),
@@ -719,7 +738,7 @@ def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_se
         RecallRequest(
             host_session_id="sess_ord_b",
             turn_id="turn-b1",
-            prompt="proj-b nebula gamma-secret architecture",
+            prompt=_OTHER_PROJECT_TURN,
             project=second_space,
             scene=scene_ord_b,
         ),
@@ -729,7 +748,7 @@ def test_workswarm_ordinary_hook_write_recalled_by_task_hook_across_agent_and_se
         CaptureRequest(
             host_session_id="sess_ord_b",
             turn_id="turn-b1",
-            prompt="proj-b nebula gamma-secret architecture",
+            prompt=_OTHER_PROJECT_TURN,
             answer="Recorded proj-b gamma-secret architecture.",
             project=second_space,
         ),

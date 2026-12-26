@@ -8,13 +8,13 @@ from typing import Any
 
 from jiuwen_memory.api import install_privacy_filter, redact_for_log
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
+from jiuwen_memory_adapter.jiuwenswarm.recall_contract import MAX_TOP_K as MAX_TOP_K
 
 logger = logging.getLogger(
     "jiuwenswarm.agents.harness.common.memory.external.agent_memory_provider"
 )
 install_privacy_filter(logger)
 _UNBOUNDED_END = 10**9
-MAX_TOP_K = 50
 
 VIDEO_SUBMIT_SCHEMA: dict[str, Any] = {
     "name": "agent_memory_video_submit",
