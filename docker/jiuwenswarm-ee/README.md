@@ -15,7 +15,9 @@ docker build --build-arg BASE_IMAGE="$base" -f "$dir/Dockerfile" -t "$image" .
 bash "$dir/smoke.sh" "$image"
 ```
 
-冒烟脚本验证服务健康、缺少身份和跨 Scope 的拒绝、跨会话召回、容器重建后的数据保留及配置覆盖。
+企业版镜像预装 Anthropic Messages SDK 和 MySQL / MariaDB 驱动 PyMySQL。构建时使用服务运行用户和解释器检查依赖能否导入。启用对应后端仍需在部署配置中指定模型、数据库和凭据。
+
+冒烟脚本离线检查 Anthropic 适配器加载和 PyMySQL 客户端初始化，并验证服务健康、缺少身份和跨 Scope 的拒绝、跨会话召回、容器重建后的数据保留及配置覆盖。
 
 ## 内网部署
 

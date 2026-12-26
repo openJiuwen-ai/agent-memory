@@ -96,10 +96,17 @@ PY
     cid=
 done
 
-# Exercise the same startup hook with a node file and an empty FileOrCreate placeholder.
+# Check the optional backends and startup hook without network access.
 docker run --rm -i --network none "$image" /usr/local/bin/python3 - <<'PY'
 import runpy
 from pathlib import Path
+
+import pymysql
+
+from jiuwen_memory.common.llm.llm_impl._anthropic_messages import Messages
+
+assert callable(Messages.invoke)
+assert not pymysql.connect(defer_connect=True).open
 
 source = Path("/tmp/agent-memory-config.yml")
 destination = Path("config/config.yml")
