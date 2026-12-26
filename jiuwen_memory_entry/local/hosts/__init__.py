@@ -31,6 +31,21 @@ NATIVE_HOST_HOMES = {
 _RESTORE_HOME: ContextVar[tuple[str, str]] = ContextVar("restore_home", default=("", ""))
 
 
+def _without_mcp_defaults(entry: object) -> object:
+    """Drop only host-written fields equal to their implicit stdio defaults."""
+    if not isinstance(entry, dict):
+        return entry
+    return {
+        key: value
+        for key, value in entry.items()
+        if not (
+            (key == "disabled" and value is False)
+            or (key == "enabled" and value is True)
+            or (key == "transport" and value == "stdio")
+        )
+    }
+
+
 @contextmanager
 def _restore_host_home(name: str, root: str):
     """Scope a missing home fallback to this restore, including probes and writers."""
@@ -104,13 +119,16 @@ class HostInstall:
         )
 
     def owned_mcp_server(self, entry: object, snapshot: dict | None = None) -> bool:
-        """Match an exact entry for this installation, including its legacy shape.
+        """Match an entry for this installation, including its legacy shape.
 
+        Host-written defaults equivalent to an omitted field do not change ownership;
+        every other difference is preserved as a user modification.
         Without a snapshot, both shapes must carry this installation's ID. Accepting
         its home-less legacy entry does not establish ownership of a different ID.
         """
         if snapshot is not None:
-            return entry == snapshot
+            return _without_mcp_defaults(entry) == _without_mcp_defaults(snapshot)
+        entry = _without_mcp_defaults(entry)
         launch = self.mcp_server()
         if entry == launch:
             return True

@@ -159,6 +159,101 @@ def test_rollback_removes_the_selected_edition_and_keeps_user_changes(tmp_path, 
     assert not (enterprise / "mcp.json").exists()
 
 
+def test_merge_accepts_host_written_mcp_defaults(tmp_path, monkeypatch):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    install = _install()
+    writer = WorkBuddyMcpWriter()
+    name = _server_name(install.install_id)
+    path = community / "mcp.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    name: {
+                        **install.mcp_server(),
+                        "disabled": False,
+                        "enabled": True,
+                        "transport": "stdio",
+                    },
+                    "other": {"command": "keep"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entries = writer.merge(install)
+
+    assert [entry.path for entry in entries] == [path]
+    assert writer.verify(install)
+    assert json.loads(path.read_text(encoding="utf-8"))["mcpServers"] == {
+        name: install.mcp_server(),
+        "other": {"command": "keep"},
+    }
+
+
+def test_rollback_removes_entry_with_host_written_mcp_defaults(tmp_path, monkeypatch):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    install = _install()
+    writer = WorkBuddyMcpWriter()
+    entries = writer.merge(install)
+    path = community / "mcp.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["mcpServers"][_server_name(install.install_id)].update(
+        {"disabled": False, "enabled": True, "transport": "stdio"}
+    )
+    data["mcpServers"]["other"] = {"command": "keep"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    assert writer.rollback(install, entries) == []
+    assert json.loads(path.read_text(encoding="utf-8"))["mcpServers"] == {
+        "other": {"command": "keep"}
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"disabled": True},
+        {"enabled": False},
+        {"transport": "http"},
+        {"timeout": 30},
+        {"disabled": 0},
+    ],
+)
+def test_rollback_keeps_non_default_mcp_edits(tmp_path, monkeypatch, change):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    install = _install()
+    writer = WorkBuddyMcpWriter()
+    entries = writer.merge(install)
+    path = community / "mcp.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["mcpServers"][_server_name(install.install_id)].update(change)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    before = path.read_bytes()
+
+    kept = writer.rollback(install, entries)
+
+    assert len(kept) == 1 and kept[0].path == path
+    assert path.read_bytes() == before
+
+
+def test_rollback_treats_missing_server_as_cleaned(tmp_path, monkeypatch):
+    community, _enterprise = _both_homes(tmp_path, monkeypatch)
+    install = _install()
+    writer = WorkBuddyMcpWriter()
+    entries = writer.merge(install)
+    path = community / "mcp.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["mcpServers"].pop(_server_name(install.install_id))
+    data["mcpServers"]["other"] = {"command": "keep"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    before = path.read_bytes()
+
+    assert writer.rollback(install, entries) == []
+    assert path.read_bytes() == before
+
+
 def test_broken_target_is_never_overwritten(tmp_path, monkeypatch):
     community, enterprise = _both_homes(tmp_path, monkeypatch)
     path = community / "mcp.json"

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-26 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -327,7 +327,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 确认原连接已废弃且属于当前服务后，用户可在宿主配置中补充真实 `JIUWEN_MEMORY_HOME` 与解释器
 绝对路径，再重新接入。不能以当前目录查不到旧 ID 作为跨服务认领依据。
 
-Codex、DSH、Hermes 和 WorkBuddy 的普通重连可自动恢复指向当前服务目录、旧安装目录已不存在且形态完全标准的历史 Local MCP 配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；其他服务目录、仍有安装目录及自定义配置继续报冲突。需要替换归属不明、被用户修改或属于其他服务的同名项时，管理 Portal 和交互 CLI 先返回 `replacement_required`，确认后只替换本次展示的配置。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
+Codex、DSH、Hermes 和 WorkBuddy 的普通重连可自动恢复指向当前服务目录、旧安装目录已不存在且形态完全标准的历史 Local MCP 配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；其他服务目录、仍有安装目录及自定义配置继续报冲突。需要替换归属不明、被用户修改或属于其他服务的同名项时，管理 Portal 和交互 CLI 先返回 `replacement_required`，确认后只替换本次展示的配置。恢复不扩大断开或回滚的归属范围；回滚仅忽略宿主补写的等价默认字段（`enabled: true`、`disabled: false`、`transport: "stdio"`），其余用户修改保留。WorkBuddy 的受管条目已从有效配置中删除时视为已清理。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
 其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆
