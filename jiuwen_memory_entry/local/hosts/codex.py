@@ -282,7 +282,7 @@ class CodexHookWriter:
     requires_plugin = False
 
     @staticmethod
-    def available() -> bool:
+    def available(install: HostInstall | None = None) -> bool:
         return True
 
     @staticmethod

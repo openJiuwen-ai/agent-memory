@@ -22,6 +22,7 @@ from jiuwen_memory_entry.local.hosts.registry import HOSTS, HostSpec
 from jiuwen_memory_entry.local.scan import (
     PathView,
     ScanGrant,
+    ScanGrantReauthorizationRequired,
     ScanReport,
     change_scan_grant,
     instance_key,
@@ -459,11 +460,13 @@ def test_directory_without_markers_is_suspected(homes, monkeypatch):
         "a bare directory is not evidence enough to connect"
     )
     (codex,) = _host(report, "codex")
-    assert codex.reason == "codex command not found; existing files may be left after uninstall"
+    assert codex.reason == "Codex configuration exists; installation has not been verified"
     (hermes,) = _host(report, "hermes")
-    assert hermes.reason == "hermes command not found; existing files may be left after uninstall"
+    assert hermes.reason == "Hermes configuration exists; installation has not been verified"
     (dsh,) = _host(report, "dsh")
-    assert dsh.reason == "", "a bare DSH home has no profile-specific finding to explain"
+    assert dsh.reason == (
+        "DSH configuration directory exists; installation has not been verified"
+    )
     assert all(not result.reason for result in _host(report, "workbuddy"))
     assert codex.evidence == (), "a bare Codex directory is not installation evidence"
     assert dsh.instance["profile"] == "default"
@@ -848,6 +851,87 @@ def test_instance_key_follows_fixed_field_order():
     assert key == "hermes|/homes/hermes|work|||", f"unexpected instance key: {key}"
 
 
+def test_launcher_override_is_bound_to_one_exact_instance(homes, monkeypatch):
+    _touch(homes.codex / "config.toml")
+    _no_host_programs(monkeypatch)
+    launcher = homes.root / "bin" / "codex"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    key = instance_key("codex", {"config_root": str(homes.codex.resolve())})
+
+    report = probe_all(replace(_ALLOWED, launcher_overrides={key: str(launcher)}))
+    (result,) = _host(report, "codex")
+
+    assert result.state == "found"
+    assert result.auto_connect_eligible is False
+    assert str(launcher.resolve()) in result.evidence
+
+
+def test_launcher_override_with_wrong_program_name_is_ignored(homes, monkeypatch):
+    _touch(homes.codex / "config.toml")
+    _no_host_programs(monkeypatch)
+    launcher = homes.root / "not-codex"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    key = instance_key("codex", {"config_root": str(homes.codex.resolve())})
+
+    (result,) = _host(
+        probe_all(replace(_ALLOWED, launcher_overrides={key: str(launcher)})),
+        "codex",
+    )
+
+    assert result.state == "suspected"
+    assert result.blocker == "installation_unverified"
+
+
+def test_launcher_override_must_be_executable(homes, monkeypatch):
+    _touch(homes.codex / "config.toml")
+    _no_host_programs(monkeypatch)
+    launcher = homes.root / "bin" / "codex"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.discovery.os.access",
+        lambda _path, mode: False if mode == os.X_OK else True,
+    )
+    key = instance_key("codex", {"config_root": str(homes.codex.resolve())})
+
+    (result,) = _host(
+        probe_all(replace(_ALLOWED, launcher_overrides={key: str(launcher)})),
+        "codex",
+    )
+
+    assert result.state == "suspected"
+    assert result.blocker == "installation_unverified"
+
+
+def test_hermes_launcher_override_does_not_leak_to_other_profiles(homes, monkeypatch):
+    _touch(homes.hermes / "config.yaml")
+    (homes.hermes / "profiles" / "work" / "memories").mkdir(parents=True)
+    _touch(homes.hermes / "profiles" / "life" / "config.yaml")
+    _no_host_programs(monkeypatch)
+    launcher = homes.root / "bin" / "hermes"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    work_key = instance_key(
+        "hermes", {"config_root": str(homes.hermes.resolve()), "profile": "work"}
+    )
+
+    results = _host(
+        probe_all(replace(_ALLOWED, launcher_overrides={work_key: str(launcher)})),
+        "hermes",
+    )
+    by_profile = {result.instance["profile"]: result for result in results}
+
+    assert by_profile["work"].state == "found"
+    assert by_profile["work"].auto_connect_eligible is False
+    assert by_profile["life"].state == "suspected"
+    assert by_profile["life"].blocker == "installation_unverified"
+
+
 def test_path_view_refuses_paths_outside_roots(tmp_path):
     root = tmp_path / "root"
     (root / "inside").mkdir(parents=True)
@@ -986,15 +1070,32 @@ def test_scan_grant_lock_allows_read_modify_write(tmp_path):
     assert load_scan_grant(home).allowed is True, "nested load/save must not deadlock"
 
 
-def test_legacy_list_host_homes_load_as_empty(tmp_path):
+def test_scan_schema_without_version_requires_new_authorization(tmp_path):
     home = MemoryHome(tmp_path / "memory")
     home.root.mkdir()
     (home.root / "scan.json").write_text(
         '{"allowed": true, "host_homes": ["/old/codex"]}', encoding="utf-8"
     )
+    before = (home.root / "scan.json").read_bytes()
     grant = load_scan_grant(home)
-    assert grant.allowed is True
+    assert grant.allowed is False
     assert grant.host_homes == {}, "the old list form must not be reused as a host home mapping"
+    assert (home.root / "scan.json").read_bytes() == before, (
+        "loading an incompatible grant must not rewrite or discard it"
+    )
+
+
+def test_save_scan_grant_refuses_incompatible_file_without_reauthorization(tmp_path):
+    home = MemoryHome(tmp_path / "memory")
+    home.root.mkdir()
+    path = home.root / "scan.json"
+    path.write_text('{"allowed": true, "extra_dirs": ["/legacy"]}\n', encoding="utf-8")
+    before = path.read_bytes()
+
+    with pytest.raises(ScanGrantReauthorizationRequired):
+        save_scan_grant(home, ScanGrant(allowed=True))
+
+    assert path.read_bytes() == before
 
 
 def test_corrupt_grant_is_not_allowed(tmp_path):

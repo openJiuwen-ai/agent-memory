@@ -21,12 +21,23 @@ from jiuwen_memory_entry.local.hosts import (
     RetiredCleanupWriter,
     TakeoverWriter,
 )
-from jiuwen_memory_entry.local.scan import PathView, ProbeResult
+from jiuwen_memory_entry.local.hosts.discovery import (
+    EvidenceKind,
+    HostPresence,
+    InstallEvidence,
+    LauncherOverride,
+    launcher_file_names,
+    validated_launcher,
+)
+from jiuwen_memory_entry.local.hosts.macos_apps import find_applications
+from jiuwen_memory_entry.local.scan import PathView, ProbeResult, instance_key
 
 if TYPE_CHECKING:
     from jiuwen_memory_entry.local.hooks import HookScene
 
 _CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
+_CODEX_MACOS_BUNDLES = ("com.openai.codex",)
+_DSH_MACOS_BUNDLES = ("com.deepseek.dsh",)
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
 _WORKBUDDY_MARKERS = (
     "USER.md",
@@ -77,6 +88,7 @@ class HostSpec:
     collective_memory: bool = False
     hook_scene: Callable[[], HookScene] | None = None
     document_pipelines: Callable[[dict], dict] | None = None
+    launcher_names: tuple[str, ...] = ()
 
     def install_actor(self, install_id: str, org: str) -> Scope:
         """Keep distinct installations from inheriting each other's identity."""
@@ -185,6 +197,43 @@ def _present(view: PathView, base: Path, names: tuple[str, ...]) -> tuple[Path, 
     return tuple(found)
 
 
+def _launcher_override(
+    view: PathView,
+    host: str,
+    instance: dict,
+) -> Path | None:
+    path = view.launcher_override(host, instance)
+    return validated_launcher(host, path) if path is not None else None
+
+
+def _presence_result(
+    host: str,
+    instance: dict,
+    presence: HostPresence,
+    *,
+    display_evidence: tuple[str, ...] | None = None,
+    memory_roots: tuple[str, ...] = (),
+    importable: tuple[str, ...] = (),
+    reason: str = "",
+) -> ProbeResult:
+    connectable = presence.foreground_connectable
+    return ProbeResult(
+        host=host,
+        instance=instance,
+        evidence=(
+            display_evidence
+            if display_evidence is not None
+            else tuple(str(item.path) for item in presence.evidence)
+        ),
+        memory_roots=memory_roots,
+        importable=importable,
+        state="found" if connectable else "suspected",
+        reason=reason,
+        blocker="" if connectable else "installation_unverified",
+        auto_connect_eligible=presence.auto_connect_eligible,
+    )
+
+
 def _hermes_sources(view: PathView, base: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Keep the existing memory root and grant access to this profile's database file."""
     memories = base / "memories"
@@ -237,6 +286,7 @@ def agent_executable(*names: str, extra_dirs: Sequence[Path] = ()) -> Path | Non
         if found:
             return Path(found).resolve()
 
+    candidates = launcher_file_names(*names)
     directories = [*extra_dirs, Path.home() / ".local" / "bin"]
     for variable in ("APPDATA", "LOCALAPPDATA"):
         value = os.environ.get(variable, "").strip()
@@ -258,16 +308,14 @@ def agent_executable(*names: str, extra_dirs: Sequence[Path] = ()) -> Path | Non
         if scripts:
             directories.append(Path(scripts))
 
-    extensions = ("", ".exe", ".cmd", ".bat")
     for directory in dict.fromkeys(directories):
-        for name in names:
-            for extension in extensions:
-                candidate = directory / f"{name}{extension}"
-                try:
-                    if candidate.is_file():
-                        return candidate.resolve()
-                except OSError:
-                    continue
+        for name in candidates:
+            candidate = directory / name
+            try:
+                if candidate.is_file():
+                    return candidate.resolve()
+            except OSError:
+                continue
     return None
 
 
@@ -276,31 +324,85 @@ def _probe_codex(view: PathView) -> list[ProbeResult]:
 
     home = codex_home()
     root = _visible_dir(view, home)
-    executable = agent_executable("codex")
-    if root is None and executable is None:
-        return []
+    instance = _codex_instance()
+    override = _launcher_override(view, "codex", instance)
+    executable = override or agent_executable("codex")
+    applications = find_applications(view, _CODEX_MACOS_BUNDLES)
     markers = _present(view, home, _CODEX_MARKERS) if root is not None else ()
-    if executable is None:
+    if root is None and executable is None and not applications:
+        return []
+    evidence: list[InstallEvidence] = []
+    if executable is not None and override is None:
+        evidence.append(InstallEvidence(
+            EvidenceKind.EXECUTABLE,
+            Path(executable).resolve(),
+            "path",
+        ))
+    for application in applications:
+        evidence.append(
+            InstallEvidence(EvidenceKind.APP_BUNDLE, application.bundle, "macos_inventory")
+        )
+    if root is not None:
+        evidence.append(InstallEvidence(
+            EvidenceKind.CONFIG,
+            markers[0] if markers else root,
+            "host_config",
+        ))
+    launcher = Path(executable).resolve() if executable is not None else None
+    auto = executable is not None and override is None
+    presence = HostPresence(
+        evidence=tuple(evidence),
+        config_root=root,
+        launcher=launcher,
+        launcher_source="operator_override" if override is not None else "path",
+        launcher_override=(
+            LauncherOverride(instance_key("codex", instance), override)
+            if override is not None else None
+        ),
+        auto_connect_eligible=auto,
+    )
+    if applications and markers and executable is None:
         return [
             ProbeResult(
                 host="codex",
-                instance=_codex_instance(),
-                evidence=tuple(str(path) for path in markers),
+                instance=instance,
+                evidence=tuple(str(item.path) for item in evidence),
                 memory_roots=(str(home.resolve()),),
                 importable=_importable("codex"),
+                state="found",
+                auto_connect_eligible=False,
+            )
+        ]
+    if applications and not markers and executable is None:
+        return [
+            ProbeResult(
+                host="codex",
+                instance=instance,
+                evidence=tuple(str(app.bundle) for app in applications),
+                memory_roots=(),
+                importable=(),
                 state="suspected",
-                reason="codex command not found; existing files may be left after uninstall",
-                blocker="client_not_installed",
+                reason="Codex application found; open it once to initialize its configuration",
+                blocker="client_not_initialized",
+                auto_connect_eligible=False,
             )
         ]
     return [
-        ProbeResult(
-            host="codex",
-            instance=_codex_instance(),
-            evidence=(str(Path(executable).resolve()), *(str(path) for path in markers)),
+        _presence_result(
+            "codex",
+            instance,
+            presence,
+            display_evidence=(
+                (str(Path(executable).resolve()), *(str(path) for path in markers))
+                if executable is not None
+                else tuple(str(path) for path in markers)
+            ),
             memory_roots=(str(home.resolve()),),
             importable=_importable("codex"),
-            state="found",
+            reason=(
+                "Codex configuration exists; installation has not been verified"
+                if not presence.has_installation_evidence else ""
+            ),
         )
     ]
 
@@ -319,28 +421,47 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
         for directory in (home / "profiles" / profile for profile in PROFILES)
         if view.is_dir(directory) and _config_target(view, directory / "cordis.patch.yml")
     ]
-    dsh_command = agent_executable("dsh")
+    global_command = agent_executable("dsh")
+    applications = find_applications(view, _DSH_MACOS_BUNDLES)
     desktop_executable = desktop_first_launch(home)
     check_desktop_program = windows_desktop.winreg is not None
     registered_dsh = desktop_executable if check_desktop_program else None
-    missing_hook = dsh_command is None
 
-    def installed(profile: str) -> bool:
+    def command_for(instance: dict) -> tuple[Path | None, Path | None]:
+        override = _launcher_override(view, "dsh", instance)
+        return override or global_command, override
+
+    def installed(profile: str, command: Path | None) -> bool:
+        if applications:
+            return True
         if profile == "desktop":
             return not check_desktop_program or desktop_executable is not None
-        return dsh_command is not None or registered_dsh is not None
+        return command is not None or registered_dsh is not None
 
+    resolved = []
+    for directory in directories:
+        instance = _dsh_instance(profile=directory.name)
+        command, override = command_for(instance)
+        resolved.append((
+            directory,
+            instance,
+            command,
+            override,
+            installed(directory.name, command),
+        ))
     first_found = next(
-        (directory.name for directory in directories if installed(directory.name)), ""
+        (directory.name for directory, _, _, _, found in resolved if found),
+        "",
     )
     session_profile = first_found or (directories[0].name if directories else "")
     results: list[ProbeResult] = []
-    for directory in directories:
+    for directory, instance, command, override, found in resolved:
         profile = directory.name
-        found = installed(profile)
         owns_sessions = bool(first_found) and profile == first_found
         reasons = (
-            ["dsh command not found; hook installation is unavailable"] if missing_hook else []
+            ["dsh command not found; hook installation is unavailable"]
+            if global_command is None
+            else []
         )
         if profile == "desktop" and check_desktop_program and desktop_executable is None:
             reasons.insert(
@@ -348,16 +469,23 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
             )
         if session_profile and profile != session_profile:
             reasons.append(f"sessions are shared with profile {session_profile}")
+        evidence = [str(directory.resolve())]
+        if command is None and registered_dsh is None:
+            evidence.extend(str(app.bundle) for app in applications)
         results.append(
             ProbeResult(
                 host="dsh",
-                instance=_dsh_instance(profile=profile),
-                evidence=(str(directory.resolve()),),
+                instance=instance,
+                evidence=tuple(evidence),
                 memory_roots=(str(home.resolve()),) if owns_sessions else (),
                 importable=importable if owns_sessions else (),
                 state="found" if found else "suspected",
                 reason="; ".join(reasons),
-                blocker="" if found else "client_not_installed",
+                blocker="" if found else "installation_unverified",
+                auto_connect_eligible=(
+                    not override
+                    and (command is not None or registered_dsh is not None)
+                ),
             )
         )
     desktop = home / "profiles" / "desktop"
@@ -373,26 +501,61 @@ def _probe_dsh(view: PathView) -> list[ProbeResult]:
                     memory_roots=(),
                 )
             )
-    web_profile = home / "profiles" / "web"
-    if dsh_command is not None and "web" not in {directory.name for directory in directories}:
-        if _config_target(view, web_profile / "cordis.patch.yml"):
+        elif applications:
             results.append(
                 ProbeResult(
                     host="dsh",
-                    instance=_dsh_instance(profile="web"),
-                    evidence=(str(dsh_command),),
+                    instance=_dsh_instance(profile="desktop"),
+                    evidence=tuple(
+                        str(path)
+                        for path in (app.bundle for app in applications)
+                        if path is not None
+                    ),
+                    memory_roots=(),
+                    importable=(),
+                    state="suspected",
+                    reason="DSH Desktop profile is not initialized",
+                    blocker="client_not_initialized",
+                    auto_connect_eligible=False,
+                )
+            )
+    web_profile = home / "profiles" / "web"
+    web_instance = _dsh_instance(profile="web")
+    web_command, web_override = command_for(web_instance)
+    if (web_command is not None or applications) and "web" not in {
+        directory.name for directory in directories
+    }:
+        if _config_target(view, web_profile / "cordis.patch.yml"):
+            web_evidence = []
+            if web_override or global_command:
+                web_evidence.append(str(web_override or global_command))
+            for application in applications:
+                web_evidence.append(str(application.bundle))
+            results.append(
+                ProbeResult(
+                    host="dsh",
+                    instance=web_instance,
+                    evidence=tuple(web_evidence),
                     memory_roots=(),
                     importable=(),
                     state="suspected",
                     reason="DSH Web profile is not initialized; open it once before connecting",
                     blocker="client_not_initialized",
+                    auto_connect_eligible=False,
                 )
             )
     if not results and root:
         return [
-            _recognized(
-                "dsh", _dsh_instance(), root, importable,
-                blocker="client_not_installed",
+            ProbeResult(
+                host="dsh",
+                instance=_dsh_instance(),
+                evidence=(str(root),),
+                memory_roots=(),
+                importable=(),
+                state="suspected",
+                reason="DSH configuration directory exists; installation has not been verified",
+                blocker="installation_unverified",
+                auto_connect_eligible=False,
             )
         ]
     return results
@@ -403,31 +566,83 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
 
     home = hermes_home()
     root = _visible_dir(view, home)
-    executable = agent_executable("hermes", "hermes-agent", extra_dirs=(home / "bin",))
-    if root is None and executable is None:
+    default_instance = _hermes_instance()
+    default_override = _launcher_override(view, "hermes", default_instance)
+    global_executable = agent_executable(
+        "hermes", "hermes-agent", extra_dirs=(home / "bin",)
+    )
+    if root is None and global_executable is None and default_override is None:
         return []
     if root is None:
         root = home.resolve()
     memory_roots, importable = _hermes_sources(view, root)
     markers = _present(view, home, _HERMES_MARKERS) if view.within_roots(home) else ()
-    results = [
-        ProbeResult(
-            host="hermes",
-            instance=_hermes_instance(),
-            evidence=(
-                (str(Path(executable).resolve()), *(str(path) for path in markers))
-                if executable is not None
-                else tuple(str(path) for path in markers)
-            ),
-            memory_roots=memory_roots,
-            importable=importable,
-            state="found" if executable is not None else "suspected",
-            reason=(
-                "hermes command not found; existing files may be left after uninstall"
-                if executable is None else ""
-            ),
-            blocker="" if executable is not None else "client_not_installed",
+
+    def result(
+        instance: dict,
+        source_root: Path,
+        roots: tuple[str, ...],
+        kinds: tuple[str, ...],
+        found_markers: tuple[Path, ...],
+        include_launcher: bool,
+    ) -> ProbeResult:
+        instance_override = (
+            default_override
+            if instance == default_instance
+            else _launcher_override(view, "hermes", instance)
         )
+        effective_executable = instance_override or global_executable
+        evidence: list[InstallEvidence] = []
+        if effective_executable is not None and instance_override is None:
+            evidence.append(InstallEvidence(
+                EvidenceKind.EXECUTABLE,
+                Path(effective_executable).resolve(),
+                "path",
+            ))
+        evidence.append(InstallEvidence(
+            EvidenceKind.CONFIG,
+            found_markers[0] if found_markers else source_root,
+            "host_config",
+        ))
+        presence = HostPresence(
+            evidence=tuple(evidence),
+            config_root=source_root,
+            launcher=(
+                Path(effective_executable).resolve()
+                if effective_executable is not None else None
+            ),
+            launcher_source="operator_override" if instance_override is not None else "path",
+            launcher_override=(
+                LauncherOverride(
+                    instance_key("hermes", instance),
+                    instance_override,
+                )
+                if instance_override is not None else None
+            ),
+            auto_connect_eligible=effective_executable is not None and instance_override is None,
+        )
+        return _presence_result(
+            "hermes",
+            instance,
+            presence,
+            display_evidence=(
+                (
+                    str(Path(effective_executable).resolve()),
+                    *(str(path) for path in found_markers),
+                )
+                if effective_executable is not None and include_launcher
+                else tuple(str(path) for path in found_markers)
+            ),
+            memory_roots=roots,
+            importable=kinds,
+            reason=(
+                "Hermes configuration exists; installation has not been verified"
+                if effective_executable is None else ""
+            ),
+        )
+
+    results = [
+        result(default_instance, root, memory_roots, importable, markers, True),
     ]
     profiles = root / "profiles"
     if view.is_dir(profiles):
@@ -439,20 +654,15 @@ def _probe_hermes(view: PathView) -> list[ProbeResult]:
                 continue
             found = _present(view, directory, _HERMES_MARKERS)
             if found:
-                memory_roots, importable = _hermes_sources(view, directory)
+                profile_roots, profile_importable = _hermes_sources(view, directory)
                 results.append(
-                    ProbeResult(
-                        host="hermes",
-                        instance=_hermes_instance(profile=directory.name),
-                        evidence=tuple(str(path) for path in found),
-                        memory_roots=memory_roots,
-                        importable=importable,
-                        state="found" if executable is not None else "suspected",
-                        reason=(
-                            "hermes command not found; profile files may be left after uninstall"
-                            if executable is None else ""
-                        ),
-                        blocker="" if executable is not None else "client_not_installed",
+                    result(
+                        _hermes_instance(profile=directory.name),
+                        directory,
+                        profile_roots,
+                        profile_importable,
+                        found,
+                        False,
                     )
                 )
     return results
@@ -608,18 +818,18 @@ def _build_specs() -> dict[str, HostSpec]:
         "codex": HostSpec(
             "codex", CAPABILITIES["codex"], CodexMcpWriter, CodexHookWriter,
             skill_writer=MemorySkillWriter, default_hooks=True,
-            instance=_codex_instance, probe=_probe_codex,
+            instance=_codex_instance, probe=_probe_codex, launcher_names=("codex",),
         ),
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
             skill_writer=MemorySkillWriter, retired_cleaner=DshHookWriter,
             instance=_dsh_instance, upgrade_instance=_dsh_upgrade,
-            probe=_probe_dsh, variants=PROFILES,
+            probe=_probe_dsh, variants=PROFILES, launcher_names=("dsh",),
         ),
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,
             skill_writer=MemorySkillWriter, instance=_hermes_instance, probe=_probe_hermes,
-            variants=("default",),
+            variants=("default",), launcher_names=("hermes", "hermes-agent"),
         ),
         "workbuddy": HostSpec(
             "workbuddy", CAPABILITIES["workbuddy"], WorkBuddyMcpWriter,

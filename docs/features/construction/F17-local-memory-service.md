@@ -1012,6 +1012,8 @@ jiuwen-memory scan revoke
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
 - Portal 扫描完成后，已有安装若不在本次发现快照中，卡片降为 `unverified`；进程重启后持久化快照仅作历史展示，在本进程完成扫描或验证前保持待验证。Codex、Hermes 配置目录不能单独证明程序仍安装，须从当前 PATH、标准用户脚本目录、Windows 用户及系统持久化 `Path`、Windows npm 目录或 Hermes 自身的 `bin` 中发现匹配命令（支持 `hermes`、`hermes-agent`）。探测每次都重新解析，WorkSwarm 启动后安装客户端不需要重启它。DSH 桌面版在 Windows 上须由安装登记解析到桌面程序才为 `found`，仅有 CLI 不能证明桌面版仍安装；macOS/Linux 没有此安装登记接口，已有 desktop profile 保持按配置痕迹判定 `found`，因此这些平台暂不据此确认桌面版卸载。DSH Web 已有有效 profile 时，CLI 或 Windows 注册的 DSH 安装均可作为安装证据；基础 MCP 直接写 profile，不依赖 hook CLI。只有 CLI 而 Web profile 尚未初始化时保留 Web 实例并标为 `client_not_initialized`。WorkBuddy 社区版和 CodeBuddy 企业版在 Windows 上须有有效安装登记，并用 `dataFolderName` 清单确认版别。未满足对应平台安装证据要求的残留配置标为 `suspected`，不能接入；Portal 保留这些带识别证据的未就绪实例、实例键和原因，显示为无接入目标的 `not_ready`，不让历史断开记录重新给出无效的“重新接入”。
+- 安装证据、配置痕迹和启动器路径按三个事实处理。macOS 只在扫描授权后读取 `/Applications` 与 `~/Applications` 顶层应用包的 `Info.plist`，按 Host 适配器声明的发行渠道 bundle ID 集合和包内可执行文件校验安装观察证据；单个畸形或无法解析的应用包只记入跳过项，不中断其他应用的发现。应用包本身、配置目录残留或用户指定路径都不单独获得后台自动接入资格。Codex、Hermes、DSH 只有安装观察证据但没有可用配置时保持 `client_not_initialized`，只有配置或会话痕迹时报告 `installation_unverified`，不再误报 `client_not_installed`。应用包或用户路径带来的候选在前台显式接入后才可使用，后台扫描通过不持久化的 `auto_connect_eligible=false` 跳过它。启动器公共名称由 `HostSpec.launcher_names` 声明，自动发现、手动校验、安装和 Portal 使用同一声明；Hook writer 的 `available(install=None)` 使用统一契约。`launcher_overrides` 必须按规范化实例键保存，写入和扫描消费时都重新校验目标 Host 公共可执行名称、绝对路径与执行权限；该覆盖只修正启动器，不写入安装证据。DSH 缺少 `dsh` 时基础 MCP 和 Skill 仍可写入，显式要求 Hook 必须在任何 Host 配置写入前返回 `launcher_unavailable`。扫描授权文件使用独立 `schema_version`，版本不匹配时不静默重建或丢弃设置，必须由 Operator 明确重新授权；状态和后台扫描明确提示需要重新授权。
+- macOS 应用清单默认启用；测试隔离或运维需要显式关闭时设置 `JIUWEN_MACOS_APP_SCAN=0`，该开关只移除标准 Applications 元数据来源，不影响宿主配置根、现有 PATH 探测或用户显式启动器覆盖。
 - 用户点击“验证连接”时，宿主探测结果同时刷新当前 Portal 进程的发现快照，成功、握手失败与宿主未发现三个分支均返回快照。重启后直接验证或重新安装后验证，无需再单独扫描；卸载后验证也会将旧的已接入状态降为待验证，提示未发现客户端并保留接入配置。
 
 **5. 插件化**
@@ -1083,6 +1085,8 @@ D14 随本版交付；D15 先交付不含持久化回执的同步实现，逐次
 WorkBuddy 尚未核实的 hook 与会话格式按 D14 的能力表返回"不支持"，不影响上述两项核心功能在本版交付。
 
 D16 已完成仓库内实现与自动化测试；四家宿主的特征文件、默认路径与接管配置项在选定版本真机实测后再宣称完整交付。
+
+手动启动器覆盖只向 Host 注册表声明的 Codex、DSH、Hermes 开放，自动发现与手动校验共用公共 Host 文件名和原扩展名规则；WorkBuddy 明确拒绝该覆盖而不产生无效配置。Portal 单次扫描可在不授予后台扫描权的情况下保存本实例覆盖并重新扫描；Swarm 恢复只检查原批准实例时仍携带相同的启动器覆盖和 macOS 应用证据，不扩大到其他实例。DSH 只有一个最终 `found` profile 拥有共享会话导入范围，应用包证据与 CLI/注册表证据具有相同资格。
 
 JiuwenSwarm 启用本机模式时使用 Local home 的默认存储路径，在服务运行后完成接入。安装后须能从干净环境运行 CLI、显式启动并发现服务，并使用本机模板中已装配组件的数据去向声明。
 

@@ -868,6 +868,15 @@ ul.portrait-object-list li::before {
   <div class="dialog-body"><p id="agent-disconnect-copy" class="muted" data-i18n="agentDisconnectCopy">将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。</p></div>
   <div class="dialog-footer"><button id="agent-cancel-disconnect" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-disconnect" class="pill-button danger" type="button" data-i18n="agentConfirmDisconnect">确认断开</button></div>
 </dialog>
+<dialog id="agent-launcher-dialog" aria-labelledby="agent-launcher-title" aria-describedby="agent-launcher-copy">
+  <div class="dialog-header"><h2 id="agent-launcher-title" data-i18n="agentLauncherTitle">指定程序路径</h2><button id="close-agent-launcher" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
+  <div class="dialog-body">
+    <p id="agent-launcher-copy" class="muted" data-i18n="agentLauncherCopy">输入本机可执行文件的绝对路径。保存即确认它属于上方客户端；仅用于本次前台接入，不会进入后台自动接入。</p>
+    <label><span data-i18n="agentLauncherPath">程序绝对路径</span><input id="agent-launcher-path" type="text" autocomplete="off" spellcheck="false"></label>
+    <p id="agent-launcher-error" class="inline-error" role="alert"></p>
+  </div>
+  <div class="dialog-footer"><button id="agent-cancel-launcher" class="pill-button" type="button" data-i18n="cancel">取消</button><button id="agent-confirm-launcher" class="emphasis pill-button" type="button" data-i18n="agentLauncherConfirm">保存并重新扫描</button></div>
+</dialog>
 <dialog id="agent-replace-dialog" aria-labelledby="agent-replace-title" aria-describedby="agent-replace-copy agent-replace-entries">
   <div class="dialog-header"><h2 id="agent-replace-title"></h2><button id="close-agent-replace" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
   <div class="dialog-body"><p id="agent-replace-copy" class="muted"></p><p id="agent-replace-entries" class="agent-consent-meta"></p></div>
@@ -1024,7 +1033,7 @@ const messages = {
   agentDestination: [home => `接入目标为本机记忆服务（${home}）。`, home => `Clients will connect to the local memory service at ${home}.`],
   agentSetup: [(home, docs) => `首次接入将使用默认配置在 ${home} 创建本机记忆服务，客户端的记忆文档将保存在 ${docs}。`, (home, docs) => `First-time setup will create the local memory service with its default settings at ${home}. Clients will store their memory documents in ${docs}.`],
   agentConsentTitle: ["允许定期扫描并接入客户端？", "Allow periodic scans and automatic connections?"],
-  agentConsentCopy: ["确认后立即扫描并接入可用客户端，之后本机服务运行期间约每 24 小时检查一次。接入的客户端可以读写记忆。Codex 还会自动召回记忆、记录已绑定任务的问答。导入已有记忆需单独授权。", "Scan and connect available clients now, then check about every 24 hours while the local service is running. Connected clients can read and write memories. Codex also recalls memories and records exchanges for bound tasks. Importing existing memories requires separate consent."],
+  agentConsentCopy: ["确认后立即扫描并接入可用客户端，之后本机服务运行期间约每 24 小时检查一次。macOS 还会读取 /Applications 与 ~/Applications 顶层应用包的元数据。接入的客户端可以读写记忆。Codex 还会自动召回记忆、记录已绑定任务的问答。导入已有记忆需单独授权。", "Scan and connect available clients now, then check about every 24 hours while the local service is running. On macOS this also reads metadata for top-level bundles in /Applications and ~/Applications. Connected clients can read and write memories. Codex also recalls memories and records exchanges for bound tasks. Importing existing memories requires separate consent."],
   agentHttpConsent: ["确认后立即扫描并接入可用客户端。当前 HTTP 服务运行期间约每 24 小时检查一次。接入的客户端可通过 MCP 读写当前实例的记忆。", "Scan and connect available clients now, then check about every 24 hours while this HTTP service is running. Connected clients can read and write this instance’s memories through MCP."],
   agentAllow: ["确认开启", "Confirm and enable"],
   agentDesktop: ["DSH 桌面版", "DSH Desktop"],
@@ -1034,6 +1043,8 @@ const messages = {
   agentMissing: ["未发现", "Not found"],
   agentNotReady: ["待就绪", "Not ready"],
   agentClientNotInstalled: [host => `${host} 未找到可验证的安装。请确认客户端已安装后重新扫描。`, host => `${host} has no verifiable installation. Confirm the client is installed, then scan again.`],
+  agentInstallationUnverified: [host => `发现 ${host} 配置痕迹，但安装状态尚未确认。`, host => `${host} configuration was found, but its installation has not been verified.`],
+  agentLauncherUnavailable: [host => `${host} 启动器不可用，仅与执行客户端命令有关。`, host => `The ${host} launcher is unavailable; this only affects operations that run the client.`],
   agentClientNotInitialized: [host => `${host} 已安装但尚未完成初始化。请先打开一次客户端，再重新扫描。`, host => `${host} is installed but has not finished setup. Open it once, then scan again.`],
   agentAvailable: ["可接入", "Available"],
   agentConnected: ["已接入", "Connected"],
@@ -1052,6 +1063,11 @@ const messages = {
   agentReconnect: ["重新接入", "Reconnect"],
   agentSharedInstall: ["多个客户端配置共用这条旧接入记录。此配置无法单独断开。", "Multiple profiles share this installation. This profile cannot be disconnected individually."],
   agentDisconnect: ["断开接入", "Disconnect"],
+  agentLauncherTitle: ["指定程序路径", "Set program path"],
+  agentLauncherCopy: ["输入本机可执行文件的绝对路径。保存即确认它属于上方客户端；仅用于本次前台接入，不会进入后台自动接入。", "Enter the absolute path to the local executable. Saving confirms it belongs to the selected client; it is used for this foreground connection only and never enables background auto-connect."],
+  agentLauncherPath: ["程序绝对路径", "Absolute executable path"],
+  agentLauncherRequired: ["请输入程序绝对路径", "Enter an absolute executable path"],
+  agentLauncherConfirm: ["保存并重新扫描", "Save and rescan"],
   agentDisconnectTitle: [name => `断开 ${name} 的接入？`, name => `Disconnect ${name}?`],
   agentDisconnectCopy: ["将清理这次接入写入的配置，并保留你修改过的条目。自动扫描会跳过此实例，直到你重新接入。", "Remove the settings written for this installation and keep entries you have edited. Automatic scans will skip this instance until you reconnect it."],
   agentConfirmDisconnect: ["确认断开", "Confirm disconnect"],
@@ -2675,7 +2691,8 @@ async function loadSettings(message,{refreshInstances=true}={}){
 }
 function changes(model){const result={};for(const [key,value]of drafts){if(model!==undefined&&fieldModelName(key)!==model)continue;if(!fields.some(field=>field.key===key))continue;if(key.endsWith('.llm_api_key')&&!value)continue;if(key.endsWith('.llm_base_url')&&!value.trim())continue;result[key]=value;}return result;}
 let agentState = null, agentRequest = 0, agentPoll, agentSending = false, agentFailures = 0;
-let disconnectTarget = null, disconnectRow = null, setupClient = null, agentPending = null;
+let disconnectTarget = null, disconnectRow = null, launcherTarget = null, launcherRow = null,
+  setupClient = null, agentPending = null;
 let agentReplacement = null, agentReplacementSeen = '';
 const agentVerifications = new Map();
 let agentImportSelection = null, agentImportApplying = null;
@@ -2693,6 +2710,8 @@ function agentFailureKey(issue) {
     host_config_conflict:'agentHostConflict', project_space_denied:'agentProjectSpaceDenied', mcp_missing:'agentMcpMissing',
     legacy_host_config:'agentLegacyHostConflict',
     client_not_installed:'agentClientNotInstalled',
+    installation_unverified:'agentInstallationUnverified',
+    launcher_unavailable:'agentLauncherUnavailable',
     client_not_initialized:'agentClientNotInitialized',
     mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
     mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
@@ -2936,6 +2955,19 @@ function agentCard(client, busy) {
     (actions || card).append(connect);
     if (actions && !card.contains(actions)) card.append(actions);
   }
+  if (client.status === 'not_ready' && client.instance_target && client.launcher_supported) {
+    const launcher = button(msg('agentLauncherTitle'), () => {
+      launcherTarget = client.instance_target;
+      launcherRow = rowKey;
+      setText($('agent-launcher-error'), '');
+      $('agent-launcher-path').value = '';
+      showDialog('agent-launcher-dialog');
+      $('agent-launcher-path').focus();
+    }, 'agent-btn quiet');
+    launcher.disabled = busy;
+    (actions || card).append(launcher);
+    if (actions && !card.contains(actions)) card.append(actions);
+  }
   let issue = !connecting && !checking && client.issue ? agentFailure(name, client.issue) : null;
   if (!issue && verification === 'unknown') issue = msg('agentVerifyUnknown');
   if (issue || (verification === 'passed' && connected)) {
@@ -3076,7 +3108,7 @@ function renderAgentIssues() {
 
 async function loadAgents(
   action = 'status', target = null, initialize = false, rowKey = null,
-  {replacementToken = '', restore = false} = {}
+  {replacementToken = '', restore = false, launcherPath = ''} = {}
 ) {
   if (activeTab !== 'agents' || agentSending) return false;
   clearTimeout(agentPoll);
@@ -3103,6 +3135,7 @@ async function loadAgents(
       body.replacement_token = replacementToken;
     }
     if (action === 'set_restore' || (action === 'connect' && restore)) body.swarm_restore = restore;
+    if (action === 'set_launcher') body.path = launcherPath;
     const data = await request('agent_connections', body);
     if (sequence !== agentRequest || activeTab !== 'agents') return false;
     const initial = !agentState;
@@ -3742,6 +3775,19 @@ for (const id of ['agent-cancel-enable', 'close-agent-consent']) {
 for (const id of ['agent-cancel-disconnect', 'close-agent-disconnect']) {
   $(id).onclick = () => $('agent-disconnect-dialog').close();
 }
+for (const id of ['agent-cancel-launcher', 'close-agent-launcher']) {
+  $(id).onclick = () => $('agent-launcher-dialog').close();
+}
+$('agent-confirm-launcher').onclick = () => {
+  const path = $('agent-launcher-path').value.trim();
+  if (!path) {
+    setText($('agent-launcher-error'), msg('agentLauncherRequired'));
+    $('agent-launcher-path').focus();
+    return;
+  }
+  $('agent-launcher-dialog').close();
+  return loadAgents('set_launcher', launcherTarget, false, launcherRow, {launcherPath:path});
+};
 $('agent-confirm-disconnect').onclick = () => {
   $('agent-disconnect-dialog').close();
   return loadAgents('disconnect', disconnectTarget, false, disconnectRow);

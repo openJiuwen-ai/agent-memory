@@ -40,6 +40,7 @@ _INSTALL_ERRORS = {
     "host_config_conflict",
     "legacy_host_config",
     "skill_config_conflict",
+    "launcher_unavailable",
     "connect_failed",
 }
 _SNAPSHOT = "agent-discovery.json"
@@ -226,6 +227,7 @@ def client_cards(
             found=found,
             target=target,
             hooks=HOSTS[host].default_hooks if hooks is None else hooks,
+            launcher_supported=bool(HOSTS[host].launcher_names),
             label=label,
         )
         if instance_target:

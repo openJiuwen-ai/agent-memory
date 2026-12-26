@@ -1024,6 +1024,143 @@ def _connect_dsh(home, *, hooks=True):
     return connect(home, "dsh", profile="desktop", hooks=hooks, confirm=lambda _: True)
 
 
+def test_dsh_missing_launcher_blocks_only_explicit_hook_before_writes(
+    home, dsh, monkeypatch,
+):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    monkeypatch.setattr(registry, "agent_executable", lambda *_names: None)
+
+    result = connect(
+        home, "dsh", profile="desktop", hooks=True, confirm=lambda _: True,
+    )
+
+    assert result.state == "incomplete"
+    assert result.issue == "launcher_unavailable"
+    assert not (dsh.root / "profiles/desktop/cordis.patch.yml").exists()
+    assert not dsh.marker.exists()
+
+
+def test_dsh_missing_launcher_keeps_mcp_and_skill_available(home, dsh, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    monkeypatch.setattr(registry, "agent_executable", lambda *_names: None)
+
+    result = connect(
+        home, "dsh", profile="desktop", confirm=lambda _: True,
+    )
+
+    assert result.state == "complete"
+    stored = _load_install(home, result.install_id)
+    assert stored is not None
+    assert stored.hooks is False
+    assert {entry["layer"] for entry in stored.entries} == {"mcp", "skill"}
+
+
+def test_registered_hook_writers_accept_install_in_availability_contract(home, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostInstall as InstalledHost
+    from jiuwen_memory_entry.local.hosts import registry
+
+    monkeypatch.setattr(registry, "agent_executable", lambda *_names: None)
+    install = InstalledHost("contract", "dsh", "contract", "default")
+    for host, spec in HOSTS.items():
+        if spec.hook_writer is not None:
+            assert isinstance(
+                install_module._hook_available(spec.hook_writer(), install),
+                bool,
+            ), host
+
+
+def test_unsupported_host_does_not_read_launcher_overrides(home, monkeypatch):
+    monkeypatch.setattr(
+        scan_module,
+        "load_scan_grant",
+        lambda _home: pytest.fail("unsupported host must not read launcher overrides"),
+    )
+
+    result = install_module._install_launcher_override(
+        home,
+        install_module.InstanceRef("workbuddy", str(home.root.parent)),
+    )
+
+    assert result == ""
+
+
+def test_dsh_hook_preflight_receives_candidate_launcher_override(
+    home, dsh, tmp_path, monkeypatch,
+):
+    from jiuwen_memory_entry.local.hosts import registry
+
+    launcher = tmp_path / "bin" / "dsh"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    key = instance_key(
+        "dsh",
+        {"config_root": str(dsh.root.resolve()), "profile": "desktop"},
+    )
+    scan_module.save_scan_grant(
+        home,
+        scan_module.ScanGrant(
+            allowed=True,
+            launcher_overrides={key: str(launcher)},
+        ),
+    )
+    monkeypatch.setattr(registry, "agent_executable", lambda *_names: None)
+    seen = []
+
+    def unavailable(install):
+        seen.append(install.launcher_override)
+        return False
+
+    monkeypatch.setattr(DshHookWriter, "available", staticmethod(unavailable))
+
+    result = connect(
+        home, "dsh", profile="desktop", hooks=True, confirm=lambda _: True,
+    )
+
+    assert result.state == "incomplete"
+    assert result.issue == "launcher_unavailable"
+    assert seen == [str(launcher.resolve())]
+    assert not (dsh.root / "profiles/desktop/cordis.patch.yml").exists()
+    assert not dsh.marker.exists()
+
+
+def test_host_install_binds_dsh_launcher_to_the_exact_instance(home, dsh, tmp_path):
+    launcher = tmp_path / "bin" / "dsh"
+    launcher.parent.mkdir()
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    key = instance_key(
+        "dsh",
+        {"config_root": str(dsh.root.resolve()), "profile": "desktop"},
+    )
+    scan_module.save_scan_grant(
+        home,
+        scan_module.ScanGrant(
+            allowed=True,
+            launcher_overrides={key: str(launcher)},
+        ),
+    )
+    install = install_module.Installation(
+        "dsh-bound-launcher",
+        "dsh",
+        "dsh-bound-launcher",
+        Scope(org="local", agent="dsh-bound-launcher"),
+        "default",
+        profile="desktop",
+        instance=install_module.InstanceRef(
+            "dsh",
+            str(dsh.root.resolve()),
+            profile="desktop",
+        ),
+    )
+
+    host_install = install_module._host_install(home, install)
+
+    assert host_install.launcher_override == str(launcher.resolve())
+
+
 def _retire_dsh(home, tmp_path):
     first = _connect_dsh(home)
     assert first.state == "complete", first.message

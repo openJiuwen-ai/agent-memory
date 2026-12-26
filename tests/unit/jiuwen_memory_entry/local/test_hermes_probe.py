@@ -35,4 +35,5 @@ def test_hermes_private_bin_without_path(tmp_path, monkeypatch, installed):
         assert str(launcher.resolve()) in result.evidence
         assert result.reason == ""
     else:
-        assert "command not found" in result.reason
+        assert result.blocker == "installation_unverified"
+        assert "has not been verified" in result.reason

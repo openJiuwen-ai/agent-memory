@@ -140,6 +140,7 @@ def _exclude_desktop_apps(tmp_path, *, allow_dsh=False):
 
 def _prepare_home(tmp_path, monkeypatch, *, prefix=""):
     home = MemoryHome(tmp_path / f"{prefix}memory")
+    monkeypatch.setenv("JIUWEN_MACOS_APP_SCAN", "0")
     for variable in HOST_HOME_VARIABLES:
         monkeypatch.setenv(variable, str(tmp_path / variable))
     monkeypatch.setenv("JIUWEN_WORKBUDDY_PROJECTS", str(tmp_path / "workbuddy-project"))
@@ -2510,7 +2511,7 @@ def test_dsh_web_becomes_ready_and_reconnects_without_service_restart(
 
         cards = browser.perform("scan")
         assert cards["dsh", "web"]["status"] == "not_ready"
-        assert cards["dsh", "web"]["issue"] == "client_not_installed"
+        assert cards["dsh", "web"]["issue"] == "installation_unverified"
         assert not cards["dsh", "web"]["target"]
 
         agent_launcher(tmp_path, "dsh")

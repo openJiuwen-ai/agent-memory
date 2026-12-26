@@ -103,6 +103,30 @@ def _found(
     )
 
 
+def test_background_scan_does_not_auto_connect_application_evidence_only(
+    home, monkeypatch,
+):
+    result = ProbeResult(
+        host="codex",
+        instance={"config_root": str(home.root.parent / "codex")},
+        evidence=("/Applications/ChatGPT.app",),
+        memory_roots=(),
+        importable=(),
+        state="found",
+        auto_connect_eligible=False,
+    )
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("application evidence alone must not auto-connect")
+
+    monkeypatch.setattr(scan_module, "_connect_one", unexpected)
+
+    (outcome,) = connect_results(home, [result], background=True)
+
+    assert outcome.state == "skipped"
+    assert outcome.message == "installation requires explicit confirmation"
+
+
 def _report(*results: ProbeResult) -> ScanReport:
     return ScanReport(list(results), [], [])
 

@@ -40,6 +40,7 @@ from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostConfigConflict,
     HostInstall,
+    LauncherUnavailableError,
     PartialHostWriteError,
     ReplacementItem,
     SkillConfigConflict,
@@ -962,6 +963,13 @@ def _merge_entries(previous: list[EntryRef], updates: list[EntryRef]) -> list[En
     return list(merged.values())
 
 
+def _hook_available(writer, install: HostInstall) -> bool:
+    available = getattr(writer, "available", None)
+    if not callable(available):
+        return True
+    return available(install)
+
+
 def _entry_replaced(host: str, entry: EntryRef, item: ReplacementItem) -> bool:
     if entry.layer != item.layer or entry.path != Path(item.path):
         return False
@@ -1069,6 +1077,18 @@ def step_hosts(
     recorded = _without_replaced_entries(install.host, previous, replacements)
     pending: list[EntryRef] = []
     staged: list[EntryRef] = []
+    hook_replacements = tuple(
+        item for item in replacements if item.layer == "hook"
+    )
+    hook = None
+    if (install.hooks or hook_replacements) and not spec.native_hooks:
+        if spec.hook_writer is None:
+            raise ValidationError(f"{install.host} has no hook layer")
+        hook = spec.hook_writer()
+        if install.hooks and not _hook_available(hook, host_install):
+            raise LauncherUnavailableError(
+                f"{install.host} launcher is unavailable for hook installation"
+            )
 
     def persist() -> None:
         with _settings_lock(home):
@@ -1116,15 +1136,7 @@ def step_hosts(
                 )
             checkpoint(pending)
             pending = []
-        hook_replacements = tuple(
-            item for item in replacements if item.layer == "hook"
-        )
-        if (install.hooks or hook_replacements) and not spec.native_hooks:
-            if spec.hook_writer is None:
-                raise ValidationError(f"{install.host} has no hook layer")
-            hook = spec.hook_writer()
-            if install.hooks and not hook.available():
-                raise ValidationError(f"{install.host} hook is not available")
+        if hook is not None:
             pending = [replace(e, layer="hook") for e in hook.merge(host_install)]
             if not hook.verify(host_install):
                 raise ValidationError(f"{install.host} hook configuration did not verify")
@@ -1438,17 +1450,16 @@ def connect(
         prompt = _egress_text(rows)
         if candidate_hooks and HOSTS[host].hook_writer is not None:
             hook = HOSTS[host].hook_writer()
-            available = getattr(hook, "available", None)
-            if callable(available) and not available():
-                raise ValidationError(f"{host} hook is not available")
-            host_install = HostInstall(
-                install_id=install.install_id,
-                host=host,
-                connector_id=install.connector_id,
+            host_install = replace(
+                _host_install(home, install),
                 project=candidate_project,
                 profile=candidate_profile,
                 edition=candidate_edition,
             )
+            if not _hook_available(hook, host_install):
+                raise LauncherUnavailableError(
+                    f"{host} launcher is unavailable for hook installation"
+                )
             preflight = getattr(hook, "preflight", None)
             if callable(preflight):
                 messages = preflight(host_install)
@@ -1564,6 +1575,8 @@ def connect(
         )
     except Exception as exc:  # noqa: BLE001 - reported as "incomplete, retry"
         issue = exc.code if isinstance(exc, (BridgeCheckError, ProjectSpaceDenied)) else ""
+        if isinstance(exc, LauncherUnavailableError):
+            issue = exc.code
         if isinstance(exc, SkillConfigConflict):
             issue = "skill_config_conflict"
         elif isinstance(exc, HostConfigConflict):
@@ -1870,11 +1883,11 @@ def _set_hooks_locked(home, install, enabled, confirm):
         if install.worker_scoped and not generation:
             raise _WorkerStopped("the Swarm Worker is no longer accepting hooks")
         if enabled:
-            available = getattr(writer, "available", None)
-            if callable(available) and not available():
+            if not _hook_available(writer, host_install):
                 return ConnectResult(
                     install_id=install_id, state="incomplete",
-                    message=f"{install.host} hook is not available",
+                    message=f"{install.host} launcher is unavailable for hook installation",
+                    issue=LauncherUnavailableError.code,
                 )
             preflight = getattr(writer, "preflight", None)
             messages = preflight(host_install) if callable(preflight) else []
@@ -1974,6 +1987,21 @@ def _retired_install_ids(
     return tuple(collected)
 
 
+def _install_launcher_override(home: MemoryHome, ref: InstanceRef) -> str:
+    spec = HOSTS.get(ref.kind)
+    if spec is None or not spec.launcher_names:
+        return ""
+    from jiuwen_memory_entry.local.hosts.discovery import validated_launcher
+    from jiuwen_memory_entry.local.scan import instance_key, load_scan_grant
+
+    raw = load_scan_grant(home).launcher_overrides.get(
+        instance_key(ref.kind, asdict(ref)), ""
+    )
+    if not raw:
+        return ""
+    return str(validated_launcher(ref.kind, raw) or raw)
+
+
 def _host_install(home: MemoryHome, install: Installation, *, http_url: str = "") -> HostInstall:
     """Build the launch settings for this installation's interpreter and data directory."""
     # A temporary bridge must use the same release and exit protocol as its service.
@@ -1990,6 +2018,7 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     previous_ids = _retired_install_ids(
         entry.get("value") for entry in install.entries if entry.get("layer") == "mcp"
     )
+    launcher_override = _install_launcher_override(home, ref)
     return HostInstall(
         install_id=install.install_id,
         host=install.host,
@@ -1999,6 +2028,7 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         previous_interpreter=previous_interpreter,
         memory_home=str(home.root.resolve()),
         http_url=http_url,
+        launcher_override=launcher_override,
         previous_install_id=previous_ids[0] if previous_ids else "",
         previous_install_ids=previous_ids,
         profile=install.profile or (ref.profile if ref.profile != "default" else ""),

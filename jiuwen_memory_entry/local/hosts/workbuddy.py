@@ -479,7 +479,7 @@ class WorkBuddyHookWriter:
     requires_plugin = True
 
     @staticmethod
-    def available() -> bool:
+    def available(install: HostInstall | None = None) -> bool:
         return False
 
     @staticmethod

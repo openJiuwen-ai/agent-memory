@@ -66,6 +66,7 @@ class HostInstall:
     project_root: str = ""
     memory_home: str = ""
     http_url: str = ""
+    launcher_override: str = ""
     previous_install_id: str = ""
     previous_install_ids: tuple[str, ...] = ()
     replacements: tuple[ReplacementItem, ...] = ()
@@ -229,6 +230,12 @@ class HostConfigConflict(ValueError):
     """A named host entry already belongs to the user or has been edited."""
 
     code = "host_config_conflict"
+
+
+class LauncherUnavailableError(RuntimeError):
+    """A host operation needs a local executable that could not be resolved."""
+
+    code = "launcher_unavailable"
 
 
 class LegacyHostConfigConflict(HostConfigConflict):
@@ -412,7 +419,7 @@ class HookWriter(HostWriter, Protocol):
 
     requires_plugin: bool
 
-    def available(self) -> bool:
+    def available(self, install: HostInstall | None = None) -> bool:
         ...
 
     def preflight(self, install: HostInstall) -> list[str]:
