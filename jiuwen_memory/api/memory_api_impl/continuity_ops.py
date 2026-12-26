@@ -21,6 +21,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.loop_runner import run_coro_sync
+from jiuwen_memory.common.security.request_context import new_request_context
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
 from jiuwen_memory.common.type_def import MemoryUnit, Modality, Scope
 from jiuwen_memory.common.type_def.continuity import (
@@ -44,6 +45,20 @@ from .local_support import (
 )
 
 logger = get_logger(__name__)
+
+_TASK_CONNECTOR_ATTRIBUTE = "continuity.task_connector"
+
+
+def bind_continuity_connector(
+    security: RequestSecurityContext, connector_id: str,
+) -> RequestSecurityContext:
+    """Attach an installation already resolved from trusted request authentication."""
+    if not security.has_valid_origin() or security.auth.delegation_id or not connector_id:
+        raise PermissionDeniedError("continuity_task_write")
+    return new_request_context(
+        security.auth, surface=security.surface, peer=security.peer, request_id=security.request_id,
+        attributes={**security.attributes, _TASK_CONNECTOR_ATTRIBUTE: connector_id},
+    )
 
 
 @cache
@@ -178,7 +193,7 @@ class _ContinuityConnectorPolicy:
             raise PermissionDeniedError("continuity_task_write")
 
     def actor_connector(self, connector_id: str) -> None:
-        """Participant new bind: the caller's single enabled project connector."""
+        """Participant new bind: the caller's verified enabled project connector."""
         try:
             resolved = self._resolve_actor_connector()
         except ValidationError as exc:
@@ -194,6 +209,14 @@ class _ContinuityConnectorPolicy:
 
 
 class ContinuityOpsMixin:
+    def continuity_connectors_snapshot(self) -> dict:
+        """Return configured connector records for trusted runtime synchronization."""
+        return dict(self._continuity_connectors or {})
+
+    def replace_continuity_connectors(self, connectors: dict) -> None:
+        """Replace runtime connector records assembled from the current server."""
+        self._continuity_connectors = dict(connectors)
+
     def _source_available(self, scope, connector) -> bool:
         """A marked source is available only when continuity can verify its governance."""
         if not connector:
@@ -496,7 +519,9 @@ class ContinuityOpsMixin:
             connectors=self._continuity_connectors,
             scope=scope,
             actor=asdict(security.auth.actor),
-            resolve_actor_connector=lambda: self._connector_for_actor(scope, security),
+            resolve_actor_connector=lambda: self._connector_for_actor(
+                scope, security, connector_id=security.attributes.get(_TASK_CONNECTOR_ATTRIBUTE),
+            ),
         )
 
     @staticmethod
@@ -511,15 +536,22 @@ class ContinuityOpsMixin:
             return
         self._authorize(security, scope, Action.MANAGE_SPACE, "continuity_relation")
 
-    def _connector_for_actor(self, scope: Scope, security) -> str:
+    def _connector_for_actor(
+        self, scope: Scope, security, *, connector_id: str | None = None,
+    ) -> str:
         """The connector that submitted this request ("" when the caller is not one).
 
-        Only enabled connectors that cover the current project count; if the same actor is
-        behind several of them the attribution is ambiguous and we refuse to guess.
+        An authenticated installation narrows the candidates. Otherwise matching must
+        be unique. Only enabled connectors for this actor and project count.
         """
         actor = asdict(security.auth.actor)
         matches = []
-        for name, configured in (self._continuity_connectors or {}).items():
+        connectors = self._continuity_connectors or {}
+        candidates = (
+            connectors.items() if connector_id is None
+            else ((connector_id, connectors.get(connector_id, {})),)
+        )
+        for name, configured in candidates:
             if configured.get("actor") != actor:
                 continue
             if not configured.get("enabled", True):

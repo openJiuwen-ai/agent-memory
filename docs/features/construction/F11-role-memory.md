@@ -1082,7 +1082,7 @@ sequenceDiagram
 
 1. 调用方传入项目 Scope 和 `TaskRequest`。`get` / `find` 只需项目 READ，`create` / `bind` / `unbind` / `attach` / `close` 需要项目 WRITE。
 2. 修改既有任务时，API 先通过 `task_owner` 取回创建负责人。owner 可管理元数据、背景和绑定；非创建者的 bind 只允许使用认证主体自己的启用 connector，unbind 只能作用于自己的绑定；bind/unbind/close 均不得夹带元数据或背景。close 还允许持有该任务有效自身绑定（`binding_id`）的参与 Agent 执行。
-3. `bind` 额外校验 `connector_id` 在 `globals.continuity_connectors` 中、已启用、属于本组织，且其 `projects` 包含当前空间。非 owner 的 `connector_id` 还必须唯一对应当前认证主体。绑定只说明"这个产品的这个会话参与该任务"，不授予任何读取权。
+3. `bind` 额外校验连接器已登记、已启用、属于本组织且覆盖当前空间。非 owner 优先使用可信入口按认证安装绑定的连接器；没有安装上下文时，仍要求认证主体只匹配一个可用连接器。绑定只说明该产品会话参与此任务，不授予读取权。
 4. 请求带 `background`（挂背景引用）时，服务逐个点读这些 `MemoryRef`：调用者必须有读取权、内容摘要必须一致、记忆未被删除，否则整个请求失败，不会挂上读不到的引用。
 5. Registry 在单写锁内读出任务记录，依次核对：`request_id` 是否已处理过（处理过且内容一致则原样返回上次结果，标 `replayed=true`；内容不同则冲突），`expected_revision` 是否等于当前修订号（不等则冲突，调用方须先 `get` 再重试）。
 6. 核对通过后应用变更、修订号加 1、写入本次 `request_id` 的回执，整条任务记录一次原子写回，不存在"变更写了、回执没写"的中间状态。
@@ -1666,7 +1666,7 @@ Windows 持久 Registry 使用非阻塞 msvcrt 字节锁，POSIX 沿用 flock，
 
 工具 schema 由公开 DTO 反射生成（`jiuwen_memory_adapter/continuity/__init__.py` 的 `tool_schemas`），嵌套字段完整保留；duty 不做枚举限制，以便使用配置新增的策略。宿主无法表达所需 schema 时由适配器显式转换并测试，不静默丢弃职责或路径。Agent 不需要掌握全部边类型，关系策略由服务端维护。
 
-**当前实现**：适配器工具按档位生成：两档都有 `agent_memory_continuity_task`、`agent_memory_continuity_recover`，角色档另有 `agent_memory_continuity_relation`，治理工具默认不暴露。通用 MCP 桥（`continuity/mcp.py`）在**本机模式**下用 `tool_schemas(include_io=True)` 额外提供 `agent_memory_add` / `agent_memory_search`，并把 `/v1/add` 的顶层数组与 409 `WriteIncompleteError` 的 `operation_id` / `status` / `refs` / `retry_action` 原样透传；显式远程模式仍只注册 `tool_schemas()` 生成的接续工具，工具与行为不变。JiuwenSwarm SDK 接续仍只用 `tool_schemas()`；其普通场景工具里的 `agent_memory_search` 不带接续参数。设计见[本机记忆服务](F17-local-memory-service.md) D10。内核 MCP 不注册来源治理工具，但仍静态注册 `memory_continuity_relation`（12.2）。
+**当前实现**：适配器工具按档位生成：两档都有 `agent_memory_continuity_task`、`agent_memory_continuity_recover`，角色档另有 `agent_memory_continuity_relation`，治理工具默认不暴露。显式远程模式仍只注册 `tool_schemas()` 生成的这组接续工具，工具与行为不变；JiuwenSwarm SDK 接续仍只用 `tool_schemas()`，其普通场景工具里的 `agent_memory_search` 不带接续参数。通用 MCP 桥（`continuity/mcp.py`）的**本机模式**与独立 HTTP Portal 模式共用五个核心工具名 `memory_add` / `memory_search` / `task_add` / `task_search` / `task_manage`，不注册 `agent_memory_continuity_relation` 与 `agent_memory_continuity_recover`，并把服务端明确拒绝转成 MCP tool error、保留 409 的 `operation_id` / `status` / `refs` / `retry_action` 回执；详见[本机记忆服务](F17-local-memory-service.md) D10 与 S11。内核 MCP 不注册来源治理工具，但仍静态注册 `memory_continuity_relation`（12.2）。
 
 ### 7.4 G0 接入验收清单
 

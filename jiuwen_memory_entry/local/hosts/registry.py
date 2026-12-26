@@ -10,13 +10,14 @@ import sysconfig
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from jiuwen_memory.api import Scope
 from jiuwen_memory_entry.local.hosts import (
     CAPABILITIES,
     HookWriter,
     HostCapabilities,
+    HostInstall,
     HostWriter,
     RetiredCleanupWriter,
     TakeoverWriter,
@@ -25,6 +26,18 @@ from jiuwen_memory_entry.local.scan import PathView, ProbeResult
 
 if TYPE_CHECKING:
     from jiuwen_memory_entry.local.hooks import HookScene
+    from jiuwen_memory_entry.local.install import Installation
+
+
+class HookRefresher(Protocol):
+    """Host-owned hook refresh and verification capability."""
+
+    def __call__(
+        self,
+        install: Installation,
+        host_install: HostInstall,
+        known_install_ids: frozenset[str],
+    ) -> tuple[str, str]: ...
 
 _CODEX_MARKERS = ("config.toml", "auth.json", "sessions", "memories")
 _HERMES_MARKERS = ("memories", "config.yaml", "state.db")
@@ -77,6 +90,7 @@ class HostSpec:
     collective_memory: bool = False
     hook_scene: Callable[[], HookScene] | None = None
     document_pipelines: Callable[[dict], dict] | None = None
+    hook_refresher: HookRefresher | None = None
 
     def install_actor(self, install_id: str, org: str) -> Scope:
         """Keep distinct installations from inheriting each other's identity."""
@@ -592,11 +606,13 @@ def _build_specs() -> dict[str, HostSpec]:
         CodexHookWriter,
         CodexMcpWriter,
     )
+    from jiuwen_memory_entry.local.hosts.codex import refresh_hook as refresh_codex_hook
     from jiuwen_memory_entry.local.hosts.dsh import PROFILES, DshHookWriter, DshMcpWriter
     from jiuwen_memory_entry.local.hosts.hermes import (
         HermesHookWriter,
         HermesMcpWriter,
     )
+    from jiuwen_memory_entry.local.hosts.hermes import refresh_hook as refresh_hermes_hook
     from jiuwen_memory_entry.local.hosts.jiuwenswarm import JiuwenSwarmWriter
     from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
     from jiuwen_memory_entry.local.hosts.workbuddy import (
@@ -609,6 +625,7 @@ def _build_specs() -> dict[str, HostSpec]:
             "codex", CAPABILITIES["codex"], CodexMcpWriter, CodexHookWriter,
             skill_writer=MemorySkillWriter, default_hooks=True,
             instance=_codex_instance, probe=_probe_codex,
+            hook_refresher=refresh_codex_hook,
         ),
         "dsh": HostSpec(
             "dsh", CAPABILITIES["dsh"], DshMcpWriter, DshHookWriter,
@@ -619,7 +636,7 @@ def _build_specs() -> dict[str, HostSpec]:
         "hermes": HostSpec(
             "hermes", CAPABILITIES["hermes"], HermesMcpWriter, HermesHookWriter,
             skill_writer=MemorySkillWriter, instance=_hermes_instance, probe=_probe_hermes,
-            variants=("default",),
+            variants=("default",), hook_refresher=refresh_hermes_hook,
         ),
         "workbuddy": HostSpec(
             "workbuddy", CAPABILITIES["workbuddy"], WorkBuddyMcpWriter,

@@ -78,8 +78,12 @@ from jiuwen_memory_entry.local.scan import (
 )
 
 logger = logging.getLogger(__name__)
-_WORKER_ACTIONS = {"scan", "sources", "enable", "connect", "verify", "disconnect"}
-_ACTIONS = (_WORKER_ACTIONS - {"sources"}) | {"status", "disable", "retry_swarm", "set_restore"}
+_WORKER_ACTIONS = {
+    "scan", "sources", "enable", "connect", "verify", "disconnect", "refresh",
+}
+_ACTIONS = (_WORKER_ACTIONS - {"sources", "refresh"}) | {
+    "status", "disable", "retry_swarm", "set_restore",
+}
 _OWNER = "portal-operator"
 _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 # A single connection can include a service reload and MCP handshake.
@@ -358,6 +362,23 @@ def run_action(
     """Only the worker mutates host configuration or applies saved host environment variables."""
     grant = load_scan_grant(home)
     apply_host_homes(grant)
+    if action == "refresh":
+        from jiuwen_memory_entry.local.host_refresh import refresh_installed_hosts
+
+        results = refresh_installed_hosts(
+            home, http_url=http.url if http is not None else "",
+        )
+        issues = []
+        for result in results:
+            reportable = result.status in {"blocked", "failed", "unchecked"}
+            if result.status == "skipped" and result.reason:
+                reportable = True
+            if reportable:
+                message = (
+                    f"host_refresh:{result.host}:{result.status}:{result.reason}".rstrip(":")
+                )
+                issues.append(message)
+        return {"snapshot": read_snapshot(home), "issues": issues}
     if action == "sources":
         try:
             operator_homes = json.loads(
@@ -483,6 +504,7 @@ class PortalAgentConnections:
         self._confirmation: dict | None = None
         self._scan_stop = threading.Event()
         self._scan_thread: threading.Thread | None = None
+        self._host_refresh_thread: threading.Thread | None = None
 
     @property
     def busy(self):
@@ -513,6 +535,74 @@ class PortalAgentConnections:
         self._scan_stop.set()
         if self._scan_thread is not None:
             self._scan_thread.join(timeout=5)
+
+    def start_host_refresh(self) -> None:
+        """Refresh managed integrations once without occupying connection operations."""
+        if self._host_refresh_thread is not None and self._host_refresh_thread.is_alive():
+            return
+        if not any(install.state == STATE_CONNECTED for install in _installs(self.home)):
+            return
+        try:
+            env = self._env()
+        except OperatorHomesError:
+            with self._lock:
+                self._issues = list(dict.fromkeys([
+                    *self._issues, "operator_homes_unavailable",
+                ]))
+            return
+        transport = [] if self.http is None else [
+            str(self.http.port), json.dumps(asdict(self.http.owner)), self.http.host,
+        ]
+        run = self._child_runner or subprocess.run
+
+        def refresh():
+            issues = ["host_refresh_failed"]
+            try:
+                with (
+                    tempfile.TemporaryFile() as output_file,
+                    tempfile.TemporaryFile() as errors,
+                ):
+                    completed = run(
+                        [
+                            sys.executable, "-m", "jiuwen_memory_entry.local.portal_agents",
+                            str(self.home.root), "refresh", "", *transport,
+                        ],
+                        stdin=subprocess.DEVNULL, stdout=output_file, stderr=errors, env=env,
+                        check=True, timeout=_WORKER_TIMEOUT,
+                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    )
+                    output_file.seek(0)
+                    output = json.load(output_file)
+                    if not isinstance(output, dict) or not isinstance(output.get("issues"), list):
+                        raise ValueError("invalid host refresh response")
+                    issues = output["issues"]
+                    if issues:
+                        detail = read_process_stderr(errors)
+                        if detail:
+                            logger.warning("Host refresh reported issues, stderr=%s", detail)
+                if completed.returncode:
+                    logger.warning("Host refresh worker exited with code %s", completed.returncode)
+            except subprocess.TimeoutExpired:
+                issues = ["host_refresh_timeout"]
+                logger.warning("Host refresh worker timed out")
+            except OSError as exc:
+                logger.warning("Host refresh worker failed (%s)", type(exc).__name__)
+            except (subprocess.CalledProcessError, ValueError) as exc:
+                logger.warning("Host refresh worker failed (%s)", type(exc).__name__)
+            finally:
+                if issues:
+                    with self._lock:
+                        self._issues = list(dict.fromkeys([*self._issues, *issues]))
+
+        self._host_refresh_thread = threading.Thread(
+            target=refresh, name="host-refresh", daemon=True,
+        )
+        self._host_refresh_thread.start()
+
+    def stop_host_refresh(self) -> None:
+        if self._host_refresh_thread is not None:
+            self._host_refresh_thread.join(timeout=5)
+            self._host_refresh_thread = None
 
     def scan_tick(self, now: float) -> bool:
         """Start a due scan through the same worker as a browser operation."""

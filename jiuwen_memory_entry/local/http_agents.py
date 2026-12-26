@@ -92,7 +92,7 @@ class HttpAgentTarget:
         return home.root / "agent-tokens.db"
 
     def authenticate_installation(self, home: MemoryHome, credentials, *, check_only=False):
-        """Return the authenticated identity and the host recorded for its installation."""
+        """Return the authenticated identity and the host and ID of its installation."""
         db = self._db(home)
         if db.is_file():
             tokens = LocalTokenStore(str(db))
@@ -103,7 +103,7 @@ class HttpAgentTarget:
                     if install_id is not None:
                         install = _load_install(home, install_id)
                         if install and (check_only or install.state == STATE_CONNECTED):
-                            return auth, install.host
+                            return auth, install.host, install.install_id
             finally:
                 tokens.close()
         raise AuthenticationError("Agent installation credential is invalid")

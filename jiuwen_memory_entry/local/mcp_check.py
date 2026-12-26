@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import tempfile
@@ -38,8 +40,31 @@ def _has_error(error: Exception, kind: type[Exception]) -> bool:
     return isinstance(error, kind)
 
 
-def check_bridge(install: HostInstall, directory: Path) -> None:
-    """Verify that the configured bridge starts and exposes the memory tools."""
+def expected_contract(install: HostInstall) -> dict[str, dict]:
+    from jiuwen_memory_adapter.continuity.mcp import schemas_for
+
+    schemas = (
+        schemas_for("portal_http")
+        if install.http_url
+        else schemas_for("local", local_scope={"org": "", "space": ""})
+    )
+    return {schema["name"]: schema["parameters"] for schema in schemas}
+
+
+def expected_contract_digest(install: HostInstall) -> str:
+    """Hash the current model-visible tool names and input schemas for one mode."""
+    return _contract_digest(expected_contract(install))
+
+
+def _contract_digest(contract: dict[str, dict]) -> str:
+    encoded = json.dumps(
+        contract, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def check_bridge(install: HostInstall, directory: Path) -> str:
+    """Verify the configured bridge and return its model-visible contract digest."""
     # Keep status and scan usable when upgrading an existing environment without the SDK.
     try:
         from mcp import ClientSession, StdioServerParameters
@@ -66,14 +91,18 @@ def check_bridge(install: HostInstall, directory: Path) -> None:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     listed = await session.list_tools()
-                    return {"agent_memory_add", "agent_memory_search"} <= {
-                        tool.name for tool in listed.tools
+                    observed = {
+                        tool.name: tool.inputSchema for tool in listed.tools
                     }
+                    if observed != expected_contract(install):
+                        return ""
+                    return _contract_digest(observed)
 
     with tempfile.TemporaryFile() as stderr:
         try:
-            if asyncio.run(handshake(stderr)):
-                return
+            digest = asyncio.run(handshake(stderr))
+            if digest:
+                return digest
         except Exception as exc:
             detail = read_process_stderr(stderr)
             if _has_error(exc, TimeoutError):

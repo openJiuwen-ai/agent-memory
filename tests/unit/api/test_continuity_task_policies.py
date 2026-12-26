@@ -5,9 +5,17 @@ cover the off state (existing deployments unchanged), the on state, and the WRIT
 boundary that neither policy relaxes.
 """
 
+from copy import deepcopy
+
 import pytest
 
-from jiuwen_memory.api import ContinuityWrite, Scope, TaskRequest, assemble_runtime
+from jiuwen_memory.api import (
+    ContinuityWrite,
+    Scope,
+    TaskRequest,
+    assemble_runtime,
+    bind_continuity_connector,
+)
 from jiuwen_memory.common.errors import PermissionDeniedError
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.security.space_roles import SpaceContentRole, SpaceGovernanceRole
@@ -43,7 +51,7 @@ def _security(actor, role=Role.USER):
     return internal_context(ScopedAuthenticator(actor, role=role))
 
 
-def _config(*, self_bind=False, admin_manage_tasks=False):
+def _config(*, self_bind=False, admin_manage_tasks=False, connectors=None):
     return Config.from_dict(
         {
             "engine": {
@@ -82,7 +90,7 @@ def _config(*, self_bind=False, admin_manage_tasks=False):
                     },
                 }
             },
-            "globals": {"continuity_connectors": CONNECTORS},
+            "globals": {"continuity_connectors": CONNECTORS if connectors is None else connectors},
         }
     )
 
@@ -175,6 +183,26 @@ def test_self_bind_rejects_other_connector(runtime_factory):
     task = _task(api, _security(OWNER))
     with pytest.raises(PermissionDeniedError):
         _bind(api, _security(SWARM), task, "hermes")
+
+
+def test_self_bind_uses_authenticated_installation_when_actor_has_two(runtime_factory):
+    connectors = deepcopy(CONNECTORS)
+    connectors["second-install"] = deepcopy(connectors["jiuwenswarm"])
+    api = _bootstrap(runtime_factory(self_bind=True, connectors=connectors))
+    _member(api, SWARM)
+    task = _task(api, _security(OWNER))
+    caller = _security(SWARM)
+
+    with pytest.raises(PermissionDeniedError):
+        _bind(api, caller, task, "jiuwenswarm")
+    installed = bind_continuity_connector(caller, "jiuwenswarm")
+    with pytest.raises(PermissionDeniedError):
+        _bind(api, installed, task, "second-install")
+
+    bound = _bind(api, installed, task, "jiuwenswarm")
+    binding, = bound["task"]["bindings"]
+    assert binding["connector_id"] == "jiuwenswarm"
+    assert binding["active"] is True
 
 
 def test_self_unbind_only_own_binding(runtime_factory):

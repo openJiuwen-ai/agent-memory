@@ -54,6 +54,8 @@ class ContinuityClient:
             if self._local_mcp and verb == "add":
                 if payload.keys() == {"content", "scope", "system_metadata"}:
                     options["headers"] = {"X-Jiuwen-Local-MCP": "add"}
+            if self._local_mcp and verb == "continuity_task":
+                options["headers"] = {"X-Jiuwen-Local-MCP": "continuity_task"}
             endpoint = urljoin(f"{self._prefix}/", verb)
             response = self._http.post(endpoint, json=payload, **options)
             if response.status_code >= 400:
@@ -72,15 +74,15 @@ class ContinuityClient:
 
 
 class _LocalAgentClient(ContinuityClient):
-    """Opt in only for the installed bridge's ordinary, fixed-scope add."""
+    """Mark requests that need the Local service's installed-bridge context."""
 
     _local_mcp = True
 
 
 class PortalAgentClient(ContinuityClient):
-    """The personal memory operations exposed by an HTTP Portal to installed clients."""
+    """The core memory and task operations exposed by an HTTP Portal to installed clients."""
 
-    _verbs = frozenset({"status", "add", "search"})
+    _verbs = frozenset({"status", "add", "search", "continuity_task"})
     _prefix = ""
 
     def verify(self) -> None:

@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Limit browser credentials to the Portal's subset of the existing HTTP API."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from jiuwen_memory.api import (
     MD_TITLE_KEY,
@@ -19,6 +19,7 @@ from jiuwen_memory.api import (
     UnsupportedCapabilityError,
     UpdateMode,
     ValidationError,
+    bind_continuity_connector,
     new_request_context,
     read_personal_record,
     read_shared_project_record,
@@ -327,21 +328,135 @@ def _with_personal_space(payload, write_scope):
     return updated
 
 
-def invoke_agent_mcp(api, verb, payload, security, *, source_app: str, write_scope=None):
-    """Limit installed HTTP clients to the owner's personal memory operations."""
+def _agent_task_view(api, scope, task_id, security):
+    return invoke_api(api, "continuity_task", {
+        "scope": asdict(scope),
+        "request": {"operation": "get", "task_id": task_id},
+    }, security)
+
+
+def _binding_matches(
+    item: object, *, binding_id: str, connector_id: str, require_active: bool,
+) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("binding_id") != binding_id:
+        return False
+    if item.get("connector_id") != connector_id:
+        return False
+    return not require_active or item.get("active") is True
+
+
+def _require_agent_binding(api, scope, security, install_id, task_id, binding_id, *, active):
+    view = _agent_task_view(api, scope, task_id, security)
+    bindings = view.get("bindings") if isinstance(view, dict) else None
+    if not isinstance(bindings, list):
+        raise PermissionDeniedError(message="Agent task binding lookup failed")
+    owned = []
+    for item in bindings:
+        if _binding_matches(
+            item, binding_id=binding_id, connector_id=install_id, require_active=active,
+        ):
+            owned.append(item)
+    if not install_id or not owned:
+        raise PermissionDeniedError(message="Agent does not own this task binding")
+
+
+def invoke_agent_task_manage(api, scope, security, install_id, payload):
+    """Validate task arguments and supply the authenticated installation."""
+    from jiuwen_memory_adapter.continuity.mcp import _core_tool_call
+
+    try:
+        _, normalized = _core_tool_call("task_manage", payload)
+    except ValueError as exc:
+        raise ValidationError("invalid Agent task request") from exc
+    security = bind_continuity_connector(security, install_id)
+    request = normalized["request"]
+    operation = request.get("operation")
+    if operation == "bind" or (operation == "find" and request.get("context_id")):
+        request["connector_id"] = install_id
+    if operation in {"unbind", "close"}:
+        _require_agent_binding(
+            api, scope, security, install_id,
+            request.get("task_id", ""), request.get("binding_id", ""),
+            active=operation == "close",
+        )
+    return invoke_api(api, "continuity_task", {
+        "request": request, "scope": asdict(scope),
+    }, security)
+
+
+def _task_add_payload(payload):
+    """Restore the public task_add arguments from the bridge's add payload."""
+    from jiuwen_memory_adapter.continuity.mcp import _core_tool_call
+
+    continuity = payload.get("continuity")
+    if set(payload) != {"content", "continuity"} or not isinstance(continuity, dict):
+        raise ValidationError("invalid Portal Agent request")
+    if set(continuity) != {"task_id", "binding_id", "event_id"}:
+        raise ValidationError("invalid Portal Agent request")
+    _, normalized = _core_tool_call(
+        "task_add", {"content": payload["content"], **continuity},
+    )
+    return normalized
+
+
+def invoke_agent_mcp(
+    api, verb, payload, security, *, source_app: str, write_scope=None,
+    task_scope=None, install_id: str = "",
+):
+    """Apply the five core Agent tools using this installation's trusted context."""
+    from jiuwen_memory_adapter.continuity.mcp import _core_tool_call
+
     if verb == "status" and payload == {}:
         return {"status": "ok"}
-    if verb == "add" and isinstance(payload, dict) and payload.keys() == {"content"}:
+    if not isinstance(payload, dict):
+        raise ValidationError("invalid Portal Agent request")
+    if verb == "continuity_task":
+        if task_scope is None:
+            raise PermissionDeniedError(message="Agent task requires http.portal_task_space")
+        return invoke_agent_task_manage(api, task_scope, security, install_id, payload)
+    try:
+        if verb == "add":
+            if "continuity" in payload:
+                name, payload = "task_add", _task_add_payload(payload)
+            else:
+                name = "memory_add"
+                _, payload = _core_tool_call(name, payload)
+        elif verb == "search":
+            name = "task_search" if "task_id" in payload else "memory_search"
+            _, payload = _core_tool_call(name, payload)
+        else:
+            raise ValidationError("invalid Portal Agent request")
+    except ValueError as exc:
+        raise ValidationError("invalid Portal Agent request") from exc
+
+    if name == "memory_add":
         return invoke_browser_api(
             api, "add", {**payload, "scope": {}}, security=bind_document_write(security, "agent"),
             source_app=source_app, write_scope=write_scope,
         )
-    if verb == "search" and isinstance(payload, dict) and payload.keys() == {"query"}:
+    if name == "memory_search":
         return invoke_browser_api(
             api, "search", {**payload, "context": {"extensions": {"personal": {}}}},
             security=security, write_scope=write_scope,
         )
-    raise ValidationError("invalid Portal Agent request")
+    if task_scope is None:
+        raise PermissionDeniedError(message="Agent task requires http.portal_task_space")
+    scope = task_scope
+    if name == "task_add":
+        continuity = payload["continuity"]
+        _require_agent_binding(
+            api, scope, security, install_id,
+            continuity["task_id"], continuity["binding_id"], active=True,
+        )
+        task_payload = {**payload, "scope": asdict(scope)}
+        if source_app:
+            task_payload["system_metadata"] = {"source_app": source_app}
+        return invoke_api(api, "add", task_payload, security)
+    return invoke_api(api, "search", {
+        **payload, "context": {"scope": asdict(scope)},
+    }, security)
 
 
 def _dreaming_job_view(api, job, security, write_scope) -> dict:

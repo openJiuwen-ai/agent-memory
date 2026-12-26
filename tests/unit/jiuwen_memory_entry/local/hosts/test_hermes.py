@@ -529,3 +529,77 @@ def test_internal_plugin_restore_failure_retains_old_bytes(tmp_path, monkeypatch
     assert any(
         ".jiuwen-memory-plugin-" in note for note in getattr(caught.value, "__notes__", ())
     )
+
+
+def test_hook_refresh_replaces_only_an_unchanged_managed_plugin(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = 1", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path / "hermes"))
+    install = HostInstall("i", "hermes", "i", "p", profile="work")
+    HermesHookWriter.merge(install)
+    plugin = tmp_path / "hermes/plugins/jiuwen_memory/provider.py"
+
+    (source / "provider.py").write_text("version = 2", encoding="utf-8")
+    assert HermesHookWriter.refresh(install, frozenset({"i"})) == ("updated", "")
+    assert plugin.read_text(encoding="utf-8") == "version = 2"
+    plugin.write_text("edited", encoding="utf-8")
+
+    assert HermesHookWriter.refresh(install, frozenset({"i"})) == (
+        "blocked", "hook was modified",
+    )
+    assert plugin.read_text(encoding="utf-8") == "edited"
+
+
+def test_hook_refresh_keeps_a_plugin_shared_with_another_service(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = 1", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    base = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(base))
+    install = HostInstall("i", "hermes", "i", "p", profile="work")
+    HermesHookWriter.merge(install)
+    other = base / "profiles/life/config.yaml"
+    other.parent.mkdir(parents=True)
+    other.write_text(
+        yaml.safe_dump({"memory": {"provider": "jiuwen_memory", "install_id": "foreign"}}),
+        encoding="utf-8",
+    )
+    (source / "provider.py").write_text("version = 2", encoding="utf-8")
+
+    assert HermesHookWriter.refresh(install, frozenset({"i"})) == (
+        "blocked", "hook is shared with another service",
+    )
+    plugin = base / "plugins/jiuwen_memory/provider.py"
+    assert plugin.read_text(encoding="utf-8") == "version = 1"
+
+
+def test_hook_refresh_keeps_a_plugin_when_profile_ownership_is_unknown(
+    tmp_path, monkeypatch,
+):
+    from jiuwen_memory_entry.local.hosts import hermes
+
+    source = tmp_path / "package"
+    source.mkdir()
+    (source / "provider.py").write_text("version = 1", encoding="utf-8")
+    monkeypatch.setattr(hermes, "_plugin_source", lambda: source)
+    base = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(base))
+    install = HostInstall("i", "hermes", "i", "p", profile="work")
+    HermesHookWriter.merge(install)
+    other = base / "profiles/life/config.yaml"
+    other.parent.mkdir(parents=True)
+    other.write_text("memory: [unterminated\n", encoding="utf-8")
+    (source / "provider.py").write_text("version = 2", encoding="utf-8")
+
+    assert HermesHookWriter.refresh(install, frozenset({"i"})) == (
+        "blocked", "hook ownership is unknown",
+    )
+    plugin = base / "plugins/jiuwen_memory/provider.py"
+    assert plugin.read_text(encoding="utf-8") == "version = 1"
