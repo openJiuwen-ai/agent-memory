@@ -96,7 +96,7 @@ HTTP Portal 支持手动及自动接入和 MCP 记忆读写。通过 `jiuwen-mem
 
 #### 导入 WorkBuddy 已有记忆
 
-在固定个人 HTTP Portal 或已绑定目标安装的本机 Operator Portal 中，进入「Agent 接入」，找到已接入的 WorkBuddy，点击「导入历史记忆」。在「导入已有记忆」下展开「选择导入内容」，可以分别勾选以下类型。
+在固定个人 HTTP Portal 或已绑定项目的本机 Operator Portal 中，进入「Agent 接入」，找到 WorkBuddy，点击「导入历史记忆」。在「导入已有记忆」下展开「选择导入内容」，可以分别勾选以下类型。
 
 - **长期事实与经验**读取用户目录和已授权项目记忆目录中的 `MEMORY.md`。
 - **用户画像**读取 `USER.md` 中已填写的内容和本地画像缓存的可见正文。空模板、更新时间、版本和原始 JSON 会被过滤。

@@ -37,6 +37,7 @@ from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
+    STATE_DISCONNECTED,
     Installation,
     _load_install,
     covered_instances,
@@ -263,6 +264,37 @@ def operator_binding(home, security, token_db, write_scope=None) -> OperatorBind
     ):
         raise PermissionDeniedError(message="target installation scope is invalid")
     return OperatorBinding(install=install, auth=auth)
+
+
+def operator_import_actor(home, security, token_db, write_scope) -> Scope | None:
+    """Return the project principal represented by a live local Operator session."""
+    from jiuwen_memory.api import LocalTokenStore
+
+    auth = security.auth
+    if auth.auth_method != "local_token" or auth.actor.user != _OWNER:
+        return None
+    if write_scope is None:
+        return None
+    if not write_scope.org or not write_scope.space:
+        return None
+    store = LocalTokenStore(token_db)
+    try:
+        owner = store.install_for_digest(security.auth.credential_id) or ""
+    finally:
+        store.close()
+    if not owner.startswith(f"{_OWNER}:"):
+        return None
+    install_id = owner[len(_OWNER) + 1:]
+    if not _INSTALL_ID.fullmatch(install_id):
+        return None
+    install = _load_install(home, install_id)
+    if (
+        install is None
+        or install.state not in {STATE_CONNECTED, STATE_DISCONNECTED}
+        or (install.actor.org, install.project) != (write_scope.org, write_scope.space)
+    ):
+        return None
+    return install.actor
 
 
 def operator_destination(

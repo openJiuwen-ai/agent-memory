@@ -17,7 +17,6 @@ class SyncGrant:
     roots: tuple[str, ...]
     types: frozenset[str]
     target_space: str
-    visible_snapshot: tuple[str, ...] = ()
     mirror_deletes: bool = False
     interval: int = 0
     revoked: bool = False
@@ -34,7 +33,6 @@ class SyncGrant:
             roots=tuple(str(item) for item in data.get("roots") or ()),
             types=types & TYPES,
             target_space=str(data.get("target_space", "default")),
-            visible_snapshot=tuple(str(item) for item in data.get("visible_snapshot") or ()),
             mirror_deletes=bool(data.get("mirror_deletes", False)),
             interval=int(data.get("interval", 0) or 0),
             revoked=bool(data.get("revoked", False)),
@@ -49,7 +47,6 @@ class SyncGrant:
             "roots": list(self.roots),
             "types": sorted(self.types),
             "target_space": self.target_space,
-            "visible_snapshot": list(self.visible_snapshot),
             "mirror_deletes": self.mirror_deletes,
             "interval": self.interval,
             "revoked": self.revoked,
@@ -59,8 +56,7 @@ class SyncGrant:
 
 def new_grant(
     roots: list[str], *, types: set[str] | None, target_space: str,
-    visible_snapshot: list[str] | None = None, mirror_deletes: bool = False,
-    interval: int = 0,
+    mirror_deletes: bool = False, interval: int = 0,
 ) -> SyncGrant:
     selected = frozenset(types or {"profile", "fact", "daily_log"})
     if not selected <= TYPES:
@@ -71,7 +67,6 @@ def new_grant(
         roots=tuple(str(Path(item).expanduser().resolve()) for item in roots),
         types=selected,
         target_space=target_space,
-        visible_snapshot=tuple(visible_snapshot or ()),
         mirror_deletes=mirror_deletes,
         interval=interval,
     )

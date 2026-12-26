@@ -123,7 +123,7 @@ The HTTP Portal supports both manual and scheduled connections for MCP memory re
 
 #### Import existing WorkBuddy memories
 
-Use a personal HTTP Portal with a fixed write target or a local Operator Portal bound to a connected target installation. Under **Agent connections**, find the connected WorkBuddy client. Select **Import history** and expand **Choose what to import** under **Import existing memories**.
+Use a personal HTTP Portal with a fixed write target or a local Operator Portal bound to a project. Under **Agent connections**, find WorkBuddy. Select **Import history** and expand **Choose what to import** under **Import existing memories**.
 
 - **Long-term facts and experience** reads `MEMORY.md` in the user directory and in authorized project memory directories.
 - **User profile** reads completed entries in `USER.md` and the visible content of cached profiles. It skips empty templates, timestamps, versions and raw JSON.
