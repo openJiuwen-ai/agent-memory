@@ -176,10 +176,14 @@ class VideoResourceService(Protocol):
         """Prepare an authorized managed source before native ingestion."""
         ...
 
-    def record_completion(self, resource_id, scope, units, failed=False) -> None:
+    def record_completion(
+        self, resource_id, scope, units, failed=False, *, error_code=None
+    ) -> None:
         """Persist the known ingestion receipt before scheduling optional archives."""
         ...
 
-    def complete_native(self, resource_id, scope, api, security, units=None, failed=False):
+    def complete_native(
+        self, resource_id, scope, api, security, units=None, failed=False, *, error_code=None
+    ):
         """Reconcile native ingestion and schedule its picture archive."""
         ...

@@ -129,7 +129,7 @@ def test_local_swarm_models_survive_reload_and_use_installed_scope(swarm_home):
     assert "test-video-secret-key" not in swarm_home.service_config.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("stage", ["configuration", "credentials", "pipeline", "models"])
+@pytest.mark.parametrize("stage", ["configuration", "store", "credentials", "pipeline", "models"])
 def test_local_swarm_video_failure_keeps_text_service(swarm_home, monkeypatch, caplog, stage):
     from jiuwen_memory_entry.http_server.__main__ import HttpServer
 
@@ -138,6 +138,13 @@ def test_local_swarm_video_failure_keeps_text_service(swarm_home, monkeypatch, c
 
     if stage == "configuration":
         (swarm_home.data_dir / "video-models.db").write_bytes(b"invalid SQLite database")
+    elif stage == "store":
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("private model detail")
+
+        monkeypatch.setattr(
+            "jiuwen_memory_entry.local.swarm_video.open_instance_overlay", unavailable
+        )
     elif stage == "credentials":
         monkeypatch.setattr("jiuwen_memory_entry.local.swarm_video.VideoModels.startup", fail)
     elif stage == "pipeline":
@@ -195,6 +202,8 @@ def test_operator_video_upload_uses_target_installation(swarm_home, tmp_path, ag
         ))
         path = "portal-videos/resources"
         body = {"name": "sample.mp4", "size": 123}
+        assert browser.call(path, body)[0] == 400
+        _save_video(browser)
         code, result = browser.call(path, body)
         assert code == 201, result
         with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
@@ -214,7 +223,7 @@ def test_multiple_installs_skip_video_with_diagnostic(swarm_home, caplog):
 
 
 def test_embedding_keeps_dependency_options(swarm_home):
-    from jiuwen_memory_entry.local.swarm_video import _configure_embedding
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import _configure_embedding
 
     memory = load_service_settings(swarm_home)["memory_api"]
     memory["embedder"]["default"] = {"target": "openai", "params": {
@@ -313,7 +322,7 @@ def _offline_models(monkeypatch, calls):
     monkeypatch.setattr(OpenAILLM, "chat", chat)
 
 
-def _submit_video(browser, data):
+def _submit_video(browser, data, expected="succeeded"):
     code, resource = browser.call("portal-videos/resources", {
         "name": "sample.mp4", "size": len(data),
     })
@@ -321,8 +330,13 @@ def _submit_video(browser, data):
     path = f"resources/{resource['id']}"
     code, receipt = _video_request(browser, f"{path}/content", data)
     assert code == 200, receipt
+    return path, _parse_video(browser, path, expected)
+
+
+def _parse_video(browser, path, expected):
     code, receipt = browser.call(f"portal-videos/{path}/ingest", {})
     assert code == 202, receipt
+    assert not receipt.get("error"), "retry should not report the previous failure"
     deadline = time.monotonic() + 25
     while True:
         code, detail = _video_request(browser, path)
@@ -331,8 +345,56 @@ def _submit_video(browser, data):
             break
         assert time.monotonic() < deadline, detail
         time.sleep(0.05)
-    assert detail["parse_state"] == "succeeded", detail
-    return path, detail
+    assert detail["parse_state"] == expected, detail
+    return detail
+
+
+@contextmanager
+def _video_project(home):
+    owner = Scope(org="local", user="owner")
+    token = issue_token()
+    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+        store.register("admin", token_digest(token), owner, Role.ADMIN)
+    with serving(home) as server:
+        discovery = live_discovery(home)
+        admin = ServiceClient(discovery, token)
+        project = _create_task_project(home, discovery, admin, owner, "alpha")
+        browser = _browser(home, project.install.install_id)
+        yield server, browser, project, owner, token
+
+
+def test_video_failure_codes_and_retry(swarm_home, tmp_path, monkeypatch):
+    from jiuwen_memory.common.errors import LLMServiceError
+    from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_asr import (
+        OpenAITranscriptionVideoAsr,
+    )
+
+    def reject_audio(*args, **kwargs):
+        raise TimeoutError("private-audio-path?token=secret")
+
+    def reject_video(self, messages, **kwargs):
+        if isinstance(messages[-1].content, list):
+            raise LLMServiceError(401)
+        return chat(self, messages, **kwargs)
+
+    data = _video_sample(tmp_path)
+    _offline_models(monkeypatch, [])
+    chat = OpenAILLM.chat
+    with _video_project(swarm_home) as (_, browser, *_):
+        _save_video(browser)
+        with monkeypatch.context() as failure:
+            failure.setattr(OpenAITranscriptionVideoAsr, "transcribe", reject_audio)
+            path, detail = _submit_video(browser, data, "failed")
+            assert detail["error"] == "video_asr_timeout", detail
+            assert "private-audio-path" not in json.dumps(detail)
+        with monkeypatch.context() as failure:
+            failure.setattr(OpenAILLM, "chat", reject_video)
+            detail = _parse_video(browser, path, "failed")
+            assert detail["error"] == "video_vision_auth", detail
+            code, listing = _video_request(browser, "resources")
+            assert code == 200 and listing["items"][0]["error"] == detail["error"], listing
+        assert _parse_video(browser, path, "succeeded")["error"] is None
 
 
 def test_swarm_local_portal_video_round_trip(swarm_home, tmp_path, monkeypatch):
@@ -340,21 +402,12 @@ def test_swarm_local_portal_video_round_trip(swarm_home, tmp_path, monkeypatch):
     data = _video_sample(tmp_path)
     calls = []
     _offline_models(monkeypatch, calls)
-    owner = Scope(org="local", user="owner")
-    token = issue_token()
-    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
-        store.register("admin", token_digest(token), owner, Role.ADMIN)
-    with serving(home):
-        discovery = live_discovery(home)
-        admin = ServiceClient(discovery, token)
-        project = _create_task_project(home, discovery, admin, owner, "alpha")
-        browser = _browser(home, project.install.install_id)
+    with _video_project(home) as (server, browser, project, owner, token):
         initial = _video_request(browser, "settings")[1]
         assert initial["models"]["embedding"]["provider"] == "hashing"
-        assert _save_video(browser)["requires_restart"]
-    with serving(home) as server:
+        assert initial["video_hot_update"]
+        assert not _save_video(browser)["requires_restart"]
         assert server.api.supports_video_ingest()
-        browser = _browser(home, project.install.install_id)
         path, detail = _submit_video(browser, data)
         assert detail["scope"]["space"] == "alpha"
         assert any("scarlet" in item["content"] for item in detail["memories"])
@@ -400,6 +453,89 @@ def _save_embedding(models, security, **changes):
     return models.save({
         "version": models.read(security)["version"], "models": {"embedding": _embedding(**changes)},
     }, security)
+
+
+def test_swarm_lexical_index_uses_saved_embedding_for_semantic_search(swarm_home, monkeypatch):
+    import yaml
+
+    from jiuwen_memory.common.embedder.embedder_impl.openai_embedder import OpenAIEmbedder
+
+    embedded = []
+
+    def embed(self, texts):
+        embedded.extend(texts)
+        return [[1.0] * 1024 for _ in texts]
+
+    monkeypatch.setattr(OpenAIEmbedder, "embed", embed)
+    scope = {"org": "local", "user": "owner"}
+    token = issue_token()
+    with closing(LocalTokenStore(str(swarm_home.data_dir / "tokens.db"))) as store:
+        store.register("admin", token_digest(token), Scope(**scope), Role.ADMIN)
+
+    settings = yaml.safe_load(swarm_home.service_config.read_text(encoding="utf-8"))
+    memory = settings["memory_api"]
+    memory["globals"]["vector_enabled"] = False
+    memory["shadow_index"]["default"]["params"].pop("embedder")
+    original = yaml.safe_dump(settings)
+    swarm_home.service_config.write_text(original, encoding="utf-8")
+    security = _connected(swarm_home)
+    with serving(swarm_home) as server:
+        runtime = server.config.settings["memory_api"]
+        assert "embedder" not in runtime["shadow_index"]["default"]["params"]
+        models = server.video_library.models
+        assert models.read(security)["models"]["embedding"]["provider"] == "hashing"
+        assert _save_embedding(models, security)["embedding_requires_restart"]
+    with serving(swarm_home) as server:
+        runtime = server.config.settings["memory_api"]
+        assert runtime["shadow_index"]["default"]["params"]["embedder"] == "default"
+        assert runtime["embedder"]["default"]["params"]["embedder_model"] == "vectors"
+        assert runtime["globals"]["vector_enabled"] is False
+        client = ServiceClient(live_discovery(swarm_home), token)
+        code, units = client.post("/v1/add", {"scope": scope, "content": "scarlet maple"})
+        assert code == 200 and units, units
+        embedded.clear()
+        code, result = client.post("/v1/search", {
+            "context": {"scope": scope}, "query": "autumn foliage", "top_k": 5,
+        })
+        assert code == 200 and "autumn foliage" in embedded, result
+        assert result["items"], "semantic matches must not require literal keyword overlap"
+    assert swarm_home.service_config.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("first", ["vision", "asr"])
+def test_swarm_live_model_pair_controls_upload(swarm_home, first, monkeypatch):
+    security = _connected(swarm_home)
+    with serving(swarm_home) as server:
+        # This case only checks the gate. The MP4 round trip exercises the real tools.
+        monkeypatch.setattr("jiuwen_memory.control.video_archive_impl.library.shutil.which",
+                            lambda name: name)
+        models = server.video_library.models
+        browser = _browser(swarm_home, "jiuwenswarm-alpha")
+
+        def save(name, **fields):
+            result = models.save({
+                "version": models.read(security)["version"], "models": {name: fields},
+            }, security)
+            assert not result["video_requires_restart"]
+            return _video_request(browser, "capabilities")[1]
+
+        def configure(name, model):
+            return save(name, model=model, base_url="https://example.invalid/v1",
+                        api_key="", no_auth=True, enabled=True)
+
+        initial = _video_request(browser, "capabilities")[1]
+        assert not initial["upload_enabled"] and not initial["parse_enabled"]
+        assert {"vision_disabled", "asr_disabled"} <= set(initial["missing"])
+        second = "asr" if first == "vision" else "vision"
+        caps = configure(first, "one")
+        assert not caps["upload_enabled"] and not caps["parse_enabled"]
+        assert f"{second}_disabled" in caps["missing"]
+        assert f"{first}_disabled" not in caps["missing"]
+        assert configure(second, "two")["parse_enabled"]
+        assert configure(first, "replacement")["parse_enabled"]
+        assert not save(first, enabled=False)["upload_enabled"]
+        assert browser.call("portal-videos/resources", {"name": "sample.mp4", "size": 1})[0] == 400
+        assert save(first, enabled=True)["parse_enabled"]
 
 
 def test_shared_index_rejects_model_changes_but_accepts_rotation(swarm_home, monkeypatch):

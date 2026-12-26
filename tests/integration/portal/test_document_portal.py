@@ -2754,3 +2754,94 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
 
 def _summary_reply(payload):
     return " ".join(payload["memories"]).strip() or "NO_MEMORY"
+
+
+@requires_shared_portal
+def test_sdk_video_cards_reload_and_degrade(tmp_path, monkeypatch):
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        VideoModelUpdates,
+    )
+
+    auth = build_dev_authenticator()
+
+    def settings(browser, body=None, instance="default"):
+        request = Request(
+            urljoin(browser.origin, "/v1/portal-videos/settings"),
+            None if body is None else json.dumps(body).encode(),
+            headers={
+                "Origin": browser.origin, "X-Memory-Portal-Browser": "1",
+                "Content-Type": "application/json", "X-Memory-Portal-Instance": instance,
+                **browser.headers,
+            },
+        )
+        try:
+            with browser.opener.open(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except HTTPError as response:
+            return response.code, json.load(response)
+
+    async def visit(stage):
+        provider = AgentMemoryMemoryProvider(
+            config_dict=document_config(tmp_path),
+            security_provider=lambda: internal_context(auth),
+        )
+        await provider.initialize()
+        try:
+            browser = await asyncio.to_thread(Browser, provider.portal_url)
+            target = {"instance_id": "default"} if browser.shared else {}
+            code, config = await asyncio.to_thread(browser.call, "read_config", target)
+            assert code == 200 and config["available"], config
+            code, state = await asyncio.to_thread(settings, browser)
+            assert code == 200, state
+            assert set(state["models"]) == {"vision", "asr", "embedding"}
+            assert state["models"]["embedding"]["provider"] == "hashing"
+            if browser.shared:
+                assert (await asyncio.to_thread(settings, browser, None, "other"))[0] != 200
+            if stage == "initial":
+                for asset in ("/portal/video-select.js", "/portal/assets/provider-qwen.svg"):
+                    url = urljoin(browser.origin, asset)
+                    with await asyncio.to_thread(browser.opener.open, url, timeout=5) as response:
+                        assert response.status == 200 and response.read()
+                assert not provider.runtime.api.supports_video_ingest()
+                for name in ("vision", "asr"):
+                    item = {
+                        "base_url": "https://example.invalid/v1", "model": name,
+                        "api_key": "private-model-key", "no_auth": False, "enabled": True,
+                    }
+                    code, state = await asyncio.to_thread(settings, browser, {
+                        "version": state["version"], "models": {name: item},
+                    })
+                    assert code == 200 and "private-model-key" not in json.dumps(state), state
+                    assert provider.runtime.api.supports_video_ingest() == (name == "asr")
+                code, _ = await asyncio.to_thread(settings, browser, {
+                    "version": state["version"],
+                    "models": {"asr": {**item, "provider": "unsupported"}},
+                })
+                assert code == 400
+                assert provider.runtime.api.supports_video_ingest()
+                assert (await asyncio.to_thread(settings, browser))[1] == state
+            else:
+                assert state["models"]["asr"]["model"] == "asr"
+                assert provider.runtime.api.supports_video_ingest() == (stage == "reload")
+            if stage == "broken":
+                code, added = await asyncio.to_thread(
+                    browser.call, "add", {"content": "text after video failure", "scope": {}}
+                )
+                assert code == 200, added
+            code, page = await asyncio.to_thread(browser.call, "list", personal_list())
+            assert code == 200, page
+            if stage == "broken":
+                assert any(
+                    memory_content(item) == "text after video failure" for item in page["items"]
+                )
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(visit("initial"))
+    asyncio.run(visit("reload"))
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("test failure")
+
+    monkeypatch.setattr(VideoModelUpdates, "prepare", unavailable)
+    asyncio.run(visit("broken"))

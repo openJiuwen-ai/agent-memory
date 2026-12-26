@@ -19,6 +19,7 @@ from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, Va
 from jiuwen_memory.common.media.categories import VIDEO_CATEGORIES, video_category
 from jiuwen_memory.common.media.media_impl.previews import build_sprite, generation
 from jiuwen_memory.common.media.media_impl.tools import resolve_executable
+from jiuwen_memory.common.media.video_errors import public_video_error
 from jiuwen_memory.common.type_def import LifecycleState, Modality, Scope
 from jiuwen_memory.control.types import DeleteMode, DeleteSelector
 from jiuwen_memory.control.video_resources import (
@@ -238,11 +239,11 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         missing = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
         if not getattr(api, "video_embedding_configured", True):
             missing.append("embedding")
-        parsing = [*missing, *self.parse_missing]
         updates = getattr(self, "model_updates", None)
         if updates is not None:
-            parsing.extend(name + "_disabled" for name, enabled in updates.enabled.items()
+            missing.extend(name + "_disabled" for name, enabled in updates.enabled.items()
                            if not enabled)
+        parsing = [*missing, *self.parse_missing]
         if not api.supports_video_ingest():
             parsing.append("native_video_pipeline")
         return {
@@ -282,9 +283,14 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         item.update(values)
         return item
 
-    def create(self, body, scope, api, security):
+    def _check_upload_models(self, api):
         if not getattr(api, "video_embedding_configured", True):
             raise ValidationError("configure an Embedding model before adding video memories")
+        if self.model_updates is not None:
+            self.model_updates.check_enabled()
+
+    def create(self, body, scope, api, security):
+        self._check_upload_models(api)
         if not isinstance(body, dict) or body.keys() - {"name", "size", "project", "tags"}:
             raise ValidationError("invalid video upload fields")
         name = body.get("name")
@@ -337,8 +343,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         return self.dto(item)
 
     def upload(self, resource_id, scope, api, security, stream, length, set_timeout):
-        if not getattr(api, "video_embedding_configured", True):
-            raise ValidationError("configure an Embedding model before adding video memories")
+        self._check_upload_models(api)
         with self.lock:
             item = self._owned(resource_id, scope)
             api.check_write(scope, security)
@@ -588,7 +593,10 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
             item.update(
                 parse_state=job.status.value,
                 unit_ids=[value for value in job.detail.get("unit_ids", "").split(",") if value],
-                error="video_processing_failed" if job.detail.get("error") else None,
+                error=(
+                    public_video_error(job.detail.get("error", ""))
+                    if job.status.value == "failed" else None
+                ),
                 partial_write=job.detail.get("partial_write") == "true",
                 retry_requires_reconciliation=job.detail.get("retry_requires_reconciliation")
                 == "true",
@@ -791,7 +799,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 },
                 user_metadata={"video_resource_id": resource_id},
             )
-            item.update(job_id=submission.job.id, parse_state=submission.job.status)
+            item.update(job_id=submission.job.id, parse_state=submission.job.status, error=None)
             self._save(item)
             return {**self.dto(item), "reused": submission.reused}
 

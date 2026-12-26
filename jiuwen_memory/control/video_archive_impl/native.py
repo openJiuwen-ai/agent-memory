@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from jiuwen_memory.common.errors import ConflictError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.media.media_impl.tools import resolve_executable
+from jiuwen_memory.common.media.video_errors import public_video_error
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.storage.video_impl.video_resources import resource_lease
 
@@ -117,12 +118,13 @@ def archive_settings(globals_config):
 
 
 class NativeVideoMixin:
-    def record_completion(self, resource_id, scope, units, failed=False):
+    def record_completion(self, resource_id, scope, units, failed=False, *, error_code=None):
         """Persist committed IDs independently of the resource database update."""
         receipt = {
             "scope": asdict(scope),
             "unit_ids": [unit.id for unit in units or []],
             "failed": failed or units is None,
+            "error": public_video_error(error_code) if failed else None,
         }
         with self.lock:
             if self.native_lease_scopes.get(resource_id) != scope:
@@ -165,6 +167,7 @@ class NativeVideoMixin:
             unit_ids=value["unit_ids"],
             parse_state="failed" if value["failed"] else "succeeded",
             retry_requires_reconciliation=value["failed"],
+            error=public_video_error(value.get("error")) if value["failed"] else None,
         )
         return True
 
@@ -343,13 +346,16 @@ class NativeVideoMixin:
                 self.native_condition.notify_all()
         return destination.as_uri(), resource_id
 
-    def complete_native(self, resource_id, scope, api, security, units=None, failed=False):
+    def complete_native(
+        self, resource_id, scope, api, security, units=None, failed=False, *, error_code=None
+    ):
         if resource_id is None:
             return
         with self.lock:
             item = self._owned(resource_id, scope)
             item["parse_state"] = "succeeded" if units and not failed else "failed"
             item["unit_ids"] = [unit.id for unit in units or []]
+            item["error"] = public_video_error(error_code) if failed else None
             if failed or units is None:
                 item["retry_requires_reconciliation"] = True
             self._save(item)

@@ -404,6 +404,7 @@ class HttpServer(Server):
 
     def configure_video_models(
         self, store, authorize, *, embedding_defaults=None, embedding_guard=None, recovery=False,
+        require_pair=False,
     ):
         """Trusted host injection; recovery only publishes settings, never ingestion."""
         from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
@@ -413,7 +414,7 @@ class HttpServer(Server):
         models = VideoModels(
             store, authorize, embedding_defaults=embedding_defaults,
             model_updates=getattr(self.video_library, "model_updates", None),
-            embedding_guard=embedding_guard, recovery=recovery,
+            embedding_guard=embedding_guard, recovery=recovery, require_pair=require_pair,
         )
         if recovery:
             self.video_settings_recovery = models
@@ -616,6 +617,7 @@ class HttpServer(Server):
                         "/portal/video.js",
                         "/portal/video.css",
                         "/portal/video-preview.js",
+                        "/portal/video-select.js",
                         "/portal/task_memory.js",
                         "/portal/task_memory.css",
                     }

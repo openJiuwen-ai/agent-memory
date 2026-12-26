@@ -2591,7 +2591,7 @@ class LocalService:
                     server.configure_video_models(
                         video.store, partial(video.authorize, self),
                         embedding_defaults=video.embedding_defaults,
-                        embedding_guard=video.guard, recovery=video.degraded,
+                        embedding_guard=video.guard, recovery=video.degraded, require_pair=True,
                     )
                 except Exception as exc:
                     if managed:
