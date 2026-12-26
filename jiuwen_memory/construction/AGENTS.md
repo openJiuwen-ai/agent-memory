@@ -139,6 +139,33 @@ Evolver.evolve(units, mode):
 prompt_guard 对受保护 unit 的内容分批保留原子引用，过小的正数上限拒绝；判定型头尾
 截断把跨界占位符完整省略，原有限长和完整分批策略保持。
 
+### 记忆投毒检测装配
+
+`memory_guard_index_builder.py` 的 `MemoryGuardIndexBuilder` 是可选装饰器，wrap 在
+IndexBuilder 之外（guard 内层、privacy 最外层，判毒在脱敏之后执行）。`IndexBuilderProducer.build`
+4 个返回点统一经 `_wrap_with_security(builder)` 装配：guard is None 时不 wrap（未配置即
+无副作用），privacy is None 时不 wrap；guard 先 wrap 内层、privacy 后 wrap 最外层。
+`build`/`build_grouped`/`update` 路径一次批调用 `guard.scan_batch(items, context)`（装饰器
+内部经 `_to_scan_item` 构造 `GuardScanItem`、`_build_context` 构造批级上下文——当前返回
+None、后续完整三模块模型检测器接入时从 message_store 拉取会话消息），命中按决策表
+ALLOW/FLAG/BLOCK；
+BLOCK 抛 `ValidationError` 前不落盘，并对阻断 verdict 记一笔 debug trace（无原值，只有
+rule_name/severity/categories/source_class）供运营排障；FLAG 写 `system_metadata["memory_guard_verdict"]`
+（系统保留键，已登记进 `KERNEL_SYSTEM_METADATA_KEYS`）后正常落盘，ALLOW 直接落盘。v1 的
+FLAG = ALLOW + 审计标记——检索侧在 v1 不消费该标记，响应策略留给业务层或后续模型检测器
+接入。`remove`/`rebuild` 不扫（不写入内容）。`build_grouped` 返回
+与输入等长同序的 `UnitCommitStatus` 列表，阻断项 FAILED + 固定文案、允许项 COMMITTED，
+delegate 只收允许项。检测器异常 fail-open（默认 flag + `logger.warning`）。来源映射：
+`origin=inferred` 派生记忆**强制** AGENT_AUTHORED（先于 `message_role`，纵深防御），其余按固定
+`_DEFAULT_ROLE_MAP`（v1 不支持配置覆盖）。角色经 `message_role_of` 读取（优先
+`message_role`、只读兼容旧 `"role"`、`sanitize_message_role` 消毒脏值），与抽取/连续性检测同源，
+避免另读一份而漏掉旧 `role` 或把脏值当角色。v1 无 regex 超时保护（与 fail-open 叠加的 ReDoS
+旁路风险见 F04 §已知遗留）。**运行模式**：`GuardMode.ENFORCE`（默认，按决策表
+真阻断）/`GuardMode.OBSERVE`（灰度观察，BLOCK→FLAG 只记录不阻断，记 `observe_downgrade`
+debug trace 标记 `downgraded=True`）；scan 保持纯函数产出 enforce 语义真实 verdict，装饰器
+在处置前按 mode 降级；配置键 `memory_guard.default.params.mode`，非法值装配期报
+`ValidationError`。详见 F04 §12、S10 记忆投毒检测护栏。
+
 ## 行为铁律
 
 - 长期摘要可选取有保护修订的脱敏正文，仍排除 `is_credential=true`。发布前重新校验
