@@ -528,14 +528,13 @@ def run_action(
 class PortalAgentConnections:
     def __init__(
         self, home: MemoryHome, authorize, *,
-        operator_homes=False, http: HttpAgentTarget | None = None, before_disconnect=None,
+        operator_homes=False, http: HttpAgentTarget | None = None,
         stopping=None, worker_generation=None, activity=None, child_runner=None,
     ):
         self.home = home
         self.authorize = authorize
         self.operator_homes = operator_homes
         self.http = http
-        self._before_disconnect = before_disconnect
         self._stopping = stopping
         self._worker_generation = worker_generation
         self._activity = activity
@@ -634,12 +633,7 @@ class PortalAgentConnections:
             transport = ["--swarm-restore"]
         try:
             # A file avoids waiting on a hung child's inherited output pipe after timeout.
-            disconnect_gate = (
-                self._before_disconnect(target)
-                if action == "disconnect" and self._before_disconnect else nullcontext()
-            )
             with (
-                disconnect_gate,
                 tempfile.TemporaryFile() as output_file,
                 tempfile.TemporaryFile() as errors,
             ):

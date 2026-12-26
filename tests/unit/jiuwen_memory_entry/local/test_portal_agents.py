@@ -859,6 +859,7 @@ def test_dsh_conflict_is_one_card_without_an_action_target():
         "instances": [{
             "host": "dsh",
             "instance": {"config_root": root, "profile": "desktop"},
+            "importable": True,
         }],
     }
 
@@ -869,6 +870,7 @@ def test_dsh_conflict_is_one_card_without_an_action_target():
     assert desktop[0]["conflict"] is True
     assert desktop[0]["target"] is None and "verify_target" not in desktop[0]
     assert set(desktop[0]["install_ids"]) == {"dsh-one", "dsh-two"}
+    assert desktop[0]["history_importable"]
 
 
 def test_multiple_disconnected_dsh_records_remain_reconnectable(tmp_path):

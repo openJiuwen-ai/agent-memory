@@ -1395,14 +1395,13 @@ def test_stop_while_scheduling_restore_never_publishes_ready(home, runtime, monk
 
 def test_shutdown_reaps_concurrent_import_source_queries(home, runtime, monkeypatch):
     local, _ = runtime
-    scope = service_module.Scope(org="local", space="default")
-    record = SimpleNamespace(state="connected", actor=scope)
-    security = SimpleNamespace(auth=SimpleNamespace(actor=scope))
-    monkeypatch.setattr(portal_agents, "operator_destination", lambda *_: (security, scope))
-    monkeypatch.setattr(service_module, "_load_install", lambda *_: record)
-    monkeypatch.setattr(local, "_install_policy", lambda *_: SimpleNamespace(install_id="swarm"))
+    actor = service_module.Scope(org="local", user="portal-operator")
+    security = SimpleNamespace(auth=SimpleNamespace(
+        actor=actor, role=service_module.Role.USER, delegation_id="",
+    ))
+    monkeypatch.setattr(portal_agents, "is_operator", lambda *_: True)
     monkeypatch.setattr(local, "token_db", lambda: "unused")
-    monkeypatch.setattr(local, "_supports_project_shared_memory", lambda: False)
+    monkeypatch.setattr(local, "_supports_project_shared_memory", lambda: True)
     targets = []
 
     def capture_target(_home, target, *_args, **_kwargs):
@@ -1434,7 +1433,7 @@ def test_shutdown_reaps_concurrent_import_source_queries(home, runtime, monkeypa
         return child
 
     def start_queries():
-        local.agent_import_binding(security, scope)
+        local.agent_import_binding(security)
         for key in ("codex", "hermes"):
             thread = threading.Thread(target=targets[0].source_roots, args=(home, key))
             threads.append(thread)

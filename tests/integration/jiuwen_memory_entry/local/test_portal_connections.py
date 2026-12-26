@@ -2729,11 +2729,11 @@ def test_operator_and_background_scan_use_native_homes(
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("host, edition, writable", [
-    ("codex", "", True), ("workbuddy", "community", True), ("codex", "", False),
+@pytest.mark.parametrize("host, edition, existing_space", [
+    ("codex", "", False), ("workbuddy", "community", True),
 ])
-def test_operator_portal_imports_history_into_the_bound_installation(
-    workflow_service, tmp_path, host, edition, writable,
+def test_operator_portal_imports_history_into_the_default_space(
+    workflow_service, tmp_path, host, edition, existing_space,
 ):
     home, discovery = workflow_service
     target = Installation(
@@ -2744,9 +2744,6 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         "default",
         state=STATE_CONNECTED,
     )
-    _write_record(home, target)
-    step_token(home, target)
-
     if host == "workbuddy":
         agent_launcher(tmp_path, "workbuddy")
         root = tmp_path / "JIUWEN_WORKBUDDY_HOME"
@@ -2762,12 +2759,11 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         source = root / "memories" / "facts.md"
     marker = f"local operator import {uuid4()}"
     source.write_text(f"# Facts\n\n- shared {marker}\n", encoding="utf-8")
-    give_test_clients_membership(home, discovery, reader=target.actor if writable else None)
+    if existing_space:
+        give_test_clients_membership(home, discovery, reader=target.actor)
 
     browser = Browser(f"http://127.0.0.1:{discovery.port}")
-    browser.bootstrap(
-        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
-    )
+    browser.bootstrap(operator_url(home))
     state = browser.agents()
     assert state["availability"] == "ready"
     assert state["history_import"] is True
@@ -2792,23 +2788,24 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         assert project["path"] == str(source.parent)
         selection["root_ids"] = [project["id"]]
     assert options["target"] == {"org": "local", "space": "default"}
-    assert options["readers"]
+    assert "readers" not in options
     preview = import_request(
         "preview", source_id=options["source_id"], types=["fact"], **selection,
     )
     assert preview["added"] == 1, preview
+    if existing_space:
+        give_test_clients_membership(
+            home, discovery, reader=Scope(org="local", user="added-during-import"),
+        )
+    else:
+        assert not list(home.installs_dir.glob("*/install.json"))
+        assert not (home.data_dir / "portal-import" / "local_sync.db").exists()
     job = import_request("apply", plan_id=preview["plan_id"])["job"]
     deadline = time.monotonic() + 20
     while job["state"] in {"queued", "running"}:
         assert time.monotonic() < deadline, job
         time.sleep(0.05)
         job = import_request("status", job_id=job["job_id"])["job"]
-    if not writable:
-        assert job["state"] == "partial" and job["created_memories"] == 0, job
-        give_test_clients_membership(home, discovery, reader=target.actor)
-        status, page = browser.call("list", personal_list(source=host))
-        assert status == 200 and page["count"] == 0, page
-        return
     assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
 
     status, page = browser.call("list", personal_list(source=host))
@@ -2824,7 +2821,7 @@ def test_operator_portal_imports_history_into_the_bound_installation(
         "session": "",
     }
     assert item["system_metadata"]["source_app"] == host
-    assert item["system_metadata"]["author_principal"] == f"user:{target.actor.user}"
+    assert item["system_metadata"]["author_principal"] == "user:portal-operator"
     assert marker in source.read_text(encoding="utf-8")
     assert browser.perform("scan")[host, edition]["status"] == "available"
 
@@ -2833,7 +2830,37 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     )
     assert status == 200, detail
     assert marker in memory_content(detail)
+    assert detail["system_metadata"]["source_app"] == host
+    assert detail["temporal"]["t_ingest"]
 
+    if not existing_space:
+        assert not list(home.installs_dir.glob("*/install.json"))
+        assert not (home.run_dir / "portal-import").exists()
+        card = browser.perform("connect", target=cards[host, edition]["target"])[host, edition]
+        assert card["status"] == "connected"
+        install_id = card["target"]
+        launch = tomllib.loads((root / "config.toml").read_text(encoding="utf-8"))
+        launch = launch["mcp_servers"]["jiuwen-memory"]
+
+        async def mcp_search(stderr):
+            async with _verified_codex_session(launch, stderr) as mcp:
+                result = await mcp.call_tool("agent_memory_search", {"query": marker})
+                assert not result.isError, result.content
+                assert f"shared {marker}" in result.content[0].text
+
+        with (tmp_path / "codex-mcp.log").open("w", encoding="utf-8") as stderr:
+            asyncio.run(mcp_search(stderr))
+        token = (home.installs_dir / install_id / "token").read_text().strip()
+        status, recall = ServiceClient(discovery, token).post("/local/hook/recall", {
+            "host_session_id": "portal-import", "turn_id": "first",
+            "prompt": marker,
+        })
+        assert status == 200 and f"shared {marker}" in str(recall.get("view")), recall
+        return
+
+    give_test_clients_membership(home, discovery, reader=target.actor)
+    _write_record(home, target)
+    step_token(home, target)
     target_token = (home.installs_dir / target.install_id / "token").read_text(
         encoding="utf-8"
     ).strip()
@@ -2884,17 +2911,27 @@ def test_operator_portal_imports_history_into_the_bound_installation(
     assert any(f"shared {marker}" in str(item.get("content", "")) for item in shared_hits)
 
     standalone = Browser(f"http://127.0.0.1:{discovery.port}")
-    standalone.bootstrap(operator_url(home))
-    assert not standalone.agents().get("history_import")
-    status, denied = standalone.call(
-        "agent_import", {"action": "options", "source_key": source_key}
+    standalone.bootstrap(
+        operator_url(home, target_install_id=target.install_id, agent="jiuwenswarm")
     )
-    assert status == 403, denied
+    assert standalone.agents()["history_import"]
+    status, shared_result = standalone.call(
+        "agent_import", {"action": "status", "source_key": source_key, "job_id": job["job_id"]}
+    )
+    assert status == 200 and shared_result["job"]["state"] == "complete", shared_result
 
     _write_record(home, dataclasses.replace(target, state="disconnected"))
     state = browser.agents()
     assert state["availability"] == "ready"
-    assert "history_import" not in state
+    assert state["history_import"] is True
+    options = import_request("options")
+    assert options["target"] == {"org": "local", "space": "default"}
+    preview = import_request(
+        "preview", source_id=options["source_id"], types=["fact"], **selection,
+    )
+    assert "plan_id" in preview
+    finished = import_request("status", job_id=job["job_id"])
+    assert finished["job"]["state"] == "complete"
 
 
 def test_operator_import_preserves_cli_sync_policy(workflow_service, tmp_path):
@@ -3006,10 +3043,10 @@ def test_local_portal_disconnect_does_not_stop_history_import(
         source = dsh / "sessions" / "project" / f"session-{index}" / "session.v4.jsonl.zstd"
         source.parent.mkdir(parents=True)
         events = [
-            {"type": "user/message", "data": {
+            {"type": "user/message", "time": 1735689600000, "data": {
                 "text": f"history-import-case-{index} prefers tea.", "source": "user",
             }},
-            {"type": "assistant/message", "data": {"text": "Got it."}},
+            {"type": "assistant/message", "time": 1735689605000, "data": {"text": "Got it."}},
             {"type": "turn/end"},
         ]
         raw = "\n".join(map(json.dumps, events))
@@ -3046,22 +3083,18 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                 cards = operator.perform("scan")
                 # Import only needs a discovered source. Install the DSH profiles
                 # when the test will actually disconnect them.
-                connections = [("codex", "")]
+                connections = [("codex", ""), ("dsh", "desktop")]
                 if not is_destination:
-                    connections.extend([("dsh", "desktop"), ("dsh", "web")])
+                    connections.append(("dsh", "web"))
                 for key in connections:
                     cards = operator.perform("connect", target=cards[key]["target"])
                     assert cards[key]["status"] == "connected"
-                destination = cards["codex", ""]["target"]
-                # The destination role is personal. Keep the real Codex connection
-                # and change only its test identity so its card can disconnect it.
-                install = replace(_load_install(home, destination), actor=owner)
-                _write_record(home, install)
-                step_token(home, install)
+                destination_key = ("dsh", "desktop") if is_destination else ("codex", "")
+                destination = cards[destination_key]["target"]
                 source_key = cards["dsh", "desktop"]["import_target"]
                 assert cards["dsh", "web"]["import_target"] == source_key
                 reader = Browser(base)
-                reader.bootstrap(operator_url(home, target_install_id=destination))
+                reader.bootstrap(operator_url(home))
                 if not is_destination:
                     token = (home.installs_dir / destination / "token").read_text().strip()
                     reload_generation = ServiceClient(discovery, token).status()[
@@ -3079,6 +3112,19 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         expected_id, "running", 4,
                     )
 
+                def wait_for_agents(browser, matches):
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        try:
+                            status, state = browser.call("agent_connections", {"action": "status"})
+                        except (OSError, URLError):
+                            status, state = 503, {}
+                        if status == 200 and matches(state):
+                            return state
+                        assert status in (200, 503), state
+                        time.sleep(0.1)
+                    raise AssertionError("Portal did not report the completed operation")
+
                 try:
                     code, options = request("options")
                     assert code == 200, options
@@ -3091,6 +3137,11 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                     job_id = result["job"]["job_id"]
                     if is_destination:
                         assert reader.agents("disconnect", target=destination)["busy"]
+                        wait_for_agents(reader, lambda state: not state["busy"] and any(
+                            client["host"] == "dsh" and client["variant"] == "desktop"
+                            and client["status"] == "disconnected"
+                            for client in state["clients"]
+                        ))
                     else:
                         # Both profiles share this job. Check it after each disconnect,
                         # including removal of the last connection to the source.
@@ -3107,19 +3158,6 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                 finally:
                     release.set()
 
-                def wait_for_agents(browser, matches):
-                    deadline = time.monotonic() + 20
-                    while time.monotonic() < deadline:
-                        try:
-                            status, state = browser.call("agent_connections", {"action": "status"})
-                        except (OSError, URLError):
-                            status, state = 503, {}
-                        if status == 200 and matches(state):
-                            return state
-                        assert status in (200, 503), state
-                        time.sleep(0.1)
-                    raise AssertionError("Portal did not report the completed operation")
-
                 def call_after_reload(browser, action, payload):
                     deadline = time.monotonic() + 20
                     while time.monotonic() < deadline:
@@ -3134,10 +3172,26 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                     raise AssertionError("Portal could not list imported memories after reload")
 
                 if is_destination:
-                    wait_for_agents(operator, lambda state: not state["busy"] and any(
-                        client["host"] == "codex" and client["status"] == "disconnected"
-                        for client in state["clients"]
-                    ))
+                    deadline = time.monotonic() + 20
+                    while True:
+                        try:
+                            status, result = request("status", job_id=job_id)
+                        except (OSError, URLError):
+                            assert time.monotonic() < deadline, (
+                                "Portal status request did not recover"
+                            )
+                            time.sleep(0.1)
+                            continue
+                        if status == 503 and result.get("error") == "Reloading":
+                            assert time.monotonic() < deadline, result
+                            time.sleep(0.1)
+                            continue
+                        assert status == 200, result
+                        if result["job"]["state"] not in {"queued", "running"}:
+                            break
+                        assert time.monotonic() < deadline, result
+                        time.sleep(0.05)
+                    assert result["job"]["state"] == "complete", result
                     ledger = home.data_dir / "portal-import" / "local_sync.db"
                     with closing(sqlite3.connect(ledger)) as db:
                         state, summary = db.execute(
@@ -3145,7 +3199,6 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         ).fetchone()
                     assert state == "complete"
                     assert json.loads(summary)["created_memories"] == 4
-                    assert request("status", job_id=job_id)[0] == 403
                 else:
                     final = wait_for_agents(reader, lambda state: (
                         state["import_jobs"][source_key]["state"] != "running"
@@ -3159,6 +3212,8 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         reader, "list", personal_list(source="dsh"),
                     )
                     assert code == 200 and rows["count"] == 4, rows
+                    for row in rows["items"]:
+                        assert row["system_metadata"]["source_app"] == "dsh"
         finally:
             model.shutdown()
             thread.join()
