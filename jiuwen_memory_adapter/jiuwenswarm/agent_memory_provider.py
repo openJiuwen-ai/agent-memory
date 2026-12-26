@@ -126,6 +126,11 @@ from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
     configure_document_pipelines,
     configure_video_pipeline,
 )
+from jiuwen_memory_adapter.jiuwenswarm.recall_contract import (
+    RECALL_POLICY_HEADER,
+    WORK_PREFETCH_FALLBACK_TOP_K,
+    WORK_PREFETCH_POLICY,
+)
 from jiuwen_memory_adapter.jiuwenswarm.scene_read import (
     AgentMemoryClientError as AgentMemoryClientError,
 )
@@ -2369,6 +2374,17 @@ class _AgentMemoryClient:
     request_identity: object | None = None
 
     @staticmethod
+    def supports_work_prefetch_policy() -> bool:
+        """Only opt in when the client can mark a single ordinary HTTP search."""
+        return False
+
+    async def search_work_prefetch_default(
+        self, query: str, scope: _Scope, *, filters: dict,
+    ) -> list[dict[str, Any]]:
+        """Run the default Work search once. Failures propagate to bounded_recall."""
+        raise NotImplementedError("Work prefetch policy is not supported")
+
+    @staticmethod
     def supports_project_shared_search() -> bool:
         return False
 
@@ -2717,6 +2733,10 @@ class _HttpClient(_AgentMemoryClient):
     - ``search`` 响应是 ``{items, trajectory, errors}``（键是 ``items`` 不是 ``hits``）；
     - ``evolve`` 响应是裸 job_id 字符串（无 ``{ok, op}`` 信封）。
     """
+
+    @staticmethod
+    def supports_work_prefetch_policy() -> bool:
+        return True
 
     def __init__(
         self,
@@ -3275,6 +3295,17 @@ class _HttpClient(_AgentMemoryClient):
         except (httpx.HTTPError, ValueError):
             return {"status": "unknown", "error": "transport_unavailable"}
 
+    async def search_work_prefetch_default(
+        self, query: str, scope: _Scope, *, filters: dict,
+    ) -> list[dict[str, Any]]:
+        """Ask EE for the Work default on this one request, retaining the v1 fallback."""
+        if not self.supports_work_prefetch_policy():
+            raise NotImplementedError("Work prefetch policy is not supported")
+        return await self._search_with_headers(
+            query, scope, top_k=WORK_PREFETCH_FALLBACK_TOP_K, filters=filters,
+            headers={**self._request_headers(), RECALL_POLICY_HEADER: WORK_PREFETCH_POLICY},
+        )
+
     async def search(self, query, scope, *, top_k=10, filters=None) -> list[dict[str, Any]]:
         return await self._search_with_headers(
             query, scope, top_k=top_k, filters=filters, headers=self._request_headers()
@@ -3292,12 +3323,16 @@ class _HttpClient(_AgentMemoryClient):
         }
         if filters:
             payload["filters"] = filters
-        logger.info(
-            "[AgentMemoryMemoryProvider/http] search query=%s top_k=%d filters=%s",
-            redact_for_log(query),
-            top_k,
-            metadata_for_log(filters or {}),
-        )
+        if headers and RECALL_POLICY_HEADER in headers:
+            logger.info(
+                "[AgentMemoryMemoryProvider/http] search policy=%s fallback_top_k=%d",
+                WORK_PREFETCH_POLICY, top_k,
+            )
+        else:
+            logger.info(
+                "[AgentMemoryMemoryProvider/http] search query=%s top_k=%d filters=%s",
+                redact_for_log(query), top_k, metadata_for_log(filters or {}),
+            )
         data = await self._post_verb(
             "search", payload,
             raise_on_error=True,
@@ -4592,6 +4627,10 @@ class _LocalClient(_HttpClient):
 
     Scene requests use the installed principal and project returned by the service.
     """
+
+    @staticmethod
+    def supports_work_prefetch_policy() -> bool:
+        return False
 
     _ACTIVE_TURN_TTL_SECONDS = 30 * 60
     _ACTIVE_TURNS_PER_SESSION = 32

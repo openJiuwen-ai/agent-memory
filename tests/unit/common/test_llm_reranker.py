@@ -6,18 +6,21 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 
 import pytest
 
 from jiuwen_memory.common.errors import BackendError
+from jiuwen_memory.common.llm.llm_impl import LlmProducer
 from jiuwen_memory.common.reranker.base import DuplicateGroup, RerankResolution
 from jiuwen_memory.common.reranker.reranker_impl.llm_reranker import LLMReranker
 from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
     WhitespaceTokenizer,
 )
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment, Temporal
+from jiuwen_memory.config import AssemblyContext
 
 pytestmark = pytest.mark.unit
 
@@ -69,6 +72,43 @@ def test_rerank_normal_parses_scores_in_input_order() -> None:
         _unit("morning coffee notes"),
     ]
     assert reranker.rerank("coffee morning", units) == [0.85, 0.42, 0.10]
+
+
+@pytest.mark.parametrize("count", [9, 10, 50])
+def test_rerank_delegates_output_budget_to_any_llm(count):
+    """A replacement plugin supplies its own output limit without a caller override."""
+    class RecordingLLM:
+        def __init__(self):
+            self.options = []
+
+        def chat(self, messages, **options):
+            self.options.append(options)
+            return json.dumps([0.6] * count)
+
+    with LlmProducer.registration_scope():
+        LlmProducer.register("recording")(lambda _: RecordingLLM())
+        model = LlmProducer.build("recording", {}, AssemblyContext())
+        units = [_unit(f"item {i}") for i in range(count)]
+        assert _reranker(model).rerank("q", units) == [0.6] * count
+        assert model.options == [{"temperature": 0}]
+
+
+@pytest.mark.parametrize(("count", "budget"), [(9, 4096), (10, 2048), (50, 320)])
+def test_rerank_uses_llm_token_budget(count: int, budget: int) -> None:
+    """打分请求沿用模型预算，候选数量不能缩小或放大该预算。"""
+    llm = LlmProducer.build(
+        "openai", {"llm_max_tokens": budget, "llm_temperature": 0.7}, AssemblyContext()
+    )
+    units = [_unit(f"candidate {i}") for i in range(count)]
+    scores = [0.5] * count
+    with patch("openai.OpenAI") as client:
+        create = client.return_value.chat.completions.create
+        create.return_value.choices = [Mock(message=Mock(content=json.dumps(scores)))]
+        assert _reranker(llm).rerank("q", units) == scores
+
+    create.assert_called_once()
+    assert create.call_args.kwargs["max_tokens"] == budget
+    assert create.call_args.kwargs["temperature"] == 0
 
 
 def test_rerank_empty_short_circuits() -> None:

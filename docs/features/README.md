@@ -116,7 +116,7 @@
 | 编号 | 文档 | 主题 |
 |---|---|---|
 | `F01` | [F01-retrieval-impl-design](retrieval/F01-retrieval-impl-design.md) | 检索层实现规约（jiuwen_memory/retrieval/*_impl） |
-| `F02` | [F02-retrieval-threshold-topk-design](retrieval/F02-retrieval-threshold-topk-design.md) | 检索相关性阈值 + 候选预算重构（jiuwen_memory/retrieval） |
+| `F02` | [F02-retrieval-threshold-topk-design](retrieval/F02-retrieval-threshold-topk-design.md) | 检索相关性阈值、候选预算与 [Work 自动预取上限](retrieval/F02-retrieval-threshold-topk-design.md#jiuwenswarm-ee-的-work-自动预取) |
 | `F03` | [F03-metadata-filtering](retrieval/F03-metadata-filtering.md) | 元数据过滤设计 |
 | `F04` | [F04-score-max-fusion](retrieval/F04-score-max-fusion.md) | 通道内 max 归一化 + 通道间取最大值融合（jiuwen_memory/retrieval） |
 | `F05` | [F05-storage-retrieval-pipelines](retrieval/F05-storage-retrieval-pipelines.md) | Storage 能力适配的 Retrieval Pipeline 设计 |

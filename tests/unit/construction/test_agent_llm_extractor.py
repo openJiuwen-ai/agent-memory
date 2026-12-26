@@ -39,7 +39,10 @@ from jiuwen_memory.construction.extractor_impl.llm_extractor import (
     _format_context_block,
 )
 from jiuwen_memory.construction.extractor_impl.team_llm_extractor import TeamLlmExtractor
+from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS
 from tests.unit.construction.fixtures import MockLLM, create_test_unit
+
+pytestmark = pytest.mark.unit
 
 
 class RecordingLLM(MockLLM):
@@ -158,6 +161,7 @@ def test_output_contract_fields_english_in_both():
     for prompt in (_EXTRACT_SYSTEM_PROMPT_CN, _EXTRACT_SYSTEM_PROMPT_EN):
         assert '"source_id"' in prompt, "契约字段名恒英文"
         assert '"source_id": 1' in prompt
+        assert '"evidence"' in prompt
         assert "32049cd0-5f7c-419f-928f-503b24318f7c" not in prompt
         assert '"episodic" | "semantic" | "procedural"' in prompt, "tier 枚举值恒英文"
         assert (
@@ -648,6 +652,391 @@ def test_extract_contract_inherited_cn():
     assert "u1" not in user_msg.content
 
 
+def _message(uid, role, body):
+    source = create_test_unit(uid, body)
+    source.system_metadata["message_role"] = role
+    return source
+
+
+def _row(source_id, content, evidence, **attributes):
+    return {
+        "source_id": source_id, "evidence": evidence, "content": content,
+        "evidence_type": "user_confirmation" if "confirmed" in attributes else "user_statement",
+        "tier": "episodic", "memory_class": "daily_memory", "target": "event",
+        "confidence": 1.0, "project_fact": False, **attributes,
+    }
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize("language", ["cn", "en"])
+@pytest.mark.parametrize(("question", "answer"), [
+    ("根据五月下旬的自驾路线，目的地在哪个国家？", "此前记录从未提到自驾路线或目的地国家。"),
+    ("我和家人去贾斯珀是哪一个周末？", "5月20日至21日。另一次去落基山脉不属于周末。"),
+    ("Where did I live?", "You lived in Beijing."),
+])
+def test_history_answers_cannot_be_relabelled_as_facts_or_deliveries(
+    extractor_type, language, question, answer,
+):
+    user = _message("question", "user", question)
+    user.system_metadata["extraction_fidelity_mode"] = "true"
+    reply = _message("answer", "ASSISTANT", answer)
+    items = [
+        _row(2, answer, answer),
+        _row(2, answer, answer, tier="semantic", target="fact", memory_class="long_term_memory"),
+        _row(2, answer, answer, evidence_type="assistant_delivery", target="artifact"),
+        _row(1, answer, answer, memory_class="user_profile"),
+        _row(1, f"{question} 助手答复{answer}", question),
+        _row(1, answer, question.rstrip("？?"), memory_class="long_term_memory"),
+    ]
+    ext, llm = _make([json.dumps(items)], language, extractor_type)
+    assert ext.extract([user, reply]) == []
+    assert len(llm.calls) == 1
+    schema = llm.calls[0][0].content.split('"source_id": 1,')[-1]
+    for key in ("confirmed", "evidence_type", "user_statement", "user_confirmation",
+                "assistant_delivery"):
+        assert f'"{key}"' in schema
+    assert answer in llm.calls[0][1].content
+    assert user.content == question and reply.content == answer
+
+
+@pytest.mark.parametrize("memory_class", ["user_profile", "long_term_memory", "daily_memory"])
+def test_user_quote_limits_claim_and_recall_metadata(memory_class):
+    quote = "我之前说错了，我住在广州"
+    user = _message("source", "user", f"{quote}。你还记得我去过哪里吗？")
+    assistant = _message("reply", "assistant", "你住在北京。")
+    items = [
+        _row(1, "用户住在北京", invalid, memory_class=memory_class)
+        for invalid in ("", "我住在北京", "你住在北京", "   ", None, 12)
+    ]
+    items.append(_row(
+        1, "用户住在广州，曾住在北京", f" {quote} ", memory_class=memory_class,
+        title="北京住址", tags=["北京", "广州"],
+    ))
+    ext, _ = _make([json.dumps(items)])
+    [unit] = ext.extract([user, assistant])
+    assert unit.content == quote
+    assert unit.source_ref == user.id and unit.provenance == [user.id]
+    assert unit.system_metadata["evidence"] == quote
+    assert "evidence_type" not in unit.system_metadata
+    assert unit.system_metadata["extracted_statement"] == quote
+    assert unit.system_metadata[MEMORY_CLASS_KEY] == memory_class
+    assert MD_TITLE_KEY not in unit.system_metadata
+    assert "北京" not in unit.tags and "广州" in unit.tags
+
+
+@pytest.mark.parametrize("question", [
+    "还记得是哪一天吗？", "能不能查一下天气？", "帮我查下天气好吗？",
+])
+def test_user_statement_in_a_question_turn_survives_without_assistant_inference(question):
+    fact = "我去年去了贾斯珀"
+    user = _message("source", "user", f"{fact}，{question}")
+    assistant = _message("reply", "assistant", "5月20日，在加拿大。")
+    row = _row(1, "用户去年5月20日去了加拿大贾斯珀", fact)
+    ext, _ = _make([json.dumps([row, _row(2, assistant.content, assistant.content)])])
+    [unit] = ext.extract([user, assistant])
+    assert unit.content == fact and unit.provenance == [user.id]
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize(("old", "clipped", "new"), [
+    ("我不用 macOS", "用 macOS", "我用 Windows"),
+    ("我没去过北京", "去过北京", "我去过南京"),
+])
+def test_correction_preserves_both_user_facts_without_reversing_negation(
+    extractor_type, old, clipped, new,
+):
+    user = _message("source", "user", f"我之前说错了；{old}，{new}。")
+    rows = [
+        _row(1, quote, quote, memory_class="user_profile", tier="semantic", target="fact")
+        for quote in (old, clipped, new)
+    ]
+    ext, _ = _make([json.dumps(rows)], extractor_type=extractor_type)
+    units = ext.extract([user])
+    assert [unit.content for unit in units] == [old, new]
+    assert all(unit.tier is MemoryTier.SEMANTIC for unit in units)
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+def test_independent_clauses_can_share_a_subject(extractor_type):
+    user = _message("source", "user", "我住在深圳，明天要到西安。")
+    rows = [
+        _row(1, "我住在深圳", "我住在深圳", memory_class="user_profile", tier="semantic"),
+        _row(1, "明天要到西安", "明天要到西安"),
+    ]
+    ext, _ = _make([json.dumps(rows)], extractor_type=extractor_type)
+    assert [(u.content, u.system_metadata[MEMORY_CLASS_KEY]) for u in ext.extract([user])] == [
+        ("我住在深圳", "user_profile"), ("明天要到西安", "daily_memory"),
+    ]
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize(("message", "quote"), [
+    ("我之前没有自驾记录，对吗？", "我之前没有自驾记录，对吗"),
+    ("如果我住在广州，如何申请通行证？", "我住在广州"),
+    ("I lived in Beijing, didn't I?", "I lived in Beijing, didn't I"),
+    ("If I lived in Beijing, could I apply?", "I lived in Beijing"),
+])
+def test_question_end_or_clipped_subject_cannot_be_quoted_as_a_fact(extractor_type, message, quote):
+    user = _message("source", "user", message)
+    ext, _ = _make([json.dumps([_row(1, quote, quote)])], extractor_type=extractor_type)
+    assert ext.extract([user]) == []
+
+
+@pytest.mark.parametrize(("statement", "truncated"), [
+    ("我没有完成部署", "完成部署"),
+    ("I have not completed deployment", "completed deployment"),
+])
+def test_user_statement_must_keep_its_negation(statement, truncated):
+    user = _message("source", "user", statement)
+    items = [_row(1, quote, quote) for quote in (truncated, statement)]
+    ext, _ = _make([json.dumps(items)])
+    [unit] = ext.extract([user])
+    assert unit.content == statement
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize("daily_quote", [
+    "帮我配置测试服务，测试服务令牌 Demo?Value。",
+    "Demo?Value。今天完成部署",
+    "Demo?Value",
+    "测试服务令牌 Demo?Value",
+])
+def test_overlapping_daily_quote_cannot_expose_a_credential(extractor_type, daily_quote):
+    credential = "测试服务令牌 Demo?Value。"
+    user = _message("source", "user", f"帮我配置测试服务，{credential}今天完成部署。")
+    items = [
+        _row(1, "帮我配置测试服务", daily_quote),
+        _row(1, credential, credential, is_credential=True),
+        _row(1, "帮我配置测试服务", "帮我配置测试服务"),
+    ]
+    ext, _ = _make([json.dumps(items)], extractor_type=extractor_type)
+    protected, daily = ext.extract([user])
+    assert protected.content == credential and protected.system_metadata["is_credential"] == "true"
+    assert daily.content == "帮我配置测试服务"
+    assert "Demo?Value" not in str(daily.system_metadata)
+
+
+def test_credential_overlap_checks_all_occurrences_but_not_adjacent_text():
+    user = _message("source", "user", "部署服务AAAAx")
+    items = [
+        _row(1, "部署服务", "部署服务"),
+        _row(1, "AAA", "AAA", is_credential=True),
+        _row(1, "Ax", "Ax"),  # Only the second occurrence of AAA overlaps.
+    ]
+    ext, _ = _make([json.dumps(items)])
+    assert [unit.content for unit in ext.extract([user])] == ["部署服务", "AAA"]
+
+
+@pytest.mark.parametrize("use_recent", [True, False])
+def test_explicit_user_acceptance_can_resolve_the_previous_proposal(use_recent):
+    assistant = _message("proposal", "assistant", "建议使用杭州区域。")
+    user = _message("approval", "user", "好的，就按你刚才提出的方案执行")
+    context = ExtractContext(recent_originals=[assistant]) if use_recent else None
+    sources = [user] if use_recent else [assistant, user]
+    item = _row(len(sources), "选择杭州，预算翻倍", user.content, confirmed="建议使用杭州区域")
+    ext, _ = _make([json.dumps([item])])
+    [unit] = ext.extract(sources, context=context)
+    assert unit.content == f"建议使用杭州区域 → {user.content}"
+    assert unit.provenance == ["approval"] and unit.system_metadata["evidence"] == user.content
+
+
+@pytest.mark.parametrize(("reply", "proposal"), [
+    ("就按这个执行吗？", "建议使用杭州区域"), ("就按这个执行", "建议使用北京区域"),
+    ("就按这个执行", ""), ("就按这个执行", None), ("就按这个执行", 123),
+])
+def test_unverified_confirmation_is_skipped(reply, proposal):
+    user = _message("answer", "user", reply)
+    previous = _message("proposal", "assistant", "建议使用杭州区域")
+    ext, _ = _make([json.dumps([_row(2, "用户接受提议", reply, confirmed=proposal)])])
+    assert ext.extract([previous, user]) == []
+
+
+@pytest.mark.parametrize(("proposal", "confirmed", "accepted"), [
+    ("建议使用北京区域，仅限测试环境。", "建议使用北京区域", False),
+    ("建议使用北京区域，仅限测试环境。", "使用北京区域，仅限测试环境", False),
+    ("建议使用北京区域，仅限测试环境。", "建议使用北京区域，仅限测试环境", True),
+    ("建议使用北京区域。更正，改用杭州区域。", "建议使用北京区域", False),
+])
+def test_confirmation_preserves_all_proposal_conditions(proposal, confirmed, accepted):
+    previous = _message("proposal", "assistant", proposal)
+    user = _message("answer", "user", "就按这个方案执行")
+    row = _row(2, "使用北京区域", user.content, confirmed=confirmed)
+    ext, _ = _make([json.dumps([row])])
+    units = ext.extract([previous, user])
+    assert [u.content for u in units] == ([f"{confirmed} → {user.content}"] if accepted else [])
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize(("proposal", "reply", "rejected", "accepted"), [
+    (
+        "不要使用北京区域，建议使用杭州区域。", "就按这个方案执行",
+        "使用北京区域", "不要使用北京区域，建议使用杭州区域",
+    ),
+    (
+        "Do not use Beijing. Please use Hangzhou.", "Go ahead with that plan.",
+        "use Beijing", "Please use Hangzhou",
+    ),
+])
+def test_confirmation_cannot_select_a_negated_option(
+    extractor_type, proposal, reply, rejected, accepted,
+):
+    previous = _message("proposal", "assistant", proposal)
+    user = _message("answer", "user", reply)
+    items = [_row(2, option, reply, confirmed=option) for option in (rejected, accepted)]
+    ext, _ = _make([json.dumps(items)], extractor_type=extractor_type)
+    [unit] = ext.extract([previous, user])
+    assert unit.content == f"{accepted} → {reply}"
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+def test_next_batch_uses_previous_proposal_instead_of_stale_history(extractor_type):
+    earlier = _message("stale", "assistant", "建议使用北京区域。")
+    context = ExtractContext(recent_originals=[earlier])
+    proposal = _message("proposal", "assistant", "建议使用杭州区域。")
+    user = _message("answer", "user", "就按这个方案执行")
+    choices = ("建议使用北京区域", "建议使用杭州区域")
+    items = [_row(1, city, user.content, confirmed=city) for city in choices]
+    llm = RecordingLLM(["[]", json.dumps(items)])
+    ext = extractor_type(llm=llm, extract_batch_size=1)
+    [unit] = ext.extract([proposal, user], context=context)
+    prompt = llm.calls[1][1].content
+    assert proposal.content in prompt and earlier.content not in prompt
+    assert prompt.count("[ID:") == 1 and "[ROLE: assistant]" in prompt
+    assert unit.content == f"建议使用杭州区域 → {user.content}" and unit.provenance == [user.id]
+    assert context.recent_originals == [earlier]
+
+
+@pytest.mark.parametrize("blocked", ["scope", "project", "credential"])
+def test_ineligible_predecessor_cannot_reveal_or_reuse_an_older_proposal(blocked):
+    previous = _message("previous", "assistant", "建议使用北京区域。")
+    if blocked == "scope":
+        previous.scope.session = "another"
+    elif blocked == "project":
+        previous.system_metadata["project"] = "another"
+    else:
+        previous.system_metadata["is_credential"] = True
+    earlier = _message("stale", "assistant", "建议使用杭州区域。")
+    user = _message("answer", "user", "就按这个方案执行")
+    item = _row(1, "通过", user.content, confirmed="建议使用杭州区域")
+    llm = RecordingLLM(["[]", json.dumps([item])])
+    ext = AgentLlmExtractor(llm=llm, extract_batch_size=1)
+    assert ext.extract([previous, user], context=ExtractContext(recent_originals=[earlier])) == []
+    assert "区域" not in llm.calls[1][1].content
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+def test_long_receipt_prevents_reusing_an_earlier_tool_result(extractor_type):
+    previous = _message("old", "tool", "已生成报告")
+    result = "已完成部署"
+    tool = _message("long", "tool", "x" * (CONTENT_MAX_UNIT_CHARS - 1) + "。" + result)
+    assistant = _message("assistant", "assistant", f"{previous.content}。{result}。")
+    items = [
+        _row(1, quote, quote, evidence_type="assistant_delivery")
+        for quote in (previous.content, result)
+    ]
+    ext, llm = _make(["[]", "[]", "[]", json.dumps(items)], extractor_type=extractor_type)
+    # Neither the stale receipt nor a suffix of the actual receipt proves a delivery.
+    assert ext.extract([previous, tool, assistant]) == []
+    assert all(previous.content in call[1].content for call in llm.calls[1:3])
+    last = llm.calls[3][1].content
+    assert "[ROLE: tool]" in last and last.count(result) == 2 and last.count(previous.content) == 1
+
+
+def test_fragment_is_not_a_standalone_user_confirmation():
+    proposal = _message("proposal", "assistant", "建议使用杭州区域。")
+    reply = "就按这个方案执行"
+    user = _message("user", "user", "x" * CONTENT_MAX_UNIT_CHARS + reply)
+    item = _row(1, "通过", reply, confirmed="建议使用杭州区域")
+    ext, llm = _make(["[]", "[]", json.dumps([item])])
+    assert ext.extract([proposal, user]) == []
+    assert proposal.content in llm.calls[2][1].content
+
+
+def test_fragment_cannot_borrow_an_affirmative_delivery_from_another_fragment():
+    quote = "完成部署"
+    receipt = _message("receipt", "tool", quote)
+    first = (quote + "。").ljust(CONTENT_MAX_UNIT_CHARS, "x")
+    assistant = _message("reply", "assistant", first + "未" + quote)
+    delivery = _row(1, quote, quote, evidence_type="assistant_delivery")
+    ext, _ = _make(["[]", "[]", json.dumps([delivery])])
+    assert ext.extract([receipt, assistant]) == []
+
+
+@pytest.mark.parametrize("role", ["", "custom"])
+def test_mixed_batch_keeps_long_legacy_sources_without_evidence(role):
+    user = _message("user", "user", "开始")
+    legacy = _message("legacy", role, "x" * CONTENT_MAX_UNIT_CHARS + "部署完毕")
+    item = {"source_id": 1, "confidence": 1.0, "content": "部署完毕"}
+    ext, _ = _make(["[]", "[]", json.dumps([item])])
+    [unit] = ext.extract([user, legacy])
+    assert unit.content == item["content"] and unit.provenance == [legacy.id]
+
+
+@pytest.mark.parametrize("mismatch", ["project", "role", "credential", "session"])
+def test_confirmation_cannot_use_unrelated_or_protected_context(mismatch):
+    user = _message("answer", "user", "Go ahead with that plan.")
+    previous = _message("proposal", "assistant", "Use Hangzhou")
+    if mismatch == "session":
+        previous.scope.session = "someone-else"
+    elif mismatch == "role":
+        previous.system_metadata["message_role"] = "tool"
+    elif mismatch == "credential":
+        previous.system_metadata["is_credential"] = True
+    else:
+        previous.system_metadata["project"] = "other"
+    item = _row(1, "Use Hangzhou", user.content, confirmed=previous.content)
+    ext, llm = _make([json.dumps([item])], language="en")
+    assert ext.extract([user], context=ExtractContext(recent_originals=[previous])) == []
+    if mismatch != "role":
+        assert previous.content not in llm.calls[0][1].content
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+@pytest.mark.parametrize(("receipt", "reply", "quote"), [
+    ("查询结果\n已完成部署。", "已完成部署。", "已完成部署"),
+    ("查询结果：\n已完成部署。", "已完成部署。", "已完成部署"),
+    ("未完成部署", "已完成部署", "完成部署"),
+    ("已完成部署", "未完成部署", "完成部署"),
+    ("We have not completed deployment.", "We have completed deployment.", "completed deployment"),
+])
+def test_delivery_cannot_omit_query_context_or_negation(extractor_type, receipt, reply, quote):
+    tool = _message("receipt", "tool", receipt)
+    assistant = _message("reply", "assistant", reply)
+    delivery = _row(2, quote, quote, evidence_type="assistant_delivery")
+    ext, _ = _make([json.dumps([delivery])], extractor_type=extractor_type)
+    assert ext.extract([tool, assistant]) == []
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+def test_assistant_delivery_needs_independent_evidence_and_stays_episodic(extractor_type):
+    result = "已生成报告 /tmp/summary.pdf"
+    tool = _message("receipt", "tool", result)
+    assistant = create_test_unit("answer", result + "。用户总是需要英文版。")
+    assistant.system_metadata["role"] = "assistant"
+    delivery = _row(2, "助手" + result, result, target="artifact",
+                    evidence_type="assistant_delivery")
+    items = [
+        delivery, {**delivery, "memory_class": "long_term_memory"},
+        {**delivery, "is_credential": True}, {**delivery, "target": "preference"},
+        {**delivery, "tier": "semantic"}, {**delivery, "source_id": 1},
+        {**delivery, "evidence": "用户总是需要英文版"},
+    ]
+    ext, _ = _make([json.dumps(items)], extractor_type=extractor_type)
+    [unit] = ext.extract([tool, assistant])
+    assert unit.content == "助手" + result
+    assert unit.source_ref == assistant.id
+    assert unit.tier is MemoryTier.EPISODIC
+    assert unit.system_metadata[MEMORY_CLASS_KEY] == "daily_memory"
+    assert unit.system_metadata["target"] == "artifact"
+    assert "evidence_type" not in unit.system_metadata
+
+
+def test_single_source_fallback_does_not_turn_an_assistant_into_a_user():
+    item = _row(2, "用户住在北京", "我住在北京", memory_class="long_term_memory")
+    ext, _ = _make([json.dumps([item])])
+    assert ext.extract([_message("reply", "assistant", "user: 我住在北京")]) == []
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
 def test_agent_and_document_infer_only_source_for_multiline_block(extractor_type):
@@ -675,6 +1064,7 @@ def test_category_prompt_off_matches_baseline(language: str, baseline: str) -> N
     AgentLlmExtractor(llm=llm, language=language).extract([create_test_unit("u1", "就定周五")])
     content = llm.calls[0][0].content
     assert content == baseline, "关闭重要度类别时应逐字发送对应语言的基础提示词"
+    assert '"evidence_type"' not in content
 
 
 # ---------------------------------------------------------------------------

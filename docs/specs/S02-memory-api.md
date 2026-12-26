@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -806,6 +806,25 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev 才启用固定 DEV 及临时 permission 兼容�
 生产认证从 memory_api.security 装配完整 Runtime；未配置认证时逐请求 fail-closed。
 MCP 在工作线程内认证并注入 security，payload 不能覆盖身份。PR2 必须统一接管上游
 多身份 HTTP、旧空间/成员权限与作者归属链路，不能另建一条平行授权通道。
+
+### JiuwenSwarm EE 的 Work 自动预取
+
+Work 适配器通过 HTTP 发起前台自动预取的主检索时，若调用方省略 `top_k`、传入
+`None` 或整数 `0`，适配器向 `POST /v1/search` 发送整数 `top_k: 5`，并仅为这次请求添加
+`X-Jiuwen-Memory-Recall-Policy: jiuwenswarm.work.prefetch.default.v1`。
+调用方显式指定正整数（包括 `5`）时沿用原有取值和上限，不发送此头。
+主动搜索、画像补召、项目补召、Code、Team 和接续检索也不携带该标记。
+客户端默认不支持此策略。项目共享检索优先保留原有范围。策略调用失败按该路预取失败处理，
+不回退到普通检索重新发请求。
+
+EE 入口仅在完成认证、请求头中该字段恰好出现一次且值精确匹配、请求体的
+`top_k` 为 JSON 整数 `5` 时，将此次检索的条数上限替换为
+[Work 预取配置](S08-config.md#jiuwenswarm-ee-的-work-预取配置)。
+缺失、重复、合并或未知的标记，以及 `top_k` 缺失、类型不符或取值不同的请求，
+均按原协议处理，保留原有默认值与参数校验。通用 HTTP 入口忽略该标记。
+
+标记只表达使用场景默认值的意图，不授予权限。查询范围、过滤条件、披露级别、
+授权检查和响应格式保持不变。该约定不扩展 `MemoryAPI.search` 或 JSON 请求字段。
 
 ### HTTP 错误响应与请求关联
 
