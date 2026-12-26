@@ -438,6 +438,14 @@ ul.portrait-object-list li::before {
     .preview-block { padding:14px; border:1px solid var(--line); border-radius:8px; margin-top:12px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.85; }
     .preview-block.before { background:#fafafa; color:#777; }
     .preview-block.after { background:#f1f7ff; border-color:#c2d7f6; }
+    #correction-preview .correction-label { display:flex; align-items:center; gap:10px; margin:18px 0 0; font-size:13px; font-weight:600; }
+    #correction-preview .preview-block { margin-top:8px; color:var(--color-text-primary); }
+    #correction-preview .correction-removed, #correction-preview .correction-added { border-radius:5px; padding:2px 7px; font-size:12px; }
+    #correction-preview del, #correction-preview .correction-removed { background:#ffe1df; color:#912d25; }
+    #correction-preview ins, #correction-preview .correction-added { background:#c9f2e2; color:#09583f; }
+    #correction-preview del, #correction-preview ins { border-radius:3px; font-weight:600; text-decoration-thickness:1px; text-underline-offset:3px; }
+    #correction-preview .changed-break::before { content:"↵"; }
+    #correction-preview .changed-space::before { content:"␣"; }
     .mapping { width:min(820px,calc(100vw - 32px)); }
     .mapping table { width:100%; border-collapse:collapse; font-size:12px; line-height:1.8; }
     .mapping th,.mapping td { padding:12px 8px; border-bottom:1px solid #ededed; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
@@ -1518,6 +1526,9 @@ const messages = {
   unchangedContent: ["内容尚未更改。", "Edit the content before previewing the correction."],
   originalMemory: ["原记忆", "Original Memory"],
   correctedMemory: ["纠正后的记忆", "Corrected Memory"],
+  removed: ["− 删去", "− Removed"],
+  added: ["+ 新增", "+ Added"],
+  correctionFullText: ["本次仅显示全文，请对照两份内容后再确认。", "Showing full text only. Compare both versions before confirming."],
   confirmCorrection: ["确认纠正", "Confirm Correction"],
   savingMemory: ["正在保存…", "Saving…"],
   correctionSaved: ["已创建纠正版本；旧版本可在状态筛选中查看。", "Corrected version created. Use the status filter to view the previous version."],
@@ -2351,6 +2362,81 @@ async function loadMemories(reset=false,direction=null){
   finally{if(sequence===memoryRequest){memoryLoading=false;$('memory-list').inert=false;$('memory-list').setAttribute('aria-busy','false');updateSelection();}}
 }
 function mutationControls(busy){mutationBusy=busy;for(const id of ['new-memory','submit-memory','cancel-memory-dialog','close-memory-dialog','memory-back','confirm-forget','cancel-forget','close-forget-dialog'])$(id).disabled=busy;}
+// Work in words so a changed amount (650 → 605) stays together. Bound the work
+// before segmenting and again before allocating the longest-common-subsequence table.
+function correctionChanges(original, draft) {
+  if (typeof Intl.Segmenter !== 'function' || Math.max(original.length, draft.length) > 8000) return null;
+  const segmenter = new Intl.Segmenter(language, {granularity:'word'});
+  const tokens = text => Array.from(segmenter.segment(text), part => part.segment);
+  const a = tokens(original), b = tokens(draft);
+  let start = 0, endA = a.length, endB = b.length;
+  while (start < endA && a[start] === b[start]) start++;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const width = endB - start + 1;
+  const cells = (endA - start + 1) * width;
+  if (cells > 1000000) return null;
+  const lengths = new Uint16Array(cells);
+  const at = (i, j) => (i - start) * width + j - start;
+  for (let i = endA - 1; i >= start; i--) {
+    for (let j = endB - 1; j >= start; j--) {
+      lengths[at(i, j)] = a[i] === b[j] ? 1 + lengths[at(i + 1, j + 1)]
+        : Math.max(lengths[at(i + 1, j)], lengths[at(i, j + 1)]);
+    }
+  }
+  const changes = [];
+  function append(kind, text) {
+    if (!text) return;
+    const previous = changes.at(-1);
+    if (previous?.kind === kind) previous.text += text;
+    else changes.push({kind, text});
+  }
+  append('same', a.slice(0, start).join(''));
+  let i = start, j = start;
+  while (i < endA || j < endB) {
+    if (i < endA && j < endB && a[i] === b[j]) {
+      append('same', a[i++]);
+      j++;
+    } else if (j === endB || (i < endA && lengths[at(i + 1, j)] >= lengths[at(i, j + 1)])) {
+      append('removed', a[i++]);
+    } else {
+      append('added', b[j++]);
+    }
+  }
+  append('same', a.slice(endA).join(''));
+  return changes;
+}
+
+function showCorrectionPreview(original, draft) {
+  const preview = $('correction-preview');
+  const changes = correctionChanges(original, draft);
+  preview.replaceChildren();
+  if (!changes) preview.append(node('p', msg('correctionFullText'), 'muted'));
+  function showVersion(text, label, side, key, tag) {
+    const heading = node('p', undefined, 'correction-label');
+    heading.append(node('span', msg(label)));
+    const block = node('div', undefined, 'preview-block ' + side);
+    if (!changes) block.textContent = text;
+    else {
+      if (changes.some(change => change.kind === key)) {
+        heading.append(node('span', msg(key), 'correction-' + key));
+      }
+      for (const change of changes) {
+        if (change.kind === 'same') block.append(change.text);
+        if (change.kind !== key) continue;
+        const mark = node(tag, change.text);
+        if (!change.text.trim()) mark.className = change.text.includes('\n') ? 'changed-break' : 'changed-space';
+        block.append(mark);
+      }
+    }
+    preview.append(heading, block);
+  }
+  showVersion(original, 'originalMemory', 'before', 'removed', 'del');
+  showVersion(draft, 'correctedMemory', 'after', 'added', 'ins');
+}
+
 function prepareEditor(){
   $('submit-memory').disabled=false;
   setText($('memory-dialog-title'),msg('correctMemory'));
@@ -2373,7 +2459,9 @@ async function openFreshMemoryAction(item,open,errorLabel=errorText){
 }
 function openCorrection(item){
   return openFreshMemoryAction(item,fresh=>{
-    editorItem=fresh;editorPreview=false;$('new-memory').value=fresh.content;
+    // Compare against the same line endings as the textarea, including for Windows records.
+    editorItem = {...fresh, content:fresh.content.replace(/\r\n?/g, '\n')};
+    editorPreview=false;$('new-memory').value=editorItem.content;
     prepareEditor();showDialog('memory-dialog');$('new-memory').focus();
   },error=>msg('correctionLoadError',errorText(error)));
 }
@@ -3846,7 +3934,7 @@ $('correction-form').onsubmit=async event=>{
   if(!editorPreview){
     if(content===editorItem.content.trim()){setText($('memory-dialog-error'),msg('unchangedContent'));return;}
     editorPreview=true;$('memory-editor').hidden=true;$('correction-preview').hidden=false;
-    $('correction-preview').replaceChildren(node('p',msg('originalMemory'),'muted'),node('div',editorItem.content,'preview-block before'),node('p',msg('correctedMemory'),'muted'),node('div',content,'preview-block after'));
+    showCorrectionPreview(editorItem.content, content);
     $('memory-back').hidden=false;setText($('submit-memory'),msg('confirmCorrection'));setText($('memory-dialog-error'),'');return;
   }
   mutationControls(true);setText($('memory-dialog-error'),'');setText($('submit-memory'),msg('savingMemory'));

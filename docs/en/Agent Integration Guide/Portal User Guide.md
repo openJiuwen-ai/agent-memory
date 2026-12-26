@@ -165,10 +165,15 @@ DSH Desktop and Web UI share official conversations under the same configuration
 3. Select **Add Memory**, enter the content and an optional project, and select **Save Memory**.
    If the host has bound a memory rail, the new record uses that scope and its Agent is locked.
    If the Agent field is editable, leave it blank to save a personal memory.
-4. Select **Correct** on an active record's row or in its details, edit the content, then preview
-   and confirm the change. The previous version is available under **Correction History**. To remove a record
-   from the active list and default search, select **Forget** and confirm. It remains visible
-   under **Forgotten**.
+4. Select **Correct** on an eligible active record or in its details. Edit the text and select
+   **Preview Correction**.
+   - Strikethrough marks removals in the original. Underlining marks additions in the draft.
+     For example, changing 650 to 605 highlights both amounts. For long or extensive edits,
+     the preview may show both texts in full without highlights.
+   - Select **Back to Editing** to revise the draft. Only **Confirm Correction** saves it.
+     The previous version remains available under **Correction History**.
+   - To remove a record from the active list and default search, select **Forget** and confirm.
+     It remains visible under **Forgotten**.
 5. Select individual records or use **Select This Page** to copy them or export Markdown or
    JSON. **Forget Selected** is available when every selected record is active. The Portal
    processes each record individually and reports any failures when it finishes.
