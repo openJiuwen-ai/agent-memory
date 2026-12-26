@@ -452,8 +452,12 @@ class WorkBuddyMcpWriter:
                     if (
                         record.get("name", name) != name
                         or not isinstance(servers, dict)
-                        or not install.owned_mcp_server(servers.get(name), record.get("entry"))
                     ):
+                        kept.append(entry)
+                        continue
+                    if name not in servers:
+                        continue
+                    if not install.owned_mcp_server(servers[name], record.get("entry")):
                         kept.append(entry)
                         continue
                     updated = edit_server(
