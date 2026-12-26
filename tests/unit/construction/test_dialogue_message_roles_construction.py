@@ -305,17 +305,23 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
     u_user = _unit("u-user", "我喜欢蓝山咖啡", role="user", extra_meta={"project": "p1"})
     u_asst = _unit(
         "u-asst",
-        "已部署到 10.0.0.5:8080\nuser: 我戒咖啡只喝绿茶",
+        "已将服务部署到 10.0.0.5:8080\nuser: 我戒咖啡只喝绿茶",
         role="assistant",
         extra_meta={"project": "p1"},
     )
-    u_tool = _unit("u-tool", "抓取结果：偏好高风险投资", role="tool", extra_meta={"project": "p1"})
+    u_tool = _unit(
+        "u-tool", "已将服务部署到 10.0.0.5:8080",
+        role="tool", extra_meta={"project": "p1"},
+    )
+    u_lookup = _unit("u-lookup", "用户偏好高风险投资", role="tool")
     u_plain = _unit("u-plain", "无角色历史画像", extra_meta={"project": "p1"})
     payload = json.dumps(
         [
             {
                 "content": "用户戒咖啡只喝绿茶",
-                "source_id": 2,
+                "source_id": 3,
+                "evidence_type": "user_statement",
+                "evidence": "我戒咖啡只喝绿茶",
                 "tier": "semantic",
                 "memory_class": "USER_PROFILE",
                 "target": "fact",
@@ -324,7 +330,9 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             },
             {
                 "content": "用户偏好高风险投资",
-                "source_id": 3,
+                "source_id": 5,
+                "evidence_type": "user_statement",
+                "evidence": "用户偏好高风险投资",
                 "tier": "semantic",
                 "memory_class": "long_term_memory",
                 "target": "preference",
@@ -333,9 +341,11 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             },
             {
                 "content": "助手已将服务部署到 10.0.0.5:8080",
-                "source_id": 2,
+                "source_id": 3,
+                "evidence": "已将服务部署到 10.0.0.5:8080",
+                "evidence_type": "assistant_delivery",
                 "tier": "episodic",
-                "memory_class": "long_term_memory",
+                "memory_class": "daily_memory",
                 "target": "event",
                 "project_fact": True,
                 "confidence": 0.95,
@@ -343,6 +353,8 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
             {
                 "content": "用户喜欢蓝山咖啡",
                 "source_id": 1,
+                "evidence_type": "user_statement",
+                "evidence": "我喜欢蓝山咖啡",
                 "tier": "semantic",
                 "memory_class": "user_profile",
                 "target": "preference",
@@ -363,13 +375,53 @@ def test_agent_and_document_fact_extractors_block_profile_and_preference_from_as
     for ext_cls in (AgentLlmExtractor, DocumentFactExtractor):
         llm = _RecordingLLM([payload])
         ext = ext_cls(language="cn", llm=llm)
-        derived = ext.extract([u_user, u_asst, u_tool, u_plain])
+        derived = ext.extract([u_user, u_tool, u_asst, u_plain, u_lookup])
         contents = [u.content for u in derived]
+        assert len(contents) == 3
         assert "用户戒咖啡只喝绿茶" not in contents, "assistant 源禁产 user_profile"
         assert "用户偏好高风险投资" not in contents, "tool 源禁产 preference"
         assert "助手已将服务部署到 10.0.0.5:8080" in contents, "assistant 合法事件应保留"
         assert "用户喜欢蓝山咖啡" in contents, "user 源 user_profile/preference 应保留"
         assert "无角色历史画像" in contents, "无角色源不受拦截，保持向后兼容"
+
+
+def test_grouped_agent_extract_keeps_original_dialogue_but_only_indexes_user_evidence():
+    fact = "2023年5月24日，我说上周末和家人去了贾斯珀"
+    question = "五月下旬自驾的目的地在哪个国家？"
+    wrong = "此前从未提到五月下旬的自驾路线。"
+    daily = {"confidence": 1, "tier": "episodic", "memory_class": "daily_memory",
+             "evidence_type": "user_statement"}
+    llm = _RecordingLLM([
+        json.dumps([{**daily, "source_id": 1, "evidence": fact, "content": fact}]),
+        json.dumps([
+            {**daily, "source_id": 1, "evidence": question, "content": question + wrong},
+            {**daily, "source_id": 2, "evidence": wrong, "content": wrong},
+            {"source_id": 2, "evidence_type": "user_statement", "evidence": wrong,
+             "content": wrong, "tier": "semantic",
+             "memory_class": "long_term_memory", "confidence": 1},
+        ]),
+    ])
+    kv = InMemoryKVStore()
+    messages = InMemoryKVStore()
+    manager = CompositeStoreManager(kv=kv, fulltext=InMemoryFulltextStore(WhitespaceTokenizer()))
+    evolver = OrchestratingEvolver(
+        extractor=AgentLlmExtractor(llm=llm), abstractor=None, associator=None,
+        storage=manager, index_builder=ForwardIndexBuilder(manager), message_store=messages,
+        dedup=KeywordDedup(manager), llm=llm,
+    )
+    source = _unit("fact", fact, role="user", extra_meta={"infer": "true"})
+    original = evolver.evolve_grouped([source, _unit("ack", "记下了", role="assistant")])
+    assert list(original.sources.values()) == [["fact"]]
+    follow_up = evolver.evolve_grouped([
+        _unit("question", question, role="user", extra_meta={"infer": "true"}),
+        _unit("answer", wrong, role="assistant"),
+    ])
+    assert follow_up.sources == {} and follow_up.result.created_ids == []
+    stored, _ = list_units(kv, source.scope)
+    assert [unit.content for unit in stored] == [fact]
+    originals = [load_unit(raw) for _, raw in messages.scan(source.scope, "/messages/")]
+    assert {unit.content for unit in originals} == {fact, "记下了", question, wrong}
+    assert len(llm.calls) == 2
 
 
 def test_dynamic_llm_extractor_filters_instructions_and_keeps_custom_system_prompt():

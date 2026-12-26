@@ -681,9 +681,11 @@ def swarm_scenario(tmp_path, monkeypatch, request):
         match = re.search(r"\[ID:\s*([^\]]+)\]", prompt)
         if not match:
             return "[]"
+        fact = f"{marker} project fact"
         return json.dumps([{
             "source_id": match[1], "target": "fact", "tier": "semantic",
-            "content": f"{marker} project fact", "title": "Protocol",
+            "content": fact, "evidence": fact, "title": "Protocol",
+            "evidence_type": "user_statement",
             "memory_class": "long_term_memory", "confidence": 1.0, "project_fact": True,
         }])
 
@@ -797,7 +799,8 @@ def test_swarm_hook_business_project_does_not_select_install_space(swarm_scenari
         if name == "team":
             scene["coordinates"] = {"project": "repo-a", "team": "team-1"}
         marker = "orchidprotocolcode" if name == "code" else "orchidprotocol"
-        turn = {"host_session_id": "ordinary", "turn_id": name, "prompt": marker}
+        prompt = marker if name == "team" else f"{marker} project fact"
+        turn = {"host_session_id": "ordinary", "turn_id": name, "prompt": prompt}
         if name != "agent":
             empty = {"name": name, "project": ""}
             if name == "team":

@@ -20,9 +20,13 @@
 | memory_background.py | 按文档目录共享普通短事实巩固和画像后台运行时，登记文档模式的用户任务；同一目录按用户共享进行中的记忆操作计数，运行时装配时绑定就绪判断 |
 | pipeline_profiles.py | 普通文档的具名写入配置与 Team 抽取器装配 |
 | memory_tools.py | 共用工具定义与文档读取、编辑操作 |
+| recall_contract.py | Work 预取策略请求头、协议版本、旧服务兼容值与搜索上限 |
 | sdk_runtime.py | 同进程共享 runtime、lease、统一有界执行池和真实在途操作计数、关闭状态机 |
 
 ## 行为铁律
+
+- 仅 Work HTTP 前台主检索使用默认条数时发送[预取策略标记](../../docs/specs/S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)，请求体保留旧服务兼容值。显式条数、主动搜索、补召和 Local 共享检索保持原路。请求头按次合并，不修改共享客户端状态。
+- `_AgentMemoryClient.supports_work_prefetch_policy()` 默认关闭，仅普通 HTTP 开启。`BaseDocumentScene.search_memory_client` 优先处理项目共享，再按能力调用 `search_work_prefetch_default`。声明支持却缺少实现时抛出 `NotImplementedError`，失败沿用该路预取降级，不重发。
 
 - Swarm 侧栏显示 mV，设置页显示 memoryVault。写入脱敏状态只读展示记忆配置，Worker 回执只证明使用保护状态。会话使用保护开关只更新本地期望状态。
 - 新安装开启保护、原文读取、S2 和专用凭据使用，关闭 S3 原文读取。四个出口按 S2、S3

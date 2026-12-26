@@ -33,6 +33,7 @@ from jiuwen_memory_adapter.jiuwenswarm.memory_tools import (
     read_document,
 )
 from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import DOCUMENT_FACT
+from jiuwen_memory_adapter.jiuwenswarm.recall_contract import WORK_PREFETCH_FALLBACK_TOP_K
 
 logger = logging.getLogger(
     "jiuwenswarm.agents.harness.common.memory.external.agent_memory_provider"
@@ -40,7 +41,6 @@ logger = logging.getLogger(
 install_privacy_filter(logger)
 
 _MAX_TOP_K = MAX_TOP_K
-_DEFAULT_PREFETCH_TOP_K = 5
 # prefetch 直接注入用户画像：USER.md 不分项目、条目少、与多数任务相关，
 # 不经相关度筛选——overlap 重排按共同词打分，换一种问法画像条目就可能得 0 分被丢。
 # 通用预取先过滤凭据；超出上限时保留末尾（最新）的条目，并按 query 补召回截断的旧画像。
@@ -391,31 +391,25 @@ class WorkMemoryScene:
                 redact_for_log(query),
                 redact_for_log(search_query),
             )
-        # [本地修改 2026-10-17] 同 agent_memory_search：null 防御（or 覆盖缺省与显式 null）。
-        top_k = min(int(kwargs.get("top_k") or _DEFAULT_PREFETCH_TOP_K), _MAX_TOP_K)
+        # Only the default main search opts in. An explicit 5 must remain an explicit 5.
+        requested = kwargs.get("top_k")
+        # Only the integer sentinel 0 opts in, never False or a float.
+        use_default = requested is None or (
+            isinstance(requested, int) and not isinstance(requested, bool) and requested == 0
+        )
+        top_k = min(int(requested or WORK_PREFETCH_FALLBACK_TOP_K), _MAX_TOP_K)
         # rail 经 _resolve_project 传入 project；与 sync_turn / agent_memory_search 同口径。
         project = str(kwargs.get("project") or "").strip()
         try:
-            logger.info(
-                "[AgentMemoryMemoryProvider] prefetch before search scope=%s top_k=%d",
-                scope_for_log(context.scope),
-                top_k,
-            )
-            # §6.2-F：prefetch 只召回提炼产物（semantic/core/procedural）。
             background = bool(kwargs.get("background"))
             recalls = [self._prefetch_profile(context, "" if background else search_query)]
             if not background:
-                recalls.append(BaseDocumentScene.bounded_recall(
-                    BaseDocumentScene.search_memory_client(
-                        context.client,
-                        search_query,
-                        context.scope,
-                        top_k=top_k,
-                        filters=_recall_filters(project),
-                        include_project_shared=True,
-                    ),
-                    operation="work search",
-                ))
+                search = BaseDocumentScene.search_memory_client(
+                    context.client, search_query, context.scope, top_k=top_k,
+                    filters=_recall_filters(project), include_project_shared=True,
+                    work_prefetch_default=use_default,
+                )
+                recalls.append(BaseDocumentScene.bounded_recall(search, operation="work search"))
                 if project:
                     recalls.append(BaseDocumentScene.bounded_recall(
                         context.client.read_md_file(
@@ -431,7 +425,7 @@ class WorkMemoryScene:
             lines = _merge_prefetch_lines([*profile, *overflow_profile], items)
             logger.info(
                 "[AgentMemoryMemoryProvider] prefetch search_query=%s scope=%s "
-                "top_k=%d recalled=%d profile=%d overflow_profile=%d injected=%d",
+                "request_top_k=%d recalled=%d profile=%d overflow_profile=%d injected=%d",
                 redact_for_log(search_query),
                 scope_for_log(context.scope),
                 top_k,

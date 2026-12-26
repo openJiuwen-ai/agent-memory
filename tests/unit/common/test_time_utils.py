@@ -1,4 +1,4 @@
-"""``common.time_utils.first_absolute_date`` 的规则测试：共享的绝对日期提取。"""
+"""抽取、属性校验与检索共享的日历规则。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 
 import pytest
 
-from jiuwen_memory.common.time_utils import first_absolute_date
+from jiuwen_memory.common.time_utils import (
+    absolute_date_matches,
+    first_absolute_date,
+    relative_times,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -121,3 +125,19 @@ def test_position_order_skips_invalid_leading_with_year_form() -> None:
 )
 def test_first_absolute_date_handles_month_precision(text, expected) -> None:
     assert first_absolute_date(text, NOW) == expected
+
+
+@pytest.mark.parametrize("text", ["2025年的5月7日", "2025年，5月7日", "2025-05-07"])
+def test_absolute_date_count_ignores_nested_month_day(text):
+    expected = [(datetime(2025, 5, 7, tzinfo=UTC), False)]
+    assert list(absolute_date_matches(text, NOW)) == expected
+    assert list(absolute_date_matches(f"5月6日和{text}", None)) == expected
+
+
+def test_relative_source_matching_keeps_direction_and_weekday():
+    friday, weekend, earlier = relative_times("上周五、上周末、上上周五")
+    assert [friday] == relative_times("last week on Friday")
+    assert friday != weekend and friday != earlier
+    assert [x.start(NOW.date()).isoformat() for x in (friday, weekend, earlier)] == [
+        "2026-06-12", "2026-06-13", "2026-06-05",
+    ]

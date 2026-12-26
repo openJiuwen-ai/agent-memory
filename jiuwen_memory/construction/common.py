@@ -63,6 +63,7 @@ __all__ = [
     "project_vector_text",
     "reject_deprecated_llm_attempt_keys",
     "resolve_prompt_id",
+    "source_evidence",
     "validate_llm_attempt_policy",
     "strip_batch_reference_shell",
 ]
@@ -136,6 +137,12 @@ def resolve_prompt_id(
         return None
     reference = strip_batch_reference_shell(str(raw))
     return prompt_to_id.get(reference)
+
+
+def source_evidence(source: MemoryUnit, raw: object) -> str:
+    """只接受指定来源中的非空连续原文，不拼接其他消息或分片。"""
+    quote = raw.strip() if isinstance(raw, str) else ""
+    return quote if quote and quote in source.content else ""
 
 
 if TYPE_CHECKING:

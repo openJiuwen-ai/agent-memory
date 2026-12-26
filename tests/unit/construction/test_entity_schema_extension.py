@@ -508,6 +508,10 @@ def _extract_relative_property(
             "2023-07-07", "2023-07-07",
         ),
         (
+            "2023-07-15", "今年5月7日去了医院",
+            "On 2023-05-07 (今年5月7日), Alice went to hospital", "2023-05-07", "2023-05-07",
+        ),
+        (
             "2023-07-15", "last Friday I went to hospital",
             "On 2023-07-14 (last Friday), Alice went to hospital",
             "2023-07-14", "2023-07-14",

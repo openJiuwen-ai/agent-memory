@@ -111,8 +111,8 @@ class RerankResolution:
 
 #### 依赖注入
 
-- `llm: LlmProducer.dep(config)` —— 引用具名 LLM 实例（与构建侧共用同实例，符合双侧同一铁律）。
-- `tokenizer: TokenizerProducer.dep(config, default="whitespace")` —— 兜底打分用（LLM 不可用时降级）。
+- `llm: LlmProducer.dep(config, default="echo")` —— 可引用共享的或专供精排的具名 LLM 实例。
+- `tokenizer: TokenizerProducer.dep(config, default="whitespace")` —— 仅在 `resolve` 未收到相关性分数时用于词重叠打分。
 
 #### 配置参数
 
@@ -123,8 +123,8 @@ reranker:
     params:
       llm: default                    # 引用具名 LLM
       enable_resolve: true            # 是否启用去重/冲突消解
-      llm_max_candidates: 30          # 送 LLM 的最大候选条数（超过则先按 score 截断）
-      llm_max_chars: 24000            # resolve 整批 prompt 的总字符预算（配套条数上限一起截断）
+      llm_max_candidates: 30          # resolve 按分数降序选取的最大候选条数
+      llm_max_chars: 24000            # resolve 送审候选正文的总字符预算
 ```
 
 出站超时不在此层配置：reranker 复用注入的 LLM 插件，其等待上限统一由 LLM 插件的
@@ -134,8 +134,9 @@ reranker:
 #### rerank 实现（打分）
 
 - 一次 LLM 调用处理全部候选：prompt 里列 query + N 条 `unit.content`，输出 JSON `[score1, score2, ...]`。
+- 推理模型的思考过程和评分数组共用输出预算。按候选条数估算数组长度可能让模型在返回分数前耗尽预算，因此打分沿用所绑定 LLM 实例的 `llm_max_tokens`，保持 `temperature=0`。
 - prompt 可携带 `unit.tier` / `unit.tags` 作为辅助判据（如"核心记忆优先"）。
-- LLM 异常时降级为 tokenizer 词重叠打分，抛 `BackendError` 让 `pipeline_retriever` 走既有降级路径（S04 §72-74）。
+- LLM 调用失败或评分无效时抛出 `BackendError`，由 `pipeline_retriever` 保留未精排的候选并跳过 `resolve`。
 
 #### resolve 实现（去重 + 冲突消解）
 
@@ -320,7 +321,8 @@ LLM 档每次检索 +1 次模型调用（0.5–3s），出厂默认开启会让�
 
 - **新增** `tests/unit/common/test_llm_reranker.py`：
   - `rerank` 正常路径：mock LLM 返回合法 JSON 分数，验证顺序与输入一致
-  - `rerank` 降级路径：LLM 抛异常，验证降级为 tokenizer 词重叠打分 + 抛 `BackendError`
+  - `rerank` 输出预算覆盖 9、10、50 条候选，用替换插件验证调用仅指定 `temperature=0`，再核对 OpenAI 请求中的 `max_tokens` 等于实例配置值
+  - `rerank` 降级路径验证 LLM 异常或非法 JSON 会触发 `BackendError`
   - `resolve` 正常路径：mock LLM 返回合法分组 JSON，验证 duplicate 留代表、conflict 按时间规则裁决、independent 保留
   - `resolve` 并列事实回归用例："喜欢爬山"+"喜欢打球"判 independent、两条保留、不进时间裁决
   - `resolve` 降级路径：LLM 抛异常 / 非法 JSON / 引用不存在下标，均回退 keep_all

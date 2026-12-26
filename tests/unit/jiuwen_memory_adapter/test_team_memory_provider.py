@@ -388,6 +388,7 @@ def test_profile_and_project_facts_shared_across_modes(
         if "source_segments" in messages[-1].content:
             return collect_response(None, messages)
         source = re.search(r"\[ID: ([^\]]+)\]", messages[-1].content).group(1)
+        user = "[ROLE: user]" in messages[-1].content
         return json.dumps(
             [
                 {
@@ -396,6 +397,8 @@ def test_profile_and_project_facts_shared_across_modes(
                     "confidence": 1.0,
                     "tier": "semantic",
                     "content": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733",
+                    "evidence": "我的工作地点在深圳",
+                    **({"evidence_type": "user_statement"} if user else {}),
                     "memory_class": "user_profile",
                     "project_fact": False,
                     "team_internal": False,
@@ -406,6 +409,8 @@ def test_profile_and_project_facts_shared_across_modes(
                     "confidence": 1.0,
                     "tier": "semantic",
                     "content": "ocean project uses sqlite",
+                    "evidence": "ocean project uses sqlite",
+                    **({"evidence_type": "user_statement"} if user else {}),
                     "memory_class": "long_term_memory",
                     "project_fact": True,
                     "team_internal": False,
@@ -455,7 +460,7 @@ def test_profile_and_project_facts_shared_across_modes(
                 await providers[0].sync_turn("", "", sources=[
                     {"id": "initial", "role": "user", "text": "\u6211\u7684\u5de5\u4f5c\u5730\u70b9\u5728\u6df1\u5733"},
                 ])
-            content = "confirmed preferences and architecture"
+            content = "我的工作地点在深圳。ocean project uses sqlite"
             if explicit:
                 tool, args = {
                     "agent": ("agent_memory_conclude", {"conclusion": content, "project": "repo"}),
