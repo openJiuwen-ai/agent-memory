@@ -13,7 +13,7 @@
 - `video_impl/video_models.py`：宿主注入的视频及可选 Embedding 模型配置存储，使用现有凭据加密能力。Local 的设置修复入口独立于摄入能力，沿用同一安装授权。
 - `video_impl/embedding_settings.py`：Embedding 提供方、固定向量维度及容器模型目录校验。
 - `video-preview.js`：卡片悬停擦洗、时间定位、按需加载及页面内有界缓存。
-- `video.js` / `video.css`：HTTP Portal 视频卡片、上传、图文幻灯片及视频模型配置界面。
+- `video.js` / `video.css` / `video-select.js` 用于视频卡片、上传、图文幻灯片和多模态模型配置。
 - `video_impl/video_transport.py`：HTTP/SDK 共用的资源查询参数解析与校验。
 - `video_impl/video_sdk.py`：SDK/共享 Portal 的视频资源传输，复用借用的 Runtime、Scope 和当前身份，图片通过有界 Base64 IPC 转交。
 
@@ -92,7 +92,7 @@ ASR 提供方支持 openai_transcription/token_plan；旧配置默认前者。�
 选择须随设置保存并回读。
 列表视频小卡片显示已知的总时长，不显示图片数量及原视频释放信息；详情仍保留源文件状态说明。
 Embedding 只由宿主显式开放，本地目录限 /models-local 子路径，维度须匹配宿主声明的现有向量库。
-视频理解、ASR 与 Embedding 复用主模型的分组、字段和按钮样式，各卡片独立保存并保留其他卡片的草稿；主模型保留原有预览确认流程。仅当专用视频设置可用时隐藏重复且只读的 video_vision 卡片，不移除引擎组件。保存合并已有快照，统一 CAS 版本避免并发覆盖。
+视频理解、ASR 与 Embedding 各自通过弹窗独立保存，保留其他卡片的草稿。主模型保留原有预览确认流程。厂商预设随 Portal 打包，按用途列出协议。切换厂商后清空密钥输入，服务地址变化时不得沿用原密钥。共享 SDK 切换实例时清除密钥草稿，设置请求绑定到发起时的实例。仅当专用视频设置可用时隐藏重复且只读的 video_vision 卡片，不移除引擎组件。保存合并已有快照，统一 CAS 版本避免并发覆盖。
 切换模型不自动重建已有向量索引，界面必须明确提示此限制。
 新视频必须有运行时 Embedding 配置；缺失时禁用上传，原生摄入与视频规约同时拒绝。
 保存 Embedding 后须重启解除此限制；已有视频仍可查看与管理，不触发历史内容重解析。

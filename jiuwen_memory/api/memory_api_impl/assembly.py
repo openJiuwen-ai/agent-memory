@@ -1925,7 +1925,8 @@ def _document_index_probe(config):
     if paths is None:
         return None
     spec = context.lookup("shadow_index", "default")
-    if spec.params.get("embedder") != "default":
+    lexical = "embedder" not in spec.params and context.globals.get("vector_enabled") is False
+    if spec.params.get("embedder") != "default" and not lexical:
         return None
     register_backends()
     probe = ShadowIndexProducer.inspect_config(spec.target, "document_probe", spec)

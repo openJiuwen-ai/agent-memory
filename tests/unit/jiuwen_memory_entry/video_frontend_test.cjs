@@ -1,11 +1,13 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const widget = fs.readFileSync(path.join(path.dirname(process.argv[2]), 'video-select.js'), 'utf8');
 const source = fs.readFileSync(process.argv[2], 'utf8');
 const flush = async () => { for (let n = 0; n < 40; n++) await Promise.resolve(); };
 
 async function cancelWhilePreparing(stage) {
-  const elements = [], calls = [], pictureLoads = [];
+  const elements = [], calls = [], pictureLoads = [], instances = [];
   let cards = ['one','two'].map(id=>({id,name:id+'.mp4',poster_url:'/poster/'+id,
     upload_state:'uploaded',parse_state:'running',preview_state:'ready',sprite_state:'ready',tags:[]}));
   let release, armed = false, uploads = 0;
@@ -21,7 +23,17 @@ async function cancelWhilePreparing(stage) {
     insertBefore(item,before){item.remove?.();const index=before?this.children.indexOf(before):this.children.length;assert.ok(index>=0);item.parentElement=this;this.children.splice(index,0,item);}
     replaceChildren(...items) { for(const item of items)item.parentElement=this;this.children = items; }
     setAttribute(name,value) {this[name]=value;}
+    getAttribute(name) {return this[name];}
+    removeAttribute(name) {delete this[name];}
+    get childElementCount() {return this.children.length;}
+    getBoundingClientRect() {return {left:100,top:100,bottom:142,width:400};}
+    removeEventListener(name) {delete this.events[name];}
+    scrollIntoView() {}
+    focus() {}
+    click() {this.onclick();}
+    style = {};
     addEventListener(name, fn) { this.events[name] = fn; }
+    get options() { return this.children; }
     insertAdjacentElement() {}
     showModal() { this.open = true; }
     close() { this.open = false; }
@@ -29,13 +41,20 @@ async function cancelWhilePreparing(stage) {
   const byId = {};
   for (const id of ['refresh', 'reload-settings', 'settings-list', 'tab-settings', 'tab-videos', 'browse-results', 'topic-video']) byId[id] = new Element('div');
   const main = new Element('main'), nav = new Element('nav'), body = new Element('body');
-  const caps = {available: true, upload_enabled: true, parse_enabled: false, max_bytes: 1000};
+  const caps = {available: true, upload_enabled: true, parse_enabled: true, max_bytes: 1000};
+  if (stage === 'missing-asr') Object.assign(caps, {
+    upload_enabled:false, parse_enabled:false, missing:['asr_disabled', 'native_video_pipeline']
+  });
   let failModelSave=false;
   const settings={version:0,video_hot_update:true,video_requires_restart:false,embedding_requires_restart:false,models:{
     vision:{provider:'openai',base_url:'https://vision.test/v1',model:'vision',no_auth:true,enabled:true},
     asr:{provider:'openai_transcription',base_url:'https://asr.test/v1',model:'asr',no_auth:true,enabled:true},
     embedding:{provider:'bge_m3',local_path:'/models-local/bge-m3',dimension:1024,base_url:'',model:'bge-m3',no_auth:true},
   }};
+  if (stage === 'provider-presets') {
+    settings.hashing_available = true;
+    Object.assign(settings.models.asr, {provider:'token_plan', base_url:'https://dashscope.aliyuncs.com/api/v1'});
+  }
   if(stage==='models-cold')settings.video_hot_update=false;
   if(stage==='models-empty')settings.models.vision={provider:'openai',base_url:'',model:'',no_auth:true,enabled:false};
   const windowListeners = {};
@@ -49,9 +68,9 @@ async function cancelWhilePreparing(stage) {
       },
       querySelectorAll: () => [],
     },
-    window:{addEventListener(name,fn){windowListeners[name]=fn;}}, memoryViewContext:()=>({view:['cards-poll','category-reset'].includes(stage)?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URLSearchParams,
+    window:{innerHeight:900,addEventListener(name,fn){windowListeners[name]=fn;}, removeEventListener(){}}, memoryViewContext:()=>({view:['cards-poll','category-reset'].includes(stage)?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URL, URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
-    portalSession:'test-tab-session',
+    portalSession:'test-tab-session', sharedPortal:stage==='shared-settings',
     expireSession(){context.sessionExpired=true;},
     setTimeout:stage==='cards-poll'?()=>0:setTimeout, clearTimeout,
     fetch: async (url, request) => {
@@ -62,9 +81,11 @@ async function cancelWhilePreparing(stage) {
         return {ok:false,status:401,json:async()=>({message:'video unavailable'})};
       if(stage==='settings-401'&&url.endsWith('/settings'))
         return {ok:false,status:401,json:async()=>({message:'expired'})};
-      let data = url.endsWith('/capabilities') ? caps : {id: 'resource'};
+      let data = url.endsWith('/capabilities') ? structuredClone(caps) : {id: 'resource'};
       if(url.includes('/resources?'))data={count:cards.length,items:structuredClone(cards)};
+      if(url.endsWith('/resources/one'))data={...cards[0],memories:[],slides:[],poster_url:null};
       if(url.endsWith('/settings')){
+        instances.push([request.method, request.headers['X-Memory-Portal-Instance']]);
         if(request.method==='POST'){
           if(failModelSave)return {ok:false,status:failModelSave==='conflict'?409:503,json:async()=>({message:'save unavailable'})};
           const payload=JSON.parse(request.body);assert.equal(payload.version,settings.version);
@@ -96,8 +117,50 @@ async function cancelWhilePreparing(stage) {
     },
   });
   context.PortalVideoPreview = {loadImage:(image,path)=>{pictureLoads.push({image,path});},Scrubber: class {clear(){} detach(){} leave(){} isActive(){return false;} position(){return 0;} attach(){}}};
+  if (stage === 'provider-presets') vm.runInContext(widget, context);
   vm.runInContext(source, context);
   await flush();
+  if (stage === 'shared-settings') {
+    await byId['tab-settings'].events.click();
+    assert.deepEqual(instances, []);
+    const change = windowListeners['portal-settings-instance'];
+    change({detail:'team A'});
+    await flush();
+    const key = elements.find(x => x.id === 'media-vision-api_key');
+    key.value = 'draft-key';
+    key.oninput();
+    const pending = elements.find(x => x['aria-label'] === '保存视频理解').onclick();
+    change({detail:'team B'});
+    assert.equal(key.value, '');
+    await pending; await flush();
+    assert.deepEqual(instances, [['GET','team%20A'], ['POST','team%20A'], ['GET','team%20B']]);
+    return;
+  }
+  if (stage === 'missing-asr') {
+    const buttons = elements.filter(x => x.textContent === '＋ 添加视频');
+    assert.equal(buttons.length, 2);
+    assert.ok(buttons.every(x => x.disabled && x.title.includes('音频处理') && !x.title.includes('视频理解')));
+    assert.equal(elements.filter(x => x.tag === 'small' && x.textContent.includes('开启多模态')).length, 2);
+    for (const [name, hint] of [['vision', /视觉理解.*qwen3\.8-flash/], ['asr', /语音识别.*qwen-audio-3\.1-asr-flash/]]) {
+      const input = elements.find(x => x.id === 'media-' + name + '-model');
+      const description = input.parentElement.children.find(x => x.id === input['aria-describedby']);
+      assert.match(description.textContent, hint);
+      assert.doesNotMatch(description.textContent, /百炼|DashScope/);
+    }
+    assert.equal(elements.find(x => x.id === 'media-embedding-model')['aria-describedby'], undefined);
+    Object.assign(caps, {upload_enabled:true, parse_enabled:true, missing:[]});
+    await byId['tab-settings'].events.click(); await flush();
+    assert.ok(buttons.every(x => !x.disabled && !x.title), 'settings reload must reflect another tab enabling ASR');
+    Object.assign(caps, {upload_enabled:false, parse_enabled:false, missing:['asr_disabled']});
+    await byId['reload-settings'].events.click(); await flush();
+    assert.ok(buttons.every(x => x.disabled && x.title.includes('音频处理')));
+    Object.assign(caps, {upload_enabled:true, parse_enabled:true, missing:[]});
+    const model = elements.find(x => x.id === 'media-asr-model');
+    model.value = 'speech'; model.oninput();
+    await elements.find(x => x['aria-label'] === '保存音频处理').onclick();
+    assert.ok(buttons.every(x => !x.disabled && !x.title));
+    return;
+  }
   if(stage==='capabilities-401'){
     assert.equal(context.sessionExpired,false,'optional probe must not expire the memory session');
     assert.equal(byId['topic-video'].hidden,true,'unavailable video entry must be hidden');
@@ -124,7 +187,26 @@ async function cancelWhilePreparing(stage) {
     await reload();assert.equal(grid.children[0],first);assert.equal(cover.children[0],photo);
     assert.equal(pictureLoads.length,2,'unchanged poll must not re-fetch covers');
     assert.ok(first.children[0].children[1].children.some(x=>x.textContent==='正在解析'));
+    const reason = () => first.children[0].children[1].children.find(x => x.className === 'video-error')?.textContent;
+    Object.assign(cards[0], {parse_state:'failed', error:'video_vision_auth', storyboard_mode:true,
+      storyboard_state:'not_requested'});
+    await reload();
+    assert.match(reason(), /视频理解模型.*API Key/);
+    first.children[0].onclick(); await flush();
+    const caption = elements.find(x => x.className === 'video-slide-memory');
+    assert.equal(caption.parentElement.children.find(x => x.className === 'video-error')?.textContent, reason());
+    assert.ok(!caption.children.some(x => x.textContent?.includes('解析完成后')));
+    cards[0].error='video_asr_timeout'; await reload();
+    assert.match(reason(), /音频处理模型.*超时/);
+    Object.assign(cards[0], {error:'secret-path', partial_write:true, retry_requires_reconciliation:true});
+    await reload();
+    assert.match(reason(), /日志.*核对/);
+    assert.doesNotMatch(reason(), /secret-path/);
+    assert.equal(first.children[1].children.find(x=>x.textContent==='重试解析').disabled, true);
+    Object.assign(cards[0], {parse_state:'running', partial_write:false, retry_requires_reconciliation:false});
+    await reload(); assert.equal(reason(), undefined, 'retry must clear stale errors');
     cards[0].parse_state='succeeded';await reload();
+    assert.equal(reason(), undefined);
     assert.ok(!first.children[0].children[1].children.some(x=>x.textContent==='正在解析'),'status text must still update');
     assert.equal(grid.children[0],first);assert.equal(cover.children[0],photo);
     assert.equal(pictureLoads.length,2,'status changes must preserve loaded covers');
@@ -161,6 +243,74 @@ async function cancelWhilePreparing(stage) {
     assert.equal(all['aria-pressed'],'true');assert.equal(knowledge['aria-pressed'],'false');
     return;
   }
+  if (stage === 'provider-presets') {
+    await byId['tab-settings'].events.click(); await flush();
+    const field = id => elements.find(x => x.id === 'media-' + id);
+    const select = (id, value) => { const input=field(id); input.value=value; input.onchange(); };
+    const save = title => elements.find(x => x['aria-label'] === '保存' + title).onclick();
+    assert.equal(field('asr-provider').value, 'dashscope');
+    assert.equal(field('asr-protocol').value, 'dashscope');
+    assert.equal(field('asr-protocol').parentElement.hidden, false);
+    assert.ok(!field('asr-provider').options.some(x=>x.value.startsWith('coding_plan:')));
+    assert.equal(field('vision-provider').value, 'custom');
+    field('asr-api_key').value = 'old-secret';
+    select('asr-provider', 'token_plan:dashscope');
+    assert.equal(field('asr-api_key').value, '');
+    assert.equal(field('asr-base_url').value, 'https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1');
+    await save('音频处理');
+    assert.equal(settings.models.asr.provider, 'token_plan');
+    assert.ok(!('plan' in settings.models.asr) && !('protocol' in settings.models.asr));
+    select('asr-provider', 'custom');
+    assert.equal(field('asr-base_url').value, '');
+    assert.equal(field('asr-protocol').parentElement.hidden, false);
+    select('asr-protocol', 'dashscope');
+    field('asr-base_url').value = 'https://asr.test/api/v1';
+    await save('音频处理');
+    assert.equal(settings.models.asr.provider, 'token_plan');
+    assert.equal(field('asr-provider').value, 'custom');
+    assert.equal(field('asr-protocol').value, 'dashscope');
+    select('vision-provider','dashscope');
+    assert.equal(field('vision-base_url').value, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+    select('vision-provider','token_plan:dashscope');
+    await save('视频理解');
+    assert.equal(settings.models.vision.provider, 'token_plan');
+    assert.equal(field('vision-provider').value, 'token_plan:dashscope');
+    const trigger = field('vision-provider-trigger');
+    trigger.onclick();
+    const list = field('vision-provider-choices');
+    const groups = () => list.children.map(x => x['aria-label']);
+    assert.deepEqual(groups(), ['Token Plan','Coding Plan','API','其他']);
+    const menu = list.parentElement;
+    const search = menu.children[0].children[0];
+    search.value = 'ZhiPu'; search.oninput();
+    assert.deepEqual(groups(), ['Coding Plan','API']);
+    field('vision-api_key').value = 'discard-on-change';
+    menu.onkeydown({key:'Enter', preventDefault(){}, stopPropagation(){}});
+    assert.equal(field('vision-base_url').value, 'https://open.bigmodel.cn/api/coding/paas/v4');
+    assert.equal(field('vision-api_key').value, '');
+    assert.equal(field('vision-protocol').parentElement.hidden, false);
+    await save('视频理解');
+    assert.equal(settings.models.vision.provider, 'openai');
+    assert.equal(field('vision-provider').value, 'coding_plan:zhipu');
+    trigger.onclick();
+    search.value='not-a-provider'; search.oninput();
+    assert.equal(list.children[0].className, 'media-choice-empty');
+    menu.onkeydown({key:'Escape', preventDefault(){}, stopPropagation(){}});
+    assert.equal(menu.hidden,true);
+    field('vision-base_url').value = 'https://open.bigmodel.cn.example.invalid/api/coding/paas/v4';
+    field('vision-base_url').oninput();
+    assert.equal(field('vision-provider').value, 'custom');
+    select('embedding-provider','hashing');
+    assert.ok(field('embedding-api_key').parentElement.hidden && field('embedding-base_url').parentElement.hidden);
+    select('embedding-provider','dashscope');
+    assert.ok(!field('embedding-provider').options.some(x=>x.value.includes('_plan:')));
+    assert.equal(field('embedding-protocol').parentElement.hidden, false);
+    assert.equal(field('embedding-no_auth').checked, false);
+    await save('Embedding 向量模型');
+    assert.equal(settings.models.embedding.provider, 'openai');
+    assert.equal(field('embedding-provider').value, 'dashscope');
+    return;
+  }
   if(stage.startsWith('models')){
     byId['tab-settings'].events.click();await flush();
     const toggle=elements.find(x=>x['aria-label']==='启用视频理解');
@@ -169,7 +319,11 @@ async function cancelWhilePreparing(stage) {
     const key = elements.find(x => x.id === 'media-vision-api_key');
     const cards = elements.filter(x => x.className === 'settings-group');
     assert.equal(cards.length, 3);
-    assert.ok(cards.every(x => x.children[1].className === 'settings-fields'));
+    const dialog = elements.find(x => x['aria-labelledby'] === 'media-vision-title');
+    assert.ok(cards.every(x => x.children[1].className === 'media-model-summary'));
+    assert.ok(!dialog.open);
+    elements.find(x => x['aria-label'] === '配置视频理解').onclick();
+    assert.ok(dialog.open && dialog.children.some(x => x.className === 'settings-fields'));
     const before=calls.filter(([,method])=>method==='POST').length;
     assert.equal(save.disabled,true);
     if(stage==='models-cold'){
@@ -241,6 +395,9 @@ async function cancelWhilePreparing(stage) {
   await cancelWhilePreparing('models-cold');
   await cancelWhilePreparing('models-configured');
   await cancelWhilePreparing('models-empty');
+  await cancelWhilePreparing('missing-asr');
+  await cancelWhilePreparing('provider-presets');
+  await cancelWhilePreparing('shared-settings');
   await cancelWhilePreparing('/capabilities');
   await cancelWhilePreparing('/resources');
 })().catch(error => { console.error(error); process.exitCode = 1; });

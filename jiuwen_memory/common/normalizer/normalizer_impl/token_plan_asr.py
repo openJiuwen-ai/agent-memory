@@ -10,6 +10,7 @@ from jiuwen_memory.common._support import outbound_verify
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.ingest_cancellation import check_ingest_cancelled
+from jiuwen_memory.common.media.video_errors import model_failure
 
 from .video_asr import (
     OpenAITranscriptionVideoAsr,
@@ -125,9 +126,7 @@ class TokenPlanVideoAsr(OpenAITranscriptionVideoAsr):
                     payload = response.json()
                 except (httpx.HTTPError, ValueError) as exc:
                     # Do not include remote bodies, keys or Base64 audio in diagnostics.
-                    raise BackendError(
-                        "Token Plan ASR request failed: " + type(exc).__name__
-                    ) from None
+                    raise model_failure("asr", exc) from None
                 check_ingest_cancelled()
                 if not isinstance(payload, Mapping) or payload.get("code"):
                     raise BackendError("Token Plan ASR returned an error response")

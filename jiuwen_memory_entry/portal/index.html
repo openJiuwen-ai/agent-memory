@@ -2614,6 +2614,7 @@ function selectSettingsInstance(instanceId){
   if(instanceId===settingsInstance)return;
   resetModelTestStates();
   settingsInstance=instanceId;
+  window.dispatchEvent(new CustomEvent('portal-settings-instance',{detail:instanceId}));
   if(!instanceDrafts.has(instanceId))instanceDrafts.set(instanceId,{drafts:new Map(),restores:new Set()});
   ({drafts,restores}=instanceDrafts.get(instanceId));
   fields=[];version=null;settingsLoaded=false;
@@ -4956,4 +4957,4 @@ setInterval(()=>{
   if(document.visibilityState==='visible'&&isMemoryView(activeTab))loadDreamingActivity();
 },15000);
 </script></body></html>
-</script><script src="/portal/video-preview.js"></script><script src="/portal/video.js"></script><script src="/portal/task_memory.js"></script></body></html>
+</script><script src="/portal/video-preview.js"></script><script src="/portal/video-select.js"></script><script src="/portal/video.js"></script><script src="/portal/task_memory.js"></script></body></html>
