@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 |---|---|
-| 日期 | 2026-12-25 |
+| 日期 | 2026-12-28 |
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 原有 9 项，增加禁止自行启动服务的用例后共 10 项。完整真机矩阵见「验证」 |
@@ -61,6 +61,11 @@ profile。回滚仅卸载本次新增的插件，卸载失败的 profile 由当�
 WorkBuddy 的服务名按安装 ID 哈希隔离，同哈希冲突仍保留归属校验；重连写入时同步清理同一配置文件中
 服务名与完整安装 ID 哈希一致、指向当前 Local 服务目录且旧安装目录已不存在的标准旧条目，
 并移交 Skill 清单归属，其余服务目录、仍存在的旧安装或自定义条目保持原状。
+
+Swarm Worker 改用专属托管 Home 后，旧默认 Local home 留下的 Agent 侧注册可能指向已不存在于
+新旧目录的安装。重连时仅对指向平台旧默认 Local home（Windows `%LOCALAPPDATA%\jiuwen-memory`，
+其他平台 `~/.jiuwen-memory`）且该目录下 `installs/<旧 ID>` 也不存在的标准配置执行上述恢复，
+清理指向死安装的 MCP、hook 与 Skill 归属；旧默认目录中仍有该安装或其他服务目录继续受保护。
 
 #### 未记录服务目录的旧版配置迁移
 
