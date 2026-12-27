@@ -183,8 +183,10 @@ class HostInstall:
         home-less entries instead receive migration guidance through
         legacy_mcp_without_home; users must verify ownership before updating them.
 
-        This check only permits merge recovery. Rollback ownership remains exact.
+        This check only permits merge recovery. Rollback ownership remains
+        snapshot-based and ignores only equivalent host defaults.
         """
+        entry = _without_mcp_defaults(entry)
         if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return ""
         if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
@@ -218,9 +220,10 @@ class HostInstall:
 
     def legacy_mcp_without_home(self, entry: object) -> bool:
         """Recognize an ambiguous old bridge for guidance, never for takeover."""
-        if self.http_url or not isinstance(entry, dict):
+        if self.http_url:
             return False
-        if set(entry) != {"command", "args", "env"}:
+        entry = _without_mcp_defaults(entry)
+        if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return False
         if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
             return False
