@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-28 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -358,8 +358,17 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 |---|---|---|
 | `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
 | `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
-| `apply` | `plan_id` | `job`；重复确认返回同一任务 |
+| `apply` | `plan_id` | `job`，重复确认同一计划返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
+
+Local 和 HTTP Portal 的 `options` 返回已探测到的范围并保留可查询的 `job`，无法解析来源时
+`roots`、`types` 为空。来源扫描（含 WorkBuddy 社区版项目目录）遇到读取错误或截断时，
+若无法解析来源、预览的 `source_id` 不匹配，或重试、确认、出队时无法核实已选根目录和
+记忆类型，按探测失败处理。范围仍匹配时继续原有校验。正常越界拒绝不计为读取错误。
+
+探测失败或响应无效时，预览和确认返回可重试的 503 `BackendError`，确认失败不消耗计划，
+可在有效期内使用原 `plan_id` 重试。出队时探测失败则将任务记为 `interrupted`。
+完整扫描确认来源消失时，预览和确认仍返回 409。
 
 Windows Local 导入目标的存储权限与路径类型检查属于接口可用性条件。存储不可用时，
 `agent_connections` 仍返回接入状态和来源，`import_jobs` 返回空对象 `{}`，
@@ -373,7 +382,7 @@ SQLite；确认时存储准备或创建后复核失败，不创建任务或授�
 
 WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
 
-WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
+WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。完整扫描确认候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
 预览计划有有效期，只可用于原来源、授权与写入范围。预览不保存或变更授权。`apply` 校验
 来源、数据去向和可用的私有导入目录后，保存按来源键、目标安装与完整目标 Scope
@@ -390,11 +399,13 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
 
-同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源键
-与目标范围已有待办时拒绝重复确认，同一 `plan_id` 重放返回已有批次。入队即创建 `queued`
+同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队。
+同一 `plan_id` 重放返回已有批次。同一来源键与目标范围已有待办时，确认其他计划优先返回
+`AgentImportBusyError`（409），包括等待热重载期间。入队即创建 `queued`
 批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
-来源范围和授权、目标范围、来源归属及去向；目标撤权或失效置为 `interrupted`，来源范围或
-去向变化置为 `changed`。进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
+来源范围和授权、目标范围、来源归属及去向。目标撤权或失效、本机来源探测失败或响应无效时，
+任务置为 `interrupted`。探测确认来源消失、范围变化或复核发现去向变化时，任务置为 `changed`。
+进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
 置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。Portal 请求断开会
 设置待执行热重载；服务等待共享 FIFO 队列全部清空后才关闭旧运行时，并用 `reload_deferred`
 明确返回等待状态。进程退出仍沿用关闭规则，不等待热重载。
@@ -402,7 +413,8 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 绑定当前目标范围的 `agent_connections` 状态可返回有限数量的 `import_tasks`，依次列出正在执行、
 按 FIFO 排序的排队及按开始时间倒序排列的最近结束批次，序号只按当前目标计算。它不包含其他
 目标的任务或进度；全部待办不受历史数量上限截断，`import_jobs` 与 `import_tasks` 来自同一次
-状态快照。详情继续按 `job_id` 查询。
+状态快照。来源离开当前客户端目录后，列表可能不再包含该批次，仍可在原目标范围内用
+原 `source_key` 和 `job_id` 调用 `status` 查询详情。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 

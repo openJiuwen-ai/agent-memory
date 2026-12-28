@@ -467,16 +467,26 @@ def workbuddy_homes() -> tuple[tuple[str, Path], ...]:
     return configured_workbuddy_homes()
 
 
-def _plain_directory(path: Path) -> bool:
-    """Exclude links and junctions, including those in parent directories."""
-    try:
-        return path.resolve(strict=True) == path.absolute() and path.is_dir()
-    except (OSError, RuntimeError):
-        return False
-
-
 def workbuddy_import_projects(home: Path, max_entries: int) -> tuple[str, ...]:
     """Offer Community workspaces to the import dialog without granting file access."""
+    return _scan_workbuddy_projects(home, max_entries)[0]
+
+
+def _scan_workbuddy_projects(home: Path, max_entries: int) -> tuple[tuple[str, ...], bool]:
+    """Return visible project roots and whether any could have been missed."""
+    incomplete = False
+
+    def plain_directory(path: Path) -> bool:
+        """Exclude links and junctions, including those in parent directories."""
+        nonlocal incomplete
+        try:
+            return path.resolve(strict=True) == path.absolute() and path.is_dir()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except (OSError, RuntimeError):
+            incomplete = True
+            return False
+
     workspaces = []
     for raw in os.environ.get("JIUWEN_WORKBUDDY_PROJECTS", "").split(os.pathsep):
         path = Path(raw.strip())
@@ -485,16 +495,17 @@ def workbuddy_import_projects(home: Path, max_entries: int) -> tuple[str, ...]:
     # An installation pointing at a different user's config must not inherit
     # the service account's default projects.
     default = Path.home() / "WorkBuddy"
-    if home == Path.home() / ".workbuddy" and _plain_directory(default):
+    if home == Path.home() / ".workbuddy" and plain_directory(default):
         view = PathView([default], depth=0, max_entries=max_entries)
         workspaces.extend(view.list_dir(default))
+        incomplete = view.read_failed or bool(view.truncated)
 
     projects: dict[Path, None] = {}
     for workspace in workspaces:
         memory = workspace / ".workbuddy" / "memory"
-        if _plain_directory(memory):
+        if plain_directory(memory):
             projects[memory] = None
-    return tuple(str(path) for path in projects)
+    return tuple(str(path) for path in projects), incomplete
 
 
 def _probe_workbuddy(view: PathView) -> list[ProbeResult]:

@@ -7,13 +7,14 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ import pytest
 
 from jiuwen_memory.api import (
     PERSONAL_OPERATOR_VIEW,
+    BackendError,
     ConflictError,
     LocalTokenStore,
     PermissionDeniedError,
@@ -58,6 +60,7 @@ from jiuwen_memory_entry.local.locks import (
 from jiuwen_memory_entry.local.portal_agents import run_action
 from jiuwen_memory_entry.local.portal_catalog import (
     ImportSource,
+    SourceProbeError,
     client_cards,
     import_sources,
     import_target,
@@ -176,7 +179,7 @@ def _initialize_test_private_directory(path):
 class ImportScenario:
     """Supply controlled reader and worker results while driving the public request API."""
 
-    def __init__(self, tmp_path, monkeypatch, *, private_home=False):
+    def __init__(self, tmp_path, monkeypatch, *, private_home=False, stub_sources=True):
         self.root = str(tmp_path)
         self.home = MemoryHome(tmp_path / "service")
         if private_home and os.name == "nt":
@@ -212,11 +215,12 @@ class ImportScenario:
         self.save_grant_hook = None
         self.target.prepare_home(self.home)
         self.register_token(self.install.install_id)
-        monkeypatch.setattr(
-            HttpAgentTarget,
-            "source_roots",
-            lambda _target, _home, key: self.sources.get(key),
-        )
+        if stub_sources:
+            monkeypatch.setattr(
+                HttpAgentTarget,
+                "source_roots",
+                lambda _target, _home, key, **_kwargs: self.sources.get(key),
+            )
         monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports.SyncEngine", self.engine)
         monkeypatch.setattr(
             "jiuwen_memory_entry.local.portal_imports.ThreadPoolExecutor",
@@ -368,8 +372,8 @@ def private_scenario(scenario, monkeypatch):
     return scenario
 
 
-@pytest.fixture
-def workbuddy_sources(scenario, tmp_path, monkeypatch):
+@pytest.fixture(name="workbuddy_sources")
+def _workbuddy_sources(scenario, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.delenv("JIUWEN_WORKBUDDY_PROJECTS", raising=False)
     root = tmp_path / ".workbuddy"
@@ -385,7 +389,7 @@ def workbuddy_sources(scenario, tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         HttpAgentTarget, "source_roots",
-        lambda *_: ImportSource(
+        lambda *_, **_kwargs: ImportSource(
             scenario.source_key, "workbuddy",
             (str(root), str(extra)), ("fact", "daily_log"),
             workbuddy_projects=workbuddy_import_projects(root, 10),
@@ -465,6 +469,37 @@ def test_workbuddy_discovery_only_offers_direct_or_configured_workspaces(tmp_pat
     )
 
 
+@pytest.mark.parametrize("failure", ["truncated", "listing", "project", "missing"])
+def test_incomplete_workbuddy_project_scan_preserves_user_root(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("JIUWEN_WORKBUDDY_PROJECTS", raising=False)
+    home = tmp_path / ".workbuddy"
+    default = tmp_path / "WorkBuddy"
+    memory = default / "example" / ".workbuddy" / "memory"
+    memory.mkdir(parents=True)
+    key = import_target(InstanceRef("workbuddy", str(home), edition="community"))
+    report = ScanReport([ProbeResult(
+        "workbuddy", {"config_root": str(home), "edition": "community"},
+        (), (str(home),), ("fact",), "found",
+    )], [], [])
+    assert import_sources(key, report).workbuddy_projects == (str(memory),)
+    if failure == "missing":
+        memory.rmdir()
+    elif failure in {"listing", "project"}:
+        method, blocked = ("iterdir", default) if failure == "listing" else ("is_dir", memory)
+        original = getattr(Path, method)
+
+        def check_path(path):
+            if path == blocked:
+                raise PermissionError("project unavailable")
+            return original(path)
+
+        monkeypatch.setattr(Path, method, check_path)
+    source = import_sources(key, report, max_entries=0 if failure == "truncated" else 10)
+    assert source.roots == (str(home),) and not source.workbuddy_projects
+    assert source.incomplete is (failure != "missing")
+
+
 def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenario):
     target = replace(scenario.target, target_install_id="jiuwenswarm-target")
     activity = PortalImportActivity()
@@ -495,6 +530,24 @@ def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenari
                 scenario.workers.pop()()
             task.result(timeout=5)
         assert disconnected.is_set()
+
+
+def test_queued_duplicate_takes_priority_over_deferred_reload(scenario):
+    activity = PortalImportActivity()
+    other = scenario.add_source("hermes")
+    with scenario.endpoint(activity=activity) as imports:
+        plan = scenario.preview(imports, types=["fact"])
+        duplicate = scenario.preview(imports, types=["fact"])
+        unrelated = scenario.preview(imports, source_key=other, types=["fact"])
+        queued = scenario.request(imports, "apply", plan_id=plan["plan_id"])
+        activity.reload_pending = True
+
+        assert scenario.request(imports, "apply", plan_id=plan["plan_id"]) == queued
+        with pytest.raises(AgentImportBusyError):
+            scenario.request(imports, "apply", plan_id=duplicate["plan_id"])
+        with pytest.raises(ConflictError, match="service is closing"):
+            scenario.request(imports, "apply", source_key=other, plan_id=unrelated["plan_id"])
+        assert len(scenario.saved_grants) == 1
 
 
 def test_shared_import_requires_confirmation_after_readers_change(scenario):
@@ -553,7 +606,7 @@ def test_shared_import_reprompts_after_readers_change(scenario):
         assert scenario.saved_grants[-1].version > scenario.saved_grants[0].version
 
 
-def test_shared_import_marks_authorization_change_as_changed(scenario):
+def test_shared_import_marks_authorization_change_as_changed(scenario, caplog):
     readers = []
     with scenario.endpoint(
         shared_scope=Scope(org="local", space="default"),
@@ -584,6 +637,8 @@ def test_shared_import_marks_authorization_change_as_changed(scenario):
 
         job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
         assert job["state"] == "changed"
+        assert "Agent import readers changed" in caplog.text
+        assert "new-reader" not in caplog.text
         assert scenario.request(imports, "options")["job"] is None
 
 
@@ -725,6 +780,48 @@ def test_activity_submits_only_one_drain_while_pending(monkeypatch):
     assert len(submitted) == 1
 
 
+def test_concurrent_plans_for_the_same_source_enqueue_only_one_job(scenario, monkeypatch):
+    probes = Barrier(2, timeout=5)
+
+    def probe(_target, _home, key, **_kwargs):
+        probes.wait()
+        return scenario.sources[key]
+
+    with scenario.endpoint() as imports, ThreadPoolExecutor(max_workers=2) as pool:
+        plans = [scenario.preview(imports, types=["fact"])["plan_id"] for _ in range(2)]
+        monkeypatch.setattr(HttpAgentTarget, "source_roots", probe)
+        pending = [pool.submit(scenario.request, imports, "apply", plan_id=p) for p in plans]
+        busy = [
+            task for task in pending if isinstance(task.exception(timeout=10), AgentImportBusyError)
+        ]
+        assert len(busy) == 1
+        winner, = [task.result()["job"] for task in pending if task not in busy]
+        assert winner["state"] == "queued"
+        assert imports.recent_jobs([scenario.source_key]) == [winner]
+        assert len(scenario.saved_grants) == len(scenario.workers) == 1
+
+
+@pytest.mark.parametrize("error", [RuntimeError, AgentImportBusyError])
+def test_failed_enqueue_interrupts_job_without_consuming_plan(scenario, monkeypatch, error):
+    def reject(_task):
+        raise error()
+
+    if error is RuntimeError:
+        monkeypatch.setattr(scenario, "submit", reject)
+    activity = PortalImportActivity()
+    if error is AgentImportBusyError:
+        monkeypatch.setattr(activity, "enqueue", reject)
+    with scenario.endpoint(activity=activity) as imports:
+        plan_id = scenario.preview(imports, types=["fact"])["plan_id"]
+        with pytest.raises(error):
+            scenario.request(imports, "apply", plan_id=plan_id)
+        job = scenario.request(imports, "status", job_id=plan_id)["job"]
+        assert job["state"] == "interrupted"
+        assert not activity.busy() and not scenario.workers
+        assert imports.has_pending_plans_for_test()
+        assert scenario.request(imports, "apply", plan_id=plan_id)["job"] == job
+
+
 def test_same_scope_installations_use_distinct_job_partitions(scenario):
     activity = PortalImportActivity()
     first_target = replace(scenario.target, target_install_id="jiuwenswarm-first")
@@ -832,13 +929,261 @@ def test_shared_activity_runs_queued_imports_in_order(scenario, monkeypatch):
         assert order == [scenario.source_key, *queued]
 
 
+def test_options_show_queue_position_even_if_source_is_unavailable(scenario):
+    with scenario.endpoint() as imports:
+        plan = scenario.preview(imports, types=["fact"])
+        job = scenario.request(imports, "apply", plan_id=plan["plan_id"])["job"]
+        assert scenario.request(imports, "options")["job"] == job
+        scenario.sources.clear()
+        assert scenario.request(imports, "options")["job"] == job
+
+
+@pytest.mark.parametrize("action", ["preview", "apply"])
+def test_local_probe_failure_allows_retrying_the_same_import_request(scenario, action):
+    source = json.dumps(asdict(scenario.sources[scenario.source_key])).encode()
+    output = source
+
+    def probe(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, output)
+
+    target = _LocalAgentImportTarget(scenario.target.owner, "unused", "target", probe)
+    with scenario.endpoint(target=target) as imports:
+        options = scenario.request(imports, "options")
+        fields = {"source_id": options["source_id"], "types": ["fact"]}
+        if action == "apply":
+            preview = scenario.request(imports, "preview", **fields)
+            fields = {"plan_id": preview["plan_id"]}
+
+        output = b"{}"
+        with pytest.raises(ConflictError, match="source changed"):
+            scenario.request(imports, action, **fields)
+
+        output = b'{"roots": [], "types": []}'
+        with pytest.raises(BackendError) as caught:
+            scenario.request(imports, action, **fields)
+        status, body, _ = error_response(caught.value)
+        assert (status, body["error"], body["retryable"]) == (503, "BackendError", True)
+        assert not scenario.saved_grants and not scenario.workers
+
+        output = source
+        result = scenario.request(imports, action, **fields)
+        if action == "preview":
+            assert result["plan_id"]
+        else:
+            assert result["job"]["job_id"] == fields["plan_id"]
+            output = b"invalid"
+            assert scenario.request(imports, "options")["job"] == result["job"]
+
+
+def _local_probe_target(scenario, homes):
+    operator = scenario.home.run_dir / "portal-operator"
+    operator.mkdir(parents=True)
+    (operator / "host-homes.json").write_text(json.dumps(homes), encoding="utf-8")
+
+    def probe(command, **_kwargs):
+        with patch.dict(os.environ):
+            data = run_action(scenario.home, "sources", command[-1])
+        return subprocess.CompletedProcess(command, 0, json.dumps(data).encode())
+
+    return _LocalAgentImportTarget(
+        scenario.target.owner, "unused", scenario.install.install_id, probe,
+    )
+
+
+@pytest.mark.parametrize("failure", ["read", "truncated"])
+def test_incomplete_local_scan_retries_requests_and_interrupts_queue(
+    scenario, monkeypatch, failure,
+):
+    source = ProbeResult(
+        "codex", {"config_root": scenario.root}, (), (scenario.root,), ("fact",), "found",
+    )
+    report = ScanReport([source], [], [])
+    monkeypatch.setattr("jiuwen_memory_entry.local.portal_agents.probe_all", lambda _: report)
+    target = _local_probe_target(scenario, {})
+    with scenario.endpoint(target=target) as imports:
+        options = scenario.request(imports, "options")
+        fields = {"source_id": options["source_id"], "types": ["fact"]}
+        plan_id = scenario.request(imports, "preview", **fields)["plan_id"]
+        report.results.clear()
+        if failure == "read":
+            report.read_failed = True
+        else:
+            report.truncated.append("entry limit reached")
+        for action, payload in (("preview", fields), ("apply", {"plan_id": plan_id})):
+            with pytest.raises(BackendError) as caught:
+                scenario.request(imports, action, **payload)
+            assert error_response(caught.value)[0] == 503
+        assert not scenario.workers and not scenario.saved_grants
+        report.results.append(source)
+        scenario.request(imports, "apply", plan_id=plan_id)
+        report.results.clear()
+        assert scenario.request(imports, "options")["job"]["state"] == "queued"
+        scenario.workers.pop()()
+        assert scenario.request(imports, "status", job_id=plan_id)["job"]["state"] == "interrupted"
+
+
+@pytest.mark.parametrize("endpoint", ["local", "http"])
+@pytest.mark.parametrize("failure", ["hermes", "codex", "removed"])
+def test_partial_hermes_probe_only_blocks_missing_scope(
+    tmp_path, monkeypatch, caplog, endpoint, failure,
+):
+    scenario = ImportScenario(tmp_path, monkeypatch, stub_sources=False)
+    probe_programs(tmp_path, monkeypatch)
+    homes = {name: str(tmp_path / name) for name in HOST_HOME_VARIABLES}
+    for name, home in homes.items():
+        monkeypatch.setenv(name, home)
+    hermes = Path(homes["JIUWEN_HERMES_HOME"])
+    (hermes / "memories").mkdir(parents=True)
+    database = hermes / "state.db"
+    database.touch()
+    codex = Path(homes["JIUWEN_CODEX_HOME"]) / "config.toml"
+    codex.parent.mkdir()
+    codex.touch()
+    scenario.source_key = import_target(InstanceRef("hermes", str(hermes)))
+    target = _local_probe_target(scenario, homes) if endpoint == "local" else scenario.target
+    is_file = Path.is_file
+    blocked = None
+
+    def check_file(path):
+        if path == blocked:
+            raise PermissionError(f"cannot read {path}")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", check_file)
+    with scenario.endpoint(target=target) as imports:
+        options = scenario.request(imports, "options")
+        assert "session_turn" in options["types"]
+        fields = {"source_id": options["source_id"], "types": ["session_turn"]}
+        plan_id = scenario.request(imports, "preview", **fields)["plan_id"]
+        if failure == "removed":
+            database.unlink()
+        else:
+            blocked = database if failure == "hermes" else codex
+        if failure == "codex":
+            assert scenario.request(imports, "preview", **fields)["plan_id"]
+        else:
+            assert scenario.request(imports, "options")["types"] == ["fact", "profile"]
+            error = BackendError if failure == "hermes" else ConflictError
+            for action, payload in (("preview", fields), ("apply", {"plan_id": plan_id})):
+                with pytest.raises(error) as caught:
+                    scenario.request(imports, action, **payload)
+                assert error_response(caught.value)[0] == (503 if failure == "hermes" else 409)
+            assert not scenario.saved_grants and not scenario.workers
+            blocked = None
+            database.touch()
+            assert scenario.request(imports, "preview", **fields)["plan_id"]
+        scenario.request(imports, "apply", plan_id=plan_id)
+        if failure == "hermes":
+            blocked = database
+        elif failure == "removed":
+            database.unlink()
+        scenario.workers.pop()()
+        job = scenario.request(imports, "status", job_id=plan_id)["job"]
+        expected = {"hermes": "interrupted", "codex": "complete", "removed": "changed"}
+        assert job["state"] == expected.get(failure)
+        if failure == "hermes":
+            assert "incomplete source scan" in caplog.text and str(database) not in caplog.text
+            with pytest.raises(BackendError):
+                scenario.preview(imports, retry_job_id=plan_id)
+
+
+def test_http_probe_only_rejects_missing_source_on_incomplete_scan(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path)
+    report = ScanReport([], [], ["outside scan roots"])
+    monkeypatch.setattr("jiuwen_memory_entry.local.scan.probe_all", lambda _: report)
+    assert HttpAgentTarget.source_roots(home, "key", raise_on_failure=True) is None
+    report.truncated.append("limit reached")
+    assert HttpAgentTarget.source_roots(home, "key") is None
+    with pytest.raises(SourceProbeError):
+        HttpAgentTarget.source_roots(home, "key", raise_on_failure=True)
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("timeout", "TimeoutExpired"),
+    ("stopping", "OSError"),
+    ("exit", "exit code 7"),
+    ("invalid", "JSON"),
+    ("missing_homes", "invalid source response"),
+    ("wrong_key", "invalid source response"),
+    ("invalid_incomplete", "invalid source fields"),
+    ("missing", "source changed"),
+])
+def test_queued_local_probe_distinguishes_failure_from_missing_source(
+    scenario, caplog, failure, reason,
+):
+    result = json.dumps(asdict(scenario.sources[scenario.source_key])).encode()
+
+    def probe(command, **kwargs):
+        if result is None:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("private-command", kwargs["timeout"])
+            if failure == "stopping":
+                raise OSError("private-path")
+            output = {
+                "missing": b"{}",
+                "missing_homes": b'{"roots": [], "types": []}',
+                "wrong_key": b'{"install_id": "private-key"}',
+                "invalid_incomplete": json.dumps({
+                    **asdict(scenario.sources[scenario.source_key]), "incomplete": "false",
+                }).encode(),
+            }.get(failure, b"private-output")
+            return subprocess.CompletedProcess(command, 7 if failure == "exit" else 0, output)
+        return subprocess.CompletedProcess(command, 0, result)
+
+    target = _LocalAgentImportTarget(scenario.target.owner, "unused", "target", probe)
+    with scenario.endpoint(target=target) as imports:
+        plan = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=plan["plan_id"])
+        result = None
+        assert target.source_roots(scenario.home, scenario.source_key) is None
+        scenario.workers.pop()()
+        job = scenario.request(imports, "status")["job"]
+        assert job["state"] == ("changed" if failure == "missing" else "interrupted")
+        assert any(job["job_id"] in line and reason in line for line in caplog.messages)
+        assert "private-" not in caplog.text
+
+
+def test_queued_import_omits_unexpected_error_details(scenario, monkeypatch, caplog):
+    def unavailable(*_args, **_kwargs):
+        raise OSError("cannot access /private/agent-history")
+
+    with scenario.endpoint() as imports:
+        plan = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=plan["plan_id"])
+        monkeypatch.setattr(HttpAgentTarget, "source_roots", unavailable)
+        scenario.workers.pop()()
+        job = scenario.request(imports, "status")["job"]
+        assert job["state"] == "interrupted"
+        assert any(job["job_id"] in line and "OSError" in line for line in caplog.messages)
+        assert "agent-history" not in caplog.text
+
+
+@pytest.mark.parametrize(("diff", "reason"), [
+    (None, "added=1 changed=2 removed=1"),
+    ("import preview could not be verified", "import read issues changed"),
+    ({"error": "private-text"}, "import plan changed"),
+])
+def test_import_logs_only_safe_reasons_when_scan_differs(scenario, caplog, diff, reason):
+    with scenario.endpoint() as imports:
+        plan = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=plan["plan_id"])
+        scenario.apply_error = PlanChanged(diff) if diff else PlanChanged(
+            added=[scenario.root], changed=["private-item", "private-text"], removed=["private-id"],
+        )
+        scenario.workers.pop()()
+        job = scenario.request(imports, "status")["job"]
+        assert job["state"] == "changed"
+        assert f"Agent import {job['job_id']} (codex) changed: {reason}" in caplog.messages
+        assert scenario.root not in caplog.text and "private-" not in caplog.text
+
+
 def test_shutdown_during_source_lookup_interrupts_the_import(scenario, monkeypatch):
     with scenario.endpoint() as imports:
         plan = scenario.preview(imports, types=["fact"])
         job = scenario.request(imports, "apply", plan_id=plan.get("plan_id")).get("job")
         closing_import = []
 
-        def interrupted(*_args):
+        def interrupted(*_args, **_kwargs):
             closing_import.append(imports.prepare_close())
             return None
 
@@ -1001,11 +1346,14 @@ def test_manager_restart_interrupts_queued_import_without_running_it(scenario):
         assert (job["state"], job["unprocessed"]) == ("interrupted", 1)
 
 
-@pytest.mark.parametrize("change,expected", [
-    ("authorize", "interrupted"),
-    ("egress", "changed"),
+@pytest.mark.parametrize("change,reason", [
+    ("authorize", None),
+    ("grant", "Agent import authorization changed"),
+    ("egress", "import data destinations changed"),
 ])
-def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change, expected):
+def test_queued_import_rechecks_when_turn_arrives(
+    scenario, monkeypatch, caplog, change, reason,
+):
     activity = PortalImportActivity()
     second = scenario.add_source("hermes-import")
     target_active = True
@@ -1039,6 +1387,8 @@ def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change,
         )["job"]
         if change == "authorize":
             target_active = False
+        elif change == "grant":
+            scenario.grants.pop(second)
         else:
             scenario.settings["llm"]["default"]["params"]["llm_base_url"] = (
                 "https://changed.example/v1"
@@ -1049,7 +1399,10 @@ def test_queued_import_rechecks_when_turn_arrives(scenario, monkeypatch, change,
         job = scenario.request(
             imports, "status", source_key=second, job_id=second_job["job_id"],
         )["job"]
-        assert job["state"] == expected
+        assert job["state"] == ("interrupted" if change == "authorize" else "changed")
+        if reason:
+            assert f"Agent import {job['job_id']} (hermes) changed: {reason}" in caplog.text
+            assert "changed.example" not in caplog.text
 
 
 def test_import_holds_source_and_target_sync_locks(scenario, monkeypatch):
@@ -1922,7 +2275,7 @@ def test_cached_import_manager_uses_current_operator_and_writes_as_target(tmp_pa
         ),
     ))
     monkeypatch.setattr(_LocalAgentImportTarget, "source_roots", staticmethod(
-        lambda _home, key: scenario.sources.get(key),
+        lambda _home, key, **_kwargs: scenario.sources.get(key),
     ))
     first = open_operator("first")
     manager, write_security, scope = service.agent_import_binding(first, None)
@@ -1989,7 +2342,7 @@ def test_local_import_uses_saved_operator_homes_for_stable_sources(tmp_path, mon
     codex_key = import_target(InstanceRef("codex", str(codex)))
     dsh_key = import_target(InstanceRef("dsh", str(dsh), profile="web"))
 
-    def probe(memory, source_key):
+    def probe(memory, source_key, **_kwargs):
         # Run the real worker in process with the resident's stale environment.
         stale = {name: str(tmp_path / "stale" / name) for name in HOST_HOME_VARIABLES}
         with patch.dict(os.environ, stale):
@@ -2258,17 +2611,18 @@ def test_source_without_importable_history_hides_import_entry():
     assert not card["history_importable"]
 
 
-@pytest.fixture
-def dsh_sources(scenario, monkeypatch):
+@pytest.fixture(name="dsh_sources")
+def _dsh_sources(scenario, monkeypatch):
     sources = ImportSource(scenario.source_key, "dsh", (scenario.root,), ("session_turn",))
-    monkeypatch.setattr(HttpAgentTarget, "source_roots", lambda *_: sources)
+    monkeypatch.setattr(HttpAgentTarget, "source_roots", lambda *_, **_kwargs: sources)
     return sources
 
 
-@pytest.mark.parametrize("same_plan", [True, False])
+@pytest.mark.parametrize("case", ["same_plan", "same_plan_probe_failure", "other_target"])
 def test_slow_dsh_probe_allows_other_targets_and_serializes_commit(
-    scenario, dsh_sources, monkeypatch, same_plan,
+    scenario, dsh_sources, monkeypatch, case,
 ):
+    same_plan = case != "other_target"
     activity = PortalImportActivity()
     grants = {}
     saved = []
@@ -2288,10 +2642,12 @@ def test_slow_dsh_probe_allows_other_targets_and_serializes_commit(
     release = Event()
     target = replace(scenario.target, target_install_id="other")
 
-    def pause_first_probe(*_):
+    def pause_first_probe(*_, **_kwargs):
         if not entered.is_set():
             entered.set()
             assert release.wait(10)
+            if case == "same_plan_probe_failure":
+                raise SourceProbeError("source probe failed: TimeoutExpired")
         return dsh_sources
 
     with (
@@ -2327,7 +2683,7 @@ def test_dsh_apply_rechecks_state_after_probe(scenario, dsh_sources, monkeypatch
     with scenario.endpoint() as imports:
         plan_id = scenario.preview(imports, types=["session_turn"])["plan_id"]
 
-        def change_during_probe(*_):
+        def change_during_probe(*_, **_kwargs):
             if change == "source_gone":
                 return None
             if change == "expire":
