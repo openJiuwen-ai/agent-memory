@@ -452,7 +452,7 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
   | 宿主 | 召回 | 写入 | 交付物 |
   |---|---|---|---|
   | JiuwenSwarm | `prefetch` | `sync_turn` | Provider 本机连接模式，经两个端点读写 |
-  | Codex | `UserPromptSubmit` → `additionalContext` | `Stop`（async）；首版不注册 `PostToolUse`（工具操作记录留待后续） | `jiuwen-memory hook codex <事件>`，只依赖标准库以压低启动耗时 |
+  | Codex | `UserPromptSubmit` → `additionalContext` | `Stop`；首版不注册 `PostToolUse`（工具操作记录留待后续） | 按事件写入独立的 `hooks` 命令组，复用 MCP 启动程序执行 `-m jiuwen_memory_entry.local.cli hook codex <事件> --install <ID> --non-blocking --home <目录>`。召回输出包含 `hookEventName` 和 `additionalContext`，用户需在 Codex 中确认信任 |
   | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时跳过当前轮次；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
 
 - Swarm 本机场景的显式工具通过同一 Local 服务的 /v1 执行。任务工具复用 /v1/continuity_task。服务端沿用安装项目及 Team 成员授权。Portal 使用独立的浏览器会话，有效会话阻止空闲退出。
@@ -1007,11 +1007,12 @@ jiuwen-memory scan revoke
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
 - DSH 的 `dsh` 命令只影响代码 hook 插件安装。命令缺失时，已发现的 MCP 配置仍可接入，并提示 hook 暂不可用。
-- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。安装登记指向根目录的 `WorkBuddy.exe` 且该目录缺少清单时，按登记中的 `DisplayVersion` 在 `versions/<版本>` 查找 `WorkBuddy-app.exe` 和清单。扫描本身不创建配置；用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
+- Windows 首次启动前，DSH 桌面版和 WorkBuddy 社区版可按安装信息产生扫描候选。WorkBuddy 安装包的 `dataFolderName` 为 `.workbuddy` 时，才能将该安装归入社区版。扫描本身不创建配置。用户确认接入后，WorkBuddy Community 创建缺失的用户目录，DSH 创建缺失的 `desktop` profile。
+- WorkBuddy 自动升级可能移除旧程序，卸载项仍保留旧的 `DisplayVersion`。注册的 `WorkBuddy.exe` 旁缺少清单时，优先核验登记版本。若该版本的程序已缺失，允许使用同一安装下唯一带 `WorkBuddy-app.exe` 的更高数字版本，并核验它的社区版清单。若多个新版共存，最高版本可能仍在准备中，须由 `activation.record` 中标记为 `healthy` 的版本消除歧义。旧版残留、`.stub` 临时目录和单独的用户配置均不足以确认安装。
 - 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`web` 在首次使用 Web UI 后可由下一次扫描单独发现。
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
-- Portal 扫描完成后，已有安装若不在本次发现快照中，卡片降为 `unverified`；进程重启后持久化快照仅作历史展示，在本进程完成扫描或验证前保持待验证。Codex、Hermes 配置目录不能单独证明程序仍安装，须从当前 PATH、标准用户脚本目录、Windows 用户及系统持久化 `Path`、Windows npm 目录或 Hermes 自身的 `bin` 中发现匹配命令（支持 `hermes`、`hermes-agent`）。探测每次都重新解析，WorkSwarm 启动后安装客户端不需要重启它。DSH 桌面版在 Windows 上须由安装登记解析到桌面程序才为 `found`，仅有 CLI 不能证明桌面版仍安装；macOS/Linux 没有此安装登记接口，已有 desktop profile 保持按配置痕迹判定 `found`，因此这些平台暂不据此确认桌面版卸载。DSH Web 已有有效 profile 时，CLI 或 Windows 注册的 DSH 安装均可作为安装证据；基础 MCP 直接写 profile，不依赖 hook CLI。只有 CLI 而 Web profile 尚未初始化时保留 Web 实例并标为 `client_not_initialized`。WorkBuddy 社区版和 CodeBuddy 企业版在 Windows 上须有有效安装登记，并用 `dataFolderName` 清单确认版别。未满足对应平台安装证据要求的残留配置标为 `suspected`，不能接入；Portal 保留这些带识别证据的未就绪实例、实例键和原因，显示为无接入目标的 `not_ready`，不让历史断开记录重新给出无效的“重新接入”。
+- Portal 扫描完成后，已有安装若不在本次发现快照中，卡片降为 `unverified`；进程重启后持久化快照仅作历史展示，在本进程完成扫描或验证前保持待验证。Codex、Hermes 配置目录不能单独证明程序仍安装。命令行探测从当前 PATH、标准用户脚本目录、Windows 用户及系统持久化 `Path`、Windows npm 目录或 Hermes 自身的 `bin` 中发现匹配命令（支持 `hermes`、`hermes-agent`）。Codex 未找到命令时，Windows 核对当前用户注册的 `OpenAI.Codex_2p2nqsd0c76g0` 包和包内程序，macOS 核对系统或用户 Applications 目录下 `Codex.app` 的 `com.openai.codex` 标识及可执行文件。桌面版与 CLI 共用同一个实例。探测每次都重新解析，WorkSwarm 启动后安装客户端不需要重启它。DSH 桌面版在 Windows 上须由安装登记解析到桌面程序才为 `found`，仅有 CLI 不能证明桌面版仍安装；macOS/Linux 没有此安装登记接口，已有 desktop profile 保持按配置痕迹判定 `found`，因此这些平台暂不据此确认桌面版卸载。DSH Web 已有有效 profile 时，CLI 或 Windows 注册的 DSH 安装均可作为安装证据；基础 MCP 直接写 profile，不依赖 hook CLI。只有 CLI 而 Web profile 尚未初始化时保留 Web 实例并标为 `client_not_initialized`。WorkBuddy 社区版和 CodeBuddy 企业版在 Windows 上须有有效安装登记，并用 `dataFolderName` 清单确认版别。未满足对应平台安装证据要求的残留配置标为 `suspected`，不能接入；Portal 保留这些带识别证据的未就绪实例、实例键和原因，显示为无接入目标的 `not_ready`，不让历史断开记录重新给出无效的“重新接入”。
 - 用户点击“验证连接”时，宿主探测结果同时刷新当前 Portal 进程的发现快照，成功、握手失败与宿主未发现三个分支均返回快照。重启后直接验证或重新安装后验证，无需再单独扫描；卸载后验证也会将旧的已接入状态降为待验证，提示未发现客户端并保留接入配置。
 
 **5. 插件化**

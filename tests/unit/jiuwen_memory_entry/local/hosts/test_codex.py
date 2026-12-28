@@ -10,8 +10,8 @@ from tomllib import loads as load_toml
 
 import pytest
 
-from jiuwen_memory_entry.local.hosts import HostInstall
-from jiuwen_memory_entry.local.hosts.codex import CodexWriter
+from jiuwen_memory_entry.local.hosts import HostConfigConflict, HostInstall
+from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexWriter
 
 pytestmark = pytest.mark.unit
 
@@ -63,12 +63,54 @@ def test_rollback_reports_user_modified_entry(tmp_path, monkeypatch):
     entries = writer.merge(INSTALL)
     path = tmp_path / "codex" / "hooks.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    data["hooks"]["Stop"][0]["command"] = "user edited this"
+    data["hooks"]["Stop"][0]["hooks"][0]["command"] = "user edited this"
     path.write_text(json.dumps(data), encoding="utf-8")
     kept = writer.rollback(INSTALL, entries)
     assert kept, "edited entries must be reported as kept"
     after = json.loads(path.read_text(encoding="utf-8"))
-    assert after["hooks"]["Stop"][0]["command"] == "user edited this"
+    assert after["hooks"]["Stop"][0]["hooks"][0]["command"] == "user edited this"
+
+
+def test_packaged_codex_hooks_use_mcp_runtime_and_preserve_user_groups(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    install = replace(
+        INSTALL, install_id="codex-1234567890abcdef",
+        interpreter=str(tmp_path / "Program Files" / "workswarm.exe"),
+        memory_home=str(tmp_path / "my memory"),
+    )
+    path = tmp_path / "hooks.json"
+    user = {"hooks": [{"type": "command", "command": "my-tool"}]}
+    path.write_text(json.dumps({"hooks": {"Stop": [user]}}), encoding="utf-8")
+    entries = CodexHookWriter.merge(install)
+    CodexHookWriter.merge(install)
+    assert CodexHookWriter.verify(install)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    other, managed = data["hooks"]["Stop"]
+    assert other == user
+    (hook,) = managed["hooks"]
+    assert hook["type"] == "command"
+    command = hook["command"]
+    quote = chr(34) if os.name == "nt" else "'"
+    assert command == (
+        f"{quote}{install.interpreter}{quote} -m jiuwen_memory_entry.local.cli "
+        f"hook codex Stop --install {install.install_id} --non-blocking "
+        f"--home {quote}{install.memory_home}{quote}"
+    )
+    assert len(CodexHookWriter.replacement_conflicts(replace(install, install_id=""))) == 2
+    managed["hooks"].extend(user["hooks"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(HostConfigConflict):
+        CodexHookWriter.merge(install)
+    assert not CodexHookWriter.verify(install)
+    assert CodexHookWriter.rollback(install, entries) == [entries[1]]
+    assert json.loads(path.read_text(encoding="utf-8"))["hooks"]["Stop"] == [user, managed]
+
+
+def test_codex_hook_refuses_invalid_install_id(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    with pytest.raises(HostConfigConflict):
+        CodexHookWriter.merge(replace(INSTALL, install_id="bad & command"))
+    assert not (tmp_path / "hooks.json").exists()
 
 
 def test_no_empty_post_tool_use_hook_is_registered(tmp_path, monkeypatch):
@@ -160,12 +202,12 @@ def test_mcp_config_escapes_windows_paths_and_install_ids(tmp_path, monkeypatch)
         project="default",
         interpreter=r"C:\Users\a b\python.exe",
     )
-    CodexWriter().merge(install)
+    CodexWriter.merge_mcp(install)
     data = load_toml((tmp_path / "codex" / "config.toml").read_text(encoding="utf-8"))
     server = data["mcp_servers"]["jiuwen-memory"]
     assert server["command"] == r"C:\Users\a b\python.exe"
     assert server["env"]["JIUWEN_MEMORY_INSTALL"] == 'swarm-"quoted"'
-    assert CodexWriter().verify(install)
+    assert CodexWriter.verify_mcp(install)
 
 
 def test_crlf_config_is_not_duplicated(tmp_path, monkeypatch):

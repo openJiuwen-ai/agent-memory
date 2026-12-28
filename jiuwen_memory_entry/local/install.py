@@ -935,6 +935,11 @@ def step_status(home: MemoryHome, install: Installation, token: str, discovery) 
 
 def _entry_key(entry: EntryRef):
     layer = "hook" if _is_hook_entry(entry) else entry.layer
+    if layer == "hook" and entry.path.name == "hooks.json" and entry.section.startswith("hooks."):
+        # Codex changed launchers and group format. Keep one record per install and event.
+        install_id = entry.raw.partition(" --install ")[2].split()
+        if install_id:
+            return entry.path, layer, entry.section, install_id[0]
     return entry.path, layer, entry.section, entry.raw
 
 
@@ -2171,6 +2176,9 @@ def _items_match_record(
             if item.value.get("digest") != recorded_digest:
                 return False
         elif item.layer == "hook":
+            if isinstance(item.value, dict) and "event" in item.value:
+                section = f"hooks.{item.value['event']}"
+                matching = [entry for entry in matching if entry.get("section") == section]
             if not matching:
                 return False
             entry = matching[0]

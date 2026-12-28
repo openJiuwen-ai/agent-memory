@@ -1082,6 +1082,10 @@ def test_host_adapters_and_legacy_ensure_never_start_a_service(home, monkeypatch
         assert cli.main(["service", "ensure", "--home", str(home.root)]) == 1
         assert cli.main(["service", "status", "--home", str(home.root)]) == 1
         assert cli.main(["hook", "codex", "UserPromptSubmit", "--install", codex.install_id]) == 2
+        stdin.seek(0)
+        assert cli.main([
+            "hook", "codex", "UserPromptSubmit", "--install", codex.install_id, "--non-blocking",
+        ]) == 0
     with pytest.raises(discovery.ServiceUnavailable):
         _connect()
     # A previously installed Hermes adapter can call this Python API directly.

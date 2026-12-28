@@ -195,6 +195,10 @@ def test_upgrade_and_missing_version_do_not_hide_clients(tmp_path, desktop_relea
     ("5.13.2", True, ".workbuddy", True),
     ("5.13.2", True, ".codebuddy", False),
     ("5.13.2", False, ".workbuddy", False),
+    ("5.12.3", True, ".workbuddy", True),
+    ("5.9.9", True, ".workbuddy", True),
+    ("5.12.3", True, ".codebuddy", False),
+    ("5.12.3", False, ".workbuddy", False),
     ("5.13.3", True, ".workbuddy", False),
     (r"..\versions\5.13.2", True, ".workbuddy", False),
 ])
@@ -223,6 +227,70 @@ def test_workbuddy_versioned_install(
         launcher.resolve() if found else None
     )
     assert not home.exists()
+
+
+def test_workbuddy_rescan_after_auto_update(tmp_path, desktop_releases):
+    _, machine = desktop_releases
+    record = machine["new-workbuddy-installer"]
+    record["DisplayVersion"] = "5.12.3"
+    directory = tmp_path / "Program Files" / "WorkBuddy"
+    (directory / WB_MANIFEST).unlink()
+    home = tmp_path / "JIUWEN_WORKBUDDY_HOME"
+    home.mkdir()
+    (home / "mcp.json").write_text("{}", encoding="utf-8")
+    versions = directory / "versions"
+    (versions / ".5.13.2.stub").mkdir(parents=True)
+
+    def community():
+        results = probe_all(ScanGrant(allowed=True)).results
+        (result,) = [r for r in results if r.host == "workbuddy"]
+        assert result.instance["edition"] == "community"
+        return result.state, result.blocker
+
+    assert community() == ("suspected", "client_not_installed")
+    package = versions / "5.13.2"
+    manifest = package / WB_MANIFEST
+    manifest.parent.mkdir(parents=True)
+    (package / "WorkBuddy-app.exe").touch()
+    assert community() == ("suspected", "client_not_installed")
+    manifest.write_text('{"dataFolderName":".workbuddy"}', encoding="utf-8")
+    assert community() == ("found", "")
+    assert record["DisplayVersion"] == "5.12.3"
+    assert (home / "mcp.json").read_text(encoding="utf-8") == "{}"
+
+
+def test_workbuddy_multiple_upgrades_require_active_release(tmp_path):
+    for version, folder in [("5.13.2", ".workbuddy"), ("5.14.0", ".codebuddy")]:
+        package = tmp_path / "versions" / version
+        manifest = package / WB_MANIFEST
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"dataFolderName": folder}), encoding="utf-8")
+        (package / "WorkBuddy-app.exe").touch()
+
+    assert not windows_desktop._workbuddy_package(tmp_path, "5.12.3")
+    record = tmp_path / "activation.record"
+    for version in ("5.14.0", "5.13.2"):
+        record.write_text(f"WB-ACTIVATION-1\n1\nhealthy\n{version}\n-\n0\n", encoding="ascii")
+        assert windows_desktop._workbuddy_package(tmp_path, "5.12.3") == (version == "5.13.2")
+    # An explicit registration with a conflicting manifest cannot use another edition.
+    assert not windows_desktop._workbuddy_package(tmp_path, "5.14.0")
+
+
+@pytest.mark.parametrize("redirect", ["versions", "package", "resources"])
+def test_workbuddy_upgrade_rejects_redirected_directories(tmp_path, link_directory, redirect):
+    directory = tmp_path / "WorkBuddy"
+    package = directory / "versions" / "5.13.2"
+    alias = {"versions": package.parent, "package": package, "resources": package / "resources"}
+    target = tmp_path / "outside"
+    target.mkdir()
+    alias[redirect].parent.mkdir(parents=True)
+    link_directory(target, alias[redirect])
+    manifest = package / WB_MANIFEST
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('{"dataFolderName":".workbuddy"}', encoding="utf-8")
+    (package / "WorkBuddy-app.exe").touch()
+
+    assert not windows_desktop._workbuddy_package(directory, "5.12.3")
 
 
 @pytest.mark.parametrize(("path", "local"), [

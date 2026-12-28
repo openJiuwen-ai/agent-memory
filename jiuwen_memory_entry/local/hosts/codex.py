@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import sys
 from dataclasses import replace
 from pathlib import Path
 from tomllib import loads as load_toml
@@ -28,6 +31,46 @@ EVENTS = ("UserPromptSubmit", "Stop")
 def codex_home() -> Path:
     configured = configured_host_home("JIUWEN_CODEX_HOME")
     return Path(configured).expanduser() if configured else Path.home() / ".codex"
+
+
+def _mac_applications() -> tuple[Path, ...]:
+    return (Path("/Applications"), Path.home() / "Applications")
+
+
+def desktop_executable() -> Path | None:
+    """Look for a registered Windows package or a verified macOS app bundle."""
+    from jiuwen_memory_entry.local.hosts.windows_desktop import codex_package_roots
+
+    if sys.platform == "win32":
+        try:
+            for root in codex_package_roots():
+                for name in ("Codex.exe", "ChatGPT.exe"):
+                    candidate = root / "app" / name
+                    if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
+                        return candidate
+        except (AttributeError, OSError, RuntimeError):
+            return None
+    elif sys.platform == "darwin":
+        import plistlib
+        from xml.parsers.expat import ExpatError
+
+        for directory in _mac_applications():
+            contents = directory / "Codex.app" / "Contents"
+            try:
+                with (contents / "Info.plist").open("rb") as stream:
+                    info = plistlib.load(stream)
+                if not isinstance(info, dict) or info.get("CFBundleIdentifier") != "com.openai.codex":
+                    continue
+                name = info.get("CFBundleExecutable")
+                if not isinstance(name, str) or not name or Path(name).name != name:
+                    continue
+                candidate = contents / "MacOS" / name
+                if (candidate.is_file() and os.access(candidate, os.X_OK)
+                        and candidate.resolve().is_relative_to(contents.resolve())):
+                    return candidate
+            except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException, ExpatError):
+                continue
+    return None
 
 
 MCP_SECTION = "mcp_servers.jiuwen-memory"
@@ -59,7 +102,47 @@ def _save_config(path: Path, document) -> None:
 
 
 def _command(install: HostInstall, event: str) -> str:
-    return f"jiuwen-memory hook codex {event} --install {install.install_id}"
+    """Use the MCP runtime, even when the desktop process has a minimal PATH."""
+    executable = install.mcp_server()["command"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", install.install_id):
+        raise HostConfigConflict("invalid Codex hook install ID")
+    # Python must not import from the project being edited. Packaged launchers expect -m first.
+    packaged = Path(executable).stem.lower() in {"workswarm", "jiuwenswarm"}
+    args = [] if packaged else ["-EP"]
+    args.extend([
+        "-m", "jiuwen_memory_entry.local.cli", "hook", "codex", event,
+        "--install", install.install_id, "--non-blocking",
+    ])
+    if sys.platform == "win32":
+        # Codex invokes cmd.exe /C. Quote paths and reject variable expansion.
+        if any(c in executable or c in install.memory_home for c in '"%\r\n'):
+            raise HostConfigConflict("unsafe path in Codex hook command")
+        if install.memory_home:
+            args.extend(["--home", f'"{install.memory_home}"'])
+        return " ".join([f'"{executable}"', *args])
+    if install.memory_home:
+        args.extend(["--home", install.memory_home])
+    return shlex.join([executable, *args])
+
+
+def _hook_entries(install: HostInstall, event: str) -> tuple[dict, dict]:
+    legacy = f"jiuwen-memory hook codex {event} --install {install.install_id}"
+    return (
+        {"hooks": [{"type": "command", "command": _command(install, event)}]},
+        {"type": "command", "command": legacy},
+    )
+
+
+def _commands(item: object) -> list[str]:
+    if not isinstance(item, dict):
+        return []
+    entries = item.get("hooks", [item])
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry["command"] for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("command"), str)
+    ]
 
 
 def _read(path: Path) -> dict:
@@ -293,12 +376,22 @@ class CodexHookWriter:
     def _command_identity(command: object) -> tuple[str, str] | None:
         if not isinstance(command, str):
             return None
-        match = re.fullmatch(
-            r"\s*jiuwen-memory\s+hook\s+codex\s+(\S+)\s+--install\s+"
-            r"([a-z][a-z0-9_-]*-[0-9a-f]{16})(?:\s+.*)?",
-            command,
-        )
-        return (match.group(1), match.group(2)) if match else None
+        try:
+            args = shlex.split(command, posix=sys.platform != "win32")
+        except ValueError:
+            return None
+        if args[:1] == ["jiuwen-memory"]:
+            args = args[1:]
+        else:
+            start = 2 if args[1:2] == ["-EP"] else 1
+            if args[start:start + 2] != ["-m", "jiuwen_memory_entry.local.cli"]:
+                return None
+            args = args[start + 2:]
+        if len(args) < 5 or args[:2] != ["hook", "codex"] or args[3] != "--install":
+            return None
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*-[0-9a-f]{16}", args[4]):
+            return None
+        return args[2], args[4]
 
     @staticmethod
     def _replacement_items_in_data(
@@ -314,10 +407,16 @@ class CodexHookWriter:
             if not isinstance(bucket, list):
                 raise ValueError(f"Codex hooks.{event} is not a list")
             for item in bucket:
-                if not isinstance(item, dict):
+                identities = [
+                    identity for command in _commands(item)
+                    if (identity := CodexHookWriter._command_identity(command))
+                ]
+                if not identities:
                     continue
-                identity = CodexHookWriter._command_identity(item.get("command"))
-                if identity is None or identity[1] in install.current_install_ids:
+                if "hooks" in item and len(item["hooks"]) != 1:
+                    raise HostConfigConflict(f"Codex hooks.{event} mixes memory and other hooks")
+                identity = identities[0]
+                if identity[1] in install.current_install_ids:
                     continue
                 items.append(
                     ReplacementItem(
@@ -373,65 +472,47 @@ class CodexHookWriter:
                 bucket = hooks.setdefault(event, [])
                 if not isinstance(bucket, list):
                     raise ValueError(f"{path}: hooks.{event} is not a list")
-                if install.orphaned_local_install(install.previous_install_id):
-                    previous = {
-                        "type": "command",
-                        "command": _command(
-                            replace(install, install_id=install.previous_install_id), event
-                        ),
-                    }
-                    bucket[:] = [item for item in bucket if item != previous]
-                if not install.hooks_enabled:
-                    current_command = _command(install, event)
-                    kept = []
-                    for item in bucket:
-                        if isinstance(item, dict) and item.get("command") == current_command:
-                            continue
-                        kept.append(item)
-                    bucket[:] = kept
-                    continue
-                command = _command(install, event)
-                entry = {"type": "command", "command": command}
-                if entry not in bucket:
-                    if any(isinstance(item, dict) and item.get("command") == command
-                           for item in bucket):
+                for previous_id in install.retired_install_ids():
+                    previous = _hook_entries(replace(install, install_id=previous_id), event)
+                    bucket[:] = [item for item in bucket if item not in previous]
+                entry, legacy = _hook_entries(install, event)
+                command = entry["hooks"][0]["command"]
+                # Upgrade only an unmodified flat command. Never replace a user group.
+                bucket[:] = [item for item in bucket if item != legacy]
+                for item in bucket:
+                    if item != entry and any(
+                        cmd in (command, legacy["command"])
+                        or CodexHookWriter._command_identity(cmd) == (event, install.install_id)
+                        for cmd in _commands(item)
+                    ):
                         raise HostConfigConflict(f"{path}: the {event} memory hook was edited")
+                if not install.hooks_enabled:
+                    bucket[:] = [item for item in bucket if item != entry]
+                    continue
+                if entry not in bucket:
                     bucket.append(entry)
                 written.append(
                     EntryRef(
                         path=path, section=f"hooks.{event}", value=entry, raw=command,
                         layer="hook", created_file=created,
-                        snapshots=(
-                            FileSnapshot(
-                                path, before, json.dumps(data, indent=2) + "\n",
-                                path.with_name("hooks.json.lock"),
-                            ),
-                        ),
                     )
                 )
             if replace_hooks:
-                after = json.dumps(data, indent=2) + "\n"
                 for item in conflicts:
                     written.append(
                         EntryRef(
                             path=path,
                             section=f"hooks.{item.value['event']}",
                             value=item.value["entry"],
-                            raw=str(item.value["entry"].get("command", "")),
+                            raw=_commands(item.value["entry"])[0],
                             layer="hook",
-                            snapshots=(
-                                FileSnapshot(
-                                    path,
-                                    before,
-                                    after,
-                                    path.with_name("hooks.json.lock"),
-                                ),
-                            ),
                             record=False,
                         )
                     )
-            _atomic(path, data)
-        return written
+            after = json.dumps(data, indent=2) + "\n"
+            snapshot = FileSnapshot(path, before, after, path.with_name("hooks.json.lock"))
+            atomic_host_text(path, after)
+        return [replace(entry, snapshots=(snapshot,)) for entry in written]
 
     @staticmethod
     def verify(install: HostInstall) -> bool:
@@ -444,11 +525,10 @@ class CodexHookWriter:
             return False
         for event in EVENTS:
             bucket = hooks.get(event)
-            command = _command(install, event)
-            present = isinstance(bucket, list) and any(
-                isinstance(item, dict) and item.get("command") == command for item in bucket
-            )
-            if install.hooks_enabled != present:
+            entry, legacy = _hook_entries(install, event)
+            if not isinstance(bucket, list) or legacy in bucket:
+                return False
+            if bucket.count(entry) != int(install.hooks_enabled):
                 return False
         return True
 

@@ -595,6 +595,8 @@ def _hook_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("event", choices=("UserPromptSubmit", "Stop"))
     parser.add_argument("--install")
     parser.add_argument("--home")
+    parser.add_argument("--non-blocking", action="store_true",
+                        help="return success on a no-op so Codex does not block the turn")
 
 
 def _install_for_host(home: MemoryHome, host: str) -> str:
@@ -617,17 +619,19 @@ def _install_for_host(home: MemoryHome, host: str) -> str:
 def _run_hook(args) -> int:
     from jiuwen_memory_adapter.codex import hooks as codex_hooks
 
+    # Codex reserves exit 2 for a blocking decision. Preserve the CLI diagnostic mode.
+    noop = 0 if args.non_blocking else 2
     payload = codex_hooks.read_payload(sys.stdin.buffer)
     event = codex_hooks.parse_event(args.event, payload)
     if event is None:
-        return 2
+        return noop
     home = _home(args)
     try:
         install_id = args.install or _install_for_host(home, args.host)
         token = (home.installs_dir / install_id / "token").read_text(encoding="utf-8").strip()
         discovery = live_discovery(home)
         if discovery is None:
-            return 2
+            return noop
         client = ServiceClient(discovery, token)
         body = {
             "host_session_id": event["host_session_id"],
