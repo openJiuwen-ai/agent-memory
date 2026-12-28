@@ -26,7 +26,12 @@ from jiuwen_memory_entry.local.hosts.transaction import (
     remove_empty_directories,
     restore_snapshots,
 )
-from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
+from jiuwen_memory_entry.local.locks import (
+    _busy_file,
+    _retry_busy_file,
+    _retryable_contention,
+    file_lock,
+)
 
 SKILL_NAME = "jiuwen-memory"
 MANIFEST_NAME = ".jiuwen-memory.json"
@@ -92,13 +97,15 @@ def _lock_path(skill_path: Path) -> Path:
     return skill_path.parents[3] / f".{skill_path.parents[2].name}.{SKILL_NAME}.lock"
 
 
-def _read_manifest(path: Path) -> dict | None:
-    """Only a missing marker returns None. Invalid or unreadable markers return {}."""
+def _read_manifest(path: Path, *, propagate_contention: bool = False) -> dict | None:
+    """Read a marker, preserving invalid data and optionally propagating temporary contention."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
+        if propagate_contention and isinstance(exc, OSError) and _busy_file(exc):
+            raise
         if _retryable_contention(exc):
             raise
         return {}
@@ -132,7 +139,7 @@ def _valid_manifest(manifest: dict) -> bool:
 
 
 def _skill_conflict(
-    install: HostInstall, skill: Path
+    install: HostInstall, skill: Path, *, propagate_contention: bool = False,
 ) -> ReplacementItem | None:
     manifest_path = _manifest_path(skill)
     if skill.is_symlink() or manifest_path.is_symlink():
@@ -146,7 +153,7 @@ def _skill_conflict(
         content = None
     if content is None and not manifest_exists:
         return None
-    manifest = _read_manifest(manifest_path) or {}
+    manifest = _read_manifest(manifest_path, propagate_contention=propagate_contention) or {}
     digest = _digest(content) if content is not None else ""
     accepted_owners = set(install.current_install_ids).union(
         install.preserve_skill_install_ids,
@@ -307,7 +314,7 @@ class MemorySkillWriter:
             return ()
         conflicts = []
         for skill in paths:
-            item = _skill_conflict(install, skill)
+            item = _skill_conflict(install, skill, propagate_contention=True)
             if item is not None:
                 conflicts.append(item)
         return tuple(conflicts)

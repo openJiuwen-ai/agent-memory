@@ -32,10 +32,11 @@ from jiuwen_memory_entry.local.install import (
     host_directory_matches,
     install_instance_ref,
     lock_instances,
+    replacement_check,
     step_hosts,
     step_token,
 )
-from jiuwen_memory_entry.local.locks import _cleanup_wait, file_lock
+from jiuwen_memory_entry.local.locks import _busy_file, _cleanup_wait, file_lock
 from jiuwen_memory_entry.local.mcp_check import VERIFIED
 from jiuwen_memory_entry.local.scan import PathView, _same_instance, instance_key, load_scan_grant
 
@@ -117,6 +118,19 @@ def _resume(home, install: Installation, stopping) -> None:
         _resume_instance(home, install, stopping)
 
 
+def _check_restore_config(home, install: Installation, ref: InstanceRef, stopping) -> None:
+    # The bridge needs a fresh token, but a known conflict must not rotate it.
+    # Retry only this read-only check. Writers revalidate under their own locks.
+    for attempt in range(3):
+        try:
+            if replacement_check(home, install.host, ref, restoring=install):
+                raise ConflictError(message="host configuration requires confirmation")
+            return
+        except OSError as exc:
+            if attempt == 2 or not _busy_file(exc) or stopping.wait(0.05):
+                raise
+
+
 def _resume_instance(home, install: Installation, stopping) -> None:
     """Retain the durable identity and sync policy. Never provision missing rights."""
     ref = install_instance_ref(install)
@@ -150,6 +164,7 @@ def _resume_instance(home, install: Installation, stopping) -> None:
         or connector.get("projects") != [install.project]
     ):
         raise PermissionDeniedError(message="connection grant changed")
+    _check_restore_config(home, install, ref, stopping)
     service = live_discovery(home)
     if not service or stopping.is_set():
         raise ConflictError(message="service unavailable")
