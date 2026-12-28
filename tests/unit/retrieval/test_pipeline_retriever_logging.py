@@ -84,6 +84,11 @@ def test_safe_error_redacts_quoted_structured_credentials() -> None:
     assert "opaque-token" not in text
     assert "api_key=<redacted>" in text
 
+    escaped = safe_error_message(
+        RuntimeError(r'provider detail: {\"api_key\": \"synthetic-escaped\"}')
+    )
+    assert "synthetic-escaped" not in escaped
+
 
 def test_format_channels_handles_auto_all_and_explicit_channels() -> None:
     assert _format_channels(None, auto_label="auto") == "auto"
