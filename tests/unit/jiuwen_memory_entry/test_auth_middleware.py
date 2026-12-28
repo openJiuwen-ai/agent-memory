@@ -168,6 +168,7 @@ def test_consecutive_requests_do_not_inherit_identity(key_store, alice_key) -> N
 # -- 归一后的 header 确实能被 TRUSTED 消费 ------------------------------------- #
 
 
+@pytest.mark.usefixtures("alice_key")
 def test_normalized_headers_authenticate_under_trusted(key_store) -> None:
     """端到端一小段：大小写混乱的网关 header 经归一后仍认得出主体。
 

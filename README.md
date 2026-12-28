@@ -322,3 +322,4 @@ Official channels for discussions, issue feedback, and collaboration:
 This project is licensed under the [Apache License 2.0](LICENSE).
 
 This product is a memory infrastructure and does not include built-in AI model capabilities. Users connecting AI models for specific business scenarios are responsible for compliance with applicable regulations such as GDPR and the EU AI Act.
+
