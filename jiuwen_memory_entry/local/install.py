@@ -43,6 +43,7 @@ from jiuwen_memory_entry.local.hosts import (
     PartialHostWriteError,
     ReplacementItem,
     SkillConfigConflict,
+    _without_mcp_defaults,
 )
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.hosts.transaction import restore_snapshots
@@ -2138,10 +2139,15 @@ def _matches_recorded_hermes_plugin(item: ReplacementItem, entry: dict) -> bool:
 def _items_match_record(
     items: tuple[ReplacementItem, ...], record: Installation
 ) -> bool:
-    remaining = list(items)
+    def _normalize(item: ReplacementItem) -> ReplacementItem:
+        if record.host == "workbuddy" and item.layer == "mcp":
+            return replace(item, value=_without_mcp_defaults(item.value))
+        return item
+
+    remaining = [_normalize(item) for item in items]
     for recorded in _recorded_mcp(record):
         try:
-            remaining.remove(recorded)
+            remaining.remove(_normalize(recorded))
         except ValueError:
             return False
     for item in tuple(remaining):
