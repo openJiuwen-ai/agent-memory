@@ -356,8 +356,8 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`、授权内未知项数 `unconfirmed_count`。共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
+| `preview` | `source_id` 和普通选择、失败重试、重新提取或未知项重导之一。普通选择传非空 `types`，WorkBuddy 可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`。仅 `retry_job_id` 重试返回 `retry_requires_confirmation`。共享导入另返回目标和可读成员 |
 | `apply` | `plan_id` | `job`，重复确认同一计划返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
@@ -423,6 +423,29 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 服务正常关闭中断运行中批次时，任务进入 `interrupted`。已提交结果、账本确认的失败和写入结果未知分别保留为对应计数，尚未开始的条目计入 `unprocessed`；关闭控制信号本身不得增加 `failed` 或来源截断数，预览与执行扫描已经确认的来源截断仍须按来源标识合并去重，内部标识不进入任务响应。账本外已存在的写入结果未知继续保留，且不因预览与执行报告同时报告而重复计数。最终条目计数以批次账本为准，`retryable` 只包含账本确认可安全重试的条目。
 
 `retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权和冻结读者快照，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权或成员变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+
+`options.unconfirmed_count` 只统计该 Portal 来源和目标已授权根、类型下的 `writing` 和
+`unconfirmed` 记录，不读取源正文，不依赖最近一次批次。它可能包含已无法读取的条目；账本
+存储不可用时返回 `null`（不返回 `0`），前端回退展示历史批次中已知的 `job.unconfirmed`
+并提示统计不可用，不直接提供未复核的重导入口。服务正在写入时不得发起第二个同来源同目标任务。
+
+任务结束时，`job.unconfirmed_count` 保存同一授权范围当时剩余的未知项数，包含排队或运行
+中断时还未轮到的历史未知项。它独立于批次的 `unconfirmed`、`unprocessed` 和 `processed`，
+不参与批次进度求和。账本不可读时保存为 `null`，不阻断任务终态写入；展示刚结束的任务时以
+该终态值为准，旧记录缺少此字段或值为 `null` 时沿用 `job.unconfirmed`。重新打开弹窗时使用
+最新的 `options.unconfirmed_count`。
+
+`preview(reimport_unconfirmed=true)` 与 `types`、`root_ids`、`retry_job_id`、`reextract` 互斥。
+默认复用已保存的授权，范围或读者变化返回 409。从普通预览进入时可附带该次普通预览的
+`plan_id`，仅沿用其来源与授权范围，重新生成独立重导计划，确认前不保存授权。响应中
+`reimport_unconfirmed=true`，`added` 和 `updated` 仅统计可读的未知项，`unconfirmed_kinds`
+列出这些条目的类型，`unconfirmed_changed` 为其中正文已变化的数量。
+`unconfirmed_unavailable` 统计不能纳入计划的未知项，无可导条目时 `plan_id` 为 null。
+
+未知项必须显式确认后才能 `apply`。执行时核对原操作、源摘要及整个待写范围。完整回执
+确认了同一版本时跳过重写，任务以 `recovered` 单列已核实条目，计入 `processed`，
+不计入本次 `created_memories`。回执只确认旧版、条目消失或计划不匹配时任务置为
+`changed`，不放弃原操作或发起新写入。只有复核后仍未知的目标才按预览冻结的正文重导。
 
 对于账本已提交且摘要相同的来源条目，预览会在原写入范围内核对输出。已有任一可读取输出时计入 `already_imported`，包括已遗忘或被替代的记录。已记录的输出全部确认不存在时计入 `added`。目标查询失败时计入 `failed`。确认时重新核对目标输出，待写入集合变化时任务进入 `changed`。
 
