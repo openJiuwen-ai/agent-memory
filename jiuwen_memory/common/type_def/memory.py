@@ -445,6 +445,11 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
         "origin_spaces",  # 内容源自哪些空间
         "origin_contributors",  # 内容由哪些主体产生
         "pending_review_sources",  # 删除传播写入的待复核来源
+        # -- 记忆投毒检测护栏（F04 §12）：装饰器在 IndexBuilder 装配边界写入 -------
+        # v1 的 FLAG = ALLOW + 审计标记——verdict 无原值（只有 rule_name/severity/
+        # categories/source_class），落系统保留键供审计/检索侧未来消费。
+        # 检索侧在 v1 不消费该标记（响应策略留给业务层或后续 hybrid 检测器接入）。
+        "memory_guard_verdict",
     }
 )
 

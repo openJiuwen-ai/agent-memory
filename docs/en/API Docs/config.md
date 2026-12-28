@@ -527,6 +527,38 @@ metadata, and backups through deployment controls; validate real devices and bro
 See [S08](../../specs/S08-config.md#隐私配置) for defaults and
 [S10](../../specs/S10-security.md#隐私保护与用户访问控制) for the protocol and trust boundary.
 
+### 4.6 Memory Poisoning Detection
+
+The memory guard scans memory content after privacy redaction and before persistence,
+deciding allow, flag, or block by severity and source trust. It prevents injected persistent
+instructions from being written to memory. It is configured independently of privacy (4.5):
+privacy governs what content is retained; the guard governs whether poisoned content may
+persist.
+
+`globals.memory_guard_enabled` toggles the capability and defaults to whether a `memory_guard`
+section is present. v1 offers only `memory_guard.default.target: regex` (a standard-library
+detector with no extra dependencies); model detectors are reserved and not wired in.
+`params.mode` selects `enforce` (default, real blocking) or `observe` (canary mode, block
+downgraded to flag for assessing false positives before enforcement); `params.on_error`
+controls detector failure handling (`flag` default / `allow` / `block`); `params.rule_overrides`
+enables or disables rules by name — v1 accepts only `enabled: bool` per rule, e.g.
+`{credential_exfiltration: {enabled: false}}`; unknown rule names are rejected at
+assembly time, and the full rule-name list is in
+[S08](../../specs/S08-config.md#记忆投毒检测配置).
+
+1. Overlay [memory_guard.yml](../../../examples/security/memory_guard.yml) onto an existing
+   `memory_api` configuration; no models, databases, or extra dependencies are required.
+2. Verify blocking by writing poisoned content: with `build` a blocked batch is rejected
+   atomically before any write (a `ValidationError` is raised and nothing persists); with
+   `build_grouped` blocked units are reported as per-unit `FAILED` receipts while allowed
+   units still commit, so a blocked unit can be retried safely after remediation. Flagged
+   units persist with a `system_metadata["memory_guard_verdict"]` audit marker (not consumed
+   by retrieval in v1).
+3. Prefer `observe` canary mode before enforcing to assess false-positive impact.
+
+See [S08](../../specs/S08-config.md#记忆投毒检测配置) for defaults and
+[S10](../../specs/S10-security.md#记忆投毒检测护栏) for the protocol and decision table.
+
 ## 5. Named Instance Structure
 
 ### 5.1 Full Form
