@@ -72,6 +72,7 @@ async function cancelWhilePreparing(stage) {
     window:{innerHeight:900,addEventListener(name,fn){windowListeners[name]=fn;}, removeEventListener(){}}, memoryViewContext:()=>({view:['cards-poll','category-reset'].includes(stage)?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URL, URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
     portalSession:'test-tab-session', sharedPortal:stage==='shared-settings',
+    videoModelSettingsAvailable:false, renderSettings(){},
     expireSession(){context.sessionExpired=true;},
     setTimeout:stage==='cards-poll'?()=>0:setTimeout, clearTimeout,
     fetch: async (url, request) => {
@@ -87,6 +88,8 @@ async function cancelWhilePreparing(stage) {
       if(url.endsWith('/resources/one'))data={...cards[0],memories:[],slides:[],poster_url:null};
       if(url.endsWith('/settings')){
         instances.push([request.method, request.headers['X-Memory-Portal-Instance']]);
+        if (request.headers['X-Memory-Portal-Instance'] === 'team%20B')
+          return {ok:false,status:404,json:async()=>({message:'settings unavailable'})};
         if(request.method==='POST'){
           if(failModelSave)return {ok:false,status:failModelSave==='conflict'?409:503,json:async()=>({message:'save unavailable'})};
           const payload=JSON.parse(request.body);assert.equal(payload.version,settings.version);
@@ -131,9 +134,12 @@ async function cancelWhilePreparing(stage) {
     key.value = 'draft-key';
     key.oninput();
     const pending = elements.find(x => x['aria-label'] === '保存视频理解').onclick();
+    assert.equal(context.videoModelSettingsAvailable, true);
     change({detail:'team B'});
+    assert.equal(context.videoModelSettingsAvailable, false);
     assert.equal(key.value, '');
     await pending; await flush();
+    assert.equal(context.videoModelSettingsAvailable, false);
     assert.deepEqual(instances, [['GET','team%20A'], ['POST','team%20A'], ['GET','team%20B']]);
     return;
   }
@@ -149,7 +155,7 @@ async function cancelWhilePreparing(stage) {
       assert.doesNotMatch(description.textContent, /百炼|DashScope/);
     }
     assert.equal(elements.find(x => x.id === 'media-embedding-model')['aria-describedby'], undefined);
-    Object.assign(caps, {upload_enabled:true, parse_enabled:true, missing:[]});
+    Object.assign(caps, {upload_enabled:true, parse_enabled:false, missing:['native_video_pipeline']});
     await byId['tab-settings'].events.click(); await flush();
     assert.ok(buttons.every(x => !x.disabled && !x.title), 'settings reload must reflect another tab enabling ASR');
     Object.assign(caps, {upload_enabled:false, parse_enabled:false, missing:['asr_disabled']});

@@ -224,7 +224,7 @@ class NativeVideoMixin:
             item = json.loads(row[0])
             if not item.get("native_ingest") and self._path(item, scope).as_uri() == uri:
                 return uri, None
-        parent = self.bindings.get(self.owner_key(scope))
+        parent = self._binding(scope)
         if parent is None:
             raise ValidationError("video archive has no binding for the target scope")
         identity = [asdict(scope), metadata.get("payload_id") or uri]
@@ -266,6 +266,7 @@ class NativeVideoMixin:
                 raise
             self.native_preparing.add(resource_id)
         try:
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with tempfile.TemporaryDirectory(prefix=".native-", dir=parent) as work:
                 staged = self.native_imports.stage(
                     uri,

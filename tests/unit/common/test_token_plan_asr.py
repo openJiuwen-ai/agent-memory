@@ -104,6 +104,18 @@ def test_asr_http_error_is_a_public_code(tmp_path, monkeypatch, status, reason):
     assert str(error.value) == f"video_asr_{reason}"
 
 
+def test_dashscope_wrapped_transport_timeout():
+    from requests.exceptions import ReadTimeout
+    from urllib3.exceptions import ReadTimeoutError
+
+    from jiuwen_memory.common.media.video_errors import model_failure
+
+    for cause in (ReadTimeout("private URL"), ReadTimeoutError(None, "private URL", "timeout")):
+        error = BackendError("upstream request failed")
+        error.__cause__ = cause
+        assert str(model_failure("asr", error)) == "video_asr_timeout"
+
+
 @pytest.mark.parametrize("silence", [True, False])
 def test_token_plan_skips_only_explicit_no_words_chunks(tmp_path, monkeypatch, silence):
     audio = tmp_path / "audio.wav"

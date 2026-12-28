@@ -20,6 +20,7 @@ from jiuwen_memory.common.media.categories import VIDEO_CATEGORIES, video_catego
 from jiuwen_memory.common.media.media_impl.previews import build_sprite, generation
 from jiuwen_memory.common.media.media_impl.tools import resolve_executable
 from jiuwen_memory.common.media.video_errors import public_video_error
+from jiuwen_memory.common.security.protection.local_media import scope_directory
 from jiuwen_memory.common.type_def import LifecycleState, Modality, Scope
 from jiuwen_memory.control.types import DeleteMode, DeleteSelector
 from jiuwen_memory.control.video_resources import (
@@ -53,6 +54,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root = self.root.resolve()
         self.bindings = {}
+        self._partition_roots = []
         for item in settings.get("bindings", []):
             scope = Scope(**item["scope"])
             path = Path(item["root"])
@@ -61,7 +63,10 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not path.resolve().is_relative_to(self.root):
                 raise ValidationError("video import root must be inside video root")
-            self.bindings[scope_key(scope)] = path.resolve()
+            if item.get("per_scope") is True:
+                self._partition_roots.append((scope, path.resolve()))
+            else:
+                self.bindings[scope_key(scope)] = path.resolve()
         self.max_bytes = int(settings.get("max_bytes", 512 * 1024 * 1024))
         self.max_duration = float(settings.get("max_duration", 1800))
         self.reserve_bytes = int(settings.get("reserve_bytes", 2 * 1024**3))
@@ -99,9 +104,11 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                 if lease is None:
                     continue
                 try:
+                    scope = Scope(**json.loads(owner))
+                    has_binding = self._binding(scope) is not None
                     changed = False
                     if item.get("native_ingest"):
-                        changed = self.apply_completion(item, Scope(**json.loads(owner)))
+                        changed = self.apply_completion(item, scope)
                     if item.get("native_ingest") and item["parse_state"] in {"pending", "running"}:
                         item.update(
                             parse_state="failed",
@@ -116,8 +123,8 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                         item.setdefault("temporary_until", time.time() + self.retention_seconds)
                         if item["storyboard_state"] == "running":
                             item["storyboard_state"] = "not_requested"
-                        if item["original_state"] == "releasing" and owner in self.bindings:
-                            if not self._path(item, Scope(**json.loads(owner))).exists():
+                        if item["original_state"] == "releasing" and has_binding:
+                            if not self._path(item, scope).exists():
                                 item["original_state"] = "released"
                         changed = True
                     if item["upload_state"] == "uploading":
@@ -132,7 +139,7 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                     ):
                         item["sprite_state"] = "failed"
                         changed = True
-                    eligible = not item.get("hidden") and owner in self.bindings
+                    eligible = not item.get("hidden") and has_binding
                     uploaded = item["upload_state"] == "uploaded"
                     has_media = bool(item.get("sha256") and item.get("duration"))
                     stale = item.get("sprite_state") == "ready" and (
@@ -146,10 +153,10 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
                     if needs_preview:
                         item["sprite_state"] = "not_requested"
                         changed = True
-                        backfill.append((item["id"], Scope(**json.loads(owner))))
+                        backfill.append((item["id"], scope))
                     if changed:
-                        if owner in self.bindings:
-                            partial = self._path(item, Scope(**json.loads(owner)))
+                        if has_binding:
+                            partial = self._path(item, scope)
                             partial = partial.with_suffix(partial.suffix + ".part")
                             if partial.exists() or partial.is_symlink():
                                 partial.unlink()
@@ -217,8 +224,18 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
             raise VideoError(404, "video resource not found")
         return item
 
+    def _binding(self, scope):
+        fixed = self.bindings.get(scope_key(scope))
+        if fixed is not None:
+            return fixed
+        for owner, root in self._partition_roots:
+            directory = scope_directory(root, owner, scope)
+            if directory is not None:
+                return directory
+        return None
+
     def _path(self, item, scope, kind="original"):
-        root = self.bindings.get(scope_key(scope))
+        root = self._binding(scope)
         if root is None:
             raise PermissionDeniedError(message="video import scope is unavailable")
         suffix = item["suffix"] if kind == "original" else ".jpg"
@@ -316,11 +333,13 @@ class VideoLibrary(NativeVideoMixin, StoryboardLibraryMixin):
             or any(not isinstance(tag, str) or not tag.strip() or len(tag) > 80 for tag in tags)
         ):
             raise ValidationError("invalid video tags")
-        if scope_key(scope) not in self.bindings:
+        directory = self._binding(scope)
+        if directory is None:
             raise PermissionDeniedError(message="video uploads are not enabled for this scope")
         api.check_write(
             scope, security, tags=tags, system_metadata={"source_app": "portal", "project": project}
         )
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.lock, self._db() as db:
             rows = db.execute("SELECT owner,data FROM resources WHERE hidden=0").fetchall()
             reserved = 0

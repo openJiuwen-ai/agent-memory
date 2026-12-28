@@ -2752,12 +2752,59 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
             assert sorted(calls[1:]) == [("profile", owner), ("summary", owner)]
 
 
+def test_sdk_preserves_embedding_when_video_overlay_is_damaged(tmp_path, monkeypatch):
+    from jiuwen_memory.common.embedder.embedder_impl.openai_embedder import OpenAIEmbedder
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import sdk_media_location
+
+    security = internal_context(build_dev_authenticator())
+    config = document_config(tmp_path)
+    calls = []
+
+    def embed(self, texts, **kwargs):
+        calls.append(len(texts))
+        return [[0.5] * 64 for _ in texts]
+
+    monkeypatch.setattr(OpenAIEmbedder, "embed", embed)
+
+    def open_provider():
+        return AgentMemoryMemoryProvider(config_dict=config, security_provider=lambda: security)
+
+    async def run():
+        provider = open_provider()
+        await provider.initialize()
+        try:
+            models = provider.runtime.api.video_resources.models
+            models.save({"version": models.read(security)["version"], "models": {"embedding": {
+                "model": "vectors", "provider": "openai", "dimension": 64, "base_url": "https://example.invalid/v1",
+                "no_auth": True, "local_path": "", "api_key": "",
+            }}}, security)
+        finally:
+            await provider.shutdown()
+        directory, _ = sdk_media_location(tmp_path / "shadow.db", "default", security.auth.actor)
+        for damage in (False, True):
+            if damage:
+                (directory / "video-models.db").write_bytes(b"damaged")
+            provider = open_provider()
+            await provider.initialize()
+            try:
+                calls.clear()
+                units = await provider.runtime.api.add_async(
+                    "text with saved vectors", security.auth.actor, security=security,
+                )
+                assert units and calls
+            finally:
+                await provider.shutdown()
+
+    asyncio.run(run())
+
+
 def _summary_reply(payload):
     return " ".join(payload["memories"]).strip() or "NO_MEMORY"
 
 
 @requires_shared_portal
-def test_sdk_video_cards_reload_and_degrade(tmp_path, monkeypatch):
+def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
+    tmp_path = tmp_path_factory.mktemp("sdk")
     from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
         VideoModelUpdates,
     )
@@ -2785,7 +2832,11 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path, monkeypatch):
             config_dict=document_config(tmp_path),
             security_provider=lambda: internal_context(auth),
         )
-        await provider.initialize()
+        owner = internal_context(auth).auth.actor
+        provider.get_tool_schemas()  # Work registers tools before binding the chat session.
+        await provider.initialize(
+            scope_id=owner.org, user_id=owner.user, agent_id="main_agent", session_id="chat",
+        )
         try:
             browser = await asyncio.to_thread(Browser, provider.portal_url)
             target = {"instance_id": "default"} if browser.shared else {}
@@ -2813,6 +2864,33 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path, monkeypatch):
                     })
                     assert code == 200 and "private-model-key" not in json.dumps(state), state
                     assert provider.runtime.api.supports_video_ingest() == (name == "asr")
+                from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+                from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
+                from jiuwen_memory.common.security.protection.local_media import scope_directory
+                from tests.integration.jiuwen_memory_entry.local.test_swarm_video import (
+                    _offline_models,
+                    _video_sample,
+                )
+                _offline_models(monkeypatch, [])
+                monkeypatch.setattr(EchoLLM, "chat", OpenAILLM.chat)
+                scope = Scope(org=owner.org, user=owner.user, agent="main_agent", session="chat")
+                directory, = tmp_path.glob(".portal-media-*/imports")
+                video = scope_directory(directory, owner, scope) / "chat.mp4"
+                video.parent.mkdir(parents=True, mode=0o700)
+                video.write_bytes(_video_sample(tmp_path))
+                job = json.loads(await provider.handle_tool_call(
+                    "agent_memory_video_submit", {"uri": video.as_uri()},
+                ))
+                assert job.get("job_id"), job
+                async with asyncio.timeout(30):
+                    while True:
+                        status = json.loads(await provider.handle_tool_call(
+                            "agent_memory_video_status", {"job_id": job["job_id"]},
+                        ))
+                        if status.get("status") not in ("running", "pending"):
+                            break
+                        await asyncio.sleep(0.05)
+                assert status["status"] == "succeeded", status
                 code, _ = await asyncio.to_thread(settings, browser, {
                     "version": state["version"],
                     "models": {"asr": {**item, "provider": "unsupported"}},

@@ -3,7 +3,8 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -23,6 +24,33 @@ _REBUILD = (
 
 def _identity(values):
     return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def sdk_media_location(index, instance_id, owner):
+    identity = _identity([str(index), instance_id, asdict(owner)])
+    return index.parent / (".portal-media-" + identity[:24]), identity
+
+
+def restore_sdk_embedding(config, instance_id, owner):
+    """Restore the admitted index space even if optional video assembly failed."""
+    probe = _document_index_probe(config)
+    if probe is None:
+        return config
+    directory, _ = sdk_media_location(Path(probe[0]), instance_id, owner)
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return config
+    from jiuwen_memory_entry.local.locks import private_directory
+
+    private_directory(directory)
+    try:
+        (directory / "embedding-space.db").stat()
+    except FileNotFoundError:
+        return config
+    fallback = deepcopy(config)
+    bind_embedding(directory, fallback, _embedding_defaults(fallback), None)
+    return fallback
 
 
 def _embedding_defaults(memory):

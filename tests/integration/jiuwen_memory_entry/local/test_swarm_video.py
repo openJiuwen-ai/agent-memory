@@ -397,6 +397,33 @@ def test_video_failure_codes_and_retry(swarm_home, tmp_path, monkeypatch):
         assert _parse_video(browser, path, "succeeded")["error"] is None
 
 
+@pytest.mark.asyncio
+async def test_connected_local_provider_uses_hot_video_models(swarm_home, tmp_path, monkeypatch):
+    from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryMemoryProvider
+
+    data = _video_sample(tmp_path)
+    _offline_models(monkeypatch, [])
+    with _video_project(swarm_home) as (_, browser, project, _, _):
+        provider = AgentMemoryMemoryProvider(
+            connection="local", install_id=project.install.install_id,
+            local_home=str(swarm_home.root),
+        )
+        tool = "agent_memory_video_submit"
+        try:
+            await provider.initialize(agent_id="main_agent", session_id="")
+            assert tool in {item["name"] for item in provider.get_tool_schemas()}
+            directory, = (swarm_home.data_dir / "video-imports").iterdir()
+            path = directory / "chat.mp4"
+            path.write_bytes(data)
+            args = {"uri": path.as_uri(), "project": "alpha"}
+            assert json.loads(await provider.handle_tool_call(tool, args))["success"] is False
+            _save_video(browser)
+            job = json.loads(await provider.handle_tool_call(tool, args))
+            assert job.get("job_id"), job
+        finally:
+            await provider.shutdown()
+
+
 def test_swarm_local_portal_video_round_trip(swarm_home, tmp_path, monkeypatch):
     home = swarm_home
     data = _video_sample(tmp_path)

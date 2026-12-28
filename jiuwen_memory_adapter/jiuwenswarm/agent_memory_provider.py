@@ -2759,6 +2759,7 @@ class _HttpClient(_AgentMemoryClient):
         self._identity_org = identity_org or "local"
         self._identity_user = identity_user or "developer"
         self._managed_http = managed_http
+        self._video_model_updates = False
         self._video_ingest = False
         self.collective_document = False
         self._read_timeout = read_timeout
@@ -2825,12 +2826,16 @@ class _HttpClient(_AgentMemoryClient):
         )
 
         self._video_ingest = False
+        self._video_model_updates = False
         # 可选探活——绝不致命（服务端可能晚于宿主起来），只留日志线索（§6.2-G）。
         try:
             resp = await self._http.get("/healthz")
             if resp.status_code == 200:
                 health = resp.json()
                 self._video_ingest = isinstance(health, dict) and health.get("video_ingest") is True
+                self._video_model_updates = (
+                    isinstance(health, dict) and health.get("video_model_updates") is True
+                )
                 self.collective_document = (
                     isinstance(health, dict) and health.get("collective_document") is True
                 )
@@ -2852,9 +2857,14 @@ class _HttpClient(_AgentMemoryClient):
     # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
 
     def supports_video_ingest(self) -> bool:
-        return self._is_initialized and self._video_ingest
+        # A host registers tools once. A hot-configurable service decides readiness at call time.
+        return self._is_initialized and (self._video_ingest or self._video_model_updates)
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
+        if self._video_model_updates:
+            response = await self._http.get("/healthz")
+            if response.raise_for_status().json().get("video_ingest") is not True:
+                return {"success": False, "error": "Enable video and ASR in Memory settings."}
         # The service replaces this wire identity after authorizing the server-local URI.
         payload_id = video_payload_id(project, uri)
         submission = await self._post_verb(
@@ -3702,6 +3712,9 @@ def _assemble_sdk_runtime(
                 return runtime
         except Exception as exc:
             logger.warning("Retrying SDK memory without Portal video (%s)", type(exc).__name__)
+        from jiuwen_memory_entry.portal.video_impl.document_embedding import restore_sdk_embedding
+
+        config = restore_sdk_embedding(config, document.instance_id, owner)
     runtime = build(config)
     return runtime
 

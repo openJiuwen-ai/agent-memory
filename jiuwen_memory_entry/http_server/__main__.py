@@ -632,6 +632,10 @@ class HttpServer(Server):
                     body = {"status": "ok", "profile": srv.config.profile}
                     if srv.api.supports_video_ingest():
                         body["video_ingest"] = True
+                    models = getattr(srv.video_library, "models", None)
+                    updates = getattr(models, "model_updates", None)
+                    if updates is not None and updates.available:
+                        body["video_model_updates"] = True
                     authenticator = srv.authenticator
                     if (
                         authenticator is not None

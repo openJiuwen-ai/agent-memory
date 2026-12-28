@@ -12,8 +12,8 @@ from jiuwen_memory_adapter.jiuwenswarm.pipeline_profiles import (
 from jiuwen_memory_entry.local.locks import private_directory
 from jiuwen_memory_entry.portal.video_impl.document_embedding import (
     _embedding_defaults,
-    _identity,
     bind_embedding,
+    sdk_media_location,
 )
 from jiuwen_memory_entry.portal.video_impl.video_models import VideoModels
 
@@ -27,21 +27,27 @@ def prepare_sdk_video(config, instance_id, owner):
         return None
     candidate = deepcopy(config)
     roots = candidate["globals"].get("local_media_roots")
-    if not configure_deferred_video_pipeline(candidate, roots or []):
+    media_roots = roots or []
+    if not configure_deferred_video_pipeline(candidate, media_roots):
         return None
-    index = Path(probe[0])
-    scope = asdict(owner)
-    identity = _identity([str(index), instance_id, scope])
-    directory = private_directory(index.parent / (".portal-media-" + identity[:24]))
+    directory, identity = sdk_media_location(Path(probe[0]), instance_id, owner)
+    private_directory(directory)
     store = open_instance_overlay(directory / "video-models.db", instance_id=identity)
     defaults = _embedding_defaults(candidate)
     guard = bind_embedding(directory, candidate, defaults, store)
     if not roots and "video_archive" not in candidate["globals"]:
         root = directory / "videos"
-        candidate["globals"]["video_archive"] = {
-            "root": str(root),
-            "bindings": [{"scope": scope, "root": str(root / "files")}],
-        }
+        scope = asdict(owner)
+        bindings = [
+            {"scope": scope, "root": str(root / "files")},
+            {"scope": scope, "root": str(root / "scopes"), "per_scope": True},
+        ]
+        media_roots.append({
+            "scope": scope, "root": str(private_directory(directory / "imports")),
+            "per_scope": True,
+        })
+        candidate["globals"]["local_media_roots"] = media_roots
+        candidate["globals"]["video_archive"] = {"root": str(root), "bindings": bindings}
 
     def attach(library, authorize):
         if library is None:

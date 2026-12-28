@@ -51,6 +51,7 @@
 
   function uploadRequirement(caps) {
     if (!caps?.available) return ui('当前宿主尚未启用视频资源。', 'Video is unavailable.');
+    if (caps.upload_enabled) return '';
     const missing = caps.missing || [];
     const models = [];
     if (missing.includes('vision_disabled')) models.push(ui('视频理解', 'video understanding'));
@@ -61,10 +62,7 @@
     if (missing.includes('embedding')) return ui(
       '请先配置 Embedding 模型并重启记忆服务，再添加视频。', 'Configure Embedding and restart Memory.');
     if (caps.sdk_ingest) return ui('请通过 SDK 添加视频，当前页面可查看视频记忆。', 'Add videos through the SDK.');
-    if (!caps.upload_enabled) return ui('视频上传需要服务端安装 FFmpeg 和 ffprobe。', 'Install FFmpeg and ffprobe.');
-    if (!caps.parse_enabled) return ui(
-      '请在「记忆 → 配置」检查视频理解和音频处理模型是否已启用。', 'Check both media models in Memory settings.');
-    return '';
+    return ui('视频上传需要服务端安装 FFmpeg 和 ffprobe。', 'Install FFmpeg and ffprobe.');
   }
 
   function syncUpload(caps) {
@@ -693,6 +691,7 @@
   window.addEventListener('portal-settings-instance', event => {
     if (event.detail === activeInstance) return;
     activeInstance = event.detail;
+    if (typeof videoModelSettingsAvailable !== 'undefined') videoModelSettingsAvailable = false;
     ++modelReadSequence;
     modelPanel.hidden = true;
     modelData = null;

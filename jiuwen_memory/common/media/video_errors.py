@@ -7,6 +7,15 @@ import httpx
 
 from jiuwen_memory.common.errors import BackendError, LLMTimeoutError
 
+_TIMEOUT_ERRORS = (TimeoutError, LLMTimeoutError, httpx.TimeoutException)
+try:
+    from requests.exceptions import Timeout as RequestsTimeout
+    from urllib3.exceptions import TimeoutError as Urllib3Timeout
+except ImportError:
+    pass  # DashScope installs these optional HTTP dependencies.
+else:
+    _TIMEOUT_ERRORS += (RequestsTimeout, Urllib3Timeout)
+
 _MODEL_REASONS = {"auth", "limit", "timeout", "endpoint", "request", "response", "failed"}
 _VIDEO_ERRORS = {
     "video_media_tools", "video_media_failed", "video_clip_too_large", "video_embedding_required",
@@ -33,7 +42,7 @@ def model_failure(stage: str, exc: Exception) -> VideoFailure:
     reason = "response" if isinstance(exc, ValueError) else "failed"
     cause = exc
     for _ in range(5):
-        if isinstance(cause, (TimeoutError, LLMTimeoutError, httpx.TimeoutException)):
+        if isinstance(cause, _TIMEOUT_ERRORS):
             reason = "timeout"
             break
         status = getattr(cause, "upstream_status", None) or getattr(cause, "status_code", None)
@@ -47,7 +56,10 @@ def model_failure(stage: str, exc: Exception) -> VideoFailure:
             break
         if isinstance(cause, subprocess.SubprocessError):
             return VideoFailure("video_media_failed")
-        if cause.__cause__ is None:
+        next_cause = cause.__cause__
+        if next_cause is None and not cause.__suppress_context__:
+            next_cause = cause.__context__
+        if next_cause is None:
             break
-        cause = cause.__cause__
+        cause = next_cause
     return VideoFailure(f"video_{stage}_{reason}")
