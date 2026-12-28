@@ -149,7 +149,8 @@ def _skill_conflict(
     manifest = _read_manifest(manifest_path) or {}
     digest = _digest(content) if content is not None else ""
     accepted_owners = set(install.current_install_ids).union(
-        install.preserve_skill_install_ids
+        install.preserve_skill_install_ids,
+        install.recoverable_install_ids,
     )
     valid_content = content is not None and _valid_manifest(manifest)
     if valid_content:

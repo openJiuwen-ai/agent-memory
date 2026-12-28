@@ -246,22 +246,35 @@ class CodexMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+    def _current_entry(install: HostInstall) -> tuple[bool, object]:
         path = _config_path()
         try:
             servers = _config_document(path).get("mcp_servers")
         except FileNotFoundError:
-            return ()
+            return False, None
         if servers is None:
-            return ()
+            return False, None
         if not isinstance(servers, dict):
             raise HostConfigConflict("Codex mcp_servers is not a table")
         if "jiuwen-memory" not in servers:
-            return ()
+            return False, None
         value = servers["jiuwen-memory"]
         if hasattr(value, "unwrap"):
             value = value.unwrap()
-        return (ReplacementItem("mcp", str(path), "jiuwen-memory", value),)
+        return True, value
+
+    @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        present, value = CodexMcpWriter._current_entry(install)
+        if not present or install.stale_mcp_install_id(value):
+            return ()
+        return (ReplacementItem("mcp", str(_config_path()), "jiuwen-memory", value),)
+
+    @staticmethod
+    def recoverable_install_ids(install: HostInstall) -> tuple[str, ...]:
+        _present, value = CodexMcpWriter._current_entry(install)
+        stale_id = install.stale_mcp_install_id(value)
+        return (stale_id,) if stale_id else ()
 
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
@@ -319,6 +332,16 @@ class CodexHookWriter:
                 identity = CodexHookWriter._command_identity(item.get("command"))
                 if identity is None or identity[1] in install.current_install_ids:
                     continue
+                if (
+                    identity[1] in install.recoverable_install_ids
+                    and item == {
+                        "type": "command",
+                        "command": _command(
+                            replace(install, install_id=identity[1]), identity[0]
+                        ),
+                    }
+                ):
+                    continue
                 items.append(
                     ReplacementItem(
                         "hook",
@@ -373,11 +396,16 @@ class CodexHookWriter:
                 bucket = hooks.setdefault(event, [])
                 if not isinstance(bucket, list):
                     raise ValueError(f"{path}: hooks.{event} is not a list")
-                if install.orphaned_local_install(install.previous_install_id):
+                retired_hook_ids = (
+                    (install.previous_install_id,) if install.previous_install_id else ()
+                ) + install.recoverable_install_ids
+                for retired_id in dict.fromkeys(retired_hook_ids):
+                    if not install.orphaned_local_install(retired_id):
+                        continue
                     previous = {
                         "type": "command",
                         "command": _command(
-                            replace(install, install_id=install.previous_install_id), event
+                            replace(install, install_id=retired_id), event
                         ),
                     }
                     bucket[:] = [item for item in bucket if item != previous]

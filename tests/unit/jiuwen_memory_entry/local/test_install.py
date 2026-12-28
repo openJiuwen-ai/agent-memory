@@ -11,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
+from tomllib import loads as load_toml
 
 import pytest
 import yaml
@@ -2686,6 +2687,109 @@ def test_cli_reconnect_restores_the_disconnected_instance(home, tmp_path, monkey
     grant = load_scan_grant(home)
     assert grant.dismissed == ()
     assert key in grant.included
+
+
+def test_cli_reconnect_recovers_dead_legacy_default_home_registration(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import HostInstall
+    from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter
+
+    if os.name == "nt":
+        local_app_data = tmp_path / "localappdata"
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        legacy_home = local_app_data / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    (legacy_home / "installs" / "codex-2222222222222222").mkdir(parents=True)
+    (legacy_home / "data").mkdir()
+    (legacy_home / "data" / "tokens.db").write_bytes(b"")
+    (legacy_home / "service.yaml").write_text("legacy\n", encoding="utf-8")
+    old_id = "codex-0000000000000000"
+    old = HostInstall(
+        old_id,
+        "codex",
+        "connector",
+        "project",
+        interpreter=sys.executable,
+        memory_home=str(legacy_home),
+    )
+    CodexMcpWriter().merge(old)
+    CodexHookWriter().merge(old)
+    MemorySkillWriter().merge(old)
+    host_home = tmp_path / "codex"
+    instance = install_module.InstanceRef("codex", config_root=str(host_home.resolve()))
+
+    checked = install_module.replacement_check(home, "codex", instance)
+
+    assert checked is None
+    assert cli.main(["connect", "codex", "--home", str(home.root), "--yes"]) == 0
+    stored = install_module._find_install(home, "codex")
+    assert stored is not None and stored.state == "connected"
+    config = load_toml((host_home / "config.toml").read_text(encoding="utf-8"))
+    launch = config["mcp_servers"]["jiuwen-memory"]
+    assert launch["env"]["JIUWEN_MEMORY_INSTALL"] == stored.install_id
+    assert launch["env"]["JIUWEN_MEMORY_HOME"] == str(home.root.resolve())
+    hooks = json.loads((host_home / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    commands = [item["command"] for bucket in hooks.values() for item in bucket]
+    assert all(old_id not in command for command in commands)
+    assert all(
+        any(stored.install_id in item["command"] for item in bucket)
+        for bucket in hooks.values()
+    )
+    skill_manifest = json.loads(
+        (host_home / "skills" / "jiuwen-memory" / ".jiuwen-memory.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert skill_manifest["install_ids"] == [stored.install_id]
+    assert (legacy_home / "installs" / "codex-2222222222222222").is_dir()
+
+
+@pytest.mark.parametrize("case", ["live", "custom"])
+def test_legacy_dead_registration_preflight_keeps_entries_needing_confirmation(
+    home, tmp_path, monkeypatch, case
+):
+    import tomlkit
+
+    from jiuwen_memory_entry.local.hosts import HostInstall
+
+    if os.name == "nt":
+        local_app_data = tmp_path / "localappdata"
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        legacy_home = local_app_data / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    legacy_home.mkdir(parents=True)
+    old_id = "codex-0000000000000000"
+    old = HostInstall(
+        old_id,
+        "codex",
+        "connector",
+        "project",
+        interpreter=sys.executable,
+        memory_home=str(legacy_home),
+    )
+    CodexMcpWriter().merge(old)
+    host_home = tmp_path / "codex"
+    config = host_home / "config.toml"
+    if case == "live":
+        (legacy_home / "installs" / old_id).mkdir(parents=True)
+    else:
+        document = tomlkit.parse(config.read_text(encoding="utf-8"))
+        document["mcp_servers"]["jiuwen-memory"]["enabled"] = False
+        config.write_text(tomlkit.dumps(document), encoding="utf-8")
+    before = config.read_bytes()
+    instance = install_module.InstanceRef("codex", config_root=str(host_home.resolve()))
+
+    checked = install_module.replacement_check(home, "codex", instance)
+
+    assert checked is not None and not checked.known_residual
+    assert any(item.layer == "mcp" and item.name == "jiuwen-memory" for item in checked.items)
+    assert cli.main(["connect", "codex", "--home", str(home.root), "--yes"]) == 1
+    assert config.read_bytes() == before
 
 
 def test_scan_state_restore_failure_is_reported_after_host_connect(

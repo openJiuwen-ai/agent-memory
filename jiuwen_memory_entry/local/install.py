@@ -1085,6 +1085,10 @@ def step_hosts(
 
     try:
         mcp = spec.mcp_writer()
+        host_install = replace(
+            host_install,
+            recoverable_install_ids=_recoverable_install_ids(mcp, host_install),
+        )
         pending = list(mcp.merge(host_install))
         if not mcp.verify(host_install):
             if spec.manual_ok and all(entry.section == "manual" for entry in pending):
@@ -2011,6 +2015,16 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     )
 
 
+def _recoverable_install_ids(writer, install: HostInstall) -> tuple[str, ...]:
+    recover = getattr(writer, "recoverable_install_ids", None)
+    if not callable(recover):
+        return ()
+    ids = recover(install)
+    if not isinstance(ids, (tuple, list)):
+        return ()
+    return tuple(dict.fromkeys(ids))
+
+
 def replacement_check(
     home: MemoryHome, host: str, instance: InstanceRef, *, http_url: str = ""
 ) -> ReplacementCheck | None:
@@ -2066,6 +2080,10 @@ def replacement_check(
         writers.append(spec.skill_writer())
     if spec.hook_writer is not None:
         writers.append(spec.hook_writer())
+    preview = replace(
+        preview,
+        recoverable_install_ids=_recoverable_install_ids(writers[0], preview),
+    )
     items: list[ReplacementItem] = []
     for writer in writers:
         conflicts = getattr(writer, "replacement_conflicts", None)

@@ -87,12 +87,12 @@ class HermesMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+    def _current_entry(install: HostInstall) -> tuple[bool, object]:
         path = _config_path(install)
         try:
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         except FileNotFoundError:
-            return ()
+            return False, None
         except yaml.YAMLError as exc:
             raise ValueError(f"{path}: invalid YAML: {exc}") from exc
         if not isinstance(data, dict):
@@ -100,12 +100,25 @@ class HermesMcpWriter:
         key = "mcpServers" if "mcpServers" in data and "mcp_servers" not in data else "mcp_servers"
         servers = data.get(key)
         if servers is None:
-            return ()
+            return False, None
         if not isinstance(servers, dict):
             raise ValueError(f"{path}: '{key}' is not an object")
         if SERVER not in servers:
+            return False, None
+        return True, servers[SERVER]
+
+    @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        present, value = HermesMcpWriter._current_entry(install)
+        if not present or install.stale_mcp_install_id(value):
             return ()
-        return (ReplacementItem("mcp", str(path), SERVER, servers[SERVER]),)
+        return (ReplacementItem("mcp", str(_config_path(install)), SERVER, value),)
+
+    @staticmethod
+    def recoverable_install_ids(install: HostInstall) -> tuple[str, ...]:
+        _present, value = HermesMcpWriter._current_entry(install)
+        stale_id = install.stale_mcp_install_id(value)
+        return (stale_id,) if stale_id else ()
 
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
@@ -270,14 +283,26 @@ class HermesHookWriter:
         provider_is_current = (
             provider == PROVIDER and install_id in install.current_install_ids
         )
-        if provider == PROVIDER and install_id not in install.current_install_ids:
+        provider_is_recoverable = (
+            provider == PROVIDER and install_id in install.recoverable_install_ids
+        )
+        if (
+            provider == PROVIDER
+            and install_id not in install.current_install_ids
+            and not provider_is_recoverable
+        ):
             items.append(HermesHookWriter._provider_item(path, memory))
         plugin = hermes_home() / "plugins" / PROVIDER
         plugin_state = _plugin_observation(plugin)
         provider_is_exclusive = not _other_profile_uses_provider(
             install, hermes_home()
         )
-        if plugin_state is not None and not provider_is_current and provider_is_exclusive:
+        if (
+            plugin_state is not None
+            and not provider_is_current
+            and not provider_is_recoverable
+            and provider_is_exclusive
+        ):
             items.append(
                 ReplacementItem(
                     "hook",
@@ -489,9 +514,16 @@ class HermesHookWriter:
                 else None
             )
             if current_provider != planned_provider:
-                raise HostConfigConflict(
-                    f"{path}: Hermes memory provider changed; review the replacement again"
+                recoverable_provider = (
+                    planned_provider is None
+                    and current_provider is not None
+                    and str(current_provider.value.get("install_id") or "")
+                    in install.recoverable_install_ids
                 )
+                if not recoverable_provider:
+                    raise HostConfigConflict(
+                        f"{path}: Hermes memory provider changed; review the replacement again"
+                    )
             if current_provider is not None:
                 previous = ""
                 previous_install = ""

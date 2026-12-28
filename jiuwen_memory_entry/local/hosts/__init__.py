@@ -69,6 +69,7 @@ class HostInstall:
     http_url: str = ""
     previous_install_id: str = ""
     previous_install_ids: tuple[str, ...] = ()
+    recoverable_install_ids: tuple[str, ...] = ()
     replacements: tuple[ReplacementItem, ...] = ()
     preserve_skill_install_ids: tuple[str, ...] = ()
     current_install_ids: tuple[str, ...] = ()
@@ -167,7 +168,8 @@ class HostInstall:
         here. Recognized home-less entries instead receive migration guidance through
         legacy_mcp_without_home; users must verify ownership before updating them.
 
-        This check only permits merge recovery. Rollback ownership remains exact.
+        This check permits merge recovery and excludes the same entry from
+        replacement preflight. Rollback ownership remains exact.
         """
         if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return ""
