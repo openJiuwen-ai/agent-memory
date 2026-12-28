@@ -43,7 +43,7 @@ def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
 
 _PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _PROVIDER_ECHO_WINDOW = 8
-_PROVIDER_ECHO_TOKEN_RE = re.compile(r"[a-z0-9_]{6,}|[0-9]{4,}")
+_PROVIDER_ECHO_TOKEN_RE = re.compile(r"[a-z0-9_]{4,}")
 _PROVIDER_ECHO_CJK_RUN_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+"
 )
@@ -74,9 +74,9 @@ def _echoes_request_text(reason: str, request_texts: Iterable[str]) -> bool:
         _normalized_error_fragment(text) for text in request_texts
     ]
     normalized_texts = [text for text in normalized_texts if text]
-    if len(normalized_reason) < 4:
-        return any(normalized_reason in text for text in normalized_texts)
-    # 词元（≥6 字符或 ≥4 位数字）与中日韩四字片段捕获长原因中嵌入的回显短片段；
+    if any(normalized_reason in text for text in normalized_texts):
+        return True
+    # 词元（≥4 字符）与中日韩四字片段捕获长原因中嵌入的回显短片段；
     # 8 字符连续窗口补充捕获长文本被供应商截断后的回显。
     reason_tokens = set(_PROVIDER_ECHO_TOKEN_RE.findall(normalized_reason))
     if reason_tokens:
