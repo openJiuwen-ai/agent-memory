@@ -539,7 +539,8 @@ def test_api_reranker_http_status_without_json_logs_status_and_type(caplog) -> N
 
 
 class _FailingClient:
-    def post(self, url, headers=None, json=None):
+    @staticmethod
+    def post(url, headers=None, json=None):
         del url, headers, json
         raise RuntimeError(
             f"provider rejected: quota exceeded; api_key=supersecret {_PRIVATE_DOCUMENT}"
