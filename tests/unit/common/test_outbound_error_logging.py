@@ -288,6 +288,67 @@ def test_openai_embedder_status_error_log_drops_embedded_short_token(caplog) -> 
     assert "alice" not in caplog.text
 
 
+def test_openai_embedder_status_error_log_redacts_bare_api_key_in_provider_reason(
+    caplog,
+) -> None:
+    leaked = "sk-proj-abcdefghijklmnop1234"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={
+                "error": {
+                    "message": f"Incorrect API key provided: {leaked}.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_api_key",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.AuthenticationError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "HTTP 401" in caplog.text
+    assert "code=invalid_api_key" in caplog.text
+    assert "reason=" in caplog.text
+    assert leaked not in caplog.text
+    assert "sk-proj" not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_credential_shaped_error_code(caplog) -> None:
+    leaked = "sk-proj-abcdefghijklmnop1234"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "invalid request",
+                    "type": "invalid_request_error",
+                    "code": leaked,
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "HTTP 400" in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "reason=invalid request" in caplog.text
+    assert "code=" not in caplog.text
+    assert leaked not in caplog.text
+    assert "sk-proj" not in caplog.text
+
+
 def test_openai_embedder_connection_error_logs_only_exception_type(caplog) -> None:
     embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
     exc = openai.APIConnectionError(
