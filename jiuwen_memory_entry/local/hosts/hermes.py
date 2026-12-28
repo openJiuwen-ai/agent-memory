@@ -274,7 +274,9 @@ class HermesHookWriter:
         )
 
     @staticmethod
-    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+    def _replacement_conflicts(
+        install: HostInstall, *, include_recoverable: bool = False
+    ) -> tuple[ReplacementItem, ...]:
         items: list[ReplacementItem] = []
         path = _config_path(install)
         memory = HermesHookWriter._memory_settings(install)
@@ -286,10 +288,11 @@ class HermesHookWriter:
         provider_is_recoverable = (
             provider == PROVIDER and install_id in install.recoverable_install_ids
         )
+        hide_recoverable = provider_is_recoverable and not include_recoverable
         if (
             provider == PROVIDER
             and install_id not in install.current_install_ids
-            and not provider_is_recoverable
+            and not hide_recoverable
         ):
             items.append(HermesHookWriter._provider_item(path, memory))
         plugin = hermes_home() / "plugins" / PROVIDER
@@ -300,7 +303,7 @@ class HermesHookWriter:
         if (
             plugin_state is not None
             and not provider_is_current
-            and not provider_is_recoverable
+            and not hide_recoverable
             and provider_is_exclusive
         ):
             items.append(
@@ -313,6 +316,10 @@ class HermesHookWriter:
                 )
             )
         return tuple(items)
+
+    @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        return HermesHookWriter._replacement_conflicts(install)
 
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
@@ -355,9 +362,12 @@ class HermesHookWriter:
         with _plugin_lock(target):
             conflicts = HermesHookWriter.replacement_conflicts(install)
             _confirmed_hooks(install, conflicts, path)
-            if not conflicts:
+            cleanup = HermesHookWriter._replacement_conflicts(
+                install, include_recoverable=True
+            )
+            if not cleanup:
                 return []
-            return HermesHookWriter._cleanup_locked(install, conflicts)
+            return HermesHookWriter._cleanup_locked(install, cleanup)
 
     @staticmethod
     def _cleanup_locked(

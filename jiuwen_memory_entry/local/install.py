@@ -1142,6 +1142,20 @@ def step_hosts(
                 checkpoint(kept)
                 if any(entry.cleanup_status == "incomplete" for entry in kept):
                     raise ValueError(f"could not remove {install.host} hook configuration")
+            elif (
+                host_install.recoverable_install_ids
+                and spec.hook_writer is not None
+                and spec.retired_cleaner is None
+            ):
+                hook = spec.hook_writer()
+                if hook.available():
+                    pending = [replace(e, layer="hook") for e in hook.merge(host_install)]
+                    if not hook.verify(host_install):
+                        raise ValidationError(
+                            f"{install.host} hook configuration did not verify"
+                        )
+                    checkpoint(pending)
+                    pending = []
             if spec.retired_cleaner is not None:
                 remaining = spec.retired_cleaner().cleanup_retired(host_install)
                 if remaining:

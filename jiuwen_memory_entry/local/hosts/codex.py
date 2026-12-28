@@ -360,6 +360,8 @@ class CodexHookWriter:
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _hooks_path()
+        if not install.hooks_enabled and not path.exists():
+            return []
         path.parent.mkdir(parents=True, exist_ok=True)
         written: list[EntryRef] = []
         with file_lock(

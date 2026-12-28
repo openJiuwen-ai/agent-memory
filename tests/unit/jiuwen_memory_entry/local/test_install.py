@@ -2792,6 +2792,72 @@ def test_legacy_dead_registration_preflight_keeps_entries_needing_confirmation(
     assert config.read_bytes() == before
 
 
+def test_no_hooks_reconnect_cleans_dead_legacy_codex_hooks(home, tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostInstall
+
+    local_app_data = tmp_path / "localappdata"
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        legacy_home = local_app_data / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    legacy_home.mkdir(parents=True)
+    old = HostInstall(
+        "codex-0000000000000000",
+        "codex",
+        "connector",
+        "project",
+        interpreter=sys.executable,
+        memory_home=str(legacy_home),
+    )
+    CodexMcpWriter().merge(old)
+    CodexHookWriter().merge(old)
+
+    result = cli.main(
+        ["connect", "codex", "--home", str(home.root), "--no-hooks", "--yes"]
+    )
+
+    assert result == 0
+    hooks = (tmp_path / "codex" / "hooks.json").read_text(encoding="utf-8")
+    assert old.install_id not in hooks
+    stored = install_module._find_install(home, "codex")
+    assert stored is not None and stored.state == "connected"
+
+
+def test_default_hermes_reconnect_cleans_dead_legacy_hook(home, tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostInstall
+    from jiuwen_memory_entry.local.hosts.hermes import HermesHookWriter, HermesMcpWriter
+
+    hermes_home = tmp_path / "hermes"
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(hermes_home))
+    if os.name == "nt":
+        local_app_data = tmp_path / "localappdata"
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        legacy_home = local_app_data / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    legacy_home.mkdir(parents=True)
+    old = HostInstall(
+        "hermes-0000000000000000",
+        "hermes",
+        "connector",
+        "project",
+        interpreter=sys.executable,
+        memory_home=str(legacy_home),
+    )
+    HermesMcpWriter().merge(old)
+    HermesHookWriter.merge(old)
+
+    result = install_module.connect(home, "hermes", hooks=False, confirm=lambda _: True)
+
+    assert result.state == "complete", result.message
+    config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+    assert "memory" not in config
+    assert not (hermes_home / "plugins" / "jiuwen_memory").exists()
+
+
 def test_scan_state_restore_failure_is_reported_after_host_connect(
     home, tmp_path, monkeypatch
 ):
