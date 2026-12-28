@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import Mock
 
 import pytest
 
 from jiuwen_memory.api import assemble
-from jiuwen_memory.common.errors import NotFoundError
+from jiuwen_memory.common.errors import NotFoundError, ValidationError
 from jiuwen_memory.common.security.request_context import internal_context
-from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.common.type_def import Modality, Scope
 from jiuwen_memory.control.types import BatchWriteItem
 from tests.support.scoped_authenticator import ScopedAuthenticator
 
@@ -93,6 +94,57 @@ def test_continue_on_error_keeps_later_items() -> None:
     assert result.outcomes[1].error, "失败条目标错误"
     assert not result.outcomes[2].error, "后续条目不得被连带标错"
     assert third.content == "第三条"
+
+
+@pytest.mark.parametrize(
+    ("continue_on_error", "expected_errors", "expected_contents"),
+    [
+        (False, ["", "InternalError", "Skipped", "Skipped"], {"第一条"}),
+        (True, ["", "InternalError", "ValidationError", ""], {"第一条", "第四条"}),
+    ],
+)
+def test_batch_receipts_follow_input_order_across_failure_stages(
+    continue_on_error, expected_errors, expected_contents
+) -> None:
+    api = assemble()
+    api._engine._index = _FlakyBuilder(api._engine._index)  # type: ignore[assignment]
+    security = _security()
+    items = [
+        BatchWriteItem(content=text, scope=_SCOPE) for text in ("第一条", "第二条", "", "第四条")
+    ]
+    try:
+        result = api.batch_add(items, continue_on_error=continue_on_error, security=security)
+        stored = api.list(_SCOPE, security=security).items
+    finally:
+        api.close()
+
+    assert [outcome.error_type for outcome in result.outcomes] == expected_errors
+    assert {unit.content for unit in stored} == expected_contents
+
+
+def test_mixed_batch_runs_video_preparation_before_later_validation_error(monkeypatch) -> None:
+    api = assemble()
+    archive = Mock()
+    archive.prepare_native.side_effect = ValidationError("视频准备失败")
+    monkeypatch.setattr(api, "_video_resources", archive)
+    security = _security()
+    items = [
+        BatchWriteItem(content="第一条", scope=_SCOPE),
+        BatchWriteItem(content="视频条目", scope=_SCOPE, source=Modality.VIDEO),
+        BatchWriteItem(content="第三条", scope=_SCOPE),
+        BatchWriteItem(content="", scope=_SCOPE),
+    ]
+    try:
+        result = api.batch_add(items, continue_on_error=False, security=security)
+        stored = api.list(_SCOPE, security=security).items
+    finally:
+        api.close()
+
+    archive.prepare_native.assert_called_once()
+    assert [outcome.error_type for outcome in result.outcomes] == [
+        "", "ValidationError", "Skipped", "Skipped",
+    ]
+    assert {unit.content for unit in stored} == {"第一条"}
 
 
 def test_real_engine_per_item_failure_logs_and_chains(monkeypatch) -> None:
