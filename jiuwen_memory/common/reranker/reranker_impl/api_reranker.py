@@ -31,7 +31,12 @@ from jiuwen_memory.common._support import (
     require_https,
 )
 from jiuwen_memory.common.base import PluginType
-from jiuwen_memory.common.errors import BackendError, HealthCheckError, ValidationError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    HealthCheckError,
+    ValidationError,
+    safe_error_message,
+)
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.reranker.base import Reranker, RerankerProducer
 from jiuwen_memory.common.type_def import MemoryUnit, Segment
@@ -168,7 +173,11 @@ class APIReranker(Reranker):
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
-            logger.error("APIReranker(%s): rerank request failed — %s", self._dialect, exc)
+            logger.error(
+                "APIReranker(%s): rerank request failed — %s",
+                self._dialect,
+                safe_error_message(exc),
+            )
             raise BackendError(f"rerank API call failed: {exc}") from exc
 
         # 响应按分排序、各带请求内 index（docs 的下标）；映射回原始 texts 位置，
