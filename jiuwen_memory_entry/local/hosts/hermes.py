@@ -300,12 +300,12 @@ class HermesHookWriter:
         provider_is_exclusive = not _other_profile_uses_provider(
             install, hermes_home()
         )
-        if (
+        plugin_conflict = (
             plugin_state is not None
             and not provider_is_current
             and not hide_recoverable
-            and provider_is_exclusive
-        ):
+        )
+        if plugin_conflict and provider_is_exclusive:
             items.append(
                 ReplacementItem(
                     "hook",
