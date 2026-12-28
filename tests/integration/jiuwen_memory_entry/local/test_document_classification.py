@@ -447,6 +447,41 @@ def _local_add(service, port, install, token, content):
     return result
 
 
+def test_local_status_withholds_install_id_during_cleanup(local_service):
+    _, service, port, clients = local_service
+    install, token, _ = clients["dsh"]
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{port}", headers={"Authorization": f"Bearer {token}"},
+        trust_env=False,
+    ) as client:
+        assert client.get("/local/status").json()["install_id"] == install.install_id
+        _write_record(service.home, replace(install, swarm_pending="cleanup"))
+        assert client.get("/local/status").json()["install_id"] == ""
+
+
+def test_local_401_marks_only_rejections_before_dispatch(local_service, monkeypatch):
+    from jiuwen_memory.common.errors import AuthenticationError
+    from jiuwen_memory_entry.local.service import _LocalHttpServer
+
+    _, service, port, clients = local_service
+    _, token, _ = clients["dsh"]
+    dispatched = []
+
+    def fail_after_dispatch(*args, **kwargs):
+        dispatched.append(True)
+        raise AuthenticationError("late rejection")
+
+    monkeypatch.setattr(_LocalHttpServer, "invoke_memory_request", fail_after_dispatch)
+    monkeypatch.setattr(service, "handle_hook", fail_after_dispatch)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+        for path in ("/v1/add", "/local/hook/capture"):
+            denied = client.post(path, json={}, headers={"Authorization": "Bearer invalid"})
+            assert denied.status_code == 401 and denied.json()["before_dispatch"] is True
+            late = client.post(path, json={}, headers={"Authorization": f"Bearer {token}"})
+            assert late.status_code == 401 and "before_dispatch" not in late.json()
+    assert len(dispatched) == 2
+
+
 def test_local_mcp_and_import_profiles_are_injected_only_for_their_author(
     local_service, monkeypatch, tmp_path,
 ):

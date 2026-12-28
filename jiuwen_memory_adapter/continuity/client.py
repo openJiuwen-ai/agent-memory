@@ -20,6 +20,27 @@ VERBS = frozenset(
 )
 
 
+def _replayable_401(response: httpx.Response, path: str) -> bool:
+    """Only retry reads or a Local authentication failure before dispatch."""
+    if response.status_code != 401:
+        return False
+    if path in {"/v1/search", "/v1/get"}:
+        return True
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("before_dispatch") is True
+
+
+class _AuthenticationRejected(Exception):
+    """Carry the original error result to the local bridge without exposing headers."""
+
+    def __init__(self, result: dict) -> None:
+        super().__init__("HTTP 401")
+        self.result = result
+
+
 class ContinuityClient:
     _verbs = VERBS
     _prefix = "/v1"
@@ -46,6 +67,7 @@ class ContinuityClient:
 
     def call(
         self, verb: str, payload: dict, *, raise_on_connect_error: bool = False,
+        raise_on_auth_error: bool = False,
     ):
         if verb not in self._verbs:
             raise ValueError("unsupported continuity operation")
@@ -56,6 +78,8 @@ class ContinuityClient:
                     options["headers"] = {"X-Jiuwen-Local-MCP": "add"}
             endpoint = urljoin(f"{self._prefix}/", verb)
             response = self._http.post(endpoint, json=payload, **options)
+            if raise_on_auth_error and _replayable_401(response, endpoint):
+                raise _AuthenticationRejected(_error_result(response))
             if response.status_code >= 400:
                 return _error_result(response)
             response.raise_for_status()

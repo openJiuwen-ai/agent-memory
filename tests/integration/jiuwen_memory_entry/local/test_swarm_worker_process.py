@@ -469,6 +469,62 @@ def _open_bridge(home, key, *, frozen=False):
                     raise
 
 
+def test_running_bridge_recovers_after_install_token_rotation(home, codex_config, monkeypatch):
+    monkeypatch.setattr(install, "check_bridge", check_launch)
+    with _independent_service(home) as service:
+        connected = install.connect(home, "codex", hooks=False, confirm=lambda _: True)
+        assert connected.state == "complete"
+        key = connected.install_id
+        record = _load_install(home, key)
+        old_token = (home.installs_dir / key / "token").read_text(encoding="utf-8").strip()
+        with _open_bridge(home, key) as bridge:
+            new_token = install.step_token(home, record, replace_token=True)
+            assert not ServiceClient(service, old_token).authenticates_installation(key)
+            assert ServiceClient(service, new_token).authenticates_installation(key)
+
+            def call(request_id, name, arguments):
+                request = {
+                    "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+                bridge.stdin.write((json.dumps(request) + "\n").encode())
+                bridge.stdin.flush()
+                reply = _bridge_reply(bridge, request_id, time.monotonic() + 10)
+                assert not reply.get("isError")
+                return json.loads(reply["content"][0]["text"])
+
+            marker = "rotationcheck546"
+            written = call(3, "agent_memory_add", {"content": marker})
+            assert isinstance(written, list) and len(written) == 1, written
+            install.step_token(home, record, replace_token=True)
+            found = call(4, "agent_memory_search", {"query": marker})
+            assert [item["content"] for item in found["items"]] == [marker]
+            files = (home.root / "documents").rglob("*.md")
+            assert sum(path.read_text(encoding="utf-8").count(marker) for path in files) == 1
+
+            install.disconnect(home, key)
+
+            def decline(_prompt):
+                assert _load_install(home, key).state == install.STATE_INSTALLING
+                assert call(5, "agent_memory_search", {"query": marker})["error"] == "http_401"
+                return False
+
+            aborted = install.connect(home, "codex", hooks=False, confirm=decline)
+            assert aborted.state == "aborted" and aborted.install_id == key
+            # Aborting triggers an asynchronous reload. Check revocation once it finishes.
+            deadline = time.monotonic() + 10
+            request_id = 6
+            while True:
+                result = call(request_id, "agent_memory_search", {"query": marker})
+                if result.get("error") not in {"http_503", "transport_unavailable"}:
+                    break
+                assert time.monotonic() < deadline, result
+                time.sleep(0.05)
+                request_id += 1
+            assert result["error"] == "http_401"
+        assert bridge.returncode == 0
+
+
 def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_config, monkeypatch):
     # Check startup with the live bridge held open through shutdown, then verify real recovery.
     monkeypatch.setattr(install, "check_bridge", check_launch)

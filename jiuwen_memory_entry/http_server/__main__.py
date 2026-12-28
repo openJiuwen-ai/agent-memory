@@ -752,6 +752,7 @@ class HttpServer(Server):
                 context_request_id = request_id
                 auth_started = time.perf_counter()
                 try:
+                    self._authenticating = True
                     with authenticated(
                         authenticator,
                         credentials,
@@ -761,6 +762,7 @@ class HttpServer(Server):
                         surface=Surface.HTTP,
                         request_id=request_id,
                     ) as security:
+                        self._authenticating = False
                         self.record_authentication_time(auth_started)
                         context_request_id = security.request_id
                         from jiuwen_memory.api import (

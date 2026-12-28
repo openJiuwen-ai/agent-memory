@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+import time
 from ipaddress import ip_address
 from os import _exit
 from pathlib import Path
@@ -23,6 +24,7 @@ from jiuwen_memory_adapter.continuity import tool_schemas
 from jiuwen_memory_adapter.continuity.client import (
     ContinuityClient,
     PortalAgentClient,
+    _AuthenticationRejected,
     _LocalAgentClient,
 )
 
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 _ADMIN_OPERATIONS = frozenset({"attach"})
 _LEASE_SECONDS = 20.0
+_REJECTED_LEASE_BACKOFF = 120.0
 _SCOPE_TOOLS = frozenset({
     "agent_memory_add",
     "agent_memory_continuity_task",
@@ -54,9 +57,17 @@ class _Lease:
         self._thread.start()
 
     def _run(self) -> None:
+        from jiuwen_memory_entry.local.client import LeaseUnauthorized
+
+        rejected = False
         while not self._stop.wait(_LEASE_SECONDS):
             try:
                 self._connection.lease_service(self._client_id)
+                rejected = False
+            except LeaseUnauthorized:
+                if not rejected:
+                    logger.warning("Local memory lease rejected; check installation credentials")
+                rejected = True
             except Exception:
                 logger.warning("continuity lease renewal failed", exc_info=True)
 
@@ -73,8 +84,12 @@ class _LocalConnection:
     def __init__(
         self, discovery, home, token: str, install_id: str, connector_id: str = "",
         hooks: bool = False, default_scope: dict | None = None, source_app: str = "",
+        actor: dict | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._rotation_lock = threading.Lock()
+        self._closed = False
+        self._actor = actor
         self.home = home
         self.discovery = discovery
         self.token = token
@@ -107,6 +122,8 @@ class _LocalConnection:
         self.token = token
         self.base_url = base_url
         self._service = service
+        self._lease_retry_after = 0.0
+        self._rotated_from = None
         self._continuity = continuity
         if old is not None:
             if self._continuity_refs.get(id(old), 0):
@@ -124,7 +141,7 @@ class _LocalConnection:
     def _acquire_continuity(self):
         with self._lock:
             client = self._continuity
-            if client is None:
+            if self._closed or client is None:
                 return None
             key = id(client)
             self._continuity_refs[key] = self._continuity_refs.get(key, 0) + 1
@@ -146,7 +163,14 @@ class _LocalConnection:
         if retired is not None:
             self._close_continuity(retired)
 
+    def _installation_identity(self) -> dict:
+        return {
+            "actor": self._actor, "connector_id": self.connector_id,
+            "project": (self.default_scope or {}).get("space"),
+        }
+
     def _refresh(self, expected) -> None:
+        from jiuwen_memory_entry.local.client import ServiceClient
         from jiuwen_memory_entry.local.discovery import ServiceUnavailable, live_discovery
 
         discovery = live_discovery(self.home)
@@ -154,7 +178,15 @@ class _LocalConnection:
             raise ServiceUnavailable("the original memory service has stopped")
         token_path = self.home.installs_dir / self.install_id / "token"
         token = token_path.read_text(encoding="utf-8").strip()
+        if token != self.token:
+            status = ServiceClient(discovery, token).status()
+            if not self._service.matches_installation(
+                status, self.install_id, self._installation_identity(),
+            ):
+                raise ServiceUnavailable("the original installation is unavailable")
         with self._lock:
+            if self._closed:
+                raise ServiceUnavailable("the memory bridge is closed")
             if (
                 discovery.port == self.discovery.port
                 and token == self.token
@@ -165,25 +197,62 @@ class _LocalConnection:
                 return
             self._replace_clients(discovery, token)
 
+    def _refresh_auth(self, expected):
+        # Serialize validation only. In-flight calls keep their client references.
+        with self._rotation_lock:
+            with self._lock:
+                if self._closed:
+                    return None
+                if expected is not self._service:
+                    return self._service if expected is self._rotated_from else None
+            token = expected.rotated_token(
+                self.home, self.install_id, self._installation_identity(),
+            )
+            with self._lock:
+                if self._closed or not token or expected is not self._service:
+                    return None
+                self._replace_clients(self.discovery, token)
+                self._rotated_from = expected
+                return self._service
+
     def call(self, verb: str, payload: dict):
-        client = self._acquire_continuity()
+        with self._lock:
+            client = self._acquire_continuity()
+            service = self._service
         if client is None:
             return {"status": "unknown", "error": "transport_unavailable"}
+        rejection = None
         try:
-            try:
-                return client.call(verb, payload, raise_on_connect_error=True)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                pass
+            result = client.call(
+                verb, payload, raise_on_connect_error=True, raise_on_auth_error=True,
+            )
+        except _AuthenticationRejected as exc:
+            rejection = exc.result
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            pass
+        else:
+            if not isinstance(result, dict) or "error" not in result:
+                with self._lock:
+                    if self._service is service:
+                        self._lease_retry_after = 0.0
+            return result
         finally:
             self._release_continuity(client)
 
-        try:
-            self._refresh(client)
-        except Exception:
-            logger.warning("continuity connection refresh failed", exc_info=True)
-            return {"status": "unknown", "error": "transport_unavailable"}
+        if rejection is not None:
+            refreshed = self._refresh_auth(service)
+            with self._lock:
+                if refreshed is None or refreshed is not self._service:
+                    return rejection
+                client = self._acquire_continuity()
+        else:
+            try:
+                self._refresh(client)
+            except Exception:
+                logger.warning("continuity connection refresh failed", exc_info=True)
+                return {"status": "unknown", "error": "transport_unavailable"}
 
-        client = self._acquire_continuity()
+            client = self._acquire_continuity()
         if client is None:
             return {"status": "unknown", "error": "transport_unavailable"}
         try:
@@ -192,20 +261,33 @@ class _LocalConnection:
             self._release_continuity(client)
 
     def lease_service(self, client_id: str) -> None:
-        from jiuwen_memory_entry.local.client import is_connection_refused
+        from jiuwen_memory_entry.local.client import LeaseUnauthorized, is_connection_refused
         from jiuwen_memory_entry.local.discovery import ServiceUnavailable
 
         with self._lock:
             client = self._service
+            rejected = time.monotonic() < self._lease_retry_after
         try:
+            if rejected:
+                # Check disk for rotation before sending another known-invalid credential.
+                raise LeaseUnauthorized("lease failed: HTTP 401")
             client.lease(client_id)
+            return
+        except LeaseUnauthorized:
+            with self._lock:
+                if not rejected and client is self._service:
+                    self._lease_retry_after = time.monotonic() + _REJECTED_LEASE_BACKOFF
+            client = self._refresh_auth(client)
+            with self._lock:
+                if self._closed or client is None or client is not self._service:
+                    raise
         except (OSError, ServiceUnavailable) as exc:
             if not is_connection_refused(exc):
                 raise
             self._refresh(client)
             with self._lock:
                 client = self._service
-            client.lease(client_id)
+        client.lease(client_id)
 
     def release_service(self, client_id: str) -> None:
         with self._lock:
@@ -216,6 +298,8 @@ class _LocalConnection:
         self.lease.start()
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
         self.lease.close()
         with self._lock:
             client = self._continuity
@@ -280,11 +364,13 @@ def _connect():
     connector_id = ""
     hooks = False
     source_app = ""
+    actor = {}
     try:
         record = json.loads(
             (home.installs_dir / install / "install.json").read_text(encoding="utf-8")
         )
         connector_id = str(record.get("connector_id", ""))
+        actor = record.get("actor", {})
         host = record.get("host")
         source_app = host if isinstance(host, str) else ""
         hooks = bool(record.get("hooks", str(record.get("host", "")) == "codex"))
@@ -300,6 +386,7 @@ def _connect():
         hooks,
         {"org": default_scope.org, "space": default_scope.space},
         source_app=source_app,
+        actor=actor,
     )
     return local, "local", local
 
