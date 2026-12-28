@@ -16,6 +16,10 @@ import yaml
 
 from jiuwen_memory_entry.local.discovery import ServiceUnavailable
 
+EXPERIENCE = "memory/experience/EXPERIENCE.md"
+EXPERIENCE_META = "memory/experience/.EXPERIENCE.meta.json"
+PORTAL_DB = "memory/.shadow/portal-config.db"
+
 
 @dataclass(frozen=True)
 class LegacyInventory:
@@ -56,6 +60,11 @@ def _documents(root: Path) -> dict[str, str]:
         data = path.read_bytes()
         # Include empty files and headings in the manifest so cleanup accounts for them too.
         documents[path.relative_to(root).as_posix()] = hashlib.sha256(data).hexdigest()
+    if EXPERIENCE in documents:
+        metadata = root / EXPERIENCE_META
+        if not metadata.is_file():
+            raise ServiceUnavailable("Missing Swarm experience metadata")
+        documents[EXPERIENCE_META] = hashlib.sha256(metadata.read_bytes()).hexdigest()
     return documents
 
 
@@ -137,13 +146,20 @@ def inspect_legacy(root: Path, workspace: Path) -> LegacyInventory | None:
     shadow = root / "memory/.shadow/shadow.db"
     kv = root / "content.sqlite3"
     owners = _members(root / "memory/.shadow/members.db")
+    shared = set()
     indexed = 0
     if _present(shadow):
         with read_db(shadow) as db:
-            for org, space, user, count in db.execute(
-                'SELECT org, space, "user", count(*) FROM memory_unit GROUP BY org, space, "user"'
+            for org, space, user, experience, count in db.execute(
+                """SELECT org, space, "user", md_filename=? AND agent='' AND session=''
+                          AS shared_experience, count(*)
+                   FROM memory_unit GROUP BY org, space, "user", shared_experience""",
+                (EXPERIENCE,),
             ):
-                owners.add((org, space, user))
+                if experience and not user:
+                    shared.add((org, space))
+                else:
+                    owners.add((org, space, user))
                 indexed += count
             # The first watcher pass treats missing Markdown as a deletion. Refuse
             # to open an incomplete copy before that can supersede historical rows.
@@ -162,9 +178,11 @@ def inspect_legacy(root: Path, workspace: Path) -> LegacyInventory | None:
                 if user:
                     owners.add((org, space, user))
     documents = _documents(root)
-    if not (documents or owners or has_kv):
+    if not (documents or owners or has_kv or _present(root / PORTAL_DB)):
         return None
     owner = configured_owner(workspace)
+    if shared - {(owner["org"], owner["space"])}:
+        raise ServiceUnavailable("Unexpected Swarm experience space")
     if owners and owners != {(owner["org"], owner["space"], owner["user"])}:
         raise ServiceUnavailable("Ambiguous Swarm HTTP library owner; verify org, space and user")
     return LegacyInventory(owner, indexed, documents)

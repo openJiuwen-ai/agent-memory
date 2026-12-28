@@ -551,6 +551,9 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 - `data/swarm-upgrade/plan.json` 记录准备、发布和验证进度。按摘要逐文件替换并恢复 Local 标准路径，启动对账后复核正文、数据库记录和权限。中断后复用同一批次重试。确认完成后才移除旧目录、临时副本和旧绑定标记，写入 `swarm-migration.json`。原地绑定产生的自动快照仅在确认内容已被覆盖时清理，含独有数据的快照保留。后续服务仅从 `documents` 和 `data` 读取。
 - 首次启动时，迁移程序按 Local 的表结构初始化缺失的内容库、审计库和 dreaming 调度库。旧绑定和自动快照也按同一份数据库清单核验。若清理中断后仅剩空的 `swarm-upgrade` 目录，下次启动自动清理。若目录非空但计划缺失或损坏，或旧绑定收据无效，服务停止迁移并保留现场，避免重复导入或误删。
 
+- 共享经验按固定路径配对读取 `memory/experience/EXPERIENCE.md` 与 `.EXPERIENCE.meta.json`。按列表项和 ID 对照影子索引，保留多行正文和已有 Local 条目。经验从个人 HTTP 库的组织和空空间迁入当前安装的项目空间，用户、Agent 和会话保持为空。缺少元数据、归属不符或内容冲突时保留源库。
+- 旧个人 HTTP 服务的 `memory/.shadow/portal-config.db` 按 SQLite 规则完成日志检查点后，连同可能存在的 `portal-config.model-key` 私有归档到新 Home 的 `data/swarm-legacy-portal/`。凭据与原数据库路径绑定，Local 继续使用 `service.yaml` 旁的配置覆盖库，不自动启用归档。归档文件逐一核对摘要，已存在不同内容时停止迁移。
+
 以下为旧 SDK 的任务与授权迁移设计，与上述文档库复用分开处理。
 
 1. **识别旧存储、身份与授权。** 从原配置和旧数据中逐项解析：

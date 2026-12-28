@@ -9,7 +9,11 @@ import pytest
 import yaml
 
 from jiuwen_memory.common.audit.audit_impl.sqlite_audit_logger import SqliteAuditLogger
+from jiuwen_memory.common.type_def import MemoryUnit, Scope, Segment
 from jiuwen_memory.common.type_def.audit import AuditEvent
+from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
+from jiuwen_memory.storage.markdown_impl import experience_blocks
+from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.install import connect, select_install
 from jiuwen_memory_entry.local.portal_agents import operator_url
@@ -47,6 +51,17 @@ def test_worker_merges_before_connect_and_uses_local_portal(tmp_path: Path, monk
             audit.record(AuditEvent(action="authenticate", decision=decision))
     body = "AM022 historical profile before connect"
     (old / "USER.md").write_text("# Historical preference\n" + body, encoding="utf-8")
+    lesson = MemoryUnit(
+        id="lesson",
+        scope=Scope(org="local"),
+        segments=[Segment(content="Review logs\n- Check the timestamp")],
+        system_metadata={"memory_type": "experience"},
+    )
+    LocalMarkdownStore(root=str(old)).write(lesson.scope, [lesson])
+    portal = old / "memory/.shadow/portal-config.db"
+    portal.parent.mkdir(parents=True, exist_ok=True)
+    SQLiteOverlayStore(portal)
+    original = portal.read_bytes()
     worker = SwarmLocalService(home)
     try:
         service = worker.start(timeout=45)
@@ -63,6 +78,12 @@ def test_worker_merges_before_connect_and_uses_local_portal(tmp_path: Path, monk
         receipt = json.loads((home.root / "swarm-migration.json").read_bytes())
         assert receipt["target"]["user"] == install.actor.user
         assert not old.exists()
+        assert (home.data_dir / "swarm-legacy-portal/portal-config.db").read_bytes() == original
+        name = experience_blocks.DOCUMENT_PATH
+        path = home.root / "documents" / name
+        lessons = experience_blocks.read_document(name, path, path.read_text(encoding="utf-8"))
+        assert lessons[lesson.id].content == lesson.content
+        assert lessons[lesson.id].scope == Scope(org="local", space=install.project)
         browser = Browser(f"http://127.0.0.1:{service.port}")
         browser.bootstrap(
             operator_url(home, target_install_id=result.install_id, agent="main_agent")

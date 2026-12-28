@@ -16,15 +16,18 @@ from jiuwen_memory.common.audit.audit_impl.sqlite_audit_logger import SqliteAudi
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
 from jiuwen_memory.common.type_def.audit import AuditEvent
 from jiuwen_memory.common.type_def.memory_codec import loads
+from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
 from jiuwen_memory.storage.collective_members import Dimension, KVBackedMemberStore, Member
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
+from jiuwen_memory.storage.markdown_impl import experience_blocks
 from jiuwen_memory.storage.markdown_impl.local_markdown_store import LocalMarkdownStore
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
 from jiuwen_memory_entry.local import swarm_legacy_storage as migration
 from jiuwen_memory_entry.local._swarm_inventory import read_db
 from jiuwen_memory_entry.local.discovery import ServiceUnavailable
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
-from jiuwen_memory_entry.local.install import step_install_id
+from jiuwen_memory_entry.local.hosts.registry import HOSTS
+from jiuwen_memory_entry.local.install import InstanceRef, step_install_id
 
 pytestmark = pytest.mark.unit
 SHADOW = "memory/.shadow/shadow.db"
@@ -95,7 +98,7 @@ def _service():
     return service
 
 
-def _write(root, shadow, scope, uid, text):
+def _write(root, shadow, scope, uid, text, *, experience=False):
     unit = MemoryUnit(
         id=uid,
         scope=scope,
@@ -105,6 +108,8 @@ def _write(root, shadow, scope, uid, text):
         source_ref="source-" + uid,
         system_metadata={"memory_class": "user_profile"},
     )
+    if experience:
+        unit.system_metadata = {"memory_type": "experience", "category": "other"}
     LocalMarkdownStore(root=str(root)).write(scope, [unit])
     with closing(
         SqliteDocumentShadowIndex(str(shadow), tokenizer=Mock(tokenize=str.split))
@@ -118,6 +123,108 @@ def _units(home):
         return {
             uid: loads(raw) for uid, raw in db.execute("SELECT unit_id,unit_json FROM memory_unit")
         }
+
+
+def test_preserve_personal_portal_config_without_activating_it(workspace):
+    home, root = workspace
+    source = root / "memory/.shadow/portal-config.db"
+    source.parent.mkdir(parents=True)
+    source.with_suffix(".model-key").write_bytes(b"test-only-key")
+    # Simulate a stopped server with the last committed update still in the WAL.
+    live = root.parent / "live.db"
+    overlay = SQLiteOverlayStore(live)
+    with closing(sqlite3.connect(live)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("SELECT * FROM config_overlay").fetchall()
+        overlay.commit(0, {"model": "old"})
+        shutil.copyfile(live, source)
+        shutil.copyfile(str(live) + "-wal", str(source) + "-wal")
+    archive = home.data_dir / "swarm-legacy-portal/portal-config.db"
+    with migration.storage_session(home, "first"):
+        assert archive.read_bytes() == source.read_bytes()
+        assert not source.with_name("portal-config.db-wal").exists()
+        assert not (home.root / "documents/memory/.shadow/portal-config.db").exists()
+    with migration.storage_session(home, "retry") as session:
+        session.commit(_service())
+    assert not root.exists()
+    assert SQLiteOverlayStore(archive).read().values == {"model": "old"}
+    assert archive.with_suffix(".model-key").read_bytes() == b"test-only-key"
+
+
+def test_merge_experience_preserves_shared_scope_and_multiline_bodies(workspace):
+    home, root = workspace
+    (root / "USER.md").unlink()
+    _write(root, root / SHADOW, Scope(org="local", user="developer"), "profile", "Original")
+    old = _write(root, root / SHADOW, Scope(org="local"), "old", "First\n- Detail", experience=True)
+    documents = home.root / "documents"
+    shared = Scope(org="local", space="default")
+    new = _write(documents, home.data_dir / "shadow.db", shared, "new", "Local", experience=True)
+    with migration.storage_session(home, "first"):
+        assert root.exists()
+    with migration.storage_session(home, "retry") as session:
+        session.commit(_service())
+    path = experience_blocks.DOCUMENT_PATH
+    dest = documents / path
+    lessons = experience_blocks.read_document(path, dest, dest.read_text(encoding="utf-8"))
+    indexed = _units(home)
+    assert list(lessons) == ["new", "old"]
+    assert lessons["old"] == indexed["old"] == replace(old, scope=shared)
+    assert lessons["new"] == indexed["new"] == new
+    assert indexed["profile"].scope.user and not root.exists()
+
+
+def test_invalid_experience_keeps_original_library(workspace):
+    home, root = workspace
+    (root / "USER.md").unlink()
+    _write(root, root / SHADOW, Scope(org="local"), "old", "Original", experience=True)
+    path = root / experience_blocks.DOCUMENT_PATH
+    meta = path.with_name(experience_blocks.METADATA_NAME)
+    initial = meta.read_bytes()
+    path.write_text("- Changed", encoding="utf-8")
+    with pytest.raises(ValidationError, match="disagrees"), migration.storage_session(home, "bad"):
+        pytest.fail("mismatched experience must not be published")
+    assert meta.read_bytes() == initial
+    meta.unlink()
+    with (
+        pytest.raises(ServiceUnavailable, match="metadata"),
+        migration.storage_session(home, "bad"),
+    ):
+        pytest.fail("missing metadata must not be ignored")
+    assert path.read_text(encoding="utf-8") == "- Changed"
+    assert not (home.root / "swarm-migration.json").exists()
+
+
+def test_experience_in_foreign_space_is_not_reassigned(workspace):
+    home, root = workspace
+    other = Scope(org="local", space="other")
+    _write(root, root / SHADOW, other, "foreign", "Private", experience=True)
+    with pytest.raises(ServiceUnavailable, match="experience space"):
+        with migration.storage_session(home, "bad"):
+            pytest.fail("must not import from a different space")
+    assert (root / experience_blocks.DOCUMENT_PATH).is_file()
+
+
+def test_recover_experience_from_sidecar_without_index(workspace):
+    home, root = workspace
+    unit = MemoryUnit(
+        id="lesson",
+        scope=Scope(org="local"),
+        segments=[Segment(content="Original")],
+        system_metadata={"memory_type": "experience"},
+    )
+    LocalMarkdownStore(root=str(root)).write(unit.scope, [unit])
+    with migration.storage_session(home, "first") as session:
+        metadata = home.root / "documents" / migration.EXPERIENCE_META
+        original = metadata.read_bytes()
+        metadata.write_bytes(b"{}")
+        with pytest.raises(ServiceUnavailable, match="changed"):
+            session.commit(_service())
+        assert root.exists()
+        metadata.write_bytes(original)
+        session.commit(_service())
+    saved = _units(home)["lesson"]
+    assert saved.scope == Scope(org="local", space="default")
+    assert saved.content == unit.content and not root.exists()
 
 
 def test_populated_stores_merge_without_inference_or_lost_members(workspace):
@@ -212,7 +319,7 @@ def _bind_previous_library(home, root, required=()):
     return receipt, backup
 
 
-def test_fresh_home_initializes_all_auxiliary_stores(workspace):
+def test_fresh_home_initializes_auxiliary_stores_for_reserved_install(workspace):
     home, root = workspace
     owner = Scope(org="local", user="developer")
     with closing(SQLiteKVStore(str(root / "content.sqlite3"))) as kv:
@@ -227,6 +334,16 @@ def test_fresh_home_initializes_all_auxiliary_stores(workspace):
     with migration.storage_session(home, "first") as session:
         target = session.target
         session.commit(_service())
+    # The subsequent Swarm connection must reuse the identity that owns the imported KV.
+    install = step_install_id(
+        home,
+        "jiuwenswarm",
+        org="local",
+        project="default",
+        capture=None,
+        instance=InstanceRef("jiuwenswarm", **HOSTS["jiuwenswarm"].instance()),
+    )
+    assert target == replace(install.actor, space=install.project)
     with closing(SQLiteKVStore(str(scheduler))) as kv:
         assert kv.get(SCHEDULER, "dreaming:task") == b"job"
     with closing(SQLiteKVStore(str(home.data_dir / "kv.db"))) as kv:
@@ -293,54 +410,50 @@ def test_keep_snapshot_with_unique_dreaming_data(workspace):
         assert kv.get(SCHEDULER, "dreaming:unique") == b"only in backup"
 
 
-@pytest.mark.parametrize(
-    "invalid", ["{", "[]", "{}", "binding", "required", "documents", "snapshot"]
-)
-def test_invalid_receipt_keeps_original_and_backup(workspace, invalid):
+def test_invalid_receipt_keeps_original_and_backup(workspace):
     home, root = workspace
     receipt, backup = _bind_previous_library(home, root)
     data = json.loads(receipt.read_bytes())
-    if invalid in data:
-        data[invalid] = None
-        invalid = json.dumps(data)
-    receipt.write_text(invalid)
-    with pytest.raises(ServiceUnavailable, match="receipt"):
-        with migration.storage_session(home, "first"):
-            pytest.fail("a malformed binding receipt must stop migration")
-    assert receipt.exists() and (root / "USER.md").is_file() and (backup / "USER.md").is_file()
+    cases = {"truncated": "{", "array": "[]", "empty": "{}"}
+    for field in ("binding", "required", "documents", "snapshot"):
+        cases[field] = json.dumps({**data, field: None})
+    for case, contents in cases.items():
+        receipt.write_text(contents)
+        with pytest.raises(ServiceUnavailable, match="receipt"):
+            with migration.storage_session(home, "first"):
+                pytest.fail(f"accepted invalid receipt: {case}")
+        assert receipt.exists() and (root / "USER.md").is_file(), case
+        assert (backup / "USER.md").is_file(), case
 
 
-@pytest.mark.parametrize(
-    "invalid", [None, "{", "[]", "{}", "before", "after", "previous", "missing_doc"]
-)
-def test_invalid_plan_preserves_staged_data(workspace, invalid):
+def test_invalid_plan_preserves_staged_data(workspace):
     home, root = workspace
     with migration.storage_session(home, "first"):
         pass
     stage = home.data_dir / "swarm-upgrade"
     plan = stage / "plan.json"
     data = json.loads(plan.read_bytes())
-    if invalid is None:
-        plan.unlink()
-    elif invalid == "missing_doc":
-        del data["after"]["documents/USER.md"]
-        plan.write_text(json.dumps(data))
-    elif invalid in data:
-        data[invalid] = []
-        plan.write_text(json.dumps(data))
-    else:
-        plan.write_text(invalid)
-    with pytest.raises(ServiceUnavailable, match="plan"):
-        with migration.storage_session(home, "retry"):
-            pytest.fail("a malformed plan must not trigger another import")
-    assert (stage / "data/shadow.db").is_file() and root.exists()
+    # Publish once. Each failed recovery must leave the same staged database available.
+    cases = {"missing": None, "truncated": "{", "array": "[]", "empty": "{}"}
+    for field in ("before", "after", "previous"):
+        cases[field] = json.dumps({**data, field: []})
+    incomplete = data["after"].copy()
+    del incomplete["documents/USER.md"]
+    cases["missing_doc"] = json.dumps({**data, "after": incomplete})
+    for case, contents in cases.items():
+        if contents is None:
+            plan.unlink()
+        else:
+            plan.write_text(contents)
+        with pytest.raises(ServiceUnavailable, match="plan"):
+            with migration.storage_session(home, "retry"):
+                pytest.fail(f"accepted invalid plan: {case}")
+        assert (stage / "data/shadow.db").is_file() and root.exists(), case
 
-
-def test_restart_after_cleanup_left_empty_directory(workspace):
-    home, root = workspace
-    with migration.storage_session(home, "first") as session:
+    plan.write_text(json.dumps(data))
+    with migration.storage_session(home, "restored") as session:
         session.commit(_service())
-    stage = home.data_dir / "swarm-upgrade"
+    # Simulate cleanup interrupted after removing plan.json but before rmdir.
     stage.mkdir()
     with migration.storage_session(home, "restart") as session:
         assert session is None
@@ -444,22 +557,3 @@ def test_interrupted_cleanup_rechecks_destination(workspace, monkeypatch):
     with migration.storage_session(home, "final") as session:
         assert session is None
     assert not retired.exists() and len(_units(home)) == 1
-
-
-def test_reserved_install_matches_the_subsequent_swarm_connection(workspace):
-    from jiuwen_memory_entry.local.hosts.registry import HOSTS
-    from jiuwen_memory_entry.local.install import InstanceRef
-
-    home, _ = workspace
-    with migration.storage_session(home, "worker") as session:
-        target = session.target
-        session.commit(_service())
-    install = step_install_id(
-        home,
-        "jiuwenswarm",
-        org="local",
-        project="default",
-        capture=None,
-        instance=InstanceRef("jiuwenswarm", **HOSTS["jiuwenswarm"].instance()),
-    )
-    assert target == replace(install.actor, space=install.project)

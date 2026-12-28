@@ -17,6 +17,8 @@ from pathlib import Path
 import yaml
 
 from jiuwen_memory_entry.local._swarm_inventory import (
+    EXPERIENCE_META,
+    PORTAL_DB,
     check_revocations,
     inspect_legacy,
     read_db,
@@ -40,6 +42,10 @@ from jiuwen_memory_entry.local.home import MemoryHome, _write_private
 from jiuwen_memory_entry.local.locks import file_lock
 
 logger = logging.getLogger(__name__)
+_PORTAL_ARCHIVE = {
+    PORTAL_DB: "data/swarm-legacy-portal/portal-config.db",
+    "memory/.shadow/portal-config.model-key": "data/swarm-legacy-portal/portal-config.model-key",
+}
 _LAYOUT = {
     ("markdown_store", "default"): "",
     ("kv_store", "default"): "content.sqlite3",
@@ -197,7 +203,7 @@ def bound_paths(home: MemoryHome, settings: dict) -> dict[tuple[str, str], Path]
             raise ServiceUnavailable("Swarm HTTP content database must be fixed")
     for relative in receipt["required"]:
         if (
-            relative not in DATABASES
+            relative not in (*DATABASES, PORTAL_DB)
             or not (root / relative).is_file()
             or (root / relative).resolve() != root / relative
         ):
@@ -295,6 +301,7 @@ def _files(root):
 def _allowed_source(name, documents):
     return (
         name in DATABASES
+        or name in _PORTAL_ARCHIVE
         or name in documents
         or name == "pending-revocations.sqlite3"
         or re.fullmatch(r"memory/[.]shadow/memory-dreaming[.]db[.][a-f0-9]{16}[.]writer", name)
@@ -303,6 +310,8 @@ def _allowed_source(name, documents):
 
 def _validate_files(root, documents):
     files = _files(root)
+    if PORTAL_DB not in files and files.keys() & _PORTAL_ARCHIVE.keys():
+        raise ServiceUnavailable("Missing Swarm Portal configuration database")
     if any(not _allowed_source(name, documents) for name in files):
         raise ServiceUnavailable("Unrecognized file in Swarm library; keeping source intact")
     return files
@@ -330,6 +339,9 @@ def _previous_snapshot(home, root):
                 or (backup / path).read_bytes() not in (root / path).read_bytes()
             ):
                 return None
+        elif path in _PORTAL_ARCHIVE or path == EXPERIENCE_META:
+            if digest(root / path) != expected:
+                return None
         elif path in DATABASES and (root / path).is_file():
             table, fields = (
                 ("memory_unit", "unit_id,unit_json")
@@ -348,6 +360,23 @@ def _previous_snapshot(home, root):
     return {"name": name, "files": files}
 
 
+def _archive_portal(root, build, home, source, before):
+    # Local uses its own service.yaml overlay. The old credentials are bound to
+    # the original database path, so retain a private, inactive copy for recovery.
+    for relative, name in _PORTAL_ARCHIVE.items():
+        if relative not in source:
+            continue
+        before[name] = digest(home.root / name)
+        if before[name] not in (None, source[relative]):
+            raise ServiceUnavailable("Conflicting Swarm Portal archive")
+        path = build / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copyfile(root / relative, path)
+        path.chmod(0o600)
+        if digest(path) != source[relative]:
+            raise ServiceUnavailable("Incomplete Swarm Portal archive")
+
+
 def _new_stage(home, root, inventory, target):
     from jiuwen_memory.api import merge_swarm_documents
 
@@ -356,7 +385,7 @@ def _new_stage(home, root, inventory, target):
         raise ServiceUnavailable("Redirected Swarm staging directory")
     if stage.exists():
         raise ServiceUnavailable("Unexpected Swarm migration staging directory")
-    for relative in (*DATABASES, "pending-revocations.sqlite3"):
+    for relative in (*DATABASES, PORTAL_DB, "pending-revocations.sqlite3"):
         checkpoint(root / relative)
     previous = _previous_snapshot(home, root)
     source_files = _validate_files(root, inventory.documents)
@@ -382,9 +411,10 @@ def _new_stage(home, root, inventory, target):
         if inventory.indexed and count != inventory.indexed:
             raise ServiceUnavailable("Swarm migration unit count changed")
         merge_auxiliary(root, build, inventory.owner, target)
+        _archive_portal(root, build, home, source_files, before)
         for name in DATABASES.values():
             checkpoint(build / name)
-        after = {name: digest(build / name) for name in destinations if (build / name).is_file()}
+        after = {name: digest(build / name) for name in before if (build / name).is_file()}
         if _files(root) != source_files:
             raise ServiceUnavailable("Historical library changed during migration")
         record = {
@@ -408,9 +438,11 @@ def _new_stage(home, root, inventory, target):
 def _valid_destination(name, source):
     if name in DATABASES.values():
         return True
+    if name in _PORTAL_ARCHIVE.values():
+        return any(key in source and value == name for key, value in _PORTAL_ARCHIVE.items())
     return (
         name.startswith("documents/")
-        and name.endswith(".md")
+        and (name.endswith(".md") or name == "documents/" + EXPERIENCE_META)
         and name.removeprefix("documents/") in source
     )
 
@@ -452,7 +484,9 @@ def _read_plan(home, stage):
     for name in record["source"]:
         if name in DATABASES:
             required.add(DATABASES[name])
-        elif name.endswith(".md"):
+        elif name in _PORTAL_ARCHIVE:
+            required.add(_PORTAL_ARCHIVE[name])
+        elif name.endswith(".md") or name == EXPERIENCE_META:
             required.add("documents/" + name)
     if not required <= record["after"].keys() <= record["before"].keys():
         raise ServiceUnavailable("Incomplete Swarm upgrade plan")
@@ -502,7 +536,7 @@ def _publish(home, stage, record):
                 continue
             if current != record["before"][name]:
                 raise ServiceUnavailable("Local memory changed during migration")
-            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
                 tmp = Path(temp.name)
             try:
@@ -543,7 +577,7 @@ def _verify_destination(home, stage, record):
         raise ServiceUnavailable("Missing expected Local index")
     for name, expected in record["after"].items():
         if digest(stage / name) != expected or (
-            name.endswith(".md") and digest(home.root / name) != expected
+            name not in DATABASES.values() and digest(home.root / name) != expected
         ):
             raise ServiceUnavailable("Swarm migration changed before cleanup")
     verify_rows(stage, home.root)

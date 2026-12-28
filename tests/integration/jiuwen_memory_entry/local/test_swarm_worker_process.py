@@ -29,7 +29,11 @@ from jiuwen_memory_entry.local.portal_agents import operator_url
 from jiuwen_memory_entry.local.portal_catalog import save_snapshot
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES
 from jiuwen_memory_entry.local.sync.tasks import SyncTaskStore
-from tests.integration.jiuwen_memory_entry.local.fixtures import MODEL, offline_local_config
+from tests.integration.jiuwen_memory_entry.local.fixtures import (
+    MODEL,
+    offline_local_config,
+    start_pair,
+)
 from tests.integration.jiuwen_memory_entry.local.portal_server import check_launch
 from tests.integration.jiuwen_memory_entry.local.test_portal_connections import Browser
 
@@ -376,9 +380,10 @@ def test_standalone_keeps_its_service_and_codex_when_worker_exits(home, codex_co
         before = codex_config.read_bytes()
         token_file = home.installs_dir / result.install_id / "token"
         token = token_file.read_text(encoding="utf-8").strip()
-        with _open_bridge(home, result.install_id) as external, _open_bridge(
-            home, result.install_id, frozen=True,
-        ) as packaged:
+        with start_pair(
+            _open_bridge(home, result.install_id),
+            _open_bridge(home, result.install_id, frozen=True),
+        ) as (external, packaged):
             with monkeypatch.context() as runtime, ExitStack() as worker:
                 # Simulate the packaging flag. Both bridges are real stdio child processes.
                 runtime.setattr(sys, "frozen", True, raising=False)

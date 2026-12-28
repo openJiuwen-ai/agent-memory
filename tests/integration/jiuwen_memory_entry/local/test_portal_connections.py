@@ -70,6 +70,7 @@ from jiuwen_memory_entry.local.scan import (
 from jiuwen_memory_entry.local.sync.grant import new_grant
 from jiuwen_memory_entry.local.turns import TurnKey, TurnStore, scene_route
 from tests.integration.jiuwen_memory_entry.local import portal_server
+from tests.integration.jiuwen_memory_entry.local.fixtures import start_pair
 from tests.integration.jiuwen_memory_entry.local.test_sync_endpoints import _local_only
 from tests.integration.portal.test_document_portal import (
     document_config,
@@ -183,8 +184,7 @@ def _workflow_service(service_home, tmp_path, monkeypatch):
         yield value
 
 
-@contextmanager
-def _run_workflow(service_home, log, monkeypatch):
+def _configure_workflow(service_home, monkeypatch):
     # CLI setup uses the same launch checks as the server's connect/enable worker.
     monkeypatch.setattr(local_install, "check_bridge", portal_server.check_launch)
     # Repeated connector reloads do not need a document watcher or a Dreaming scheduler.
@@ -193,6 +193,19 @@ def _run_workflow(service_home, log, monkeypatch):
         watch_document=False, memory_consolidation={"enabled": False},
     )
     service_home.service_config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+
+@pytest.fixture
+def portal_service(service_home, monkeypatch):
+    # Keep workflow_service for tests of process environment, isolation and restart.
+    _configure_workflow(service_home, monkeypatch)
+    with portal_server.embedded_workflow(service_home) as discovery:
+        yield service_home, discovery
+
+
+@contextmanager
+def _run_workflow(service_home, log, monkeypatch):
+    _configure_workflow(service_home, monkeypatch)
     command = [*_WORKFLOW_SERVER, "local", str(service_home.root)]
     with running_service(service_home, log, command=command) as discovery:
         yield service_home, discovery
@@ -474,9 +487,11 @@ class Browser:
 
     def wait_for_agent_action(self, action, result):
         deadline = time.monotonic() + 100
+        delay = 0.025
         while result["busy"]:
             assert time.monotonic() < deadline, f"{action} did not finish"
-            time.sleep(0.15)
+            time.sleep(delay)
+            delay = min(delay * 2, 0.15)
             try:
                 code, data = self.post("/v1/agent_connections", {"action": "status"},
                                        **{"X-Memory-Portal-Browser": "1"})
@@ -930,13 +945,17 @@ def running_http_portal(config, *, port=None, host="127.0.0.1", log_path=None, r
         )
         try:
             deadline = time.monotonic() + 60
+            # A refused loopback connection can block for seconds on Windows. Probe
+            # only the socket with a short timeout, keeping the real launch timeout.
             while True:
                 try:
-                    code, grant = browser.post("/portal/api/launch", {})
+                    with socket.create_connection((host, port), timeout=0.1):
+                        pass
                     break
-                except URLError:
+                except OSError:
                     assert server.poll() is None and time.monotonic() < deadline
-                    time.sleep(0.1)
+                    time.sleep(0.05)
+            code, grant = browser.post("/portal/api/launch", {})
             assert code == 200, grant
             browser.bootstrap(grant["portal_url"])
             yield browser
@@ -957,7 +976,7 @@ def hermes_reconnect_portal(request, tmp_path, monkeypatch):
     )
     launcher.chmod(0o700)
     if request.param == "local":
-        home, discovery = request.getfixturevalue("workflow_service")
+        home, discovery = request.getfixturevalue("portal_service")
         browser = Browser(f"http://127.0.0.1:{discovery.port}")
         browser.bootstrap(operator_url(home))
         yield request.param, browser, home, discovery
@@ -1139,10 +1158,10 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
 
     marker = f"selected portal {uuid4()}"
     control = f"other portal {uuid4()}"
-    with (
-        running_http_portal(configs[0], reuse_worker=True) as selected,
-        running_http_portal(configs[1], reuse_worker=True) as other,
-    ):
+    with start_pair(
+        running_http_portal(configs[0], reuse_worker=True),
+        running_http_portal(configs[1], reuse_worker=True),
+    ) as (selected, other):
         status = selected.agents()
         assert status["availability"] == "ready" and status["service_url"] == selected.base
         assert not status["auto_connect"] and len(status["clients"]) == 6
@@ -1180,8 +1199,10 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         directory = Path(launch["env"]["JIUWEN_MEMORY_HTTP_STATE"])
         token = (directory / "installs" / codex["target"] / "token").read_text().strip()
         headers = {"Authorization": f"Bearer {token}"}
-        assert Browser(other.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
-        assert Browser(selected.base).post("/portal/agent-mcp/list", {}, **headers)[0] == 404
+        # Rejected requests never read a body. Unread bytes can reset the socket on
+        # Windows before the client has finished reading the error response.
+        assert Browser(other.base).post("/portal/agent-mcp/status", None, **headers)[0] == 401
+        assert Browser(selected.base).post("/portal/agent-mcp/list", None, **headers)[0] == 404
 
         other_card = other.perform(
             "enable", expected_issues=["replacement_required"]
@@ -1228,7 +1249,7 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
             assert expected in items and absent not in items, result
 
         selected.perform("disconnect", target=codex["target"])
-        assert Browser(selected.base).post("/portal/agent-mcp/status", {}, **headers)[0] == 401
+        assert Browser(selected.base).post("/portal/agent-mcp/status", None, **headers)[0] == 401
         assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(original)
         assert live_discovery(default_home) is None
         assert not default_home.service_config.exists()
@@ -1947,9 +1968,9 @@ def _create_codex_and_hermes(tmp_path):
 
 @pytest.mark.timeout(120)
 def test_operator_connects_and_disconnects_in_one_browser_session(
-    workflow_service, tmp_path, capsys,
+    portal_service, tmp_path, capsys,
 ):
-    home, discovery = workflow_service
+    home, discovery = portal_service
     base = f"http://127.0.0.1:{discovery.port}"
     browser = Browser(base)
     assert cli.main(["portal", "--home", str(home.root)]) == 0
@@ -2028,13 +2049,13 @@ def test_operator_connects_and_disconnects_in_one_browser_session(
 
 
 def test_cli_scan_reconnects_a_portal_disconnected_agent(
-    workflow_service, tmp_path, monkeypatch, capsys
+    portal_service, tmp_path, monkeypatch, capsys
 ):
     (tmp_path / "empty-home").mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     agent_launcher(tmp_path, "codex")
     _exclude_desktop_apps(tmp_path)
-    home, discovery = workflow_service
+    home, discovery = portal_service
     codex = tmp_path / "JIUWEN_CODEX_HOME"
     codex.mkdir()
     config_file = codex / "config.toml"
@@ -2399,10 +2420,10 @@ def test_targeted_operator_task_memory_rejects_disconnected_install(task_memory_
 
 
 def test_operator_connects_dsh_web_added_after_default_cli_install(
-    workflow_service, tmp_path, capsys,
+    portal_service, tmp_path, capsys,
 ):
     agent_launcher(tmp_path, "dsh")
-    home, discovery = workflow_service
+    home, discovery = portal_service
     profiles = tmp_path / "JIUWEN_DSH_HOME" / "profiles"
     desktop = profiles / "desktop"
     desktop.mkdir(parents=True)
@@ -2616,10 +2637,10 @@ def test_portal_reconnect_reuses_proven_disconnected_residue(workflow_service, t
 
 
 @pytest.mark.timeout(120)
-def test_dsh_portal_profiles_are_not_reinstalled_by_default_cli_connect(workflow_service, tmp_path):
+def test_dsh_portal_profiles_are_not_reinstalled_by_default_cli_connect(portal_service, tmp_path):
     _exclude_desktop_apps(tmp_path, allow_dsh=True)
     agent_launcher(tmp_path, "dsh")
-    home, discovery = workflow_service
+    home, discovery = portal_service
     root = tmp_path / "JIUWEN_DSH_HOME"
     for profile in ("desktop", "dsh-tui", "web"):
         directory = root / "profiles" / profile

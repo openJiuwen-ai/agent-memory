@@ -18,6 +18,7 @@ from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.storage.collective_members import Dimension, KVBackedMemberStore, Member
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from jiuwen_memory.storage.markdown import MarkdownStore
+from jiuwen_memory.storage.markdown_impl import experience_blocks
 from jiuwen_memory.storage.markdown_impl._md_blocks import collect_blocks_from_text, content_hash
 from jiuwen_memory.storage.markdown_impl._md_path import (
     collective_document_target,
@@ -25,6 +26,9 @@ from jiuwen_memory.storage.markdown_impl._md_path import (
 )
 from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
 from jiuwen_memory.storage.watchdog_impl.local_watchdog import LocalWatchdog
+
+_EXPERIENCE = experience_blocks.DOCUMENT_PATH
+_EXPERIENCE_META = Path(_EXPERIENCE).with_name(experience_blocks.METADATA_NAME).as_posix()
 
 
 def _members(source, destination, owner, target, contributions):
@@ -71,6 +75,15 @@ def _members(source, destination, owner, target, contributions):
 
 
 def _remap(unit, owner, target):
+    if unit.system_metadata.get("md_filename") == _EXPERIENCE:
+        if (
+            unit.scope != Scope(org=owner.org, space=owner.space)
+            or unit.system_metadata.get("memory_type") != "experience"
+        ):
+            raise ValidationError("Unexpected historical experience owner or type")
+        unit.scope = Scope(org=target.org, space=target.space)
+        unit.system_metadata["project"] = ""
+        return unit
     if (unit.scope.org, unit.scope.space, unit.scope.user) != (owner.org, owner.space, owner.user):
         raise ValidationError("Historical document owner mismatch")
     unit.scope = replace(unit.scope, org=target.org, space=target.space, user=target.user)
@@ -111,17 +124,78 @@ def _indexed(source, owner, target):
     return units
 
 
+def _read_experience(path):
+    try:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        return text, experience_blocks.read_document(_EXPERIENCE, path, text)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValidationError("Invalid Swarm experience document or metadata") from exc
+
+
+def _indexed_experience(parsed, units):
+    # The index also carries derived metadata (e.g. project) added after Markdown writes.
+    indexed = {u.id: u for u in units if u.system_metadata.get("md_filename") == _EXPERIENCE}
+    if indexed.keys() != parsed.keys():
+        raise ValidationError("Experience IDs disagree with the index")
+    for uid, item in parsed.items():
+        saved = indexed[uid]
+        if saved.scope != item.scope or saved.lifecycle != item.lifecycle:
+            raise ValidationError("Experience identity disagrees with its index")
+        body = saved.segments[0].content.replace("\r\n", "\n").replace("\r", "\n")
+        if (
+            body != item.segments[0].content
+            or saved.system_metadata.get("memory_type") != "experience"
+        ):
+            raise ValidationError("Experience document disagrees with its index")
+        saved.segments[0] = replace(saved.segments[0], content=body)
+    return {uid: indexed[uid] for uid in parsed}
+
+
+def _merge_experience(source, root, owner, target, units, index):
+    # The sidecar binds list items to stable IDs, including identical multiline bodies.
+    _, parsed = _read_experience(source / _EXPERIENCE)
+    incoming = {uid: _remap(item, owner, target) for uid, item in parsed.items()}
+    if units:
+        incoming = _indexed_experience(incoming, units)
+
+    dest = root / _EXPERIENCE
+    if dest.exists() != (root / _EXPERIENCE_META).exists():
+        raise ValidationError("Incomplete Local experience document")
+    current, existing = _read_experience(dest)
+    shared = Scope(org=target.org, space=target.space)
+    if any(item.scope != shared for item in existing.values()):
+        raise ValidationError("Unexpected Local experience space")
+    existing = _indexed_experience(existing, index.document_units(_EXPERIENCE))
+    for uid in existing.keys() & incoming.keys():
+        if dumps(existing[uid]) != dumps(incoming[uid]):
+            raise ValidationError("Conflicting Local and historical experience IDs")
+    merged = existing | incoming
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.touch(exist_ok=True)
+    experience_blocks.write_document(dest, current, existing.values(), merged.values())
+    if _read_experience(dest)[1] != merged:
+        raise ValidationError("Incomplete Swarm experience migration")
+    return [] if units else list(incoming.values())
+
+
 def _documents(source, documents, owner, target, units, index, root):
     known = set()
     for unit in units:
         name = unit.system_metadata.get("md_filename")
-        if name and unit.lifecycle.value == "active":
+        if name and name != _EXPERIENCE and unit.lifecycle.value == "active":
             known.add((name, content_hash(unit.segments[0].content)))
     recovered = []
     for name, expected in documents.items():
         data = (source / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValidationError("Historical Markdown changed during migration")
+        if name == _EXPERIENCE_META:
+            continue
+        if index.protected_document(name) is not None:
+            raise ValidationError("Cannot merge into a protected document")
+        if name == _EXPERIENCE:
+            recovered.extend(_merge_experience(source, root, owner, target, units, index))
+            continue
         blocks = collect_blocks_from_text(data.decode("utf-8"))
         if blocks and not units:
             project = project_from_md_path(name)
@@ -143,8 +217,6 @@ def _documents(source, documents, owner, target, units, index, root):
         dest = root / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         current = dest.read_bytes() if dest.exists() else b""
-        if index.protected_document(name) is not None:
-            raise ValidationError("Cannot merge into a protected document")
         if not dest.exists() or data not in current:
             dest.write_bytes(current + (b"\n\n" if current else b"") + data)
     if known:
