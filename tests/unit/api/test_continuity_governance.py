@@ -2468,7 +2468,10 @@ def test_batch_continuity_conflict_is_per_item_when_continue_on_error(tmp_path):
         runtime.close()
 
 
-def test_batch_continuity_strict_conflict_keeps_prefix_and_skips_rest(tmp_path):
+@pytest.mark.parametrize("later_item", ["valid", "invalid_binding", "relocating"])
+def test_batch_continuity_strict_conflict_keeps_prefix_and_skips_rest(
+    tmp_path, monkeypatch, later_item
+):
     """continue_on_error=False：失败项之前的项已写入，之后的项标 Skipped 而不是复制冲突。"""
     from jiuwen_memory.api import BatchWriteItem
 
@@ -2499,12 +2502,42 @@ def test_batch_continuity_strict_conflict_keeps_prefix_and_skips_rest(tmp_path):
             )
 
         api.batch_add([item("c-1 original", "c-1")], project, security=wb)
-        result = api.batch_add(
-            [item("c-4 good", "c-4"), item("c-1 changed", "c-1"), item("c-5 good", "c-5")],
-            project, security=wb, continue_on_error=False,
-        )
+        items = [item("c-4 good", "c-4"), item("c-1 changed", "c-1")]
+        if later_item == "relocating":
+            binding_connector = api._continuity.binding_connector
+            failure = RelocationInProgressError("u-1")
+
+            def relocating(scope, task_id, binding_id):
+                if binding_id == "relocating-binding":
+                    raise failure
+                return binding_connector(scope, task_id, binding_id)
+
+            monkeypatch.setattr(api._continuity, "binding_connector", relocating)
+            items.append(
+                BatchWriteItem(
+                    "c-5 good", project,
+                    continuity=ContinuityWrite(task["task_id"], "relocating-binding", "c-5"),
+                    event_time=when,
+                )
+            )
+            with pytest.raises(RelocationInProgressError) as raised:
+                api.batch_add(items, project, security=wb, continue_on_error=False)
+            assert raised.value is failure
+            return
+        if later_item == "invalid_binding":
+            items.extend([
+                BatchWriteItem(
+                    "c-5 good", project,
+                    continuity=ContinuityWrite(task["task_id"], "missing-binding", "c-5"),
+                    event_time=when,
+                ),
+                BatchWriteItem("", project),
+            ])
+        else:
+            items.append(item("c-5 good", "c-5"))
+        result = api.batch_add(items, project, security=wb, continue_on_error=False)
         by_index = {outcome.index: outcome for outcome in result.outcomes}
-        assert sorted(by_index) == [0, 1, 2]
+        assert [outcome.index for outcome in result.outcomes] == list(range(len(items)))
         assert not by_index[0].error, by_index[0].error
         assert by_index[1].error_type == "ConflictError"
         assert by_index[1].continuity_status == "rejected", by_index[1]
@@ -2512,6 +2545,9 @@ def test_batch_continuity_strict_conflict_keeps_prefix_and_skips_rest(tmp_path):
         assert by_index[2].error_type == "Skipped"
         # 跳过项没执行：留空串，不冒充 rejected。
         assert by_index[2].continuity_status == "", by_index[2]
+        assert not by_index[2].operation_id
+        if later_item == "invalid_binding":
+            assert by_index[3].error_type == "Skipped"
         contents = [unit.content for unit in api.list(project, security=wb, limit=20).items]
         assert "c-4 good" in contents
         assert "c-5 good" not in contents
