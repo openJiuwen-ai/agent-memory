@@ -23,7 +23,20 @@ _ERROR_AUTH_VALUE_RE = re.compile(
     r"(?i)(\bauthorization\b['\"]?\s*[:=]\s*['\"]?)(?!(?:bearer|basic)\s+)[^'\",\s;&]+"
 )
 _ERROR_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret)\b\s*[:=]\s*[^,;&]+"
+    r"(?i)\b(password|passwd|pwd|token|api[\s_-]?key|secret)\b"
+    r"(?:\s+\w+){0,3}\s*[:=]\s*[^,;&]+"
+)
+_ERROR_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-[A-Za-z0-9_-]{8,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|gsk_[A-Za-z0-9]{16,}"
+    r"|hf_[A-Za-z0-9]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
 )
 
 
@@ -33,6 +46,7 @@ def _sanitize_error_text(text: str, *, limit: int) -> str:
     text = _ERROR_AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}<redacted>", text)
     text = _ERROR_AUTH_VALUE_RE.sub(lambda match: f"{match.group(1)}<redacted>", text)
     text = _ERROR_SECRET_RE.sub(lambda match: f"{match.group(1)}=<redacted>", text)
+    text = _ERROR_CREDENTIAL_VALUE_RE.sub("<redacted>", text)
     return text[:limit]
 
 
@@ -41,7 +55,7 @@ def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
     return _sanitize_error_text(str(exc), limit=limit)
 
 
-_PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
 _PROVIDER_ECHO_WINDOW = 8
 _PROVIDER_ECHO_TOKEN_RE = re.compile(r"[a-z0-9_]{4,}")
 _PROVIDER_ECHO_CJK_RUN_RE = re.compile(
@@ -110,6 +124,8 @@ def _provider_error_identifier(
         return None
     text = str(value)
     if _PROVIDER_CODE_RE.fullmatch(text) is None:
+        return None
+    if _ERROR_CREDENTIAL_VALUE_RE.search(text) is not None:
         return None
     return None if _echoes_request_text(text, request_texts) else text
 
