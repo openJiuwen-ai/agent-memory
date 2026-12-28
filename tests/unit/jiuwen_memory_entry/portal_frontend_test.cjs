@@ -3005,6 +3005,199 @@ async function agentImportRequiresPreviewBeforeWriting(changedEgress = false) {
   assert.match(page.get('agent-import-job').children[0].children[0].textContent, /^上次导入/);
 }
 
+async function agentUnconfirmedNeedsExplicitApproval() {
+  const client = {host:'dsh', import_target:'dsh-import'};
+  const previous = {job_id:'old', started_at:123, state:'interrupted', unprocessed:4,
+    failed:1, retryable:1, unconfirmed:1};
+  const scope = {source_id:'source', roots:['history'], types:['session_turn'],
+    target:{org:'local', space:'default'}, readers:[{scope:{user:'reader'}}],
+    egress:[{destination:'https://model.example'}]};
+  const state = {availability:'ready', clients:[], scanned:true, history_import:true, import_jobs:{}};
+  const requests = [];
+  let job = previous;
+  let unavailable = false;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    requests.push(body);
+    if (body.action === 'options') return response({...scope, job, unconfirmed_count:1});
+    if (body.action === 'preview') {
+      if (!body.reimport_unconfirmed) return response({...scope, plan_id:'ordinary', unconfirmed:1});
+      return response({...scope, plan_id:unavailable ? null : 'unknown', reimport_unconfirmed:true,
+        added:unavailable ? 0 : 1, unconfirmed_changed:unavailable ? 0 : 1,
+        unconfirmed_unavailable:unavailable ? 1 : 0,
+        unconfirmed_kinds:body.plan_id ? ['session_turn'] : ['profile', 'session_turn']});
+    }
+    assert.deepEqual(body, {action:'apply', source_key:'dsh-import', plan_id:'unknown'});
+    job = {state:'complete', job_id:'new', recovered:1, created_memories:0};
+    state.import_jobs[client.import_target] = job;
+    return response({job});
+  });
+  const open = () => page.run(`showAgentImport(${JSON.stringify(client)}, 'DSH')`);
+  const details = page.get('agent-import-job');
+  const action = name => details.children[0].children.find(el => el.textContent === name);
+  const submit = page.get('submit-agent-import');
+  const summary = page.get('agent-import-summary');
+  await open();
+  assert.ok(action('重试失败项'));
+  assert.ok(action('继续导入未处理项'));
+  await action('重新导入未知项').onclick();
+  assert.deepEqual(requests.at(-1), {action:'preview', source_id:'source', source_key:'dsh-import',
+    reimport_unconfirmed:true});
+  assert.match(summary.textContent, /1 项内容.*可能产生重复记忆.*最新内容/);
+  assert.equal(page.get('agent-import-profile-notice').hidden, false);
+  assert.match(page.get('agent-import-readers').textContent, /reader/);
+  assert.match(page.get('agent-import-egress').textContent, /model.example/);
+  assert.equal(submit.textContent, '确认重新导入');
+  page.get('cancel-agent-import').onclick();
+  assert.equal(requests.some(req => req.action === 'apply'), false);
+
+  job = {...previous, failed:0, retryable:0};
+  await open();
+  assert.ok(!action('重试失败项'));
+  await action('继续导入未处理项').onclick();
+  assert.equal(submit.textContent, '授权读取并预览');
+  assert.match(summary.textContent, /未处理/);
+  const history = page.get('agent-import-types').querySelector('input');
+  history.checked = true;
+  history.onchange();
+  await submit.onclick();
+  assert.deepEqual(requests.at(-1).types, ['session_turn']);
+  assert.equal(requests.at(-1).reimport_unconfirmed, undefined);
+  unavailable = true;
+  await action('重新导入未知项').onclick();
+  assert.match(summary.textContent, /1 项.*无法读取/);
+  unavailable = false;
+  await action('重新导入未知项').onclick();
+  assert.equal(requests.at(-1).types, undefined);
+  assert.equal(requests.at(-1).plan_id, 'ordinary');
+  assert.match(summary.textContent, /1 条对话.*可能产生重复记忆/);
+  assert.equal(requests.some(req => req.action === 'apply'), false);
+  await submit.onclick();
+  assert.equal(requests.filter(req => req.action === 'apply').length, 1);
+  assert.equal(summary.textContent, '已核实 1 项历史写入。');
+  assert.ok(action('查看该来源的记忆'));
+
+  await open();
+  assert.ok(action('重新导入未知项'), 'a newer successful job must not hide older unknown writes');
+  job = null;
+  unavailable = true;
+  await open();
+  await action('重新导入未知项').onclick();
+  assert.match(summary.textContent, /1 项.*无法读取/);
+  assert.equal(submit.textContent, '授权读取并预览');
+}
+
+async function agentImportUsesTerminalUnknownCount(reimport) {
+  const client = {host:'codex', import_target:'codex-import'};
+  const job = reimport
+    ? {state:'interrupted', job_id:'end', reimport_unconfirmed:true, unconfirmed:0,
+      unconfirmed_count:1, unprocessed:1}
+    : {state:'complete', job_id:'end', unconfirmed:0, created_memories:1};
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response({clients:[], issues:[], import_jobs:{}});
+    if (body.action === 'options') return response({source_id:'source', roots:['root'],
+      types:['fact'], unconfirmed_count:reimport ? 2 : 1});
+    if (body.action === 'preview') {
+      assert.equal(!!body.reimport_unconfirmed, reimport);
+      return response({plan_id:'plan', added:reimport ? 2 : 1, egress:[],
+        reimport_unconfirmed:reimport, unconfirmed_kinds:['fact'], unconfirmed_unavailable:0});
+    }
+    assert.equal(body.action, 'apply');
+    return response({job});
+  });
+  await page.run(`showAgentImport(${JSON.stringify(client)}, 'Codex')`);
+  const details = page.get('agent-import-job');
+  const submit = page.get('submit-agent-import');
+  if (reimport) {
+    await details.querySelector('button').onclick();
+  } else {
+    await submit.onclick();
+  }
+  await submit.onclick();
+  assert.equal(details.textContent.includes('重新导入未知项'), reimport);
+  assert.equal(details.textContent.includes('普通导入会跳过'), reimport);
+  assert.doesNotMatch(details.textContent, /继续导入未处理项/);
+}
+
+async function agentImportUnavailableCountDegradesAndRecovers() {
+  const client = {host:'codex', import_target:'codex-import'};
+  const historical = {job_id:'prev', state:'partial', started_at:123, unconfirmed:1};
+  let unavailable = true;
+  let shared = true;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response({clients:[], issues:[], import_jobs:{}});
+    assert.equal(body.action, 'options');
+    return response({
+      source_id:'source', roots:['root'], types:['fact'],
+      job: unavailable && !shared ? null : historical,
+      unconfirmed_count: unavailable ? null : 1,
+    });
+  });
+  await page.run(`showAgentImport(${JSON.stringify(client)}, 'Codex')`);
+  const details = page.get('agent-import-job');
+  const buttons = () => details.querySelectorAll('button').map(el => el.textContent);
+  assert.equal(details.hidden, false);
+  assert.match(details.textContent, /无法读取同步账本/);
+  assert.match(details.textContent, /普通导入会跳过/);
+  assert.ok(!buttons().includes('重新导入未知项'), 'must not offer direct reimport when ledger unreadable');
+  assert.ok(buttons().includes('重新加载选项'));
+
+  unavailable = false;
+  await details.querySelectorAll('button').find(el => el.textContent === '重新加载选项').onclick();
+  assert.doesNotMatch(details.textContent, /无法读取同步账本/);
+  assert.ok(buttons().includes('重新导入未知项'));
+
+  shared = false;
+  unavailable = true;
+  await page.run(`showAgentImport(${JSON.stringify(client)}, 'Codex')`);
+  assert.equal(details.hidden, false);
+  assert.match(details.textContent, /无法读取同步账本/);
+  assert.ok(!buttons().includes('重新导入未知项'));
+}
+
+async function agentReimportRestoresOptions(failure, running) {
+  const job = {job_id:'active', install_id:'codex', started_at:123,
+    state:running ? 'running' : 'partial', unconfirmed:1};
+  const state = {clients:[], issues:[], history_import:true, import_tasks:[job]};
+  let poll, previews = 0;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    if (body.action === 'options') return response({job:state.import_tasks[0], source_id:'source',
+      roots:['root'], types:['fact'], unconfirmed_count:1});
+    assert.equal(body.action, 'preview');
+    assert.equal(body.reimport_unconfirmed, true);
+    previews++;
+    if (previews === 2) return response({plan_id:'retry', reimport_unconfirmed:true,
+      added:1, unconfirmed_kinds:['fact'], egress:[]});
+    if (failure) return response({error:failure}, false, 503);
+    return response({plan_id:null, reimport_unconfirmed:true, unconfirmed_kinds:[],
+      unconfirmed_unavailable:1, egress:[]});
+  }, undefined, {timers:{
+    setTimeout(callback, delay) { if (delay === 800) poll = callback; return callback; },
+    clearTimeout() {},
+  }});
+  await page.run("switchTab('agents')");
+  await page.run("showAgentImport({host:'codex', import_target:'codex'}, 'Codex')");
+  if (running) {
+    assert.equal(page.get('submit-agent-import').textContent, '正在导入');
+    state.import_tasks = [{...job, state:'partial'}];
+    await poll();
+  }
+  const details = page.get('agent-import-job');
+  const retry = () => details.querySelectorAll('button').find(el => el.textContent === '重新导入未知项');
+  await retry().onclick();
+  assert.ok(page.get('agent-import-types').querySelector('input'));
+  assert.equal(page.get('submit-agent-import').disabled, false);
+  assert.equal(page.get('submit-agent-import').textContent, '授权读取并预览');
+  if (failure) assert.ok(page.get('agent-import-error').textContent);
+  else assert.match(page.get('agent-import-summary').textContent, /1 项.*无法读取/);
+  assert.ok(!details.hidden && retry() && !retry().disabled, 'allow retry in the same dialog');
+  await retry().onclick();
+  assert.equal(page.get('agent-import-error').textContent, '');
+  assert.equal(page.get('submit-agent-import').textContent, '确认重新导入');
+  assert.equal(previews, 2);
+}
+
 async function agentReextractsPreviouslyEmptyConversations(host, change = '') {
   let expireNotice;
   const timers = {
@@ -4005,6 +4198,13 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   }
   await agentImportRequiresPreviewBeforeWriting();
   await agentImportRequiresPreviewBeforeWriting(true);
+  for (const reimport of [false, true]) await agentImportUsesTerminalUnknownCount(reimport);
+  await agentImportUnavailableCountDegradesAndRecovers();
+  for (const failure of [null, 'BackendError', 'AgentImportStorageError']) {
+    await agentReimportRestoresOptions(failure, false);
+    await agentReimportRestoresOptions(failure, true);
+  }
+  await agentUnconfirmedNeedsExplicitApproval();
   for (const host of ['codex', 'dsh', 'hermes']) await agentReextractsPreviouslyEmptyConversations(host);
   for (const change of ['count', 'target', 'reader', 'instance', 'role', 'egress']) {
     await agentReextractsPreviouslyEmptyConversations('hermes', change);
