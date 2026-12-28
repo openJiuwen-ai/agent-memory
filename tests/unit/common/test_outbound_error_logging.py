@@ -162,6 +162,56 @@ def test_openai_embedder_status_error_log_drops_partial_echo(caplog) -> None:
     assert "7f3a9c" not in caplog.text
 
 
+def test_openai_embedder_status_error_log_keeps_diagnostics_for_ordinary_prose(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid input",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["Please validate the requested format."])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "reason=Invalid input" in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_short_reason_echoed_in_input(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "bad",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["bad input 7f3a9c56"])
+
+    assert "HTTP 400" in caplog.text
+    assert "reason=" not in caplog.text
+
+
 def test_openai_embedder_connection_error_logs_only_exception_type(caplog) -> None:
     embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
     exc = openai.APIConnectionError(
