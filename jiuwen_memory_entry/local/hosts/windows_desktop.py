@@ -94,17 +94,17 @@ def codex_package_roots() -> Iterator[Path]:
 
     family = "OpenAI.Codex_2p2nqsd0c76g0"
     kernel = ctypes.windll.kernel32
-    count = ctypes.c_uint32()
+    package_count = ctypes.c_uint32()
     size = ctypes.c_uint32()
     query = kernel.GetPackagesByPackageFamily
     # The first call returns ERROR_INSUFFICIENT_BUFFER for an installed package.
-    if query(family, ctypes.byref(count), None, ctypes.byref(size), None) != 122:
+    if query(family, ctypes.byref(package_count), None, ctypes.byref(size), None) != 122:
         return
-    names = (ctypes.c_wchar_p * count.value)()
+    names = (ctypes.c_wchar_p * package_count.value)()
     buffer = ctypes.create_unicode_buffer(size.value)
-    if query(family, ctypes.byref(count), names, ctypes.byref(size), buffer) != 0:
+    if query(family, ctypes.byref(package_count), names, ctypes.byref(size), buffer) != 0:
         return
-    for name in names[:count.value]:
+    for name in names[:package_count.value]:
         location = ctypes.create_unicode_buffer(32768)
         length = ctypes.c_uint32(len(location))
         if kernel.GetPackagePathByFullName(name, ctypes.byref(length), location) == 0:
@@ -183,12 +183,16 @@ def _workbuddy_upgrade(versions: Path, registered: str) -> Path | None:
         return None
     previous = tuple(map(int, registered.split(".")))
     candidates = {}
+    seen_versions = 0
     with os.scandir(versions) as entries:
-        for index, entry in enumerate(entries):
-            if index >= _WORKBUDDY_VERSION_LIMIT:
-                return None
+        for entry in entries:
             if not _WORKBUDDY_RELEASE.fullmatch(entry.name):
                 continue
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            seen_versions += 1
+            if seen_versions > _WORKBUDDY_VERSION_LIMIT:
+                return None
             if tuple(map(int, entry.name.split("."))) <= previous:
                 continue
             package = Path(entry.path)

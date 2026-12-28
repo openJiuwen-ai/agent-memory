@@ -2050,6 +2050,21 @@ def test_connect_uses_config_root_as_part_of_install_identity(home, tmp_path, mo
     ), "disconnecting the second config root must not touch the first"
 
 
+def test_codex_replacement_check_skips_current_hook_in_user_group(home, tmp_path):
+    connected = connect(home, "codex", hooks=True)
+    assert connected.state == "complete", connected.message
+    path = tmp_path / "codex" / "hooks.json"
+    data = _hooks(tmp_path)
+    (group,) = data["hooks"]["Stop"]
+    group["hooks"].append({"type": "command", "command": "my-tool"})
+    original = json.dumps(data).encode()
+    path.write_bytes(original)
+    instance = install_module.InstanceRef("codex", config_root=str(path.parent.resolve()))
+
+    assert install_module.replacement_check(home, "codex", instance) is None
+    assert path.read_bytes() == original
+
+
 def test_codex_reconnect_upgrades_flat_hooks_and_disconnects_cleanly(home, tmp_path):
     first = connect(home, "codex", hooks=True)
     assert first.state == "complete"

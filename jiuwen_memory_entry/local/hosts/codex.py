@@ -59,7 +59,10 @@ def desktop_executable() -> Path | None:
             try:
                 with (contents / "Info.plist").open("rb") as stream:
                     info = plistlib.load(stream)
-                if not isinstance(info, dict) or info.get("CFBundleIdentifier") != "com.openai.codex":
+                if (
+                    not isinstance(info, dict)
+                    or info.get("CFBundleIdentifier") != "com.openai.codex"
+                ):
                     continue
                 name = info.get("CFBundleExecutable")
                 if not isinstance(name, str) or not name or Path(name).name != name:
@@ -68,7 +71,7 @@ def desktop_executable() -> Path | None:
                 if (candidate.is_file() and os.access(candidate, os.X_OK)
                         and candidate.resolve().is_relative_to(contents.resolve())):
                     return candidate
-            except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException, ExpatError):
+            except (OSError, ValueError, RuntimeError, ExpatError):
                 continue
     return None
 
@@ -395,7 +398,7 @@ class CodexHookWriter:
 
     @staticmethod
     def _replacement_items_in_data(
-        install: HostInstall, data: dict
+        install: HostInstall, data: dict, *, reject_mixed: bool = False
     ) -> tuple[ReplacementItem, ...]:
         hooks = data.get("hooks")
         if hooks is None:
@@ -407,16 +410,19 @@ class CodexHookWriter:
             if not isinstance(bucket, list):
                 raise ValueError(f"Codex hooks.{event} is not a list")
             for item in bucket:
-                identities = [
-                    identity for command in _commands(item)
-                    if (identity := CodexHookWriter._command_identity(command))
-                ]
-                if not identities:
+                identities = map(CodexHookWriter._command_identity, _commands(item))
+                identity = next((
+                    value for value in identities
+                    if value is not None and value[1] not in install.current_install_ids
+                ), None)
+                if identity is None:
                     continue
-                if "hooks" in item and len(item["hooks"]) != 1:
-                    raise HostConfigConflict(f"Codex hooks.{event} mixes memory and other hooks")
-                identity = identities[0]
-                if identity[1] in install.current_install_ids:
+                # A replacement removes a whole group. Never offer a mixed group for removal.
+                if len(item.get("hooks", [item])) != 1:
+                    if reject_mixed:
+                        raise HostConfigConflict(
+                            f"Codex hooks.{event} mixes memory and other hooks"
+                        )
                     continue
                 items.append(
                     ReplacementItem(
@@ -449,7 +455,7 @@ class CodexHookWriter:
             hooks = data.setdefault("hooks", {})
             if not isinstance(hooks, dict):
                 raise ValueError(f"{path}: 'hooks' is not an object")
-            conflicts = CodexHookWriter._replacement_items_in_data(install, data)
+            conflicts = CodexHookWriter._replacement_items_in_data(install, data, reject_mixed=True)
             replace_hooks = replacement_allowed(install, "hook", conflicts)
             if (
                 conflicts

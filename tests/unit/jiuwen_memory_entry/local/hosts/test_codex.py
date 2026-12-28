@@ -99,11 +99,39 @@ def test_packaged_codex_hooks_use_mcp_runtime_and_preserve_user_groups(tmp_path,
     assert len(CodexHookWriter.replacement_conflicts(replace(install, install_id=""))) == 2
     managed["hooks"].extend(user["hooks"])
     path.write_text(json.dumps(data), encoding="utf-8")
+    current = replace(install, current_install_ids=(install.install_id,))
+    assert CodexHookWriter.replacement_conflicts(current) == ()
+    with pytest.raises(HostConfigConflict, match="the Stop memory hook was edited"):
+        CodexHookWriter.merge(current)
     with pytest.raises(HostConfigConflict):
         CodexHookWriter.merge(install)
     assert not CodexHookWriter.verify(install)
     assert CodexHookWriter.rollback(install, entries) == [entries[1]]
     assert json.loads(path.read_text(encoding="utf-8"))["hooks"]["Stop"] == [user, managed]
+
+
+def test_mixed_hook_group_is_excluded_from_preview_and_protected_on_merge(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    current = "codex-1234567890abcdef"
+    install = replace(INSTALL, install_id=current, current_install_ids=(current,))
+    old = "codex-0000000000000000"
+    mixed = {"hooks": [
+        {"type": "command", "command": f"jiuwen-memory hook codex Stop --install {current}"},
+        {"type": "command", "command": f"jiuwen-memory hook codex Stop --install {old}"},
+        {"type": "command", "command": "my-tool"},
+    ]}
+    separate = {"type": "command", "command": f"jiuwen-memory hook codex Stop --install {old}"}
+    path = tmp_path / "hooks.json"
+    original = json.dumps({"hooks": {"Stop": [mixed, separate]}}).encode()
+    path.write_bytes(original)
+
+    planned = CodexHookWriter.replacement_conflicts(install)
+    (item,) = planned
+    assert item.value == {"event": "Stop", "entry": separate, "install_id": old}
+    assert path.read_bytes() == original
+    with pytest.raises(HostConfigConflict, match="mixes memory and other hooks"):
+        CodexHookWriter.merge(replace(install, replacements=planned))
+    assert path.read_bytes() == original
 
 
 def test_codex_hook_refuses_invalid_install_id(tmp_path, monkeypatch):
@@ -250,8 +278,6 @@ def test_unparsable_hooks_file_is_never_overwritten(tmp_path, monkeypatch):
 
 
 def test_hook_writer_verify_reports_false_on_a_broken_file(tmp_path, monkeypatch):
-    from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter
-
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
     path = tmp_path / "codex" / "hooks.json"
     path.parent.mkdir(parents=True)
@@ -267,8 +293,6 @@ def test_hook_writer_verify_reports_false_on_a_broken_file(tmp_path, monkeypatch
     ],
 )
 def test_foreign_named_server_is_preserved(tmp_path, monkeypatch, config_text):
-    from jiuwen_memory_entry.local.hosts import HostConfigConflict
-
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
     path = tmp_path / "config.toml"
     path.write_bytes(config_text.encode())

@@ -33,7 +33,7 @@
 ## 行为铁律
 
 - Codex 优先识别 CLI，找不到时可用 Windows 已登记的 Codex 应用包或 macOS 标识匹配的 Codex.app 及其可执行文件证明安装。仅有配置目录不足以接入。两种入口共享配置根和实例。
-- Codex Hook 使用 MCP 的启动程序和当前 Local 目录，每个事件单独写入命令组。重连只自动升级同一安装未经修改的旧命令。混合了第三方命令的组不得整组替换，断开时按记录精确回滚。信任由用户在 Codex 中确认。
+- Codex Hook 使用 MCP 的启动程序和当前 Local 目录，每个事件单独写入命令组。只读替换预检跳过当前安装的命令和混合命令组，继续列出其他可替换项。合并时在文件锁内复核，拒绝整组替换混合命令或覆盖用户编辑。重连只自动升级同一安装未经修改的旧命令，断开时按记录精确回滚。信任由用户在 Codex 中确认。
 
 - Dreaming 租约竞争由内核在同一进程内执行有界重试。独立入口透传退出码，启动失败或超时指向服务日志。systemd-run 成功移交后只等待原服务就绪，确认该单元停止时提前报错，禁止重复拉起。
 - `ensure_service(home)` 默认只发现存活服务。仅用户主动执行 `service start` 或 `service restart` 时传入 `allow_start=True`。初始化、接入、Portal、校验、同步和迁移不能隐式启动服务。服务不可用时接入和迁移须在写入安装或配置之前失败。
@@ -128,7 +128,7 @@
 - `migrate` 授权只来自旧配置或可信导出；无法确认主体时 `unverified` 并列出损失。目标 connector 必须在启用且覆盖目标项目的候选中与已确认 actor 唯一匹配，否则签发前报错；保留每个旧 connector 的 actor/project/enabled。用户存量任务记录迁移前 owner，事件样本按关联 task 补齐 owner，只读比较同一任务迁移前后 owner；未解析 owner 的 403 不算成功，必须有当前主体的读取后备探针；写入探针必须在独立验证任务中执行并检查 close 结果，核对失败恢复原 `service.yaml` 并留下 `service.yaml.failed`。`space recover-admin` 经运行中服务的空间组件维护接口执行，不写第二套存储，也不提升安装令牌。
 
 - DSH 探测的平台证据补充：Windows 的 `desktop` profile 需由注册信息确认桌面程序；macOS/Linux 无此注册信息时，已有 desktop profile 仍按配置痕迹判为 `found`。已有有效 `web` profile 时，可找到 DSH 命令或 Windows 注册的 DSH 安装都可证明 Web 就绪，基础 MCP 接入不要求 CLI；CLI 缺失只影响需要插件命令的 hook。只有 CLI 而 Web profile 尚未初始化时保留 `suspected` 实例和 `client_not_initialized`，不代为创建 profile。未授权时 `probe_all` 返回空，探测仍须遵守 `PathView` 条目预算，dry-run 不写入扫描授权。
-- Windows 上 WorkBuddy 社区版需有安装登记指向有效启动器。启动器旁缺少清单时，优先在 `versions/<DisplayVersion>` 核验 `WorkBuddy-app.exe` 和版别清单。登记版本的程序缺失时，只在同一安装的 `versions` 直属目录中寻找更高的数字版本，最多检查 32 项。多个候选须由 `activation.record` 中的健康版本确定。程序和社区版清单必须位于同一个未重定向的版本目录内。
+- Windows 上 WorkBuddy 社区版需有安装登记指向有效启动器。启动器旁缺少清单时，优先在 `versions/<DisplayVersion>` 核验 `WorkBuddy-app.exe` 和版别清单。登记版本的程序缺失时，只在同一安装的 `versions` 直属目录中寻找更高的数字版本。仅以数字版本号命名的子目录计入 32 个目录的上限，超过上限时放弃回退识别。`.stub` 占位目录、临时目录和普通文件不占用名额。多个候选须由 `activation.record` 中的健康版本确定。程序和社区版清单必须位于同一个未重定向的版本目录内。
 - Portal 的 `verify` 在宿主探测后始终返回本次扫描快照，包括宿主未发现和 MCP 验证失败的结果；Portal 据此刷新卡片，避免成功验证仍显示待验证或卸载后沿用旧的已接入状态。验证不自动断开连接，也不开启定期扫描授权。
 - Portal 在空闲状态下，以本进程已发现的单实例和当前服务为范围，只读核对此前验证过的 MCP 配置。配置不再匹配时返回 `not_connected` 和探测目标，保留本服务的安装记录；接回沿用显式接入和替换确认。核对使用登记的配置根，不读取浏览器提供的路径，不启动桥接或改变扫描授权。
 
