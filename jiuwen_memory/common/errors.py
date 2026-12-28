@@ -57,7 +57,7 @@ def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
 
 _PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
 _PROVIDER_ECHO_WINDOW = 8
-_PROVIDER_ECHO_TOKEN_RE = re.compile(r"[a-z0-9_]{4,}")
+_PROVIDER_ECHO_TOKEN_RE = re.compile(r"[a-z0-9_]{4,}", re.IGNORECASE)
 _PROVIDER_ECHO_CJK_RUN_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+"
 )
@@ -79,42 +79,46 @@ def _cjk_windows(normalized_text: str) -> set[str]:
     return windows
 
 
-def _echoes_request_text(reason: str, request_texts: Iterable[str]) -> bool:
-    """原因摘要复述本次请求正文的整段或可识别片段时不得写入日志。"""
+def _mask_echoed_tokens(reason: str, request_tokens: set[str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return "<redacted>" if token.casefold() in request_tokens else token
+
+    return _PROVIDER_ECHO_TOKEN_RE.sub(replace, reason)
+
+
+def _filter_echoed_reason(reason: str, request_texts: Iterable[str]) -> str:
+    """整段/连续片段复述请求正文时整段丢弃；仅词元重合时遮蔽命中词元并保留其余诊断。"""
     normalized_reason = _normalized_error_fragment(reason)
     if not normalized_reason:
-        return False
+        return ""
     normalized_texts = [
         _normalized_error_fragment(text) for text in request_texts
     ]
     normalized_texts = [text for text in normalized_texts if text]
     if any(normalized_reason in text for text in normalized_texts):
-        return True
-    # 词元（≥4 字符）与中日韩四字片段捕获长原因中嵌入的回显短片段；
-    # 8 字符连续窗口补充捕获长文本被供应商截断后的回显。
-    reason_tokens = set(_PROVIDER_ECHO_TOKEN_RE.findall(normalized_reason))
-    if reason_tokens:
-        request_tokens: set[str] = set()
-        for text in normalized_texts:
-            request_tokens.update(_PROVIDER_ECHO_TOKEN_RE.findall(text))
-        if reason_tokens & request_tokens:
-            return True
-    reason_cjk = _cjk_windows(normalized_reason)
-    if reason_cjk and any(
-        reason_cjk & _cjk_windows(text) for text in normalized_texts
-    ):
-        return True
+        return ""
     if any(
         len(text) < _PROVIDER_ECHO_WINDOW and text in normalized_reason
         for text in normalized_texts
     ):
-        return True
+        return ""
     windows = {
         normalized_reason[index:index + _PROVIDER_ECHO_WINDOW]
         for index in range(len(normalized_reason) - _PROVIDER_ECHO_WINDOW + 1)
     }
     windows = {window for window in windows if window.strip()}
-    return any(window in text for text in normalized_texts for window in windows)
+    if any(window in text for text in normalized_texts for window in windows):
+        return ""
+    reason_cjk = _cjk_windows(normalized_reason)
+    if reason_cjk and any(
+        reason_cjk & _cjk_windows(text) for text in normalized_texts
+    ):
+        return ""
+    request_tokens: set[str] = set()
+    for text in normalized_texts:
+        request_tokens.update(_PROVIDER_ECHO_TOKEN_RE.findall(text))
+    return _mask_echoed_tokens(reason, request_tokens)
 
 
 def _provider_error_identifier(
@@ -127,7 +131,7 @@ def _provider_error_identifier(
         return None
     if _ERROR_CREDENTIAL_VALUE_RE.search(text) is not None:
         return None
-    return None if _echoes_request_text(text, request_texts) else text
+    return text if _filter_echoed_reason(text, request_texts) == text else None
 
 
 def _provider_error_fields(payload: object) -> dict[str, object]:
@@ -175,8 +179,9 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
         reason = detail if isinstance(detail, str) else None
     if reason:
         sanitized = _sanitize_error_text(reason, limit=_PROVIDER_REASON_LIMIT)
-        if sanitized and not _echoes_request_text(sanitized, request_texts):
-            parts.append(f"reason={sanitized}")
+        filtered = _filter_echoed_reason(sanitized, request_texts)
+        if filtered:
+            parts.append(f"reason={filtered}")
     return " ".join(parts)
 
 
