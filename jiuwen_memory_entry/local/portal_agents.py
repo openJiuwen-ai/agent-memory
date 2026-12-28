@@ -378,6 +378,8 @@ def run_action(
                 os.environ[name] = value
         report = probe_all(replace(grant, allowed=True))
         source = import_sources(target, report, max_entries=grant.max_entries)
+        if source is None and report.incomplete:
+            return {"error": "incomplete_scan"}
         return asdict(source) if source is not None else {}
     if action in {"disconnect", "verify"}:
         return _manage_install(home, action, target, http)

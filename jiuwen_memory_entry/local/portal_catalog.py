@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from jiuwen_memory_entry.local.home import MemoryHome, _write_private
-from jiuwen_memory_entry.local.hosts.registry import HOSTS, workbuddy_import_projects
+from jiuwen_memory_entry.local.hosts.registry import HOSTS, _scan_workbuddy_projects
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     STATE_DISCONNECTED,
@@ -135,6 +135,10 @@ def _importable_result(state: str, memory_roots: tuple[str, ...], importable: ob
     return state == "found" and bool(memory_roots) and bool(importable)
 
 
+class SourceProbeError(RuntimeError):
+    """A source probe failure with a log-safe reason, without paths or worker output."""
+
+
 @dataclass(frozen=True)
 class ImportSource:
     """A source resolved by the host probe, with its ledger key."""
@@ -144,6 +148,7 @@ class ImportSource:
     roots: tuple[str, ...]
     types: tuple[str, ...]
     workbuddy_projects: tuple[str, ...] = ()
+    incomplete: bool = False
 
 
 def import_sources(
@@ -155,14 +160,18 @@ def import_sources(
         return None
     match = matches[0]
     projects = ()
+    incomplete = report.incomplete
     if match.host == "workbuddy" and match.instance.get("edition") == "community":
-        projects = workbuddy_import_projects(Path(match.memory_roots[0]), max_entries)
+        projects, missed_projects = _scan_workbuddy_projects(
+            Path(match.memory_roots[0]), max_entries,
+        )
+        incomplete = incomplete or missed_projects
     roots = match.memory_roots
     if match.host == "dsh":
         roots = tuple(
             canonical_instance("dsh", {"config_root": item}).config_root for item in roots
         )
-    return ImportSource(key, match.host, roots, match.importable, projects)
+    return ImportSource(key, match.host, roots, match.importable, projects, incomplete)
 
 
 def client_cards(
