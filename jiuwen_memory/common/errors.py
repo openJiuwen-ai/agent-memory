@@ -70,11 +70,15 @@ def _echoes_request_text(reason: str, request_texts: Iterable[str]) -> bool:
     return False
 
 
-def _provider_error_identifier(value: object) -> str | None:
+def _provider_error_identifier(
+    value: object, request_texts: Iterable[str]
+) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         return None
     text = str(value)
-    return text if _PROVIDER_CODE_RE.fullmatch(text) else None
+    if _PROVIDER_CODE_RE.fullmatch(text) is None:
+        return None
+    return None if _echoes_request_text(text, request_texts) else text
 
 
 def _provider_error_fields(payload: object) -> dict[str, object]:
@@ -108,9 +112,10 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
         except Exception:
             payload = None
     fields = _provider_error_fields(payload)
+    request_texts = tuple(request_texts)
     parts = [type_name, f"HTTP {status_code}"]
-    code = _provider_error_identifier(fields.get("code"))
-    error_type = _provider_error_identifier(fields.get("type"))
+    code = _provider_error_identifier(fields.get("code"), request_texts)
+    error_type = _provider_error_identifier(fields.get("type"), request_texts)
     if code is not None:
         parts.append(f"code={code}")
     if error_type is not None:

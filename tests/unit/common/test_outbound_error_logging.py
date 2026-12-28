@@ -114,6 +114,28 @@ def test_openai_embedder_status_error_log_drops_echoed_input(caplog) -> None:
     assert _PRIVATE_INPUT not in caplog.text
 
 
+def test_openai_embedder_status_error_log_drops_echoed_error_code_and_type(caplog) -> None:
+    echo = "7f3a9c56"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": "invalid request", "type": echo, "code": echo}},
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([f"account {echo}"])
+
+    assert "BadRequestError" in caplog.text
+    assert "HTTP 400" in caplog.text
+    assert "reason=invalid request" in caplog.text
+    assert echo not in caplog.text
+
+
 def test_openai_embedder_status_error_log_drops_partial_echo(caplog) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -238,6 +260,25 @@ def test_api_reranker_http_status_log_drops_echoed_request_text(caplog) -> None:
     assert "invalid input" not in caplog.text
     assert "7f3a9c" not in caplog.text
     assert _PRIVATE_DOCUMENT not in caplog.text
+
+
+def test_api_reranker_http_status_log_drops_echoed_error_string_code(caplog) -> None:
+    echo = "7f3a9c56"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": echo, "message": "invalid request"})
+
+    reranker = _reranker_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
+        pytest.raises(BackendError),
+    ):
+        reranker.rerank_texts("query", [f"account {echo}"])
+
+    assert "HTTPStatusError" in caplog.text
+    assert "HTTP 400" in caplog.text
+    assert "reason=invalid request" in caplog.text
+    assert echo not in caplog.text
 
 
 def test_api_reranker_http_status_without_json_logs_status_and_type(caplog) -> None:
