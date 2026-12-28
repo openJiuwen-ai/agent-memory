@@ -119,17 +119,23 @@ class HostInstall:
             and entry.get("disabled") is not True
         )
 
-    def owned_mcp_server(self, entry: object, snapshot: dict | None = None) -> bool:
+    def owned_mcp_server(
+        self, entry: object, snapshot: dict | None = None, *, ignore_defaults: bool = False
+    ) -> bool:
         """Match an entry for this installation, including its legacy shape.
 
-        Host-written defaults equivalent to an omitted field do not change ownership;
-        every other difference is preserved as a user modification.
+        With ``ignore_defaults`` (WorkBuddy), host-written defaults equivalent to an
+        omitted field do not change ownership; every other difference is preserved as
+        a user modification. Other callers keep exact comparison, including rollback.
         Without a snapshot, both shapes must carry this installation's ID. Accepting
         its home-less legacy entry does not establish ownership of a different ID.
         """
         if snapshot is not None:
-            return _without_mcp_defaults(entry) == _without_mcp_defaults(snapshot)
-        entry = _without_mcp_defaults(entry)
+            if ignore_defaults:
+                return _without_mcp_defaults(entry) == _without_mcp_defaults(snapshot)
+            return entry == snapshot
+        if ignore_defaults:
+            entry = _without_mcp_defaults(entry)
         launch = self.mcp_server()
         if entry == launch:
             return True
@@ -184,7 +190,7 @@ class HostInstall:
         legacy_mcp_without_home; users must verify ownership before updating them.
 
         This check only permits merge recovery. Rollback ownership remains
-        snapshot-based and ignores only equivalent host defaults.
+        snapshot-based; only WorkBuddy ignores equivalent host defaults there.
         """
         entry = _without_mcp_defaults(entry)
         if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
