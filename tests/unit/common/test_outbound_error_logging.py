@@ -234,7 +234,7 @@ def test_openai_embedder_status_error_log_drops_embedded_short_fragment(caplog) 
 
     assert "HTTP 400" in caplog.text
     assert "code=invalid_request" in caplog.text
-    assert "reason=" not in caplog.text
+    assert "reason=bad value: <redacted>" in caplog.text
     assert "123456" not in caplog.text
 
 
@@ -284,8 +284,36 @@ def test_openai_embedder_status_error_log_drops_embedded_short_token(caplog) -> 
         embedder.embed(["notes about alice and others"])
 
     assert "HTTP 400" in caplog.text
-    assert "reason=" not in caplog.text
+    assert "reason=rejected <redacted>" in caplog.text
     assert "alice" not in caplog.text
+
+
+def test_openai_embedder_status_error_log_masks_shared_token_and_keeps_diagnostics(
+    caplog,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid input",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["this model is invalid"])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "reason=<redacted> input" in caplog.text
 
 
 def test_openai_embedder_status_error_log_redacts_bare_api_key_in_provider_reason(
