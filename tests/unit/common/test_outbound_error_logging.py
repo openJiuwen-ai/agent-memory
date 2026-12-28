@@ -238,6 +238,56 @@ def test_openai_embedder_status_error_log_drops_embedded_short_fragment(caplog) 
     assert "123456" not in caplog.text
 
 
+def test_openai_embedder_status_error_log_drops_short_echoed_reason(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "John",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["John Smith lives at 7f3a9c56"])
+
+    assert "HTTP 400" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "John" not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_embedded_short_token(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "rejected alice",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["notes about alice and others"])
+
+    assert "HTTP 400" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "alice" not in caplog.text
+
+
 def test_openai_embedder_connection_error_logs_only_exception_type(caplog) -> None:
     embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
     exc = openai.APIConnectionError(
