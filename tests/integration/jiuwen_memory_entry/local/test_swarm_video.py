@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Local Swarm Portal settings and optional video assembly."""
 
+import asyncio
 import json
 import time
 from contextlib import closing, contextmanager
@@ -397,13 +398,13 @@ def test_video_failure_codes_and_retry(swarm_home, tmp_path, monkeypatch):
         assert _parse_video(browser, path, "succeeded")["error"] is None
 
 
-@pytest.mark.asyncio
-async def test_connected_local_provider_uses_hot_video_models(swarm_home, tmp_path, monkeypatch):
+def test_connected_local_provider_uses_hot_video_models(swarm_home, tmp_path, monkeypatch):
     from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryMemoryProvider
 
     data = _video_sample(tmp_path)
     _offline_models(monkeypatch, [])
-    with _video_project(swarm_home) as (_, browser, project, _, _):
+
+    async def submit_before_and_after_configuration(browser, project):
         provider = AgentMemoryMemoryProvider(
             connection="local", install_id=project.install.install_id,
             local_home=str(swarm_home.root),
@@ -422,6 +423,9 @@ async def test_connected_local_provider_uses_hot_video_models(swarm_home, tmp_pa
             assert job.get("job_id"), job
         finally:
             await provider.shutdown()
+
+    with _video_project(swarm_home) as (_, browser, project, _, _):
+        asyncio.run(submit_before_and_after_configuration(browser, project))
 
 
 def test_swarm_local_portal_video_round_trip(swarm_home, tmp_path, monkeypatch):
