@@ -2727,11 +2727,12 @@ function agentDisplayName(client) {
 
 const agentNoticeDuration = 10000;
 const importResultTimers = new Map();
+const pendingImports = new Map();
+let previousImportResults = new Map();
 const connectionFailureTimers = new Map();
 let showingAgentIssues = false;
 
-// The first snapshot contains history. Keep expired keys until they leave the snapshot
-// so polling cannot restart their timers.
+// Keep expired keys until they leave the snapshot so polling cannot restart their timers.
 function syncAgentNotices(timers, keys, initial, refresh) {
   for (const [key, timer] of timers) {
     if (keys.has(key)) continue;
@@ -2748,9 +2749,31 @@ function syncAgentNotices(timers, keys, initial, refresh) {
   }
 }
 
+function updateImportNotices() {
+  const rows = agentImportRows();
+  const results = new Map();
+  const continuingSources = new Set(previousImportResults.values());
+  const notices = new Set();
+  for (const {install_id:source, job_id:id, state} of rows) {
+    if (['queued', 'running'].includes(state)) continue;
+    // Results are newest first. A scan can reveal a source's history or backfill
+    // older rows in the shared list of 20 results after another source disappears.
+    results.set(id, source);
+    if (previousImportResults.has(id)) continuingSources.delete(source);
+    const wasPending = pendingImports.get(source) === id;
+    if (wasPending) pendingImports.delete(source);
+    if (wasPending || continuingSources.has(source) || importResultTimers.has(id)) notices.add(id);
+  }
+  previousImportResults = results;
+  // Match completions before tracking the next pending job for the same source.
+  for (const job of rows) {
+    if (['queued', 'running'].includes(job.state)) pendingImports.set(job.install_id, job.job_id);
+  }
+  syncAgentNotices(importResultTimers, notices, false, renderAgentImportTasks);
+}
+
 function updateAgentNotices(initial, action) {
-  const finished = agentImportRows().filter(job => !['queued', 'running'].includes(job.state));
-  syncAgentNotices(importResultTimers, new Set(finished.map(job => job.job_id)), initial, renderAgentImportTasks);
+  updateImportNotices();
   const failures = new Set(agentState.issues.filter(issue => {
     if (issue.startsWith('host_not_ready:')) return true;
     if (!issue.startsWith('connect_failed:')) return false;
@@ -2805,7 +2828,8 @@ function agentImportRows() {
   if (Array.isArray(agentState?.import_tasks) && agentState.import_tasks.length) {
     return agentState.import_tasks;
   }
-  return Object.values(agentState?.import_jobs || {});
+  return Object.entries(agentState?.import_jobs || {}).map(([source, job]) =>
+    job.install_id ? job : {...job, install_id:source});
 }
 
 function agentImportForTarget(target) {
@@ -3028,7 +3052,8 @@ function renderAgents() {
 
 function renderAgentImportTasks() {
   const {clients} = agentState;
-  const importTasks = agentImportRows().filter(job => importResultTimers.get(job.job_id) !== null);
+  const importTasks = agentImportRows().filter(job =>
+    ['queued', 'running'].includes(job.state) || importResultTimers.get(job.job_id) != null);
   const taskList = $('agent-import-tasks');
   taskList.replaceChildren(...importTasks.map(job => {
     const sources = clients.filter(client => client.import_target === job.install_id);
@@ -3704,6 +3729,8 @@ async function runAgentImport(reextract = null) {
     const {job} = await request('agent_import', {
       action: 'apply', source_key: selection.target, plan_id: plan,
     });
+    // A fast import may finish before the first poll sees it in the queue.
+    pendingImports.set(selection.target, job.job_id);
     selection.plan = null;
     selection.preview = null;
     selection.retryUnavailable = false;

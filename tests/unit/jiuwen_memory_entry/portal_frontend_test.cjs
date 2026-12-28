@@ -3611,6 +3611,78 @@ async function agentStartupDoesNotReplayOldFailures() {
   assert.match(message.textContent, /Hermes 接入未完成/, 'a cleared failure can recur after a worker finishes');
 }
 
+async function agentRescanDoesNotReplayImportHistory() {
+  const hermes = {host:'hermes', status:'available', found:true, import_target:'work'};
+  const dsh = {host:'dsh', variant:'desktop', status:'available', found:true, import_target:'dsh'};
+  const old = {job_id:'old', install_id:'work', state:'complete'};
+  const partial = {job_id:'partial', install_id:'dsh', state:'partial'};
+  const state = {availability:'ready', scanned:false, clients:[], busy:false, issues:[],
+    history_import:true, import_tasks:[]};
+  let poll;
+  const notices = new Set();
+  const timers = {
+    setTimeout(callback, delay) {
+      if (delay === 800) poll = callback;
+      if (delay === 10000) notices.add(callback);
+      return callback;
+    },
+    clearTimeout(callback) { notices.delete(callback); },
+  };
+  const page = setup(() => response(state), undefined, {timers});
+  await page.run("switchTab('agents')");
+  const tasks = page.get('agent-import-tasks');
+  state.scanned = true;
+  state.clients = [hermes];
+  state.import_tasks = [old];
+  await page.get('agent-scan').onclick();
+  assert.equal(tasks.hidden, true, 'the first scan can reveal history after an empty initial status');
+  assert.equal(notices.size, 0);
+
+  state.busy = true;
+  await page.get('agent-scan').onclick();
+  state.busy = false;
+  state.clients = [hermes, dsh];
+  const dshHistory = Array.from({length:18}, (_, i) => ({...partial, job_id:'dsh-' + i}));
+  state.import_tasks = [partial, ...dshHistory, old];
+  await poll();
+  assert.equal(tasks.hidden, true, 'a scan poll can discover another source with finished jobs');
+  assert.equal(notices.size, 0);
+
+  // The 20 most recent results are shared across sources. Removing DSH reveals older Hermes rows.
+  state.clients = [hermes];
+  state.import_tasks = [old, {...old, job_id:'older'}];
+  await page.get('agent-scan').onclick();
+  assert.equal(tasks.hidden, true, 'backfilled history from a source that stayed visible is silent');
+  assert.equal(notices.size, 0);
+
+  const active = {job_id:'live', install_id:'dsh', state:'queued', queue_position:1};
+  state.clients = [dsh];
+  state.import_tasks = [active, partial];
+  await page.run('loadAgents()');
+  assert.match(tasks.textContent, /排队中/);
+  state.clients = [hermes, dsh];
+  state.import_tasks = [];
+  state.import_jobs = {work:old, dsh:{...active, state:'complete'}};
+  await page.get('agent-scan').onclick();
+  assert.equal(tasks.children.length, 1, 'only the observed job should be announced on rescan');
+  assert.match(tasks.textContent, /DSH.*导入完成/);
+  assert.equal(notices.size, 1);
+  const [expire] = notices;
+  await page.run('loadAgents()');
+  assert.deepEqual([...notices], [expire], 'polling must not extend the notice');
+  expire();
+  assert.equal(page.get('agent-import-status').hidden, true);
+
+  state.import_jobs = {work:{job_id:'running', state:'running'}};
+  await page.run('loadAgents()');
+  state.import_jobs = {};
+  await page.run('loadAgents()');
+  state.import_jobs = {work:{job_id:'running', state:'interrupted'}, dsh:partial};
+  await page.run('loadAgents()');
+  assert.equal(tasks.children.length, 1, 'an observed job can finish while the source is absent');
+  assert.match(tasks.textContent, /Hermes.*中断/);
+}
+
 async function agentNoticesExpireWithoutLosingProgress() {
   const scheduled = new Map();
   const timers = {
@@ -3802,7 +3874,7 @@ async function agentImportPollsMissingJob(closeBeforeResult) {
   }
 }
 
-async function agentImportQueuesAnotherSourceWhileOneRuns() {
+async function agentImportQueuesAnotherSourceWhileOneRuns(completeBeforeApplyReturns = false) {
   const clients = [
     {host:'codex', variant:'', status:'connected', found:true, target:'codex-import',
       import_target:'codex-import', history_importable:true},
@@ -3819,6 +3891,7 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
     job_id:'b'.repeat(32), install_id:'dsh-import', state:'queued', queue_position:3,
     processed:0, unprocessed:4,
   };
+  const completed = {...queued, state:'complete', processed:4, unprocessed:0, created_memories:4};
   const state = {
     availability:'ready', clients, scanned:true, busy:false, issues:[],
     history_import:true, import_jobs:{'codex-import':running},
@@ -3832,7 +3905,7 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
     },
     clearTimeout(callback) { if (poll === callback) poll = null; },
   };
-  const page = setup((verb, body) => {
+  const page = setup(async (verb, body) => {
     if (verb === 'agent_connections') return response(state);
     assert.equal(verb, 'agent_import');
     assert.equal(body.source_key, 'dsh-import');
@@ -3844,6 +3917,11 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
       return response({plan_id:queued.job_id, added:4, updated:0, egress:[]});
     }
     assert.equal(body.action, 'apply');
+    if (completeBeforeApplyReturns) {
+      state.import_tasks = [completed, {...waiting, state:'complete'}, {...running, state:'complete'}];
+      await poll();
+      return response({job:completed});
+    }
     state.import_tasks = [running, waiting, queued];
     return response({job:queued});
   }, undefined, {timers});
@@ -3865,6 +3943,10 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   const tasks = page.get('agent-import-tasks');
   assert.equal(tasks.hidden, false);
   assert.equal(tasks.children.length, 3);
+  if (completeBeforeApplyReturns) {
+    assert.match(tasks.textContent, /DSH.*导入完成/, 'a poll before the apply response must not hide this result');
+    return;
+  }
   assert.match(tasks.children[0].textContent, /Codex.*已处理 3 项，待处理 2 项/);
   assert.match(tasks.children[2].textContent, /DSH.*排队中 · 第 3 位/);
   assert.equal(submit.textContent, '排队中');
@@ -3890,7 +3972,6 @@ async function agentImportQueuesAnotherSourceWhileOneRuns() {
   await reopen();
   assert.equal(submit.textContent, '正在导入');
 
-  const completed = {...queued, state:'complete', processed:4, unprocessed:0, created_memories:4};
   state.import_jobs = {'dsh-import':{...queued, state:'running', queue_position:1}};
   state.import_tasks = [{...queued, job_id:'next-in-another-tab'}, completed];
   await poll();
@@ -4018,6 +4099,8 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   for (const close of [false, true]) await agentImportPollsMissingJob(close);
   for (const sameSource of [false, true]) await agentImportShowsBusyBeforeStatusRefresh(sameSource);
   await agentStartupDoesNotReplayOldFailures();
+  await agentImportQueuesAnotherSourceWhileOneRuns(true);
+  await agentRescanDoesNotReplayImportHistory();
   await agentNoticesExpireWithoutLosingProgress();
   for (const terminal of ['changed', 'interrupted']) await agentImportConflictFindsQueuedJob(terminal);
   await agentImportQueuesAnotherSourceWhileOneRuns();
