@@ -26,7 +26,7 @@ from jiuwen_memory_entry.local.hosts.transaction import (
     read_text,
     restore_snapshots,
 )
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
 
 SERVER_PREFIX = "jiuwen-memory-"
 _MEMORY_SERVER = re.compile(r"jiuwen-memory(?:-[0-9a-f]{8})?")
@@ -276,13 +276,12 @@ class WorkBuddyMcpWriter:
 
     @staticmethod
     def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
-        edition, _scope, path = workbuddy_mcp_path(install)
-        data = _jsonc(path)
-        servers = data.get("mcpServers")
-        if servers is None:
-            return ()
+        _edition, _scope, path = workbuddy_mcp_path(install)
+        data = _parse_jsonc(path, read_text(path) or "{}")
+        servers = data.get("mcpServers", {})
         if not isinstance(servers, dict):
             raise ValueError(f"{path}: 'mcpServers' is not an object")
+        install.check_server_name(servers, WorkBuddyMcpWriter._server_name(install))
         stale = WorkBuddyMcpWriter._stale_servers(install, servers)
         return tuple(
             ReplacementItem("mcp", str(path), name, value)
@@ -347,6 +346,7 @@ class WorkBuddyMcpWriter:
                 servers = data.get("mcpServers", {})
                 if not isinstance(servers, dict):
                     raise ValueError(f"{path}: 'mcpServers' is not an object")
+                install.check_server_name(servers, name)
                 stale = self._stale_servers(install, servers)
                 same_entry = servers.get(name)
                 same_unowned = (
@@ -439,6 +439,7 @@ class WorkBuddyMcpWriter:
         except (OSError, ValueError):
             return False
 
+    @_retry_busy_file
     def rollback(self, install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         from jiuwen_memory_entry.local.hosts.jsonc import edit_server
 
@@ -458,12 +459,10 @@ class WorkBuddyMcpWriter:
                     servers = data.get("mcpServers", {})
                     record = entry.value or {}
                     name = self._server_name(install)
-                    if (
-                        record.get("name", name) != name
-                        or not isinstance(servers, dict)
-                    ):
+                    if record.get("name", name) != name or not isinstance(servers, dict):
                         kept.append(entry)
                         continue
+                    install.check_server_name(servers, name)
                     if name not in servers:
                         continue
                     if not install.owned_mcp_server(
@@ -476,7 +475,9 @@ class WorkBuddyMcpWriter:
                     )
                 except FileNotFoundError:
                     continue
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    if _retryable_contention(exc):
+                        raise
                     kept.append(entry)
                     continue
                 single_server_file = set(data) == {"mcpServers"} and len(servers) == 1
