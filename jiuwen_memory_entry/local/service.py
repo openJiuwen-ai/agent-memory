@@ -436,7 +436,6 @@ class _LocalHttpServer(HttpServer):
                 return stopping is not None and stopping.is_set()
 
             def handle_one_request(self) -> None:
-                self._authenticating = False
                 # Keep the listener available for identity checks during shutdown.
                 # These requests can only get a stopping response, never use the runtime.
                 if self._is_stopping():
@@ -448,7 +447,7 @@ class _LocalHttpServer(HttpServer):
 
             def send(self, status, body, **kwargs):
                 # An AuthenticationError from inside a write is not safe to replay.
-                if status == 401 and self._authenticating and isinstance(body, dict):
+                if status == 401 and self.authentication_in_progress and isinstance(body, dict):
                     body = {**body, "before_dispatch": True}
                 super().send(status, body, **kwargs)
 
@@ -738,7 +737,7 @@ class _LocalHttpServer(HttpServer):
         if runtime is None:
             raise AuthenticationError("authentication unavailable")
         peer = handler.client_address[0] if handler.client_address else ""
-        handler._authenticating = True
+        handler.authentication_in_progress = True
         with authenticated(
             runtime.authenticator,
             credentials_from_headers(handler.headers, peer_address=peer),
@@ -748,7 +747,7 @@ class _LocalHttpServer(HttpServer):
             surface=Surface.HTTP,
             request_id=request_id,
         ) as security:
-            handler._authenticating = False
+            handler.authentication_in_progress = False
             yield security
             self.register_profile_owner(security)
 

@@ -273,14 +273,14 @@ class _LocalConnection:
                 raise LeaseUnauthorized("lease failed: HTTP 401")
             client.lease(client_id)
             return
-        except LeaseUnauthorized:
+        except LeaseUnauthorized as rejection:
             with self._lock:
                 if not rejected and client is self._service:
                     self._lease_retry_after = time.monotonic() + _REJECTED_LEASE_BACKOFF
             client = self._refresh_auth(client)
             with self._lock:
                 if self._closed or client is None or client is not self._service:
-                    raise
+                    raise rejection
         except (OSError, ServiceUnavailable) as exc:
             if not is_connection_refused(exc):
                 raise

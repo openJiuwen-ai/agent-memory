@@ -3753,8 +3753,6 @@ class _SharedSDKClient(_AgentMemoryClient):
         return handle
 
     async def initialize(self) -> None:
-        import threading
-
         from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import _SDK_RUNTIME_POOL, principal_key
 
         async with self._lock:

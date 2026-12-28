@@ -50,15 +50,19 @@ class ServiceClient:
     ) -> tuple[int, dict]:
         return self._call("POST", path, payload, timeout=timeout)
 
+    def status_response(self) -> tuple[int, dict]:
+        """Return the HTTP status and body so callers can distinguish a rejected token."""
+        return self._call("GET", "/local/status")
+
     def status(self) -> dict:
-        status, body = self._call("GET", "/local/status")
+        status, body = self.status_response()
         if status != 200:
             raise ServiceUnavailable(f"status failed: HTTP {status}")
         return body
 
     def authenticates_installation(self, connector_id: str) -> bool:
         """Tell a rejected installation credential from a service failure."""
-        status, body = self._call("GET", "/local/status")
+        status, body = self.status_response()
         if status == 401:
             return False
         if status != 200 or body.get("instance_nonce") != self._discovery.instance_nonce:
@@ -117,7 +121,7 @@ class ServiceClient:
             if live is None or not self.same_instance(live) or live.port != self._discovery.port:
                 return 503, {}
             candidate = ServiceClient(live, token, timeout=self._timeout)
-            return candidate._call("GET", "/local/status")
+            return candidate.status_response()
         except (OSError, ValueError, ServiceUnavailable, HTTPException):
             # Keep the original authentication failure, including during a partial rotation.
             return 503, {}
