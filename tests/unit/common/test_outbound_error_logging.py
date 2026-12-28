@@ -212,6 +212,32 @@ def test_openai_embedder_status_error_log_drops_short_reason_echoed_in_input(cap
     assert "reason=" not in caplog.text
 
 
+def test_openai_embedder_status_error_log_drops_embedded_short_fragment(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "bad value: 123456",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["secret code 123456"])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "123456" not in caplog.text
+
+
 def test_openai_embedder_connection_error_logs_only_exception_type(caplog) -> None:
     embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
     exc = openai.APIConnectionError(
@@ -329,6 +355,31 @@ def test_api_reranker_http_status_log_drops_echoed_error_string_code(caplog) -> 
     assert "HTTP 400" in caplog.text
     assert "reason=invalid request" in caplog.text
     assert echo not in caplog.text
+
+
+def test_api_reranker_http_status_log_drops_echoed_chinese_fragment(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_request",
+                    "message": "invalid region: 朝阳区望京",
+                }
+            },
+        )
+
+    reranker = _reranker_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
+        pytest.raises(BackendError),
+    ):
+        reranker.rerank_texts("query", ["用户住在朝阳区望京SOHO附近"])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "朝阳区望京" not in caplog.text
 
 
 def test_api_reranker_http_status_without_json_logs_status_and_type(caplog) -> None:
