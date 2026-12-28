@@ -23,7 +23,7 @@ _ERROR_AUTH_VALUE_RE = re.compile(
     r"(?i)(\bauthorization\b['\"]?\s*[:=]\s*['\"]?)(?!(?:bearer|basic)\s+)[^'\",\s;&]+"
 )
 _ERROR_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|token|api[\s_-]?key|secret)\b['\"]?"
+    r"(?i)\b(password|passwd|pwd|token|api[\s_-]?key|secret)\b(?:\\?['\"])?"
     r"(?:\s+\w+){0,3}\s*[:=]\s*[^,;&]+"
 )
 _ERROR_CREDENTIAL_VALUE_RE = re.compile(
@@ -62,6 +62,7 @@ _PROVIDER_ECHO_CJK_RUN_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+"
 )
 _PROVIDER_ECHO_CJK_WINDOW = 4
+_PROVIDER_ECHO_SEPARATOR_RE = re.compile(r"[\s._-]+")
 
 
 def _normalized_error_fragment(value: str) -> str:
@@ -96,6 +97,12 @@ def _filter_echoed_reason(reason: str, request_texts: Iterable[str]) -> str:
     ]
     normalized_texts = [text for text in normalized_texts if text]
     if any(normalized_reason in text for text in normalized_texts):
+        return ""
+    compact_reason = _PROVIDER_ECHO_SEPARATOR_RE.sub("", normalized_reason)
+    if compact_reason and any(
+        compact_reason in _PROVIDER_ECHO_SEPARATOR_RE.sub("", text)
+        for text in normalized_texts
+    ):
         return ""
     if any(
         len(text) < _PROVIDER_ECHO_WINDOW and text in normalized_reason

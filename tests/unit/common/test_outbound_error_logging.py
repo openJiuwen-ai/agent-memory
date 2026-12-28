@@ -635,3 +635,33 @@ def test_openai_embedder_status_error_log_drops_quoted_credentials(caplog) -> No
     assert "reason=" not in caplog.text
     assert synthetic_key not in caplog.text
     assert synthetic_token not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_identifier_echo_with_other_separators(
+    caplog,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "invalid request",
+                    "type": "JohnSmith",
+                    "code": "alice_smith",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["Alice Smith and John Smith live at 7f3a9c56"])
+
+    assert "BadRequestError" in caplog.text
+    assert "HTTP 400" in caplog.text
+    assert "code=" not in caplog.text
+    assert "type=" not in caplog.text
+    assert "alice_smith" not in caplog.text
+    assert "JohnSmith" not in caplog.text
