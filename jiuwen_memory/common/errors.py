@@ -42,7 +42,8 @@ def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
 
 
 _PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_PROVIDER_ECHO_WINDOW = 4
+# 连续 8 字符以上才视为回显，避免普通英文短词误伤受控诊断；短文本与短原因按整串比较。
+_PROVIDER_ECHO_WINDOW = 8
 _PROVIDER_REASON_LIMIT = 120
 
 
@@ -53,19 +54,24 @@ def _normalized_error_fragment(value: str) -> str:
 def _echoes_request_text(reason: str, request_texts: Iterable[str]) -> bool:
     """原因摘要复述本次请求正文的整段或连续片段时不得写入日志。"""
     normalized_reason = _normalized_error_fragment(reason)
+    if not normalized_reason:
+        return False
+    normalized_texts = [
+        _normalized_error_fragment(text) for text in request_texts
+    ]
+    normalized_texts = [text for text in normalized_texts if text]
+    if len(normalized_reason) < _PROVIDER_ECHO_WINDOW:
+        return any(normalized_reason in text for text in normalized_texts)
     windows = {
         normalized_reason[index:index + _PROVIDER_ECHO_WINDOW]
         for index in range(len(normalized_reason) - _PROVIDER_ECHO_WINDOW + 1)
     }
     windows = {window for window in windows if window.strip()}
-    for text in request_texts:
-        normalized_text = _normalized_error_fragment(text)
-        if not normalized_text:
-            continue
-        if len(normalized_text) < _PROVIDER_ECHO_WINDOW:
-            if normalized_text in normalized_reason:
+    for text in normalized_texts:
+        if len(text) < _PROVIDER_ECHO_WINDOW:
+            if text in normalized_reason:
                 return True
-        elif any(window in normalized_text for window in windows):
+        elif any(window in text for window in windows):
             return True
     return False
 
