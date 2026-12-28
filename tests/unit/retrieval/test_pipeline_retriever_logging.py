@@ -70,6 +70,21 @@ def test_safe_error_redacts_authorization_values_without_known_scheme() -> None:
     assert "Authorization: <redacted>" in text
 
 
+def test_safe_error_redacts_quoted_structured_credentials() -> None:
+    text = safe_error_message(
+        RuntimeError(
+            'provider detail: {"api_key": "synthetic-key-value", '
+            '"password": "synthetic-password"} '
+            "headers={'token': 'opaque-token'}"
+        )
+    )
+
+    assert "synthetic-key-value" not in text
+    assert "synthetic-password" not in text
+    assert "opaque-token" not in text
+    assert "api_key=<redacted>" in text
+
+
 def test_format_channels_handles_auto_all_and_explicit_channels() -> None:
     assert _format_channels(None, auto_label="auto") == "auto"
     assert _format_channels([], auto_label="auto") == "all"
