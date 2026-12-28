@@ -35,7 +35,7 @@ from jiuwen_memory.common.errors import (
     BackendError,
     HealthCheckError,
     ValidationError,
-    safe_error_message,
+    safe_outbound_error,
 )
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.reranker.base import Reranker, RerankerProducer
@@ -176,7 +176,7 @@ class APIReranker(Reranker):
             logger.error(
                 "APIReranker(%s): rerank request failed — %s",
                 self._dialect,
-                safe_error_message(exc),
+                safe_outbound_error(exc, request_texts=(query, *docs)),
             )
             raise BackendError(f"rerank API call failed: {exc}") from exc
 

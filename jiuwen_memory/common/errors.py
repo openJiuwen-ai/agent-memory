@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 _ERROR_CREDENTIAL_RE = re.compile(r"//[^:/@\s]*:[^@\s]+@")
 _ERROR_AUTH_HEADER_RE = re.compile(
@@ -26,14 +27,103 @@ _ERROR_SECRET_RE = re.compile(
 )
 
 
-def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
-    """规范化并脱敏可进入日志或结构化错误的异常文本。"""
-    text = " ".join(str(exc).split())
+def _sanitize_error_text(text: str, *, limit: int) -> str:
+    text = " ".join(text.split())
     text = _ERROR_CREDENTIAL_RE.sub("//<redacted>:<redacted>@", text)
     text = _ERROR_AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}<redacted>", text)
     text = _ERROR_AUTH_VALUE_RE.sub(lambda match: f"{match.group(1)}<redacted>", text)
     text = _ERROR_SECRET_RE.sub(lambda match: f"{match.group(1)}=<redacted>", text)
     return text[:limit]
+
+
+def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
+    """规范化并脱敏可进入日志或结构化错误的异常文本。"""
+    return _sanitize_error_text(str(exc), limit=limit)
+
+
+_PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_PROVIDER_ECHO_WINDOW = 4
+_PROVIDER_REASON_LIMIT = 120
+
+
+def _normalized_error_fragment(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
+def _echoes_request_text(reason: str, request_texts: Iterable[str]) -> bool:
+    """原因摘要复述本次请求正文的整段或连续片段时不得写入日志。"""
+    normalized_reason = _normalized_error_fragment(reason)
+    windows = {
+        normalized_reason[index:index + _PROVIDER_ECHO_WINDOW]
+        for index in range(len(normalized_reason) - _PROVIDER_ECHO_WINDOW + 1)
+    }
+    windows = {window for window in windows if window.strip()}
+    for text in request_texts:
+        normalized_text = _normalized_error_fragment(text)
+        if not normalized_text:
+            continue
+        if len(normalized_text) < _PROVIDER_ECHO_WINDOW:
+            if normalized_text in normalized_reason:
+                return True
+        elif any(window in normalized_text for window in windows):
+            return True
+    return False
+
+
+def _provider_error_identifier(value: object) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    text = str(value)
+    return text if _PROVIDER_CODE_RE.fullmatch(text) else None
+
+
+def _provider_error_fields(payload: object) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        return {}
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return error
+    if isinstance(error, str) and "code" not in payload:
+        return {**payload, "code": error}
+    return payload
+
+
+def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()) -> str:
+    """压缩出站模型异常为可安全写入日志的受控诊断。
+
+    只保留异常类型、HTTP 状态码、经校验的错误码/类型与不复述本次请求正文的脱敏原因
+    摘要；无法解析或分类时退回异常类型（及状态码），不输出异常消息或响应原文。
+    """
+    type_name = type(exc).__name__
+    response = getattr(exc, "response", None)
+    status_code = getattr(exc, "status_code", None)
+    if type(status_code) is not int:
+        status_code = getattr(response, "status_code", None)
+    if type(status_code) is not int or not 100 <= status_code <= 599:
+        return type_name
+    payload = getattr(exc, "body", None)
+    if not isinstance(payload, dict) and response is not None:
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+    fields = _provider_error_fields(payload)
+    parts = [type_name, f"HTTP {status_code}"]
+    code = _provider_error_identifier(fields.get("code"))
+    error_type = _provider_error_identifier(fields.get("type"))
+    if code is not None:
+        parts.append(f"code={code}")
+    if error_type is not None:
+        parts.append(f"type={error_type}")
+    reason = fields.get("message")
+    if not isinstance(reason, str):
+        detail = fields.get("detail")
+        reason = detail if isinstance(detail, str) else None
+    if reason:
+        sanitized = _sanitize_error_text(reason, limit=_PROVIDER_REASON_LIMIT)
+        if sanitized and not _echoes_request_text(sanitized, request_texts):
+            parts.append(f"reason={sanitized}")
+    return " ".join(parts)
 
 
 class AgentMemoryError(Exception):

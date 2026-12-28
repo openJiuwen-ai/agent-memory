@@ -1,4 +1,4 @@
-"""出站模型调用错误日志保留脱敏后的 provider 原因。"""
+"""出站模型调用错误日志只保留脱敏后的受控供应商诊断。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,9 @@ pytestmark = pytest.mark.unit
 _EMBEDDER_LOGGER = "agent_memory.common.embedder.embedder_impl.openai_embedder"
 _RERANKER_LOGGER = "agent_memory.common.reranker.reranker_impl.api_reranker"
 
+_PRIVATE_INPUT = "private memory text 7f3a9c"
+_PRIVATE_DOCUMENT = "private document 7f3a9c"
+
 
 @pytest.fixture(autouse=True)
 def _capture_library_logs(caplog, monkeypatch):
@@ -31,34 +34,118 @@ def _capture_library_logs(caplog, monkeypatch):
         logger.removeHandler(caplog.handler)
 
 
-@pytest.mark.parametrize(
-    ("error_factory", "expected_label", "expected_reason"),
-    [
-        (
-            lambda request: openai.APIConnectionError(
-                message="provider unreachable: api_key=supersecret",
-                request=request,
-            ),
-            "connection error",
-            "provider unreachable",
-        ),
-        (
-            lambda request: openai.BadRequestError(
-                "Error code: 400 - Model does not exist. api_key=supersecret",
-                response=httpx.Response(400, request=request),
-                body=None,
-            ),
-            "API error",
-            "Error code: 400 - Model does not exist.",
-        ),
-    ],
-    ids=["connection", "api-status"],
-)
-def test_openai_embedder_error_log_keeps_redacted_provider_reason(
-    caplog, error_factory, expected_label: str, expected_reason: str
-) -> None:
+def _embedder_with_transport(handler) -> OpenAIEmbedder:
     embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
-    exc = error_factory(httpx.Request("POST", "https://provider.example/v1/embeddings"))
+    client = openai.OpenAI(
+        api_key="mock-key",
+        base_url="https://provider.example/v1",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    setattr(embedder, "_client", client)
+    setattr(embedder, "_client_fingerprint", ("mock-key", None, False, None))
+    return embedder
+
+
+def _reranker_with_transport(handler) -> APIReranker:
+    return APIReranker(
+        "rerank",
+        "https://provider.example/v1",
+        "secret",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+def test_openai_embedder_status_error_log_keeps_controlled_diagnostics(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert _PRIVATE_INPUT.encode() in request.content
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Model does not exist. api_key=supersecret",
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "OpenAIEmbedder: API error" in caplog.text
+    assert "BadRequestError" in caplog.text
+    assert "HTTP 400" in caplog.text
+    assert "code=model_not_found" in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "reason=Model does not exist." in caplog.text
+    assert "api_key=<redacted>" in caplog.text
+    assert "supersecret" not in caplog.text
+    assert _PRIVATE_INPUT not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_echoed_input(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": f"Invalid input: {_PRIVATE_INPUT}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "Invalid input" not in caplog.text
+    assert "7f3a9c" not in caplog.text
+    assert _PRIVATE_INPUT not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_partial_echo(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Rejected value memory text 7f3a9c",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "Rejected value" not in caplog.text
+    assert "7f3a9c" not in caplog.text
+
+
+def test_openai_embedder_connection_error_logs_only_exception_type(caplog) -> None:
+    embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
+    exc = openai.APIConnectionError(
+        message=f"provider unreachable: api_key=supersecret {_PRIVATE_INPUT}",
+        request=httpx.Request("POST", "https://provider.example/v1/embeddings"),
+    )
     mock_client = MagicMock()
     mock_client.embeddings.create = MagicMock(side_effect=exc)
     setattr(embedder, "_client", mock_client)
@@ -66,26 +153,119 @@ def test_openai_embedder_error_log_keeps_redacted_provider_reason(
 
     with (
         caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
-        pytest.raises(type(exc)) as error,
+        pytest.raises(openai.APIConnectionError) as error,
     ):
-        embedder.embed(["private input"])
+        embedder.embed([_PRIVATE_INPUT])
 
     assert error.value is exc
-    assert "OpenAIEmbedder:" in caplog.text
-    assert expected_label in caplog.text
-    assert expected_reason in caplog.text
-    assert "api_key=<redacted>" in caplog.text
+    assert "OpenAIEmbedder: connection error" in caplog.text
+    assert "APIConnectionError" in caplog.text
+    assert "provider unreachable" not in caplog.text
     assert "supersecret" not in caplog.text
-    assert "private input" not in caplog.text
+    assert _PRIVATE_INPUT not in caplog.text
+
+
+def test_openai_embedder_generic_api_error_logs_only_exception_type(caplog) -> None:
+    embedder = OpenAIEmbedder(api_key="mock-key", dimension=4)
+    exc = openai.APIError(
+        f"invalid model service response: {_PRIVATE_INPUT}",
+        httpx.Request("POST", "https://provider.example/v1/embeddings"),
+        body=None,
+    )
+    mock_client = MagicMock()
+    mock_client.embeddings.create = MagicMock(side_effect=exc)
+    setattr(embedder, "_client", mock_client)
+    setattr(embedder, "_client_fingerprint", ("mock-key", None, False, None))
+
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.APIError) as error,
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert error.value is exc
+    assert "OpenAIEmbedder: API error — APIError" in caplog.text
+    assert "invalid model service response" not in caplog.text
+    assert _PRIVATE_INPUT not in caplog.text
+
+
+def test_api_reranker_http_status_log_keeps_controlled_provider_reason(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert _PRIVATE_DOCUMENT.encode() in request.content
+        return httpx.Response(
+            429,
+            json={"error": {"code": "quota_exceeded", "message": "quota exceeded"}},
+        )
+
+    reranker = _reranker_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
+        pytest.raises(BackendError) as error,
+    ):
+        reranker.rerank_texts("query", [_PRIVATE_DOCUMENT])
+
+    assert error.value.__cause__ is not None
+    assert type(error.value.__cause__).__name__ == "HTTPStatusError"
+    assert "APIReranker(cohere): rerank request failed" in caplog.text
+    assert "HTTPStatusError" in caplog.text
+    assert "HTTP 429" in caplog.text
+    assert "code=quota_exceeded" in caplog.text
+    assert "reason=quota exceeded" in caplog.text
+    assert _PRIVATE_DOCUMENT not in caplog.text
+    assert "private document" not in caplog.text
+
+
+def test_api_reranker_http_status_log_drops_echoed_request_text(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "code": "InvalidParameter",
+                "message": f"invalid input: {_PRIVATE_DOCUMENT}",
+            },
+        )
+
+    reranker = _reranker_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
+        pytest.raises(BackendError),
+    ):
+        reranker.rerank_texts("query", [_PRIVATE_DOCUMENT])
+
+    assert "HTTPStatusError" in caplog.text
+    assert "HTTP 400" in caplog.text
+    assert "code=InvalidParameter" in caplog.text
+    assert "invalid input" not in caplog.text
+    assert "7f3a9c" not in caplog.text
+    assert _PRIVATE_DOCUMENT not in caplog.text
+
+
+def test_api_reranker_http_status_without_json_logs_status_and_type(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text=f"<html>{_PRIVATE_DOCUMENT}</html>")
+
+    reranker = _reranker_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
+        pytest.raises(BackendError),
+    ):
+        reranker.rerank_texts("query", [_PRIVATE_DOCUMENT])
+
+    assert "HTTPStatusError" in caplog.text
+    assert "HTTP 502" in caplog.text
+    assert "<html>" not in caplog.text
+    assert _PRIVATE_DOCUMENT not in caplog.text
 
 
 class _FailingClient:
     def post(self, url, headers=None, json=None):
         del url, headers, json
-        raise RuntimeError("provider rejected: quota exceeded; api_key=supersecret")
+        raise RuntimeError(
+            f"provider rejected: quota exceeded; api_key=supersecret {_PRIVATE_DOCUMENT}"
+        )
 
 
-def test_api_reranker_error_log_keeps_redacted_provider_reason(caplog) -> None:
+def test_api_reranker_unclassified_error_logs_only_exception_type(caplog) -> None:
     reranker = APIReranker(
         "rerank",
         "https://provider.example/v1",
@@ -97,9 +277,10 @@ def test_api_reranker_error_log_keeps_redacted_provider_reason(caplog) -> None:
         caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
         pytest.raises(BackendError),
     ):
-        reranker.rerank_texts("query", ["private document"])
+        reranker.rerank_texts("query", [_PRIVATE_DOCUMENT])
 
-    assert "APIReranker(cohere): rerank request failed" in caplog.text
-    assert "provider rejected: quota exceeded" in caplog.text
-    assert "api_key=<redacted>" in caplog.text
+    assert "APIReranker(cohere): rerank request failed — RuntimeError" in caplog.text
+    assert "provider rejected" not in caplog.text
+    assert "quota exceeded" not in caplog.text
     assert "supersecret" not in caplog.text
+    assert _PRIVATE_DOCUMENT not in caplog.text
