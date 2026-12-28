@@ -214,6 +214,10 @@ def test_dead_bridge_from_legacy_default_home_recovers(bridge_case, tmp_path, mo
         monkeypatch.setenv("HOME", str(tmp_path))
         legacy_home = tmp_path / ".jiuwen-memory"
     legacy_home.mkdir()
+    (legacy_home / "installs" / f"{old.host}-2222222222222222").mkdir(parents=True)
+    (legacy_home / "data").mkdir()
+    (legacy_home / "data" / "tokens.db").write_bytes(b"")
+    (legacy_home / "service.yaml").write_text("legacy\n", encoding="utf-8")
     old = replace(old, memory_home=str(legacy_home))
     _write_servers(path, current.host, old.mcp_server())
 
@@ -236,6 +240,30 @@ def test_live_install_in_legacy_default_home_is_preserved(bridge_case, tmp_path,
     old = replace(old, memory_home=str(legacy_home))
     _write_servers(path, current.host, old.mcp_server())
     before = path.read_bytes()
+
+    with pytest.raises(HostConfigConflict):
+        writer.merge(current)
+
+    assert path.read_bytes() == before
+
+
+def test_unresolvable_legacy_default_home_keeps_conflict(bridge_case, tmp_path, monkeypatch):
+    from jiuwen_memory.api import ValidationError
+    from jiuwen_memory_entry.local import home as local_home
+
+    current, old, writer, path = bridge_case
+    legacy_home = tmp_path / "legacy"
+    legacy_home.mkdir()
+    old = replace(old, memory_home=str(legacy_home))
+    _write_servers(path, current.host, old.mcp_server())
+    before = path.read_bytes()
+
+    def unavailable(env=None):
+        raise ValidationError(
+            "LOCALAPPDATA is unavailable; set JIUWEN_MEMORY_HOME to a data directory"
+        )
+
+    monkeypatch.setattr(local_home, "default_home", unavailable)
 
     with pytest.raises(HostConfigConflict):
         writer.merge(current)

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from jiuwen_memory.api import ValidationError
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot
 
 NATIVE_HOST_HOMES = {
@@ -207,7 +208,7 @@ class HostInstall:
                 return install_id
             except OSError:
                 return ""
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, ValidationError):
             return ""
 
     def legacy_mcp_without_home(self, entry: object) -> bool:

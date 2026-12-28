@@ -66,6 +66,9 @@ Swarm Worker 改用专属托管 Home 后，旧默认 Local home 留下的 Agent 
 新旧目录的安装。重连时仅对指向平台旧默认 Local home（Windows `%LOCALAPPDATA%\jiuwen-memory`，
 其他平台 `~/.jiuwen-memory`）且该目录下 `installs/<旧 ID>` 也不存在的标准配置执行上述恢复，
 清理指向死安装的 MCP、hook 与 Skill 归属；旧默认目录中仍有该安装或其他服务目录继续受保护。
+判据只检查旧默认 home 下同 ID 的安装目录，不要求旧默认 home 为空：其他安装目录、`data/tokens.db`
+与 `service.yaml` 等残留不影响恢复；同 ID 安装目录仍在则可能仍是活安装，保持冲突交由用户确认，
+不把旧库是否作废作为推断依据。默认目录无法解析时同样按不恢复处理。
 
 #### 未记录服务目录的旧版配置迁移
 
