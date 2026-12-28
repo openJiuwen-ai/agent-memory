@@ -150,8 +150,9 @@ DomainStore 读取」对 CloudEngine 已确立的范式），且会复制 Domain
 2. **CloudEngine delete/sweep 共性遗留**：CloudEngine `delete`（非 SUPERSEDE 的 transition
    分支）/ `sweep` 也直调 lifecycle 未绕过，本次只修 AgentEngine。CloudEngine 共性问题
    在此记录为跨 engine follow-up。
-3. **MiddleToLongJob `_list_working_units` 裸 KV**：AgentEngine 无 middle 路径不影响；
-   InMemoryEngine/CloudEngine 文档模式下受影响，本次不修。
+3. **MiddleToLongJob 候选读取**（已修复）：InMemoryEngine 和 CloudEngine 在文档模式下
+   通过写入绑定的数据面读取中期原文，见 [F06 决策 3](F06-middle-term-memory.md)。
+   AgentEngine 仍无 middle 写入路径。
 4. **非文档模式 lifecycle 未变**：非文档模式（KV 即真源）维持 `lifecycle.supersede/transition`
    直调——KV 持有 MemoryUnit，lifecycle 数据源与真源一致，无断点。本次绕过仅文档模式触发。
 

@@ -23,7 +23,7 @@ mem1.0 的中期记忆用独立线程跑 `_middle_memory_loop`：定期把"对�
 
 mem2.0 把这件事拆回控制层标准范式：
 
-- **Engine 只编排**：write 路径只做"原文落 KV + 建索引 + 提交一个 Job"，后台业务逻辑全在 Job 里。
+- **Engine 只编排**：write 路径只做"IndexBuilder 交付原文和索引，再提交 Job"，后台业务逻辑全在 Job 里。
 - **Scheduler 只调度**：周期触发与串行执行由 `AsyncTimerScheduler` 承担，Engine 不自起 `asyncio.Task`。
 - **Job 封装"做什么 + 怎么找数据 + 怎么调 evolver + 怎么后处理"**：`MiddleToLongJob` 内完成 list 候选 → 连续性检测切批 → 调 `evolver.evolve(batch, EXTRACT)` → 归档原文。
 - **非破坏式归档**：原文走 `lifecycle.transition(ARCHIVED)` + `index.remove(units)`，可审计可恢复。
@@ -64,7 +64,7 @@ mem2.0 把这件事拆回控制层标准范式：
 
 `jiuwen_memory/control/jobs_impl/middle_to_long_job.py` 注册到 `JobType.MIDDLE_TO_LONG`。`run()` 流程：
 
-1. **list 候选**：`kv.scan(scope, MEMORY_KEY_PREFIX)` → 反序列化 → 过滤 `tier=WORKING + lifecycle=ACTIVE + system_metadata["middle"]="true"` → 按 `t_ingest` 升序取最老 max_fetch 条（默认 100）。
+1. **list 候选**：从写入绑定的 `IndexBuilder.read_domain_store()` 取得数据面。文档模式走 `DomainStore.list(scope, ...)`，其余沿用 `list_units(kv, scope, ...)`。两路共用过滤条件 `tier=WORKING + lifecycle=ACTIVE + system_metadata["middle"]="true"` → 按 `t_ingest` 升序取最老 max_fetch 条（默认 100）。
 2. **空候选退出**：返回 `is_done="true"`，Scheduler 的 `_merge_info` 标记 parent entry `is_done`，下次 tick 跳过；entries 全 `is_done` 时 Timer 协程退出。
 3. **连续性检测切批**：LLM 判相邻候选是否语义连续（3 次重试，失败默认连续），连续且当前批未达 `batch_size` 则留在当前批，否则切批。首条直接入首批。
 4. **批执行**：`concurrency<=1` 串行；`>1` 用 `asyncio.Semaphore` 限流 + `asyncio.gather(return_exceptions=True)` 并发，每批调 `evolver.evolve(batch, EXTRACT)`。失败批次隔离（不收集 unit），原文保留 ACTIVE+WORKING 下轮重试。
@@ -72,6 +72,8 @@ mem2.0 把这件事拆回控制层标准范式：
 
 **关键权衡**：
 
+- 文档模式的原文位于 Markdown 和影子索引。直接查 KV 会把有待处理原文的作用域误报为完成。沿用运行时注入的 IndexBuilder，避免任务另选默认数据面或拼接两套结果。文档列表为空也不再查 KV。生命周期管理器应与写入数据面同源。
+- `tests/unit/control/test_middle_document.py` 覆盖派生与归档、作用域隔离、旧 KV 记录和失败重试。AgentEngine 没有中期写入路径。
 - middle 标记过滤：Engine.write 给 middle 路径的 unit 同时打 `tier=WORKING` 和 `system_metadata["middle"]="true"`。若系统其他路径也写 WORKING+ACTIVE 单元（人工 import 等），只按 tier+lifecycle 过滤会误扫；加 `system_metadata.get("middle")=="true"` 显式过滤，精确锁定本 Job 的候选。
 - 连续性检测 JSON 解析 fallback：小模型可能返回单引号、无引号 key 或带 Markdown 包装的伪 JSON，`json.loads` 失败时用正则 `\b(true|false)\b` 提取首个 true/false。
 - 非破坏式归档而非物理删除：与 mem1.0 的 `_batch_delete_middle_messages` 对应，本方案改为 ARCHIVED + index.remove——召回侧移除但治理侧可审计、可恢复。
@@ -80,15 +82,15 @@ mem2.0 把这件事拆回控制层标准范式：
 
 `infer=true` 下按 `middle` 二级分流。`middle=true` 触发中期缓冲子路径 `_write_middle_path`：
 
-1. 给 unit 打 `tier=WORKING` + `system_metadata["middle"]="true"` 标记。
-2. `kv.insert` 落 `/memory/{id}`（与建索引记忆同前缀，被 `_list_working_units` 扫到）+ `index_builder.build(units)`（原文立即可检索）。
-3. `job_factory.get_job(JobType.MIDDLE_TO_LONG, scope=scope, evolver=evolver, index=index_builder, **interval_kw)` 取实例 + `scheduler.submit(job, channel=Channel.BACKGROUND)`。其中 `interval_kw` 由 write 入参 `system_metadata["middle_interval"]` 经 :func:`parse_middle_interval`（`engine_impl/middle_support.py`，两个 Engine 共用）解析后透传：非法值（非数字 / 0 / 负数）在落盘前抛 `ValidationError`；缺省 `None` 由 `MiddleToLongJobSpec.interval` 装配期默认 50 兜底——与 `evolver=` / `index=` 运行时注入入参模式一致（E-06 收口后该二者为必传注入，见 [`F08`](F08-engine-job-builder-alignment.md)）。
+1. 通过 `job_factory.get_job` 传入当前 scope、evolver、index 和解析后的 interval，先执行 `scheduler.validate(job)`。调用未指定周期时使用 Spec 默认值。
+2. 给原文写入 `tier=WORKING` 和 `system_metadata["middle"]="true"`，由 `index_builder.build(units)` 交付到 KV 或文档存储。
+3. 调用 `scheduler.submit(job, channel=Channel.BACKGROUND)`。InProcessScheduler 立即执行一次，AsyncTimerScheduler 按周期触发。
 
 `CloudEngine._write_middle_path` 多 profile 适配：按 `message_type` 选 binding，每个 profile 有自己的 evolver/index。E-06 收口（[`F08`](F08-engine-job-builder-alignment.md)）后 Spec 装配期**不再固化** default evolver/index——若 Job 自行解析默认实例，原文用 `chat_index` 建索引但归档时调 `default_index.remove`，原文索引不会被正确清理。故此处通过 `JobFactory.get_job` 的**运行时注入入参** `evolver=` / `index=` 传 binding 的组件——`MiddleToLongJobSpec.with_scope` 从 `kwargs` 弹出 `evolver` / `index`（运行时注入优先，Spec 字段仅作手工装配兜底），缺失注入时 `with_scope` 直接抛 `ValidationError`，保证 Job 内部的 evolver/index 与原文落盘时一致。
 
 **关键权衡**：
 
-- middle 是 infer=true 的二级开关：middle 路径要原文立即可检索（落 /memory/ + 建索引），与 infer=true 同步抽取语义冲突（infer 原文不建索引、走 /messages/）。故 middle=true 必须在 infer=true 下生效，且走自己的子分支。
+- middle 是 infer=true 的二级开关：middle 路径要原文立即可检索（由 IndexBuilder 交付），与 infer=true 同步抽取语义冲突（infer 原文不建索引、走 /messages/）。故 middle=true 必须在 infer=true 下生效，且走自己的子分支。
 - `middle_interval` 是 MiddleToLongJob 的运行时参数，落在 `MiddleToLongJobSpec.interval`（装配期默认 50，与 `max_fetch`/`batch_size`/`concurrency` 同级）。Engine.write 不持有 interval——从入参 `system_metadata["middle_interval"]` 透传到 `factory.get_job(interval=...)`，缺省由 Spec 默认兜底。调用级开关（middle / middle_interval）在 write 入口从 raw_meta pop，不落盘到 unit.system_metadata。详见决策 4 第 3 步。
 - JobFactory 可选注入：config 声明了 `job_factory` 命名空间具名实例则注入，None 时 evolve/middle 路径报错（向后兼容——纯默认配置不走演进）。
 
@@ -155,7 +157,7 @@ write 调用时经 `system_metadata` 传入，是"本次 write 如何处理"的�
 | system_metadata key | 取值 | 作用 | 透传目标 |
 |---|---|---|---|
 | `infer` | `"true"` | 同步抽取开关——write 时立即调 `evolver.evolve(EXTRACT)` 走完整派生链路 | engine 内部判定路径分流（见 [F02-write-infer-extract](../api/F02-write-infer-extract.md)） |
-| `middle` | `"true"` | 中期缓冲二级开关——仅在 `infer=true` 下生效；走 `_write_middle_path` 子路径（原文落 `/memory/` + 建索引 + tier=WORKING + 提交 MiddleToLongJob）。**会主动写回 `unit.system_metadata["middle"]="true"`**——`MiddleToLongJob._list_working_units` 据此过滤候选 | engine 内部 + 写回 unit.system_metadata 作候选标记 |
+| `middle` | `"true"` | 中期缓冲二级开关——仅在 `infer=true` 下生效；走 `_write_middle_path` 子路径（IndexBuilder 交付 WORKING 原文 + 提交 MiddleToLongJob）。**会主动写回 `unit.system_metadata["middle"]="true"`**——`MiddleToLongJob._list_working_units` 据此过滤候选 | engine 内部 + 写回 unit.system_metadata 作候选标记 |
 | `middle_interval` | `"30"` 等（必须可解析为正整数） | MiddleToLongJob 的运行时周期（覆盖 Spec 装配期默认）。**约束一**：非法值（非数字 / 0 / 负数）在 write 入口抛 `ValidationError`（`parse_middle_interval`），落盘前 fail fast。**约束二**：最终 interval（显式值或 Spec 默认）须 >= scheduler 的 `tick_interval`——`_write_middle_path` 构造 Job 后、落盘前经 `Scheduler.validate` 校验，不满足则 write 抛 `ValueError` 且原文不落盘（无残留） | engine 透传到 `factory.get_job(interval=...)` |
 | `procedural` | `"true"` | 程序性记忆路径开关（与 infer/middle 互斥的第三条分流） | engine 内部判定路径分流 |
 
@@ -207,7 +209,7 @@ await engine.write(
 |---|---|---|---|---|---|
 | `None`（未配 `lock` 段） | 不取锁 | 直接走 `_run_inner`——list → split → evolve → archive 全跑 | `created_ids` / `is_done` 等原 `_run_inner` 返回字段 | 候选被处理 + 原文 ARCHIVED | `is_done=true` 时停止下一轮触发 |
 | 注入 LockProvider | **取锁成功** | guard 围栏进入 `_run_inner`，看门狗自动续期跑完临界区 | 同上原 `_run_inner` 返回字段 | 候选被处理 + 原文 ARCHIVED | 同上 |
-| 注入 LockProvider | **取锁失败**（`LockTimeoutError`） | 不进入 `_run_inner`——直接返回 | `{"skipped_due_to_lock": "true"}` | **不处理候选、不调 evolver / lifecycle / index** | **不标 `is_done`**——下个 tick 继续重试，候选仍在 KV 不会丢失 |
+| 注入 LockProvider | **取锁失败**（`LockTimeoutError`） | 不进入 `_run_inner`——直接返回 | `{"skipped_due_to_lock": "true"}` | **不处理候选、不调 evolver / lifecycle / index** | **不标 `is_done`**——下个 tick 继续重试，候选仍在原存储中不会丢失 |
 | 注入 LockProvider | **guard 入口 `handle.lost` 已置位**（续期失败、持有权已失效） | 同上——不进入 `_run_inner`，记 warning 后返回 | `{"skipped_due_to_lock": "true"}` | 同上不处理 | 同上下个 tick 重试 |
 | 注入 LockProvider | **临界区中途 lost**（续期失败但已进 `_run_inner`） | 不主动中断临界区——持有者继续跑完，但 release 时 CAS 不符是安全空操作 | `_run_inner` 原返回字段 | 候选被处理 + 原文 ARCHIVED（无锁跑完） | 同上——偶发双持由第二道防线兜底 |
 
@@ -221,7 +223,7 @@ await engine.write(
 
 #### 9.4 候选不会丢失
 
-被 skip 的 Job 不动 KV——原文仍是 `tier=WORKING + lifecycle=ACTIVE + system_metadata.middle="true"`，下个 tick 仍会被 `_list_working_units` 扫到。多实例部署下，只要有一实例的 Job 能取到锁，候选最终都会被处理。**取锁路径上候选不会丢失**——所有实例持续取锁失败意味着锁后端故障，是运维问题不是设计问题。另一类历史风险「Job 从未注册成功（如 `interval < tick_interval` 被 submit 拒绝，但原文已落盘成孤儿候选）」已通过 `Scheduler.validate` 落盘前校验关闭：write 在落盘前 fail fast，报错与副作用不再共存。
+被 skip 的 Job 不动原文——原文仍是 `tier=WORKING + lifecycle=ACTIVE + system_metadata.middle="true"`，下个 tick 仍会被 `_list_working_units` 扫到。多实例部署下，只要有一实例的 Job 能取到锁，候选最终都会被处理。**取锁路径上候选不会丢失**——所有实例持续取锁失败意味着锁后端故障，是运维问题不是设计问题。另一类历史风险「Job 从未注册成功（如 `interval < tick_interval` 被 submit 拒绝，但原文已落盘成孤儿候选）」已通过 `Scheduler.validate` 落盘前校验关闭：write 在落盘前 fail fast，报错与副作用不再共存。
 
 #### 9.5 `wait_timeout_ms=0` 的取舍
 
@@ -382,7 +384,7 @@ job_factory:
 
 3. **连续性检测是串行依赖**：`_check_continuity` 必须串行（前一条结果影响下一条是否切批），无法 gather 并发。max_fetch=100 时最坏 99 次 LLM 调用串行——耗时与 LLM 单次延迟线性相关。若成瓶颈，可改"分块预切批 + 块内并发检测"两阶段。
 
-4. **`_list_working_units` 全扫**：`kv.scan(scope, MEMORY_KEY_PREFIX)` 反序列化全部 /memory/ 记录再过滤。scope 内记忆量大时（>10k）开销显著。当前中期场景量级远小于此，可忽略。若成瓶颈，可维护 WORKING+middle 的独立索引前缀。
+4. **`_list_working_units` 全扫**：KV 和文档模式都先在当前 scope 取最多 1,000,000 条记录，再按标记、层级和状态过滤、排序并截断。`max_fetch` 限制单次处理量，不能限制扫描开销。
 
 5. **`CloudEngine._write_middle_path` 通过 `get_job` 运行时覆盖入参注入 binding 的 evolver/index**：`MiddleToLongJobSpec.with_scope` 从 `kwargs` 弹出 `evolver` / `index` 覆盖 Spec 装配期固化的默认值，再传给 `MiddleToLongJob.__init__`。这是替代"`job._evolver = evolver` 直接赋值"的合规方案——不破坏 Job 字段封装，覆盖逻辑收敛在 Spec 层。`InMemoryEngine._write_middle_path` 同样通过该机制注入。
 
