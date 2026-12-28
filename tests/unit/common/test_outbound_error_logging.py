@@ -81,8 +81,9 @@ def test_openai_embedder_status_error_log_keeps_controlled_diagnostics(caplog) -
     assert "HTTP 400" in caplog.text
     assert "code=model_not_found" in caplog.text
     assert "type=invalid_request_error" in caplog.text
-    assert "reason=Model does not exist." in caplog.text
-    assert "api_key=<redacted>" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "Model does not exist" not in caplog.text
+    assert "api_key" not in caplog.text
     assert "supersecret" not in caplog.text
     assert _PRIVATE_INPUT not in caplog.text
 
@@ -132,7 +133,8 @@ def test_openai_embedder_status_error_log_drops_echoed_error_code_and_type(caplo
 
     assert "BadRequestError" in caplog.text
     assert "HTTP 400" in caplog.text
-    assert "reason=invalid request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "invalid request" not in caplog.text
     assert echo not in caplog.text
 
 
@@ -185,7 +187,8 @@ def test_openai_embedder_status_error_log_keeps_diagnostics_for_ordinary_prose(c
     assert "HTTP 400" in caplog.text
     assert "code=invalid_request" in caplog.text
     assert "type=invalid_request_error" in caplog.text
-    assert "reason=Invalid input" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "Invalid input" not in caplog.text
 
 
 def test_openai_embedder_status_error_log_drops_short_reason_echoed_in_input(caplog) -> None:
@@ -234,7 +237,8 @@ def test_openai_embedder_status_error_log_drops_embedded_short_fragment(caplog) 
 
     assert "HTTP 400" in caplog.text
     assert "code=invalid_request" in caplog.text
-    assert "reason=bad value: <redacted>" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "bad value" not in caplog.text
     assert "123456" not in caplog.text
 
 
@@ -284,7 +288,8 @@ def test_openai_embedder_status_error_log_drops_embedded_short_token(caplog) -> 
         embedder.embed(["notes about alice and others"])
 
     assert "HTTP 400" in caplog.text
-    assert "reason=rejected <redacted>" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "rejected" not in caplog.text
     assert "alice" not in caplog.text
 
 
@@ -313,7 +318,8 @@ def test_openai_embedder_status_error_log_masks_shared_token_and_keeps_diagnosti
     assert "HTTP 400" in caplog.text
     assert "code=invalid_request" in caplog.text
     assert "type=invalid_request_error" in caplog.text
-    assert "reason=<redacted> input" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "Invalid input" not in caplog.text
 
 
 def test_openai_embedder_status_error_log_redacts_bare_api_key_in_provider_reason(
@@ -342,7 +348,8 @@ def test_openai_embedder_status_error_log_redacts_bare_api_key_in_provider_reaso
 
     assert "HTTP 401" in caplog.text
     assert "code=invalid_api_key" in caplog.text
-    assert "reason=" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "Incorrect API key" not in caplog.text
     assert leaked not in caplog.text
     assert "sk-proj" not in caplog.text
 
@@ -371,7 +378,8 @@ def test_openai_embedder_status_error_log_drops_credential_shaped_error_code(cap
 
     assert "HTTP 400" in caplog.text
     assert "type=invalid_request_error" in caplog.text
-    assert "reason=invalid request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "invalid request" not in caplog.text
     assert "code=" not in caplog.text
     assert leaked not in caplog.text
     assert "sk-proj" not in caplog.text
@@ -426,7 +434,7 @@ def test_openai_embedder_generic_api_error_logs_only_exception_type(caplog) -> N
     assert _PRIVATE_INPUT not in caplog.text
 
 
-def test_api_reranker_http_status_log_keeps_controlled_provider_reason(caplog) -> None:
+def test_api_reranker_http_status_log_keeps_controlled_diagnostics(caplog) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         assert _PRIVATE_DOCUMENT.encode() in request.content
         return httpx.Response(
@@ -447,7 +455,8 @@ def test_api_reranker_http_status_log_keeps_controlled_provider_reason(caplog) -
     assert "HTTPStatusError" in caplog.text
     assert "HTTP 429" in caplog.text
     assert "code=quota_exceeded" in caplog.text
-    assert "reason=quota exceeded" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "quota exceeded" not in caplog.text
     assert _PRIVATE_DOCUMENT not in caplog.text
     assert "private document" not in caplog.text
 
@@ -492,7 +501,8 @@ def test_api_reranker_http_status_log_drops_echoed_error_string_code(caplog) -> 
 
     assert "HTTPStatusError" in caplog.text
     assert "HTTP 400" in caplog.text
-    assert "reason=invalid request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "invalid request" not in caplog.text
     assert echo not in caplog.text
 
 
@@ -566,3 +576,62 @@ def test_api_reranker_unclassified_error_logs_only_exception_type(caplog) -> Non
     assert "quota exceeded" not in caplog.text
     assert "supersecret" not in caplog.text
     assert _PRIVATE_DOCUMENT not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_short_cjk_echo(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "invalid request for 张伟明",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["联系人张伟明住在北京市朝阳区望京附近"])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert "张伟明" not in caplog.text
+
+
+def test_openai_embedder_status_error_log_drops_quoted_credentials(caplog) -> None:
+    synthetic_key = "synthetic-value-without-known-prefix"
+    synthetic_token = "opaque-token-5678"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": (
+                        f'{{"api_key": "{synthetic_key}", '
+                        f'"token": "{synthetic_token}"}}'
+                    ),
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "HTTP 400" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "reason=" not in caplog.text
+    assert synthetic_key not in caplog.text
+    assert synthetic_token not in caplog.text

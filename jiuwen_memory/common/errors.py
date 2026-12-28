@@ -23,7 +23,7 @@ _ERROR_AUTH_VALUE_RE = re.compile(
     r"(?i)(\bauthorization\b['\"]?\s*[:=]\s*['\"]?)(?!(?:bearer|basic)\s+)[^'\",\s;&]+"
 )
 _ERROR_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|token|api[\s_-]?key|secret)\b"
+    r"(?i)\b(password|passwd|pwd|token|api[\s_-]?key|secret)\b['\"]?"
     r"(?:\s+\w+){0,3}\s*[:=]\s*[^,;&]+"
 )
 _ERROR_CREDENTIAL_VALUE_RE = re.compile(
@@ -62,7 +62,6 @@ _PROVIDER_ECHO_CJK_RUN_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+"
 )
 _PROVIDER_ECHO_CJK_WINDOW = 4
-_PROVIDER_REASON_LIMIT = 120
 
 
 def _normalized_error_fragment(value: str) -> str:
@@ -148,8 +147,8 @@ def _provider_error_fields(payload: object) -> dict[str, object]:
 def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()) -> str:
     """压缩出站模型异常为可安全写入日志的受控诊断。
 
-    只保留异常类型、HTTP 状态码、经校验的错误码/类型与不复述本次请求正文的脱敏原因
-    摘要；无法解析或分类时退回异常类型（及状态码），不输出异常消息或响应原文。
+    只保留异常类型、HTTP 状态码与经校验的错误码/类型；无法解析或分类时退回异常类型
+    （及状态码），不输出异常消息、响应自由文本或响应原文。
     """
     type_name = type(exc).__name__
     response = getattr(exc, "response", None)
@@ -173,15 +172,6 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
         parts.append(f"code={code}")
     if error_type is not None:
         parts.append(f"type={error_type}")
-    reason = fields.get("message")
-    if not isinstance(reason, str):
-        detail = fields.get("detail")
-        reason = detail if isinstance(detail, str) else None
-    if reason:
-        sanitized = _sanitize_error_text(reason, limit=_PROVIDER_REASON_LIMIT)
-        filtered = _filter_echoed_reason(sanitized, request_texts)
-        if filtered:
-            parts.append(f"reason={filtered}")
     return " ".join(parts)
 
 
