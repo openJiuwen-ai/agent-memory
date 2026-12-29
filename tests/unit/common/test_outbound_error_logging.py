@@ -10,7 +10,7 @@ import openai
 import pytest
 
 from jiuwen_memory.common.embedder.embedder_impl.openai_embedder import OpenAIEmbedder
-from jiuwen_memory.common.errors import BackendError
+from jiuwen_memory.common.errors import BackendError, safe_outbound_error
 from jiuwen_memory.common.reranker.reranker_impl.api_reranker import APIReranker
 
 pytestmark = pytest.mark.unit
@@ -55,6 +55,12 @@ def _reranker_with_transport(handler) -> APIReranker:
     )
 
 
+def _http_status_error(status_code: int, payload: object | None) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://provider.example/v1/embeddings")
+    response = httpx.Response(status_code, json=payload, request=request)
+    return httpx.HTTPStatusError("provider error", request=request, response=response)
+
+
 def test_openai_embedder_status_error_log_keeps_controlled_diagnostics(caplog) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         assert _PRIVATE_INPUT.encode() in request.content
@@ -79,6 +85,7 @@ def test_openai_embedder_status_error_log_keeps_controlled_diagnostics(caplog) -
     assert "OpenAIEmbedder: API error" in caplog.text
     assert "BadRequestError" in caplog.text
     assert "HTTP 400" in caplog.text
+    assert "diagnosis=model_not_found" in caplog.text
     assert "code=model_not_found" in caplog.text
     assert "type=invalid_request_error" in caplog.text
     assert "reason=" not in caplog.text
@@ -109,6 +116,7 @@ def test_openai_embedder_status_error_log_drops_echoed_input(caplog) -> None:
         embedder.embed([_PRIVATE_INPUT])
 
     assert "HTTP 400" in caplog.text
+    assert "diagnosis=invalid_request" in caplog.text
     assert "code=invalid_request" in caplog.text
     assert "Invalid input" not in caplog.text
     assert "7f3a9c" not in caplog.text
@@ -347,6 +355,7 @@ def test_openai_embedder_status_error_log_redacts_bare_api_key_in_provider_reaso
         embedder.embed([_PRIVATE_INPUT])
 
     assert "HTTP 401" in caplog.text
+    assert "diagnosis=auth_failed" in caplog.text
     assert "code=invalid_api_key" in caplog.text
     assert "reason=" not in caplog.text
     assert "Incorrect API key" not in caplog.text
@@ -454,6 +463,7 @@ def test_api_reranker_http_status_log_keeps_controlled_diagnostics(caplog) -> No
     assert "APIReranker(cohere): rerank request failed" in caplog.text
     assert "HTTPStatusError" in caplog.text
     assert "HTTP 429" in caplog.text
+    assert "diagnosis=quota_exceeded" in caplog.text
     assert "code=quota_exceeded" in caplog.text
     assert "reason=" not in caplog.text
     assert "quota exceeded" not in caplog.text
@@ -544,6 +554,7 @@ def test_api_reranker_http_status_without_json_logs_status_and_type(caplog) -> N
 
     assert "HTTPStatusError" in caplog.text
     assert "HTTP 502" in caplog.text
+    assert "diagnosis=upstream_error" in caplog.text
     assert "<html>" not in caplog.text
     assert _PRIVATE_DOCUMENT not in caplog.text
 
@@ -665,3 +676,155 @@ def test_openai_embedder_status_error_log_drops_identifier_echo_with_other_separ
     assert "type=" not in caplog.text
     assert "alice_smith" not in caplog.text
     assert "JohnSmith" not in caplog.text
+
+
+def test_openai_embedder_generic_code_keeps_model_not_found_diagnosis(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Model does not exist. Please check the model name.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "diagnosis=model_not_found" in caplog.text
+    assert "code=invalid_request" in caplog.text
+    assert "Model does not exist" not in caplog.text
+    assert _PRIVATE_INPUT not in caplog.text
+
+
+def test_openai_embedder_generic_code_distinguishes_invalid_input_diagnosis(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": f"Invalid input: {_PRIVATE_INPUT}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "diagnosis=invalid_request" in caplog.text
+    assert "Invalid input" not in caplog.text
+    assert "7f3a9c" not in caplog.text
+
+
+def test_openai_embedder_message_only_error_keeps_model_not_found_diagnosis(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "Model does not exist."}})
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed([_PRIVATE_INPUT])
+
+    assert "diagnosis=model_not_found" in caplog.text
+    assert "Model does not exist" not in caplog.text
+    assert "code=" not in caplog.text
+    assert "type=" not in caplog.text
+
+
+def test_openai_embedder_short_request_keeps_model_not_found_diagnosis(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Model does not exist.",
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            },
+        )
+
+    embedder = _embedder_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_EMBEDDER_LOGGER),
+        pytest.raises(openai.BadRequestError),
+    ):
+        embedder.embed(["model"])
+
+    assert "diagnosis=model_not_found" in caplog.text
+    assert "code=model_not_found" not in caplog.text
+    assert "type=invalid_request_error" in caplog.text
+    assert "Model does not exist" not in caplog.text
+
+
+def test_api_reranker_message_only_quota_error_keeps_quota_diagnosis(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "You exceeded your current quota, please check your billing."
+                }
+            },
+        )
+
+    reranker = _reranker_with_transport(respond)
+    with (
+        caplog.at_level("ERROR", logger=_RERANKER_LOGGER),
+        pytest.raises(BackendError),
+    ):
+        reranker.rerank_texts("query", [_PRIVATE_DOCUMENT])
+
+    assert "diagnosis=quota_exceeded" in caplog.text
+    assert "HTTP 429" in caplog.text
+    assert "exceeded your current quota" not in caplog.text
+    assert _PRIVATE_DOCUMENT not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "expected"),
+    [
+        (400, None, "invalid_request"),
+        (401, None, "auth_failed"),
+        (403, {"error": {"message": "forbidden"}}, "auth_failed"),
+        (404, {"error": {"message": "unrecognized failure"}}, "unknown"),
+        (429, {"error": {"message": "Too many requests"}}, "rate_limited"),
+        (429, {"error": {"message": "You exceeded your current quota"}}, "quota_exceeded"),
+        (500, {"error": {"message": "Internal server error"}}, "upstream_error"),
+        (502, None, "upstream_error"),
+        (
+            401,
+            {"error": {"code": "invalid_api_key", "message": "Incorrect API key"}},
+            "auth_failed",
+        ),
+        (
+            400,
+            {"error": {"code": "invalid_request", "message": "Invalid input"}},
+            "invalid_request",
+        ),
+    ],
+)
+def test_safe_outbound_error_maps_status_and_payload_to_controlled_diagnosis(
+    status_code: int, payload: object | None, expected: str
+) -> None:
+    error = _http_status_error(status_code, payload)
+
+    text = safe_outbound_error(error, request_texts=("hello",))
+
+    assert f"diagnosis={expected}" in text
+    assert f"HTTP {status_code}" in text

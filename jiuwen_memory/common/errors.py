@@ -151,11 +151,71 @@ def _provider_error_fields(payload: object) -> dict[str, object]:
     return payload
 
 
+# 诊断类别只输出固定枚举；供应商自由文本只参与分类，不复制到日志。
+_OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "model_not_found",
+        (
+            "model not found",
+            "model does not exist",
+            "model not exist",
+            "no such model",
+            "unknown model",
+            "invalid model",
+        ),
+    ),
+    (
+        "quota_exceeded",
+        (
+            "quota exceeded",
+            "exceeded your current quota",
+            "insufficient quota",
+            "insufficient balance",
+            "balance insufficient",
+        ),
+    ),
+    (
+        "rate_limited",
+        (
+            "rate limit",
+            "rate limited",
+            "too many requests",
+        ),
+    ),
+    (
+        "auth_failed",
+        (
+            "invalid api key",
+            "incorrect api key",
+            "api key invalid",
+            "authentication failed",
+            "authentication error",
+            "invalid authentication",
+            "unauthorized",
+        ),
+    ),
+)
+_OUTBOUND_INVALID_REQUEST_PHRASES = (
+    "invalid request",
+    "invalid input",
+    "invalid parameter",
+    "invalid argument",
+    "bad request",
+)
+_OUTBOUND_STATUS_DIAGNOSIS = {
+    400: "invalid_request",
+    401: "auth_failed",
+    403: "auth_failed",
+    422: "invalid_request",
+    429: "rate_limited",
+}
+
+
 def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()) -> str:
     """压缩出站模型异常为可安全写入日志的受控诊断。
 
-    只保留异常类型、HTTP 状态码与经校验的错误码/类型；无法解析或分类时退回异常类型
-    （及状态码），不输出异常消息、响应自由文本或响应原文。
+    输出异常类型、HTTP 状态码与固定枚举的诊断类别；响应中的 code/type/message/detail
+    只用于选择诊断类别，绝不复制到输出。code/type 仅通过格式与回显校验时附带输出。
     """
     type_name = type(exc).__name__
     response = getattr(exc, "response", None)
@@ -171,8 +231,38 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
         except Exception:
             payload = None
     fields = _provider_error_fields(payload)
+    normalized_fields: dict[str, str] = {}
+    for name in ("code", "type", "message", "detail"):
+        value = fields.get(name)
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            normalized_fields[name] = ""
+            continue
+        normalized_fields[name] = " ".join(
+            re.sub(r"[^a-z0-9]+", " ", str(value)[:512].casefold()).split()
+        )
+    identifiers = f" {normalized_fields['code']} {normalized_fields['type']} "
+    explanations = f" {normalized_fields['message']} {normalized_fields['detail']} "
+    diagnosis = next(
+        (
+            label
+            for source in (identifiers, explanations)
+            for label, phrases in _OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES
+            if any(f" {phrase} " in source for phrase in phrases)
+        ),
+        "",
+    )
+    if not diagnosis and any(
+        f" {phrase} " in identifiers or f" {phrase} " in explanations
+        for phrase in _OUTBOUND_INVALID_REQUEST_PHRASES
+    ):
+        diagnosis = "invalid_request"
+    if not diagnosis:
+        if status_code >= 500:
+            diagnosis = "upstream_error"
+        else:
+            diagnosis = _OUTBOUND_STATUS_DIAGNOSIS.get(status_code, "unknown")
     request_texts = tuple(request_texts)
-    parts = [type_name, f"HTTP {status_code}"]
+    parts = [type_name, f"HTTP {status_code}", f"diagnosis={diagnosis}"]
     code = _provider_error_identifier(fields.get("code"), request_texts)
     error_type = _provider_error_identifier(fields.get("type"), request_texts)
     if code is not None:
