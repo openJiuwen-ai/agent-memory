@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-28 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -2600,7 +2600,13 @@ API 返回终端。普通 HTTP `/v1`、CLI 与 MCP 机器工具不注册这些�
 
 `add` 与 `add_async` 通过 `system_metadata["sources"]` 接收瞬态来源对象数组。每段含 `id`、`role`（`user`、`agent` 或 `assistant`）和 `text`。带来源的调用使用空 `content`。来源与 `coords` 在入口校验，自动抽取的原始来源正文不直接存入条目。签名及 HTTP 顶层字段沿用原接口。
 
-默认群体来源仍使用 `infer=True` 抽取。显式日记允许 `system_metadata={"infer": false, "record_kind": "daily", "sources": [...]}`，仅接受一段不带 selection 的来源，role 仍为 user/agent/assistant。该路径不调用抽取模型，按来源观察日期为原文加 `[YYYY-MM-DD]` 锚点；无发生时间时取部署本地日期，锚点与日记文件日期落在同一日历日，不将计划改写为完成，不推测事件日期；显式 event_time 仍独立透传。必须具备宿主绑定项目及全部绑定维度的当前成员权；落点固定 project/daily_memory、不可分享，仍复用作者标记、去重和文档/索引写入。record_kind 是瞬态控制字段，不写入条目；其他值、infer=True 混用及自行注入 memory_class 均拒绝。
+默认群体来源仍使用 `infer=True` 抽取。显式日记允许 `system_metadata={"infer": false, "record_kind": "daily", "sources": [...]}`，仅接受一段不带 selection 的来源，role 仍为 user/agent/assistant。该路径不调用抽取模型，按来源观察日期为原文加 `[YYYY-MM-DD]` 锚点；无发生时间时取部署本地日期，锚点与日记文件日期落在同一日历日，不将计划改写为完成，不推测事件日期；显式 event_time 仍独立透传。必须具备宿主绑定项目及全部绑定维度的当前成员权；落点固定 project/daily_memory、不可分享，仍复用作者标记、去重和文档/索引写入。
+
+企业版 Work 另支持 `record_kind=personal_daily`。宿主主成员须核对内容是用户本轮亲自提供的原文。网关从已验证的项目维度移除该用户的完整前缀，绑定普通项目。仅允许本人非委托、空 session 的 `main_agent`，同时要求项目和团队有效成员资格、单一 user 来源及 `infer=False`。复用上述日期、作者和去重规则，只写该用户普通项目的 `daily_memory`，由内核标记 `personal_daily=true`，不带群体维度或分享字段。Team 补查同一普通项目时只纳入有此标记的日记。
+
+个人日程的正文格式为 `[YYYY-MM-DD] [个人日程] 原文`，便于在同一份日记中按完整正文区分同日同文的普通记录。正文标签不授予召回权限。仅凭 Markdown 重建索引时，不从正文推断 `personal_daily`。
+
+`record_kind` 是瞬态控制字段，不写入条目。拒绝其他取值、与 `infer=True` 混用以及调用方自行注入 `memory_class` 或 `personal_daily`。
 
 返回仍为实际写入的 MemoryUnit 数组；空数组可以表示无候选或全部去重，不等于异常。Swarm 适配工具 team_memory_write 返回 success、written（实际返回条目数）与 status（written/no_new_memory）；no_new_memory 不保证某条目标事实已经存在，也不能作为新增成功的证据。审计及日志分别记录 sources、accepted、written、deduplicated 和成员/落点跳过计数。
 

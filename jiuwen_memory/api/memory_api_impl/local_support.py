@@ -239,6 +239,7 @@ def _reject_kernel_system_metadata(
         return
     reserved = KERNEL_SYSTEM_METADATA_KEYS | {
         "collective_destination",
+        "personal_daily",
         "shareable",
         "group",
         "sources",

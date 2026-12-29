@@ -926,6 +926,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         sidebar: str = "",
         member: str = "",
         collective_coordinates: Mapping[str, str] | None = None,
+        ordinary_project: str = "",
+        personal_daily_source: Callable[[], str] | None = None,
         document_runtime_holder: Any = None,
         connection: str | None = None,
         install_id: str | None = None,
@@ -1014,6 +1016,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         self._scene = create_memory_scene(scene, project)
         self._team = team
         self._collective_coordinates = dict(collective_coordinates or {})
+        self._ordinary_project = ordinary_project
+        self._personal_daily_source = personal_daily_source
         if scene == "team" and not self._collective_coordinates.get("team"):
             raise ValueError("Team memory requires host-bound team coordinates")
         self._sidebar = sidebar
@@ -1494,17 +1498,26 @@ class AgentMemoryMemoryProvider(MemoryProvider):
 
     def _scene_context(self) -> MemorySceneContext:
         coordinates = self._collective_coordinates
+        scope = self.bound_scope()
+        if self._scene_name == "team" and self._ordinary_project and not self._initialized:
+            # Tool registration precedes the first Rail invocation. The placeholder
+            # session is not a binding. Tool calls themselves require initialization.
+            scope = replace(
+                scope, session="", user=self._identity_user if self._base_url else scope.user,
+            )
         if not coordinates.get("team") and not getattr(
             self._client, "collective_document", not self._base_url,
         ):
             coordinates = {}
         return MemorySceneContext(
-            client=self._client, scope=self.bound_scope(), prepare=self._prepare,
+            client=self._client, scope=scope, prepare=self._prepare,
             video_enabled=self._video_tools_enabled,
             continuity_enabled=self._continuity_enabled and self._connection != "local",
             continuity_mode=self._continuity_mode,
             team=self._team, sidebar=self._sidebar, member=self._member,
             collective=coordinates,
+            ordinary_project=self._ordinary_project,
+            personal_daily_source=self._personal_daily_source,
         )
 
     def export_actor(self) -> dict[str, Any]:

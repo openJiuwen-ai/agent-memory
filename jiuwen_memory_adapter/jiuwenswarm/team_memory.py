@@ -8,6 +8,7 @@ import json
 from copy import deepcopy
 from datetime import date
 from typing import Any
+from urllib.parse import quote
 
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
     BaseDocumentScene,
@@ -111,6 +112,59 @@ _TEAM_SCHEMAS = [
 ]
 
 
+_PERSONAL_DAILY_GUIDE = (
+    "Use team_memory_write with kind=personal_daily only if the current user explicitly "
+    "asks to save their own confirmed appointment or travel plan, including a project meeting. "
+    "Consider the entire message. Exclude preferences, ordinary facts, work requests, "
+    "other people's plans (including reminders or assignments to others), tentative or "
+    "cancelled plans, and withdrawn requests. If attendance, consent or a revised time is "
+    "unclear, ask for confirmation instead of writing. For a message with unrelated "
+    "details, ask the user to send the schedule separately. Copy the entire current user "
+    "message verbatim into content. Never retry a private request as daily or auto. "
+    "Use daily for explicitly saved shared project schedules and progress."
+)
+
+
+def _personal_schedule(original: str, content: str) -> str:
+    """Use the host's complete evidence, never a model-selected excerpt."""
+    request = original.strip() if isinstance(original, str) else ""
+    if not request or content.strip() != request:
+        raise ValueError("Copy the entire current user message without omitting any qualifiers")
+    return request
+
+
+def _matches_work_project(context: MemorySceneContext, project: str) -> bool:
+    """Mirror EE's mapping from the authenticated collective project to a basename."""
+    if not isinstance(project, str) or not project or project != project.strip():
+        return False
+    if project in {".", ".."} or any(c in project for c in "/\\\0"):
+        return False
+    coordinates = context.collective or {}
+    if not context.scope.user or set(coordinates) != {"project", "team"}:
+        return False
+    prefix = quote(context.scope.user, safe="") + ":"
+    team = coordinates["team"]
+    return (
+        coordinates["project"] == prefix + project
+        and isinstance(team, str) and team.startswith(prefix) and team != prefix
+    )
+
+
+def _ordinary_project(context: MemorySceneContext, *, fallback: str = "") -> str:
+    """Resolve the same Work project for tool declarations, writes and both reads."""
+    scope = context.scope
+    if getattr(scope, "agent", None) != "main_agent" or getattr(scope, "session", ""):
+        return ""
+    project = getattr(context, "ordinary_project", "")
+    source = getattr(context, "personal_daily_source", None)
+    if project == "" and source is None:
+        # Existing Team hosts can supplement ordinary facts, never private diaries.
+        return fallback
+    if context.sidebar != "work" or not callable(source):
+        return ""
+    return project if _matches_work_project(context, project) else ""
+
+
 class TeamMemoryScene(BaseDocumentScene):
     """Reuse document defaults while keeping three recall sections independent."""
 
@@ -124,6 +178,16 @@ class TeamMemoryScene(BaseDocumentScene):
             targets.append("agent")
         for schema in schemas:
             fields = schema["parameters"]["properties"]
+            if schema["name"] == "team_memory_write" and _ordinary_project(context):
+                fields["kind"]["enum"].append("personal_daily")
+                fields["kind"]["description"] = (
+                    "personal_daily for the user's own schedule, daily for shared project "
+                    "schedules or progress, auto for reusable outcomes."
+                )
+                schema["description"] = _PERSONAL_DAILY_GUIDE + (
+                    " Save reusable outcomes only on explicit request. "
+                    "Leave personal preferences to automatic extraction."
+                )
             if "target" in fields:
                 fields["target"] = {"type": "string", "enum": targets}
         return schemas
@@ -143,27 +207,30 @@ class TeamMemoryScene(BaseDocumentScene):
         return filters or None
 
     @staticmethod
-    def _can_recall_ordinary_project(context: MemorySceneContext, project: str) -> bool:
-        """Allow main_agent without session isolation to recall single-agent project facts."""
-        if not project:
-            return False
-        scope = getattr(context, "scope", None)
-        return getattr(scope, "agent", None) == "main_agent" and not getattr(scope, "session", "")
-
-    @staticmethod
     async def _search_ordinary_project(
         context: MemorySceneContext,
         query: str,
         project: str,
         *,
         top_k: int,
-        exclude_credentials: bool,
+        prefetch: bool,
     ) -> list[dict[str, Any]]:
+        personal = bool(getattr(context, "ordinary_project", ""))
+        exclude_credentials = prefetch or personal
         filters: dict[str, Any] = {
             "system_metadata.project": {"eq": project},
             "system_metadata.memory_class": {"not_in": ["team_memory", "daily_memory"]},
             "system_metadata.collective_destination": {"eq": ""},
         }
+        if personal:
+            excluded = filters.pop("system_metadata.memory_class")
+            filters["OR"] = [
+                {"system_metadata.memory_class": excluded},
+                {
+                    "system_metadata.memory_class": {"eq": "daily_memory"},
+                    "system_metadata.personal_daily": {"eq": "true"},
+                },
+            ]
         if exclude_credentials:
             filters["system_metadata.is_credential"] = {"ne": "true"}
         with context.client.ordinary_request():
@@ -199,10 +266,8 @@ class TeamMemoryScene(BaseDocumentScene):
                 top_k=limit,
                 filters=self._filter(target, project),
             )
-            ordinary_project = project or self.project
-            if target in (None, "", "project") and self._can_recall_ordinary_project(
-                context, ordinary_project
-            ):
+            ordinary_project = _ordinary_project(context, fallback=project or self.project)
+            if target in (None, "", "project") and ordinary_project:
                 primary, ordinary = await asyncio.gather(
                     collective_search,
                     self._search_ordinary_project(
@@ -210,7 +275,7 @@ class TeamMemoryScene(BaseDocumentScene):
                         prepared,
                         ordinary_project,
                         top_k=limit,
-                        exclude_credentials=False,
+                        prefetch=False,
                     ),
                 )
                 ranked = sorted(
@@ -238,15 +303,23 @@ class TeamMemoryScene(BaseDocumentScene):
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("A non-empty content is required")
             kind = args.get("kind", "auto")
-            if kind not in ("auto", "daily"):
+            personal = kind == "personal_daily"
+            if personal:
+                if not _ordinary_project(context):
+                    raise ValueError("Personal schedule writes require the current Work owner")
+                content = _personal_schedule(context.personal_daily_source(), content)
+            elif kind not in ("auto", "daily"):
                 raise ValueError("kind must be auto or daily")
             metadata = {
-                "infer": kind != "daily",
+                "infer": kind == "auto",
                 "source_app": "jiuwenswarm",
-                "sources": [{"id": "tool", "role": "assistant", "text": content.strip()}],
+                "sources": [{
+                    "id": "tool", "role": "user" if personal else "assistant",
+                    "text": content.strip(),
+                }],
             }
-            if kind == "daily":
-                metadata["record_kind"] = "daily"
+            if kind != "auto":
+                metadata["record_kind"] = kind
             result = await context.client.add(
                 "", context.scope, system_metadata=metadata,
             )
@@ -333,11 +406,11 @@ class TeamMemoryScene(BaseDocumentScene):
                     "system_metadata.is_credential": {"ne": "true"},
                 },
             )))
-            ordinary_project = project or self.project
-            if self._can_recall_ordinary_project(context, ordinary_project):
+            ordinary_project = _ordinary_project(context, fallback=project or self.project)
+            if ordinary_project:
                 recalls.append(self.bounded_recall(
                     self._search_ordinary_project(
-                        context, query, ordinary_project, top_k=5, exclude_credentials=True,
+                        context, query, ordinary_project, top_k=5, prefetch=True,
                     ),
                     operation="search ordinary project",
                 ))
@@ -379,13 +452,19 @@ class TeamMemoryScene(BaseDocumentScene):
 
     @staticmethod
     def system_prompt(_context: MemorySceneContext) -> str:
+        guidance = (
+            _PERSONAL_DAILY_GUIDE + " Apply relevant saved user preferences unless the current "
+            "user request overrides them. "
+            if _ordinary_project(_context) else
+            "Personal facts and preferences come from the user's own messages. Never "
+            "use team_memory_write for them. Call it only for an explicit request to save a "
+            "reusable work outcome or a confirmed project schedule/daily progress. Use kind=daily "
+            "for schedules and daily progress. "
+        )
         return (
             "# Team memory\n"
             "Use team_memory_search to find applicable memories. Memories are extracted after "
-            "delivery. Personal facts and preferences come from the user's own messages. Never "
-            "use team_memory_write for them. Call it only for an explicit request to save a "
-            "reusable work outcome or a confirmed project schedule/daily progress. Use kind=daily "
-            "for schedules and daily progress. A planned event is not a completed event. "
+            f"delivery. {guidance}A planned event is not a completed event. "
             "Check written and status: no_new_memory means no new record was stored; do not "
             "claim a new memory was saved. Call "
             "team_memory_edit ONLY when the user explicitly asks to modify or correct "

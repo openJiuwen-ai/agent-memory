@@ -104,10 +104,19 @@ class ProjectTeamDedup(ShadowDedup):
             if not is_credential and memory_class == "user_profile":
                 clauses.append(FilterClause(class_field, FilterOp.EQ, "user_profile"))
             elif not is_credential and memory_class == "daily_memory":
+                # Match the same visibility boundary used by Team's ordinary-project search.
+                personal = metadata.get("personal_daily") == "true"
                 clauses.extend([
                     FilterClause(class_field, FilterOp.EQ, "daily_memory"),
                     FilterClause(destination_field, FilterOp.EQ, ""),
+                    FilterClause(
+                        "system_metadata.personal_daily", FilterOp.EQ if personal else FilterOp.NE,
+                        "true",
+                    ),
                 ])
+                if personal:
+                    clauses.append(FilterClause("system_metadata.project", FilterOp.EQ, project))
+                    return and_merge(None, clauses)
             else:
                 clauses.extend([
                     FilterClause(
