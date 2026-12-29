@@ -1721,6 +1721,7 @@ def test_host_adapters_and_legacy_ensure_never_start_a_service(home, monkeypatch
     hermes, _ = _install(home, "hermes")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home.root))
     monkeypatch.setenv("JIUWEN_MEMORY_INSTALL", codex.install_id)
+    monkeypatch.setenv("JIUWEN_MEMORY_MCP_CONNECT_WAIT", "0")
     monkeypatch.delenv("JIUWEN_MEMORY_HTTP_URL", raising=False)
     monkeypatch.setattr(discovery, "_start_locked", lambda *_: pytest.fail("unexpected startup"))
     payload = io.BytesIO(b'{"prompt":"hello","session_id":"test","turn_id":"1"}')
