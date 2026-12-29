@@ -6,11 +6,12 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypeGuard
 
-from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope
+from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import live_discovery
 from jiuwen_memory_entry.local.hosts import _restore_host_home
@@ -26,6 +27,7 @@ from jiuwen_memory_entry.local.install import (
     _entry_record,
     _load_install,
     _mark_and_revoke,
+    _revoke_install_token,
     _settings,
     _update_record,
     covered_instances,
@@ -34,12 +36,19 @@ from jiuwen_memory_entry.local.install import (
     install_instance_ref,
     lock_instances,
     replacement_check,
+    retire_replaced_records,
     step_hosts,
     step_token,
 )
 from jiuwen_memory_entry.local.locks import _busy_file, _cleanup_wait, file_lock
 from jiuwen_memory_entry.local.mcp_check import VERIFIED
-from jiuwen_memory_entry.local.scan import PathView, _same_instance, instance_key, load_scan_grant
+from jiuwen_memory_entry.local.scan import (
+    PathView,
+    _same_instance,
+    instance_key,
+    load_scan_grant,
+    replacement_confirmation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +113,8 @@ def _suspend_clients(home, *, retry_only=False, before_start=False) -> list[str]
     return failures
 
 
-def _resume(home, install: Installation, stopping) -> None:
+@contextmanager
+def _restore_environment(install: Installation):
     # A GUI Worker may not inherit the shell's home variables. The last Portal
     # session and the scan defaults can both refer to a different installation.
     ref = install.instance
@@ -116,24 +126,45 @@ def _resume(home, install: Installation, stopping) -> None:
     enterprise = install.host == "workbuddy" and ref.edition == "enterprise"
     host = "codebuddy" if enterprise else install.host
     with _restore_host_home(f"JIUWEN_{host.upper()}_HOME", ref.config_root):
-        _resume_instance(home, install, stopping)
+        yield ref
 
 
-def _check_restore_config(home, install: Installation, ref: InstanceRef, stopping) -> None:
+def _check_restore_config(home, install: Installation, ref: InstanceRef, stopping):
     # The bridge needs a fresh token, but a known conflict must not rotate it.
     # Retry only this read-only check. Writers revalidate under their own locks.
     for attempt in range(3):
         try:
-            if replacement_check(home, install.host, ref, restoring=install):
-                raise ConflictError(message="host configuration requires confirmation")
-            return
+            checked = replacement_check(home, install.host, ref, restoring=install)
+            if checked is not None and not _restore_config_is_replaceable(checked):
+                raise ConflictError(message="host configuration could not be verified")
+            return checked
         except OSError as exc:
-            if attempt == 2 or not _busy_file(exc) or stopping.wait(0.05):
+            if attempt == 2 or not _busy_file(exc):
                 raise
+            if stopping is None or stopping.wait(0.05):
+                raise
+    raise RuntimeError("restore configuration check exhausted retries")
 
 
-def _resume_instance(home, install: Installation, stopping) -> None:
-    """Retain the durable identity and sync policy. Never provision missing rights."""
+def _restore_config_is_replaceable(checked) -> bool:
+    from jiuwen_memory_entry.local.hosts.skill import _valid_manifest
+
+    for item in checked.items:
+        if item.layer != "skill":
+            continue
+        value = item.value
+        if not isinstance(value, dict):
+            return False
+        if not value.get("manifest_exists"):
+            continue
+        manifest = value.get("manifest")
+        if not isinstance(manifest, dict) or not _valid_manifest(manifest):
+            return False
+    return True
+
+
+def _restore_prerequisites(home, install: Installation, stopping=None):
+    """Validate the durable restore grant without changing either installation."""
     ref = install_instance_ref(install)
     if not host_directory_matches(ref) or covered_instances(install) != (ref,):
         raise ConflictError(message="host instance changed")
@@ -167,13 +198,40 @@ def _resume_instance(home, install: Installation, stopping) -> None:
         or connector.get("projects") != [install.project]
     ):
         raise PermissionDeniedError(message="connection grant changed")
-    _check_restore_config(home, install, ref, stopping)
     service = live_discovery(home)
-    if not service or stopping.is_set():
+    if not service or (stopping is not None and stopping.is_set()):
         raise ConflictError(message="service unavailable")
+    return ref, service
+
+
+def _resume(
+    home, install: Installation, stopping, *, replacement_token: str = ""
+) -> bool:
+    with _restore_environment(install):
+        return _resume_instance(
+            home, install, stopping, replacement_token=replacement_token,
+        )
+
+
+def _resume_instance(
+    home, install: Installation, stopping, *, replacement_token: str = "",
+) -> bool:
+    """Retain the durable identity and sync policy. Never provision missing rights."""
+    ref, service = _restore_prerequisites(home, install, stopping)
+    checked = _check_restore_config(home, install, ref, stopping)
+    replacements = ()
+    replacement_record_ids = ()
+    if replacement_token:
+        if checked is None or replacement_token != checked.token:
+            return False
+        replacements = checked.items
+        replacement_record_ids = checked.record_ids
+    elif checked is not None:
+        return False
+    original = install
     install = _update_record(
         home, install, state=STATE_INSTALLING, worker_scoped=True, swarm_pending="cleanup",
-        bridge_interpreter=sys.executable,
+        bridge_interpreter=sys.executable, replacement_record_ids=replacement_record_ids,
     )
     try:
         token = step_token(home, install, replace_token=True)
@@ -182,17 +240,69 @@ def _resume_instance(home, install: Installation, stopping) -> None:
         )
         if status != 200 or stopping.is_set():
             raise PermissionDeniedError(message="project membership must be confirmed")
-        written = step_hosts(home, install)
-        if stopping.is_set():
-            raise ConflictError(message="service stopping")
-        _update_record(
-            home, install, state=STATE_CONNECTED, mcp_check=VERIFIED, swarm_pending="",
-            disconnected_profiles=(), entries=[_entry_record(e) for e in written.entries],
-        )
+
+        def commit(entries):
+            nonlocal install
+            if stopping.is_set():
+                raise ConflictError(message="service stopping")
+            install = _update_record(
+                home, install, state=STATE_CONNECTED, mcp_check=VERIFIED, swarm_pending="",
+                disconnected_profiles=(), entries=[_entry_record(e) for e in entries],
+            )
+
+        if replacements:
+            step_hosts(home, install, replacements=replacements, commit=commit)
+        else:
+            written = step_hosts(home, install)
+            commit(written.entries)
     except Exception:
         current = _load_install(home, install.install_id) or install
-        _cleanup(home, _mark_and_revoke(home, current))
+        if replacements:
+            _revoke_install_token(home, current)
+            _update_record(
+                home, current, state=original.state, worker_scoped=original.worker_scoped,
+                swarm_pending=original.swarm_pending,
+                bridge_interpreter=original.bridge_interpreter,
+                mcp_check=original.mcp_check,
+                replacement_record_ids=original.replacement_record_ids,
+            )
+        else:
+            _cleanup(home, _mark_and_revoke(home, current))
         raise
+    if replacements:
+        try:
+            remaining = retire_replaced_records(
+                home, install.host, ref, install.install_id, record_ids=replacement_record_ids,
+            )
+            _update_record(home, install, replacement_record_ids=remaining)
+        except Exception as exc:  # noqa: BLE001 - committed connection must survive cleanup
+            logger.warning("Swarm replaced-record cleanup pending (%s)", type(exc).__name__)
+    return True
+
+
+def restore_replacement_confirmation(home, install: Installation) -> dict | None:
+    """Return the shared Portal replacement plan for a pending Swarm restore."""
+    if (
+        not install.swarm_restore
+        or install.state != STATE_DISCONNECTED
+        or install.swarm_pending not in {"paused", "restore_failed", "cleanup"}
+    ):
+        return None
+    try:
+        with _restore_environment(install) as ref:
+            _restore_prerequisites(home, install)
+            checked = _check_restore_config(home, install, ref, None)
+    except (ConflictError, PermissionDeniedError, ValidationError, OSError, ValueError):
+        return None
+    if checked is None:
+        return None
+    confirmation = replacement_confirmation(install.host, asdict(ref), checked)
+    confirmation.update(
+        operation="restore",
+        install_id=install.install_id,
+        variant=ref.profile or ref.edition or "",
+    )
+    return confirmation
 
 
 @dataclass(frozen=True)
@@ -226,30 +336,50 @@ def _restore_grant(install: Installation) -> _RestoreGrant:
     )
 
 
-def _can_restore(install: Installation | None) -> TypeGuard[Installation]:
+def _can_restore(
+    install: Installation | None, *, replacement_confirmed: bool = False
+) -> TypeGuard[Installation]:
     if not install or not install.swarm_restore or install.state != STATE_DISCONNECTED:
         return False
+    if replacement_confirmed:
+        return install.swarm_pending in {"paused", "restore_failed", "cleanup"}
     return not install.entries and install.swarm_pending in {"paused", "restore_failed"}
 
 
-def _restore_clients(home, stopping) -> dict[str, int]:
+def _restore_clients(
+    home, stopping, *, target: str = "", replacement_token: str = "",
+) -> dict[str, int]:
     verified = {}
+    replacement_confirmed = bool(target and replacement_token)
     for client in _clients(home):
         if stopping.is_set():
             break
-        if not _can_restore(client):
+        if target and client.install_id != target:
+            continue
+        if not _can_restore(client, replacement_confirmed=replacement_confirmed):
             continue
         try:
             locked = covered_instances(client)
             with lock_instances(home, locked, timeout=0):
                 current = _load_install(home, client.install_id)
-                if not _can_restore(current) or covered_instances(current) != locked:
+                if (
+                    not _can_restore(
+                        current, replacement_confirmed=replacement_confirmed,
+                    )
+                    or covered_instances(current) != locked
+                ):
                     continue
                 if _restore_grant(current) != _restore_grant(client):
                     continue
                 try:
-                    _resume(home, current, stopping)
-                    verified[current.install_id] = time.time_ns()
+                    restored = _resume(
+                        home,
+                        current,
+                        stopping,
+                        replacement_token=replacement_token,
+                    )
+                    if restored:
+                        verified[current.install_id] = time.time_ns()
                 except Exception:
                     failed = _load_install(home, client.install_id)
                     if failed and failed.swarm_pending != "cleanup":

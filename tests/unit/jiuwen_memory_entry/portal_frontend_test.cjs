@@ -2341,6 +2341,66 @@ async function swarmConnectionsRequireExplicitRestoreConsent() {
   assert.equal(actions.at(-1).action, 'retry_swarm');
 }
 
+async function swarmRestoreReplacementUsesTargetedRestoreAction() {
+  const key = 'dsh-old';
+  const client = {
+    host:'dsh', variant:'web', status:'cleanup', found:true, target:null,
+  };
+  const state = {
+    availability:'ready', clients:[client], auto_connect:false, scanned:true, busy:false,
+    issues:['replacement_required'], swarm_managed:true, worker_connections:[],
+    swarm_restore:[key], swarm_pending:[{host:'dsh', target:key, state:'cleanup'}],
+    confirmation:{
+      host:'dsh', target:'dsh:web:/tmp/dsh', variant:'web', operation:'restore',
+      install_id:key, replacement_token:'d'.repeat(64),
+      items:[{
+        layer:'mcp', action:'replace', name:'jiuwen-memory',
+        path:'/tmp/dsh/profiles/web/cordis.patch.yml',
+      }],
+    },
+  };
+  const actions = [];
+  const page = setup((verb, body) => {
+    assert.equal(verb, 'agent_connections');
+    actions.push(body);
+    if (body.action === 'retry_swarm' && body.replacement_token) {
+      state.busy = false;
+      state.issues = [];
+      delete state.confirmation;
+      state.swarm_pending = [];
+      Object.assign(client, {status:'connected', target:key, verify_target:key});
+    }
+    return response(state);
+  });
+
+  await page.run("switchTab('agents')");
+
+  assert.equal(page.get('agent-replace-dialog').open, true);
+  assert.equal(
+    page.get('agent-replace-title').textContent,
+    '替换 DSH Web UI 的现有接入？'
+  );
+  assert.match(page.get('agent-swarm-message').textContent, /等待确认替换配置后恢复/);
+  const beforeCancel = actions.length;
+  page.get('agent-cancel-replace').onclick();
+  assert.equal(page.get('agent-replace-dialog').open, false);
+  assert.equal(actions.length, beforeCancel);
+
+  await page.get('agent-swarm-retry').onclick();
+  assert.equal(actions.at(-1).action, 'retry_swarm');
+  assert.equal(actions.at(-1).replace, undefined);
+  assert.equal(page.get('agent-replace-dialog').open, true);
+
+  await page.get('agent-confirm-replace').onclick();
+  const request = actions.at(-1);
+  assert.equal(request.action, 'retry_swarm');
+  assert.equal(request.target, key);
+  assert.equal(request.replace, true);
+  assert.equal(request.replacement_token, 'd'.repeat(64));
+  assert.equal(request.swarm_restore, undefined);
+  assert.equal(page.get('agent-replace-dialog').open, false);
+}
+
 async function workBuddyConnectsDirectlyAndShowsClientAuthorization() {
   for (const variant of ['community', 'enterprise']) {
     const client = {host:'workbuddy', variant, status:'available', found:true, target:'probe'};
@@ -4425,6 +4485,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await agentReplacementWaitsForExplicitConfirmation();
   await autoConnectReplacementUsesExplicitConfirmation();
   await swarmConnectionsRequireExplicitRestoreConsent();
+  await swarmRestoreReplacementUsesTargetedRestoreAction();
   await agentConnectionsUseConsentAndInstanceTargets();
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(false);
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(true);

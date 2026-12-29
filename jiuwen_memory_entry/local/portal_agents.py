@@ -25,6 +25,7 @@ from jiuwen_memory_entry.local._swarm_connections import (
     _restore_clients,
     _set_restore,
     _suspend_clients,
+    restore_replacement_confirmation,
 )
 from jiuwen_memory_entry.local.discovery import _WORKER_CLIENT
 from jiuwen_memory_entry.local.home import (
@@ -143,6 +144,8 @@ def portal_action(payload: dict) -> tuple[str, str, bool, str]:
         path = payload.get("path")
         if not isinstance(path, str) or not 0 < len(path) <= 4096:
             raise ValidationError("an absolute local launcher path is required")
+    if action == "retry_swarm":
+        keys.update({"target", "replace", "replacement_token"})
     if action == "set_restore" or (action == "connect" and "swarm_restore" in payload):
         keys.add("swarm_restore")
         if not isinstance(payload.get("swarm_restore"), bool):
@@ -151,15 +154,15 @@ def portal_action(payload: dict) -> tuple[str, str, bool, str]:
         keys.add("initialize")
         if "initialize" in payload and not isinstance(payload["initialize"], bool):
             raise ValidationError("initialize must be a boolean")
-    if action == "connect":
-        keys.add("replace")
-        keys.add("replacement_token")
+    if action in {"connect", "retry_swarm"}:
+        keys.update({"replace", "replacement_token"})
         if "replace" in payload and not isinstance(payload["replace"], bool):
             raise ValidationError("replace must be a boolean")
     if payload.keys() - keys:
         raise ValidationError("unexpected Agent connections fields")
     target = payload.get("target", "")
-    if "target" in keys and (not isinstance(target, str) or not 0 < len(target) <= 256):
+    target_required = action in targeted or "target" in payload
+    if target_required and (not isinstance(target, str) or not 0 < len(target) <= 256):
         raise ValidationError("a client card target is required")
     replacement_requested = payload.get("replace", False)
     token = payload.get("replacement_token", "")
@@ -174,6 +177,10 @@ def portal_action(payload: dict) -> tuple[str, str, bool, str]:
             )
     if token and not replacement_requested:
         raise ValidationError("replacement_token requires replace")
+    if action == "retry_swarm" and replacement_requested and not target:
+        raise ValidationError("a restore target is required to replace existing configuration")
+    if action == "retry_swarm" and target and not replacement_requested:
+        raise ValidationError("replace is required for a targeted restore")
     return action, target, replacement_requested, token
 
 
@@ -432,6 +439,14 @@ def _pending_replacement_state(home, snapshot, grant, http=None):
                 result.host, result.instance, checked,
             ), issues
     return None, issues
+
+
+def _pending_restore_state(home, installs):
+    for install in installs:
+        confirmation = restore_replacement_confirmation(home, install)
+        if confirmation is not None:
+            return confirmation
+    return None
 
 
 def run_action(
@@ -742,7 +757,9 @@ class PortalAgentConnections:
                 raise ValidationError("requires a Swarm-managed Local service")
             _check_connection(self.home, generation)
             if action == "retry_swarm":
-                self._restore_swarm_clients(retry=True)
+                self._restore_swarm_clients(
+                    retry=True, target=target, replacement_token=replacement_token,
+                )
                 return self._status()
             if action == "set_restore":
                 if self.busy or self._stopping.is_set():
@@ -824,7 +841,9 @@ class PortalAgentConnections:
             return ""
         return self._worker_generation()
 
-    def _restore_swarm_clients(self, *, retry=False):
+    def _restore_swarm_clients(
+        self, *, retry=False, target="", replacement_token="",
+    ):
         """Serialize recovery with explicit Portal actions. Never grant consent on scan."""
         activity = self._activity
 
@@ -836,9 +855,17 @@ class PortalAgentConnections:
 
         def restore():
             try:
-                if retry:
+                if retry and not target:
                     _suspend_clients(self.home, retry_only=True)
-                restored = _restore_clients(self.home, self._stopping)
+                if target:
+                    restored = _restore_clients(
+                        self.home,
+                        self._stopping,
+                        target=target,
+                        replacement_token=replacement_token,
+                    )
+                else:
+                    restored = _restore_clients(self.home, self._stopping)
                 with self._lock:
                     self._restored.update(restored)
             except Exception as exc:  # noqa: BLE001 - isolate background failures
@@ -965,6 +992,8 @@ class PortalAgentConnections:
             restored = dict(self._restored)
             scanned_this_process = bool(snapshot)
             current_snapshot = snapshot
+        generation = self._generation()
+        installs = _installs(self.home)
         if self.http is None and not self.home.service_config.is_file():
             return {
                 **public_status("uninitialized"),
@@ -987,6 +1016,8 @@ class PortalAgentConnections:
             confirmation, pending_issues = _pending_replacement_state(
                 self.home, snapshot, grant, self.http,
             )
+            if confirmation is None and generation:
+                confirmation = _pending_restore_state(self.home, installs)
             if confirmation is not None:
                 pending_issues = ["replacement_required", *pending_issues]
             issues = list(dict.fromkeys((*issues, *pending_issues)))
@@ -1000,9 +1031,8 @@ class PortalAgentConnections:
                 self.home, install, ref, http_url=self.http.url if self.http else "",
             )
 
-        installs = _installs(self.home)
         managed = {}
-        if self._generation():
+        if generation:
             pending = []
             for item in installs:
                 state = item.swarm_pending
