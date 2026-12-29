@@ -1276,6 +1276,32 @@ def test_failed_launcher_start_preserves_a_newer_scan_grant(
     assert load_scan_grant(home).dismissed == ("newer-decision",)
 
 
+def test_targeted_restore_replacement_requires_target_replace_and_token():
+    assert portal_agents.portal_action({"action": "retry_swarm"}) == (
+        "retry_swarm", "", False, "",
+    )
+    token = "c" * 64
+    assert portal_agents.portal_action({
+        "action": "retry_swarm",
+        "target": "dsh-current",
+        "replace": True,
+        "replacement_token": token,
+    }) == ("retry_swarm", "dsh-current", True, token)
+
+    for payload in (
+        {"action": "retry_swarm", "target": "dsh-current"},
+        {"action": "retry_swarm", "replace": True, "replacement_token": token},
+        {
+            "action": "retry_swarm",
+            "target": "dsh-current",
+            "replace": True,
+            "replacement_token": "invalid",
+        },
+    ):
+        with pytest.raises(ValidationError):
+            portal_agents.portal_action(payload)
+
+
 def test_legacy_shared_dsh_install_is_reported_as_conflict():
     both = Installation(
         "old-dsh",

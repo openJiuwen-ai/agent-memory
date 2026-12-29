@@ -43,6 +43,7 @@ from jiuwen_memory_entry.local._swarm import (
 from jiuwen_memory_entry.local._swarm_connections import (
     _restore_clients,
     _resume,
+    _resume_instance,
     _set_restore,
     _suspend_clients,
 )
@@ -61,7 +62,11 @@ from jiuwen_memory_entry.local.home import (
     _write_private,
     init_home,
 )
-from jiuwen_memory_entry.local.hosts import NATIVE_HOST_HOMES, configured_host_home
+from jiuwen_memory_entry.local.hosts import (
+    NATIVE_HOST_HOMES,
+    ReplacementItem,
+    configured_host_home,
+)
 from jiuwen_memory_entry.local.hosts import codex as codex_module
 from jiuwen_memory_entry.local.hosts import skill as skill_module
 from jiuwen_memory_entry.local.install import (
@@ -73,6 +78,7 @@ from jiuwen_memory_entry.local.install import (
     _settings,
     _token_db,
     _update_record,
+    _write_record,
 )
 from jiuwen_memory_entry.local.locks import _cleanup_window, file_lock
 from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, portal_action
@@ -551,7 +557,7 @@ def test_restore_home_only_applies_to_current_operation(
     if native_variable:
         monkeypatch.delenv(native_variable, raising=False)
 
-    def probe(directory, item, stopping):
+    def probe(directory, item, stopping, **_kwargs):
         assert install.host_directory_matches(install.install_instance_ref(item))
         assert configured_host_home(variable) == str(root)
         assert not configured_host_home(variable, os.environ)
@@ -631,7 +637,11 @@ def test_restore_checks_grant_after_lock_and_uses_latest_sync_metadata(home, mon
     fresh = _update_record(home, paused, **update)
     resumed = []
     monkeypatch.setattr(_swarm_connections, "_clients", lambda _: [paused])
-    monkeypatch.setattr(_swarm_connections, "_resume", lambda _, item, stop: resumed.append(item))
+    monkeypatch.setattr(
+        _swarm_connections,
+        "_resume",
+        lambda _, item, stop, **_kwargs: resumed.append(item),
+    )
     _restore_clients(home, threading.Event())
     assert resumed == ([fresh] if change == "sync" else [])
 
@@ -689,6 +699,332 @@ def test_conflict_retries_without_overwriting_user_changes_or_leaving_access(hom
     install.disconnect(home, key)
     removed = _load_install(home, key)
     assert not removed.swarm_restore and not removed.swarm_pending
+
+
+def test_restore_replacement_requires_target_and_token_for_pending_cleanup(home, monkeypatch):
+    record, _ = _install(home)
+    _set_restore(home, record.install_id, True)
+    pending = _update_record(
+        home,
+        _load_install(home, record.install_id),
+        state=install.STATE_DISCONNECTED,
+        worker_scoped=False,
+        entries=[{"path": str(home.root.parent / "codex" / "config.toml")}],
+        swarm_pending="cleanup",
+    )
+    resumed = []
+    monkeypatch.setattr(_swarm_connections, "_clients", lambda _: [pending])
+
+    def resume(_home, current, _stopping, *, replacement_token=""):
+        resumed.append((current.install_id, replacement_token))
+        return True
+
+    monkeypatch.setattr(_swarm_connections, "_resume", resume)
+
+    assert _restore_clients(home, threading.Event()) == {}
+    assert resumed == []
+
+    restored = _restore_clients(
+        home,
+        threading.Event(),
+        target=record.install_id,
+        replacement_token="a" * 64,
+    )
+
+    assert restored.keys() == {record.install_id}
+    assert resumed == [(record.install_id, "a" * 64)]
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_confirmed_restore_retires_other_disconnected_records(
+    home, monkeypatch, cleanup_failure,
+):
+    previous, _ = _install(home, "dsh", "web")
+    previous = _update_record(
+        home,
+        previous,
+        state=install.STATE_DISCONNECTED,
+        entries=[],
+        worker_scoped=False,
+    )
+    other = replace(previous, install_id="dsh-2222222222222222")
+    _write_record(home, other)
+    current_id = "dsh-1111111111111111"
+    current = replace(
+        previous,
+        install_id=current_id,
+        connector_id=current_id,
+        actor=replace(previous.actor, agent=current_id),
+        state=install.STATE_DISCONNECTED,
+        sync={"enabled": True, "interval": 120},
+        hooks=True,
+        entries=[],
+        worker_scoped=False,
+        swarm_pending="paused",
+        swarm_restore=True,
+        replacement_record_ids=(),
+    )
+    _write_record(home, current)
+    ref = install.InstanceRef(
+        "dsh", previous.instance.config_root, profile="web",
+    )
+    checked = install.ReplacementCheck(
+        items=(ReplacementItem(
+            "mcp",
+            str(Path(previous.instance.config_root) / "profiles" / "web" / "cordis.patch.yml"),
+            "jiuwen-memory",
+            {"url": "http://old.example/mcp"},
+        ),),
+        token="e" * 64,
+        record_ids=(previous.install_id, other.install_id),
+    )
+    observed = {}
+
+    monkeypatch.setattr(
+        _swarm_connections,
+        "_restore_prerequisites",
+        lambda _home, _install, _stopping: (ref, SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        _swarm_connections,
+        "replacement_check",
+        lambda _home, _host, _ref, **_kwargs: checked,
+    )
+    if cleanup_failure:
+        real_rmtree = install.shutil.rmtree
+
+        def fail_retire(path, *args, **kwargs):
+            if path == home.installs_dir / previous.install_id:
+                raise OSError("cleanup failed")
+            return real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            install.shutil,
+            "rmtree",
+            fail_retire,
+        )
+
+    class Client:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        @staticmethod
+        def post(*_args, **_kwargs):
+            return 200, {}
+
+    monkeypatch.setattr(_swarm_connections, "ServiceClient", Client)
+
+    def write_hosts(_home, writing, *, replacements=(), commit=None):
+        observed["replacements"] = replacements
+        observed["record_ids"] = _load_install(home, writing.install_id).replacement_record_ids
+        if commit:
+            commit([])
+        return SimpleNamespace(entries=())
+
+    monkeypatch.setattr(_swarm_connections, "step_hosts", write_hosts)
+
+    assert _resume_instance(
+        home, current, threading.Event(), replacement_token=checked.token,
+    )
+    assert observed == {
+        "replacements": checked.items,
+        "record_ids": checked.record_ids,
+    }
+    restored = _load_install(home, current_id)
+    assert restored is not None and restored.state == install.STATE_CONNECTED
+    assert not (home.installs_dir / other.install_id).exists()
+    if cleanup_failure:
+        assert (home.installs_dir / previous.install_id).exists()
+        assert restored.replacement_record_ids == (previous.install_id,)
+    else:
+        assert not (home.installs_dir / previous.install_id).exists()
+        assert restored.replacement_record_ids == ()
+    token = (home.installs_dir / current_id / "token").read_text(encoding="utf-8").strip()
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token) is not None
+    finally:
+        store.close()
+    assert (
+        restored.install_id,
+        restored.actor,
+        restored.project,
+        restored.sync,
+        restored.hooks,
+        restored.capture,
+        restored.swarm_restore,
+    ) == (
+        current_id,
+        current.actor,
+        current.project,
+        current.sync,
+        current.hooks,
+        current.capture,
+        current.swarm_restore,
+    )
+
+
+@pytest.mark.parametrize("pending", ["paused", "cleanup"])
+def test_confirmed_restore_rejects_disappeared_plan(home, monkeypatch, pending):
+    record, token = _install(home)
+    current = _update_record(
+        home, record, state=install.STATE_DISCONNECTED, swarm_pending=pending,
+        swarm_restore=True, worker_scoped=False,
+    )
+    config = home.root.parent / "codex" / "config.toml"
+    config.write_text('model = "keep"\n', encoding="utf-8")
+    before = config.read_bytes()
+    monkeypatch.setattr(
+        _swarm_connections, "_restore_prerequisites",
+        lambda *_args: (current.instance, object()),
+    )
+    monkeypatch.setattr(_swarm_connections, "_check_restore_config", lambda *_args: None)
+    monkeypatch.setattr(_swarm_connections, "step_token", Mock())
+    monkeypatch.setattr(_swarm_connections, "step_hosts", Mock())
+
+    assert not _resume_instance(home, current, threading.Event(), replacement_token="a" * 64)
+    assert _load_install(home, current.install_id) == current
+    assert config.read_bytes() == before
+    assert (home.installs_dir / current.install_id / "token").read_text().strip() == token
+    _swarm_connections.step_token.assert_not_called()
+    _swarm_connections.step_hosts.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["record", "stop"])
+def test_confirmed_restore_rolls_back_before_commit(home, monkeypatch, failure):
+    record, _ = _install(home)
+    record = _update_record(
+        home, record, state=install.STATE_DISCONNECTED, worker_scoped=False,
+        swarm_restore=True, swarm_pending="paused", entries=[],
+    )
+    config = home.root.parent / "codex" / "config.toml"
+    config.write_text(
+        'model = "keep"\n[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    before = config.read_bytes()
+    checked = install.replacement_check(home, "codex", record.instance, restoring=record)
+    assert checked is not None
+    monkeypatch.setattr(
+        _swarm_connections, "_restore_prerequisites", lambda *_: (record.instance, object()),
+    )
+    monkeypatch.setattr(install, "check_bridge", lambda *_: None)
+    client = Mock()
+    client.return_value.post.return_value = (200, {})
+    monkeypatch.setattr(_swarm_connections, "ServiceClient", client)
+    original_update = _swarm_connections._update_record
+    stopping = threading.Event()
+
+    def update(*args, **kwargs):
+        if kwargs.get("state") == install.STATE_CONNECTED and failure == "record":
+            raise OSError("cannot write connection")
+        return original_update(*args, **kwargs)
+
+    monkeypatch.setattr(_swarm_connections, "_update_record", update)
+    if failure == "stop":
+        writer = install.HOSTS["codex"].mcp_writer()
+        verify = writer.verify
+
+        def verify_then_stop(host_install):
+            result = verify(host_install)
+            stopping.set()
+            return result
+
+        monkeypatch.setattr(writer, "verify", verify_then_stop)
+        spec = install.HOSTS["codex"]
+        monkeypatch.setitem(install.HOSTS, "codex", replace(spec, mcp_writer=lambda: writer))
+
+    with pytest.raises((OSError, ConflictError)):
+        _resume_instance(home, record, stopping, replacement_token=checked.token)
+
+    assert config.read_bytes() == before
+    restored = _load_install(home, record.install_id)
+    assert restored.state == install.STATE_DISCONNECTED
+    assert restored.swarm_restore
+    token = (home.installs_dir / record.install_id / "token").read_text().strip()
+    store = LocalTokenStore(_token_db(home, _settings(home)))
+    try:
+        assert store.resolve(token) is None
+    finally:
+        store.close()
+
+
+def test_restore_waiting_for_confirmation_does_not_block_other_clients(home, monkeypatch):
+    first_record, _ = _install(home)
+    second_record, _ = _install(home, "hermes")
+    _set_restore(home, first_record.install_id, True)
+    _set_restore(home, second_record.install_id, True)
+    first = _update_record(
+        home,
+        _load_install(home, first_record.install_id),
+        state=install.STATE_DISCONNECTED,
+        swarm_pending="paused",
+    )
+    second = _update_record(
+        home,
+        _load_install(home, second_record.install_id),
+        state=install.STATE_DISCONNECTED,
+        swarm_pending="paused",
+    )
+    resumed = []
+    monkeypatch.setattr(_swarm_connections, "_clients", lambda _: [first, second])
+
+    def resume(_home, current, _stopping, **_kwargs):
+        resumed.append(current.install_id)
+        return current.install_id == second.install_id
+
+    monkeypatch.setattr(_swarm_connections, "_resume", resume)
+
+    restored = _restore_clients(home, threading.Event())
+
+    assert resumed == [first.install_id, second.install_id]
+    assert restored.keys() == {second.install_id}
+
+
+def test_status_surfaces_pending_restore_replacement_confirmation(home, monkeypatch):
+    record, _ = _install(home)
+    _set_restore(home, record.install_id, True)
+    pending = _update_record(
+        home,
+        _load_install(home, record.install_id),
+        state=install.STATE_DISCONNECTED,
+        swarm_pending="cleanup",
+    )
+    confirmation = {
+        "host": pending.host,
+        "target": portal_agents.probe_target("codex", asdict(pending.instance)),
+        "items": [{
+            "layer": "mcp",
+            "action": "replace",
+            "name": "jiuwen-memory",
+            "path": str(home.root.parent / "codex" / "config.toml"),
+        }],
+        "replacement_token": "b" * 64,
+        "operation": "restore",
+        "install_id": pending.install_id,
+        "variant": "",
+    }
+    monkeypatch.setattr(
+        portal_agents,
+        "restore_replacement_confirmation",
+        lambda _home, current: confirmation if current.install_id == pending.install_id else None,
+    )
+    manager = PortalAgentConnections(
+        home,
+        lambda *_: True,
+        stopping=threading.Event(),
+        worker_generation=lambda: "generation",
+    )
+
+    status = manager.request({}, None)
+
+    assert status["confirmation"] == confirmation
+    assert "replacement_required" in status["issues"]
+    assert status["swarm_pending"] == [{
+        "host": pending.host,
+        "target": pending.install_id,
+        "state": "cleanup",
+    }]
 
 
 def test_recovery_rechecks_client_and_supports_operator_opt_out(home, monkeypatch):
@@ -1101,7 +1437,10 @@ def test_restore_checks_config_before_rotating_revoked_token(
     path.write_text(content, encoding="utf-8")
     assert not _restore_clients(home, threading.Event())
     client.assert_not_called()
-    assert _load_install(home, record.install_id).swarm_pending == "restore_failed"
+    expected = "paused" if host == "codex" and content.startswith(
+        "[mcp_servers.jiuwen-memory]"
+    ) else "restore_failed"
+    assert _load_install(home, record.install_id).swarm_pending == expected
     assert path.read_text(encoding="utf-8") == content
     secret = home.installs_dir / record.install_id / "token"
     assert secret.read_text(encoding="utf-8").strip() == token

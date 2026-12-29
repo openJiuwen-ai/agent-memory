@@ -1025,6 +1025,7 @@ const messages = {
   agentRestoreNotSaved: ["客户端已接入，但自动恢复设置未保存。请在接入卡片上重新设置。", "Connected, but the automatic reconnection setting was not saved. Try setting it again on the client card."],
   agentSwarmOn: ["开启自动恢复", "Enable reconnection"],
   agentSwarmOff: ["取消自动恢复", "Disable reconnection"],
+  agentSwarmConfirm: ["等待确认替换配置后恢复", "Waiting for confirmation to replace and reconnect"],
   agentSwarmCleanup: ["配置还原未完成。请关闭占用配置的客户端，检查被修改的配置项后在 Swarm 中重试。", "Settings could not be restored. Close any client using the file, review changed settings, then retry in Swarm."],
   agentSwarmFailed: ["接入尚未恢复，请检查客户端、项目权限和配置。", "Reconnection is pending. Check the client, project access and settings."],
   agentSwarmRetry: ["重试", "Retry"],
@@ -2829,7 +2830,7 @@ function showAgentReplacement(confirmation) {
     item.target === confirmation.target
     || item.connect_target === confirmation.target
     || item.instance_target === confirmation.target)
-    || {host:confirmation.host, variant:''};
+    || {host:confirmation.host, variant:confirmation.variant || ''};
   const name = agentDisplayName(client);
   setText($('agent-replace-title'), msg('agentReplaceTitle', name));
   setText($('agent-replace-copy'), msg('agentReplaceCopy', name));
@@ -3051,7 +3052,10 @@ function renderAgents() {
   const pending = agentState.swarm_pending || [];
   $('agent-swarm-pending').hidden = !pending.length || working;
   setText($('agent-swarm-message'), joinText(pending.map(item => joinText([
-    item.target, msg(item.state === 'cleanup' ? 'agentSwarmCleanup' : 'agentSwarmFailed'),
+    item.target,
+    msg(agentState.confirmation?.install_id === item.target
+      ? 'agentSwarmConfirm'
+      : item.state === 'cleanup' ? 'agentSwarmCleanup' : 'agentSwarmFailed'),
   ], ' · ')), ' '));
   const options = $('agent-swarm-options');
   options.replaceChildren();
@@ -3164,7 +3168,7 @@ async function loadAgents(
     // Disabling the schedule does not replace the worker currently being polled.
     if (action !== 'disable') agentPending = {action, row: rowKey, target, restore};
     if (agentState && action !== 'disable') agentState.issues = [];
-    if (action === 'connect' || action === 'enable') agentReplacementSeen = '';
+    if (['connect', 'enable', 'retry_swarm'].includes(action)) agentReplacementSeen = '';
     if (action === 'scan' || action === 'enable') agentVerifications.clear();
     else if (rowKey && action !== 'verify') agentVerifications.delete(rowKey);
     if ($('agent-consent-dialog').open) $('agent-consent-dialog').close();
@@ -3941,10 +3945,14 @@ $('agent-confirm-replace').onclick = () => {
   agentReplacement = null;
   if (agentState) agentState.confirmation = null;
   $('agent-replace-dialog').close();
+  const restoring = confirmation.operation === 'restore';
   return loadAgents(
-    'connect',
-    confirmation.target, false, null,
-    {replacementToken:confirmation.replacement_token, restore:confirmation.restore}
+    restoring ? 'retry_swarm' : 'connect',
+    restoring ? confirmation.install_id : confirmation.target, false, null,
+    {
+      replacementToken:confirmation.replacement_token,
+      restore:restoring ? false : confirmation.restore,
+    }
   );
 };
 
