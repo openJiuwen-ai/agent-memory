@@ -60,6 +60,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,7 @@ from jiuwen_memory_adapter.jiuwenswarm.scene_turn import (
     prefetch_with_dreaming_documents,
 )
 from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import OperationWaitTimeout
+from jiuwen_memory_adapter.jiuwenswarm.team_memory import TeamTurnContext
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import (
     _merge_prefetch_lines as _merge_prefetch_lines,
 )
@@ -1015,6 +1017,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         self._initialize_lock = asyncio.Lock()
         self._scene_name = scene
         self._scene = create_memory_scene(scene, project)
+        self._team_context = TeamTurnContext() if scene == "team" else None
         self._team = team
         self._collective_coordinates = dict(collective_coordinates or {})
         self._ordinary_project = ordinary_project
@@ -1506,8 +1509,9 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             scope = replace(
                 scope, session="", user=self._identity_user if self._base_url else scope.user,
             )
-        if not coordinates.get("team") and not getattr(
-            self._client, "collective_document", not self._base_url,
+        if not coordinates.get("team") and not (
+            getattr(self._client, "collective_document", not self._base_url)
+            or getattr(self._client, "collective_index", False) is True
         ):
             coordinates = {}
         return MemorySceneContext(
@@ -1822,10 +1826,15 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         if kwargs.get("background") or not isinstance(query, str) or not query.strip():
             return await self._scene.prefetch(context, query, **kwargs)
         ordinary_recall = self._prefetch_memories(context, query, **kwargs)
-        if not isinstance(context.client, (_InProcessClient, _HttpClient)):
+        if not isinstance(context.client, (_InProcessClient, _HttpClient)) or (
+            self._scene_name == "team" and getattr(context.client, "collective_index", False)
+        ):
             return await ordinary_recall
         project = self._scene.resolve_project(kwargs)
+        # Indexed project bindings authorize supplemental search, not Markdown reads.
         coordinates = context.collective or {}
+        if getattr(context.client, "collective_index", False) is True:
+            coordinates = {}
         if self._scene_name == "team":
             # The Team scene's constructor project may be a placeholder.
             project = str(kwargs.get("project") or "").strip()
@@ -1869,6 +1878,37 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         )
 
     # -- MemoryProvider: 每轮回写（after_invoke，非心跳/cron） --------------- #
+
+    @staticmethod
+    async def _sync_collective_turn(
+        client, scope, sources, *, history=None, binding=None, observed_at=None,
+    ) -> dict | None:
+        accepted = False
+        try:
+            segments = history.prepare(binding, sources) if history else sources
+            result = await client.add(
+                "", scope,
+                system_metadata={
+                    "infer": True, "sources": segments, "source_app": "jiuwenswarm",
+                },
+                **({"occurred_at": observed_at} if observed_at is not None else {}),
+            )
+            accepted = result is not None
+        except Exception as exc:
+            # A model failure occurs after authorization. Report the failed write,
+            # but keep this user turn for disambiguating the next one.
+            accepted = isinstance(exc, _MemoryModelError)
+            logger.warning(
+                "[AgentMemoryMemoryProvider] Team sync_turn add failed: error_type=%s",
+                type(exc).__name__,
+            )
+            return None
+        finally:
+            if history:
+                history.remember(binding, sources if accepted else (), observed_at)
+        if result is not None:
+            return {"item_id": result.item_id, "stored": bool(result.item_id)}
+        return None
 
     async def sync_turn(self, user_msg: str, assistant_msg: str, **kwargs: Any) -> dict | None:
         """存本轮对话并**同步抽取事实**（普通路径经 ``batch_add(infer=True)`` 分条写入）。
@@ -1923,24 +1963,29 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             )
         if self._collective_coordinates.get("team"):
             sources = kwargs.get("sources")
-            if not sources or not self._initialized or self._client is None:
+            client = self._client
+            if not sources or not self._initialized or client is None:
                 return None
-            try:
-                result = await self._client.add(
-                    "", self.bound_scope(),
-                    system_metadata={
-                        "infer": True, "sources": sources, "source_app": "jiuwenswarm",
-                    },
+            scope = self.bound_scope()
+            history = self._team_context
+            if history and getattr(client, "collective_index", False) is True:
+                # A queued turn may outlive the current Agent binding or cross midnight.
+                observed_at = datetime.now(UTC).isoformat()
+                coordinates = dict(self._collective_coordinates)
+                session = kwargs.get("host_session_id")
+                binding = (
+                    (scope, tuple(coordinates.items()), session) if session and scope.user else None
                 )
-            except Exception as exc:
-                logger.warning(
-                    "[AgentMemoryMemoryProvider] Team sync_turn add failed: error_type=%s",
-                    type(exc).__name__,
-                )
-                return None
-            if result is not None:
-                return {"item_id": result.item_id, "stored": bool(result.item_id)}
-            return None
+                async with history.lock:
+                    # A shutdown invalidates the queue, even if a new client is already open.
+                    if history is not self._team_context or client is not self._client:
+                        return None
+                    with client.collective_request(coordinates):
+                        return await self._sync_collective_turn(
+                            client, scope, sources, history=history, binding=binding,
+                            observed_at=observed_at,
+                        )
+            return await self._sync_collective_turn(client, scope, sources)
         if self._continuity_enabled:
             if self._client is None:
                 raise RuntimeError("continuity provider not initialized")
@@ -2258,6 +2303,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                 raise asyncio.CancelledError
 
     async def _shutdown(self) -> None:
+        if self._team_context:
+            self._team_context = TeamTurnContext()
         if self._connection == "local" and self._client is not None:
             try:
                 await asyncio.to_thread(self._client.release)
@@ -2362,6 +2409,10 @@ class _AddResult:
     content: str = ""
     tier: str = ""
     written: int = 0
+
+
+class _MemoryModelError(AgentMemoryClientError):
+    """The server accepted the input, but its model call failed."""
 
 
 class AgentMemoryTransportError(RuntimeError):
@@ -2774,6 +2825,7 @@ class _HttpClient(_AgentMemoryClient):
         self._managed_http = managed_http
         self._video_ingest = False
         self.collective_document = False
+        self.collective_index = False
         self._read_timeout = read_timeout
         self._write_timeout = max(write_timeout, _WRITE_TIMEOUT)
         self._http: Any | None = None
@@ -2838,7 +2890,10 @@ class _HttpClient(_AgentMemoryClient):
         )
 
         self._video_ingest = False
-        # 可选探活——绝不致命（服务端可能晚于宿主起来），只留日志线索（§6.2-G）。
+        # A managed Team must discover storage before the host registers its tools.
+        # Other connections keep the existing best-effort health check.
+        self.collective_document = False
+        self.collective_index = False
         try:
             resp = await self._http.get("/healthz")
             if resp.status_code == 200:
@@ -2846,6 +2901,9 @@ class _HttpClient(_AgentMemoryClient):
                 self._video_ingest = isinstance(health, dict) and health.get("video_ingest") is True
                 self.collective_document = (
                     isinstance(health, dict) and health.get("collective_document") is True
+                )
+                self.collective_index = (
+                    isinstance(health, dict) and health.get("collective_index") is True
                 )
                 logger.info("[AgentMemoryMemoryProvider/http] connected to %s", self._base_url)
             else:
@@ -2860,6 +2918,12 @@ class _HttpClient(_AgentMemoryClient):
                 self._base_url,
                 exc,
             )
+        if (
+            self._managed_http and (self._bound_collective_coordinates or {}).get("team")
+            and not (self.collective_document or self.collective_index)
+        ):
+            await self.close()
+            raise AgentMemoryClientError("Team memory storage capability unavailable")
         self._is_initialized = True
 
     # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
@@ -2984,7 +3048,7 @@ class _HttpClient(_AgentMemoryClient):
                         self._record_success()
                     message = safe_error_message(Exception(error_body["message"]))
                     if raise_on_error or raise_on_client_error:
-                        raise AgentMemoryClientError(message)
+                        raise _MemoryModelError(message)
                     logger.warning(
                         "[AgentMemoryMemoryProvider/http] %s model failure: "
                         "HTTP %s error_type=%s message=%s",
@@ -3140,6 +3204,7 @@ class _HttpClient(_AgentMemoryClient):
 
     async def add(
         self, content, scope, *, tags=None, system_metadata=None, user_metadata=None,
+        occurred_at: str | None = None,
     ) -> _AddResult | None:
         """写一条记忆。``system_metadata={"infer": "true"}`` 触发同步 LLM 抽取。
 
@@ -3153,6 +3218,8 @@ class _HttpClient(_AgentMemoryClient):
             "scope": self._request_scope(scope),
             "tags": tags or [],
         }
+        if occurred_at is not None:
+            payload["occurred_at"] = occurred_at
         if system_metadata:
             payload["system_metadata"] = system_metadata
         if user_metadata:

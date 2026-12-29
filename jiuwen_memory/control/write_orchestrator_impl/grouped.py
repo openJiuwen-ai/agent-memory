@@ -27,6 +27,7 @@ from jiuwen_memory.control.write_orchestrator_impl.segments import (
     split_runs,
     validate_lock_scope,
 )
+from jiuwen_memory.control.write_orchestrator_impl.segments import lock_key as user_lock_key
 from jiuwen_memory.control.write_orchestrator_impl.signals import (
     DegradeEvent,
     WriteSignals,
@@ -80,6 +81,11 @@ class GroupedWriteOrchestrator(WriteOrchestrator):
         self._lock_wait_ms = lock_wait_ms
 
     # -- 算子契约 ------------------------------------------------------------ #
+
+    def guard_direct_write(self, scope: Scope):
+        """Collective direct writes have no infer segment to acquire the user lock."""
+        self._ensure_lockable()
+        return self._locked(user_lock_key(scope), 1)
 
     def operator_type(self) -> ControlOperatorType:
         return ControlOperatorType.WRITE_ORCHESTRATOR
