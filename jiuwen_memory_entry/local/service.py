@@ -2142,7 +2142,7 @@ class LocalService:
             return self._portal_imports, security, project
 
     def _prepare_shared_import_write(self, project, security):
-        self.ensure_space_membership(project.org, project.space, security.auth.actor)
+        self.ensure_space_contributor(project.org, project.space, security.auth.actor)
         self.api.check_write(project, security=security)
 
     def _prepare_import_close(self):
@@ -2162,6 +2162,13 @@ class LocalService:
         if maintenance is None:
             raise ValidationError("space maintenance capability is not assembled")
         return maintenance.ensure_membership(org, space, actor)
+
+    def ensure_space_contributor(self, org: str, space: str, actor: Scope) -> dict:
+        """Add the actor as a contributor without creating or promoting the space."""
+        maintenance = self._space_maintenance
+        if maintenance is None:
+            raise ValidationError("space maintenance capability is not assembled")
+        return maintenance.ensure_contributor(org, space, actor)
 
     def sync_lock_path(self, install_id: str) -> Path:
         return self.home.installs_dir / install_id / "sync.lock"

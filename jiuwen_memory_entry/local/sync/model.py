@@ -98,6 +98,17 @@ class SyncReport:
     blocked_digests: dict[str, str] = field(default_factory=dict)
     deferred_candidates: frozenset[str] = frozenset()
 
+    def __post_init__(self) -> None:
+        self._pending_kinds: set[str] = set()
+
+    def record_pending(self, key: str, digest: str, kind: str) -> None:
+        self.pending[key] = digest
+        self._pending_kinds.add(kind)
+
+    @property
+    def pending_kinds(self) -> frozenset[str]:
+        return frozenset(self._pending_kinds)
+
     @property
     def total_unconfirmed(self) -> int:
         """Count both newly uncertain writes and sources skipped before writing."""

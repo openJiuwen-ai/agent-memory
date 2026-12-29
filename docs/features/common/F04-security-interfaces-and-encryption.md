@@ -214,8 +214,11 @@ credential_id 猜测撤销能力。AuthContext 不携带 Callable、Store 或 `a
   不传播到其他浏览器会话，也不能跨组织或提升为 `ADMIN` / `ROOT`。
 - 声明项目共享能力的 Local Operator Portal 用现有同组织 `USER` 身份导入默认共享空间。
   浏览器只确认来源范围、类型和数据去向，不提交目标或身份，也不接收导入专用令牌。
-  确认后复用本机空间维护确保默认空间受信 Operator 的默认成员资格，实际写入经标准 MemoryAPI PEP；
-  不使用 ROOT 管理上下文执行导入；该默认成员资格不等同于普通共享成员的显式成员管理。Harness 接入身份和成员快照不参与导入，断开不取消任务。
+  确认时仅在默认共享空间已存在且处于活动状态时，为缺少成员记录的 Operator 补
+  `CONTRIBUTOR + NONE` 普通内容写资格；不授予 `MANAGE_SPACE` 或任何治理角色，
+  不修改已有成员角色，也不创建缺失空间或让 Operator 成为 owner。实际写入经标准
+  MemoryAPI PEP；不使用 ROOT 管理上下文执行导入。Harness 接入身份和成员快照不参与
+  历史导入，断开不取消任务。
   来源应用由服务端探测，只用于归因。固定个人 HTTP Portal 保持装配指定的个人范围。
   任务和授权留在 Portal 私有目录，共享来源行按命名
   空间写入 Local 账本并共用引用和未确认操作保护，不能误删其他入口的写入。

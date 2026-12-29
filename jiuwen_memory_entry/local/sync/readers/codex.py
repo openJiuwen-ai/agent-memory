@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +18,9 @@ from jiuwen_memory_entry.local.sync.readers import (
     markdown_items,
     older_than,
 )
+
+_MAX_EVENT_BYTES = 16 * 1024 * 1024
+_EVENT_TOO_LARGE = "session event exceeds 16 MiB"
 
 
 def _memory_markdown(root: Path) -> list[Path]:
@@ -37,10 +40,10 @@ def _event_time(event: dict) -> datetime | None:
     return moment if moment.utcoffset() is not None else None
 
 
-def _rollout_turns(text: str) -> Iterable[tuple[str, str, datetime | None]]:
+def _rollout_turns(lines: Iterable[str]) -> Iterable[tuple[str, str, datetime | None]]:
     pending = ""
     pending_at = None
-    for raw_line in text.splitlines():
+    for raw_line in lines:
         try:
             event = json.loads(raw_line)
         except ValueError:
@@ -69,6 +72,19 @@ def _rollout_turns(text: str) -> Iterable[tuple[str, str, datetime | None]]:
             yield pending, content, _event_time(event) or pending_at
             pending = ""
             pending_at = None
+
+
+def _rollout_lines(
+    stream, on_oversized: Callable[[], None],
+) -> Iterator[str]:
+    while True:
+        raw_line = stream.readline(_MAX_EVENT_BYTES + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > _MAX_EVENT_BYTES:
+            on_oversized()
+            break
+        yield raw_line.decode("utf-8", errors="replace").lstrip("\ufeff")
 
 
 class CodexReader:
@@ -117,13 +133,11 @@ class CodexReader:
         text = source.path.read_text(encoding="utf-8", errors="replace")
         return [
             ImportItem(
-                kind="session_turn",
-                text=f"user: {user}\nassistant: {assistant}",
+                kind="session_turn", text=f"user: {user}\nassistant: {assistant}",
                 source_key=f"codex:{source.path.name}#turn:{turn}",
-                locator=f"{source.path.name}#{turn + 1}",
-                occurred_at=occurred_at,
+                locator=f"{source.path.name}#{turn + 1}", occurred_at=occurred_at,
             )
-            for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(text))
+            for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(text.splitlines()))
         ]
 
 
@@ -208,11 +222,27 @@ def _scan_codex(self, access, *, types, since, limit):
                 if limit is not None and count >= limit:
                     result.complete[key] = False
                     continue
+                oversized = False
+
+                def mark_oversized():
+                    nonlocal oversized
+                    oversized = True
+
                 try:
                     if older_than(path.stat().st_mtime, since):
                         result.complete[key] = False
                         continue
-                    text = access.open_text(path, kind="session_turn")
+                    with access.open_binary(path, kind="session_turn") as stream:
+                        items = _rollout_from_lines(
+                            _rollout_lines(stream, mark_oversized),
+                            path.name, root=str(root),
+                        )
+                        for item in items:
+                            if limit is not None and count >= limit:
+                                result.complete[key] = False
+                                break
+                            result.items.append(item)
+                            count += 1
                 except AccessDenied:
                     result.complete[key] = False
                     continue
@@ -220,18 +250,16 @@ def _scan_codex(self, access, *, types, since, limit):
                     result.complete[key] = False
                     result.skipped.append((str(path), "session file unreadable"))
                     continue
-                for item in _rollout_from_text(text, path.name, root=str(root)):
-                    if limit is not None and count >= limit:
-                        result.complete[key] = False
-                        break
-                    result.items.append(item)
-                    count += 1
+                if oversized:
+                    result.complete[key] = False
+                    result.skipped.append((str(path), _EVENT_TOO_LARGE))
+                    access.truncated.append(str(path))
     return finish_scan(access, result)
 
 
-def _rollout_from_text(text, name, root=""):
+def _rollout_from_lines(lines: Iterable[str], name, root=""):
     from jiuwen_memory_entry.local.sync.model import ItemId
-    return [
+    return (
         ImportItem(
             item_id=ItemId("session_turn", name, f"turn:{turn}"),
             text=f"user: {user}\nassistant: {assistant}",
@@ -239,5 +267,5 @@ def _rollout_from_text(text, name, root=""):
             locator=f"{name}#{turn + 1}",
             root=root,
         )
-        for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(text))
-    ]
+        for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(lines))
+    )

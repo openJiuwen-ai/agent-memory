@@ -8,7 +8,12 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError, ValidationError
+from jiuwen_memory.common.errors import (
+    ConflictError,
+    NotFoundError,
+    SpaceUnavailableError,
+    ValidationError,
+)
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.space import SpaceManager
 from jiuwen_memory.control.types import (
@@ -29,6 +34,9 @@ class SpaceMaintenancePort(Protocol):
 
     def ensure_editor_membership(self, org: str, space: str, actor: Scope) -> dict:
         """Ensure experience inspection access through the existing editor policy."""
+        ...
+
+    def ensure_contributor(self, org: str, space: str, actor: Scope) -> dict:
         ...
 
     def recover_admin(self, org: str, space: str, actor: Scope) -> None:
@@ -78,10 +86,23 @@ class LocalSpaceMaintenance:
 
     def ensure_membership(self, org: str, space: str, actor: Scope) -> dict:
         """Create the space owner or add the actor as a contributor."""
+        return self._ensure_membership(org, space, actor, create_space=True)
+
+    def ensure_contributor(self, org: str, space: str, actor: Scope) -> dict:
+        """Add a contributor to an existing active space without changing existing roles."""
+        return self._ensure_membership(org, space, actor, create_space=False)
+
+    def _ensure_membership(
+        self, org: str, space: str, actor: Scope, *, create_space: bool,
+    ) -> dict:
         self._validate_actor(org, actor)
         try:
             info = self.manager.get(org, space)
         except NotFoundError:
+            if not create_space:
+                raise SpaceUnavailableError(
+                    f"space is not initialized: {org}/{space}"
+                ) from None
             try:
                 self.manager.create(SpaceSpec(org=org, space=space, owner=actor))
             except ConflictError:
@@ -95,11 +116,11 @@ class LocalSpaceMaintenance:
                     "member": "owner",
                 }
         if info.status in (SpaceStatus.DELETING, SpaceStatus.DELETED):
-            raise ValidationError(
+            raise SpaceUnavailableError(
                 f"space is being deleted: {org}/{space} status={info.status.value}"
             )
         if info.status != SpaceStatus.ACTIVE:
-            raise ValidationError(
+            raise SpaceUnavailableError(
                 f"space is not writable: {org}/{space} status={info.status.value}"
             )
         members = self.manager.list_members(org, space)
