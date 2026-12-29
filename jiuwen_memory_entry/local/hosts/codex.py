@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -104,6 +105,28 @@ def _save_config(path: Path, document) -> None:
     atomic_host_text(path, text)
 
 
+def _windows_uses_powershell() -> bool:
+    """Mirror Codex's Windows preference for PowerShell before falling back to cmd."""
+    bundled = Path(os.environ.get("CODEX_POWERSHELL_PATH", ""))
+    is_local_path = bundled.is_absolute() and not bundled.drive.startswith("\\")
+    if (
+        is_local_path
+        and bundled.name.lower() in {"pwsh.exe", "powershell.exe"}
+        and bundled.is_file()
+    ):
+        return True
+    return bool(
+        shutil.which("pwsh.exe") or shutil.which("powershell.exe")
+        or Path(r"C:\Program Files\PowerShell\7\pwsh.exe").is_file()
+        or Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").is_file()
+    )
+
+
+def _powershell_literal(path: str) -> str:
+    # PowerShell treats typographic apostrophes as single-quote delimiters too.
+    return "'" + re.sub(r"['\u2018-\u201b]", r"\g<0>\g<0>", path) + "'"
+
+
 def _command(install: HostInstall, event: str) -> str:
     """Use the MCP runtime, even when the desktop process has a minimal PATH."""
     executable = install.mcp_server()["command"]
@@ -117,9 +140,12 @@ def _command(install: HostInstall, event: str) -> str:
         "--install", install.install_id, "--non-blocking",
     ])
     if sys.platform == "win32":
-        # Codex invokes cmd.exe /C. Quote paths and reject variable expansion.
         if any(c in executable or c in install.memory_home for c in '"%\r\n'):
             raise HostConfigConflict("unsafe path in Codex hook command")
+        if _windows_uses_powershell():
+            if install.memory_home:
+                args.extend(["--home", _powershell_literal(install.memory_home)])
+            return " ".join(["&", _powershell_literal(executable), *args])
         if install.memory_home:
             args.extend(["--home", f'"{install.memory_home}"'])
         return " ".join([f'"{executable}"', *args])
@@ -380,7 +406,11 @@ class CodexHookWriter:
         if not isinstance(command, str):
             return None
         try:
-            args = shlex.split(command, posix=sys.platform != "win32")
+            if sys.platform == "win32" and command.startswith("& '"):
+                # Only the unquoted event and installation arguments are used for identity.
+                args = shlex.split(command[2:])
+            else:
+                args = shlex.split(command, posix=sys.platform != "win32")
         except ValueError:
             return None
         if args[:1] == ["jiuwen-memory"]:
@@ -483,14 +513,22 @@ class CodexHookWriter:
                     bucket[:] = [item for item in bucket if item not in previous]
                 entry, legacy = _hook_entries(install, event)
                 command = entry["hooks"][0]["command"]
-                # Upgrade only an unmodified flat command. Never replace a user group.
                 bucket[:] = [item for item in bucket if item != legacy]
-                for item in bucket:
+                for index, item in enumerate(bucket):
                     if item != entry and any(
                         cmd in (command, legacy["command"])
                         or CodexHookWriter._command_identity(cmd) == (event, install.install_id)
                         for cmd in _commands(item)
                     ):
+                        # A runtime change can only upgrade our exact, recorded command group.
+                        if any(
+                            saved.path == path and saved.section == f"hooks.{event}"
+                            and saved.value == item
+                            and item == {"hooks": [{"type": "command", "command": saved.raw}]}
+                            for saved in install.recorded_hooks
+                        ):
+                            bucket[index] = entry
+                            continue
                         raise HostConfigConflict(f"{path}: the {event} memory hook was edited")
                 if not install.hooks_enabled:
                     bucket[:] = [item for item in bucket if item != entry]

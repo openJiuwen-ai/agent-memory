@@ -2065,6 +2065,49 @@ def test_codex_replacement_check_skips_current_hook_in_user_group(home, tmp_path
     assert path.read_bytes() == original
 
 
+def test_codex_reenable_updates_only_recorded_hooks_after_interpreter_change(home, tmp_path):
+    first = connect(home, "codex", hooks=True)
+    assert first.state == "complete", first.message
+    path = tmp_path / "codex" / "hooks.json"
+    data = _hooks(tmp_path)
+    user = {"type": "command", "command": "user-tool"}
+    data["hooks"]["Stop"].append(user)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    interpreter = tmp_path / "new runtime" / "python.exe"
+    home.interpreter_file.write_text(str(interpreter), encoding="utf-8")
+
+    result = set_hooks(home, first.install_id, True)
+    assert result.state == "complete", result.message
+    updated = _hooks(tmp_path)["hooks"]
+    assert updated["Stop"][1:] == [user]
+    record = _load_install(home, first.install_id)
+    entries = [item for item in record.entries if item["layer"] == "hook"]
+    assert len(entries) == 2
+    for item in entries:
+        event = item["section"].removeprefix("hooks.")
+        assert item["value"] == updated[event][0]
+        assert item["raw"] == item["value"]["hooks"][0]["command"]
+        assert str(interpreter) in item["raw"]
+    assert set_hooks(home, first.install_id, False).state == "complete"
+    assert _hooks(tmp_path)["hooks"]["Stop"] == [user]
+
+
+def test_codex_interpreter_change_preserves_user_edits(home, tmp_path):
+    first = connect(home, "codex", hooks=True)
+    assert first.state == "complete", first.message
+    path = tmp_path / "codex" / "hooks.json"
+    data = _hooks(tmp_path)
+    data["hooks"]["Stop"][0]["hooks"][0]["command"] += " --custom"
+    edited = json.dumps(data).encode()
+    path.write_bytes(edited)
+    home.interpreter_file.write_text(str(tmp_path / "new-python.exe"), encoding="utf-8")
+
+    result = set_hooks(home, first.install_id, True)
+
+    assert result.state == "incomplete" and "Stop memory hook was edited" in result.message
+    assert path.read_bytes() == edited
+
+
 def test_codex_reconnect_upgrades_flat_hooks_and_disconnects_cleanly(home, tmp_path):
     first = connect(home, "codex", hooks=True)
     assert first.state == "complete"

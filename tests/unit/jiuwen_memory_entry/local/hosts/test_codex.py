@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
+import subprocess
+import venv
 from dataclasses import replace
 from tomllib import loads as load_toml
 
@@ -71,8 +74,60 @@ def test_rollback_reports_user_modified_entry(tmp_path, monkeypatch):
     assert after["hooks"]["Stop"][0]["hooks"][0]["command"] == "user edited this"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows hook execution")
+@pytest.mark.parametrize("powershell", [True, False], ids=["powershell", "cmd"])
+def test_windows_codex_executes_both_hooks(tmp_path, monkeypatch, powershell):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    if powershell:
+        shell = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
+        if not shell:
+            pytest.skip("PowerShell is unavailable")
+    else:
+        monkeypatch.setattr(
+            "jiuwen_memory_entry.local.hosts.codex._windows_uses_powershell", lambda: False
+        )
+        shell = os.environ["COMSPEC"]
+    runtime = tmp_path / "Alice's $runtime"
+    venv.EnvBuilder(with_pip=False).create(runtime)
+    # Exercise the generated command and stdin without contacting a running service.
+    cli = runtime / "Lib/site-packages/jiuwen_memory_entry/local/cli.py"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(
+        "import json, sys\n"
+        "print(json.dumps([sys.argv[1:], json.load(sys.stdin), sys.flags.safe_path]))\n",
+        encoding="utf-8",
+    )
+    install = replace(
+        INSTALL, install_id="codex-1234567890abcdef",
+        interpreter=str(runtime / "Scripts/python.exe"),
+        memory_home=str(tmp_path / "memory & $HOME's data\u2019s"),
+    )
+    CodexHookWriter.merge(install)
+    hooks = json.loads((tmp_path / "codex/hooks.json").read_text(encoding="utf-8"))["hooks"]
+    for event in ("UserPromptSubmit", "Stop"):
+        command = hooks[event][0]["hooks"][0]["command"]
+        invocation = (
+            [shell, "-NoProfile", "-NonInteractive", "-Command", command]
+            if powershell else f'"{shell}" /d /s /c "{command}"'
+        )
+        result = subprocess.run(
+            invocation,
+            input=b'{"session_id":"test"}', capture_output=True, timeout=10, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == [
+            ["hook", "codex", event, "--install", install.install_id, "--non-blocking",
+             "--home", install.memory_home],
+            {"session_id": "test"}, True,
+        ]
+    assert len(CodexHookWriter.replacement_conflicts(install)) == 2
+
+
 def test_packaged_codex_hooks_use_mcp_runtime_and_preserve_user_groups(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.hosts.codex._windows_uses_powershell", lambda: True
+    )
     install = replace(
         INSTALL, install_id="codex-1234567890abcdef",
         interpreter=str(tmp_path / "Program Files" / "workswarm.exe"),
@@ -90,11 +145,11 @@ def test_packaged_codex_hooks_use_mcp_runtime_and_preserve_user_groups(tmp_path,
     (hook,) = managed["hooks"]
     assert hook["type"] == "command"
     command = hook["command"]
-    quote = chr(34) if os.name == "nt" else "'"
+    prefix = "& " if os.name == "nt" else ""
     assert command == (
-        f"{quote}{install.interpreter}{quote} -m jiuwen_memory_entry.local.cli "
+        f"{prefix}'{install.interpreter}' -m jiuwen_memory_entry.local.cli "
         f"hook codex Stop --install {install.install_id} --non-blocking "
-        f"--home {quote}{install.memory_home}{quote}"
+        f"--home '{install.memory_home}'"
     )
     assert len(CodexHookWriter.replacement_conflicts(replace(install, install_id=""))) == 2
     managed["hooks"].extend(user["hooks"])
@@ -108,6 +163,22 @@ def test_packaged_codex_hooks_use_mcp_runtime_and_preserve_user_groups(tmp_path,
     assert not CodexHookWriter.verify(install)
     assert CodexHookWriter.rollback(install, entries) == [entries[1]]
     assert json.loads(path.read_text(encoding="utf-8"))["hooks"]["Stop"] == [user, managed]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shell migration")
+def test_windows_codex_migrates_recorded_cmd_hooks_to_powershell(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
+    selector = "jiuwen_memory_entry.local.hosts.codex._windows_uses_powershell"
+    install = replace(INSTALL, install_id="codex-1234567890abcdef", memory_home=str(tmp_path))
+    monkeypatch.setattr(selector, lambda: False)
+    saved = tuple(CodexHookWriter.merge(install))
+    assert all(entry.raw.startswith('"') for entry in saved)
+    monkeypatch.setattr(selector, lambda: True)
+    with pytest.raises(HostConfigConflict, match="was edited"):
+        CodexHookWriter.merge(install)
+    updated = CodexHookWriter.merge(replace(install, recorded_hooks=saved))
+    assert len(updated) == 2 and all(entry.raw.startswith("& '") for entry in updated)
+    assert CodexHookWriter.verify(install)
 
 
 def test_mixed_hook_group_is_excluded_from_preview_and_protected_on_merge(tmp_path, monkeypatch):

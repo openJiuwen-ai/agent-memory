@@ -2013,6 +2013,9 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
         current_install_ids=(
             (install.install_id,) if install.state == STATE_CONNECTED else ()
         ),
+        recorded_hooks=tuple(
+            _entry_from_record(entry) for entry in install.entries if entry.get("layer") == "hook"
+        ),
     )
 
 
