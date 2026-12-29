@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import os
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,7 @@ from contextlib import nullcontext
 from dataclasses import fields, replace
 from itertools import combinations
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -459,7 +461,7 @@ def test_directory_without_markers_is_suspected(homes, monkeypatch):
         "a bare directory is not evidence enough to connect"
     )
     (codex,) = _host(report, "codex")
-    assert codex.reason == "codex command not found; existing files may be left after uninstall"
+    assert codex.reason == "Codex CLI and desktop app not found; existing files may be left after uninstall"
     (hermes,) = _host(report, "hermes")
     assert hermes.reason == "hermes command not found; existing files may be left after uninstall"
     (dsh,) = _host(report, "dsh")
@@ -467,6 +469,58 @@ def test_directory_without_markers_is_suspected(homes, monkeypatch):
     assert all(not result.reason for result in _host(report, "workbuddy"))
     assert codex.evidence == (), "a bare Codex directory is not installation evidence"
     assert dsh.instance["profile"] == "default"
+
+
+@pytest.mark.parametrize("name", ["Codex.exe", "ChatGPT.exe"])
+def test_codex_windows_desktop_without_cli_is_rechecked(homes, monkeypatch, name):
+    from jiuwen_memory_entry.local.hosts import codex, windows_desktop
+
+    _no_host_programs(monkeypatch)
+    package = homes.root / "WindowsApps" / "OpenAI.Codex"
+    executable = _touch(package / "app" / name)
+    monkeypatch.setattr(codex, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_desktop, "codex_package_roots", lambda: (package,))
+    (result,) = _host(probe_all(_ALLOWED), "codex")
+    assert result.state == "found" and result.evidence == (str(executable.resolve()),)
+    assert not homes.codex.exists()
+
+    _touch(homes.codex / "config.toml")
+    executable.unlink()
+    (result,) = _host(probe_all(_ALLOWED), "codex")
+    assert result.state == "suspected" and result.blocker == "client_not_installed"
+
+
+def test_codex_cli_takes_precedence_over_desktop(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import codex
+
+    homes.codex.mkdir()
+    monkeypatch.setattr(codex, "desktop_executable", lambda: pytest.fail("unnecessary probe"))
+    (result,) = _host(probe_all(_ALLOWED), "codex")
+    assert result.state == "found"
+
+
+def test_codex_macos_requires_matching_bundle_and_executable(homes, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import codex
+
+    _no_host_programs(monkeypatch)
+    applications = homes.root / "Applications"
+    contents = applications / "Codex.app" / "Contents"
+    executable = _touch(contents / "MacOS" / "Codex")
+    executable.chmod(0o755)
+    monkeypatch.setattr(codex, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(codex, "_mac_applications", lambda: (applications,))
+    manifest = contents / "Info.plist"
+    manifest.write_bytes(b"<?xml version='1.0'?><plist>")
+    assert not _host(probe_all(_ALLOWED), "codex")
+    info = {"CFBundleIdentifier": "com.other.app", "CFBundleExecutable": "Codex"}
+    manifest.write_bytes(plistlib.dumps(info))
+    assert not _host(probe_all(_ALLOWED), "codex")
+    info["CFBundleIdentifier"] = "com.openai.codex"
+    manifest.write_bytes(plistlib.dumps(info))
+    (result,) = _host(probe_all(_ALLOWED), "codex")
+    assert result.state == "found" and result.evidence == (str(executable.resolve()),)
+    executable.unlink()
+    assert not _host(probe_all(_ALLOWED), "codex")
 
 
 def test_dsh_desktop_without_installation_is_suspected(homes, monkeypatch):

@@ -19,6 +19,8 @@ else:
 _UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
 _SYSTEM_ENVIRONMENT = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 _WORKBUDDY_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)+(?:[-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
+_WORKBUDDY_RELEASE = re.compile(r"[0-9]+(?:\.[0-9]+)+")
+_WORKBUDDY_VERSION_LIMIT = 32
 _PRODUCTS = {
     "dsh": ("DeepSeek Harness", ("1bf39983-50d0-5fe0-9ef4-cece76f67c5e",)),
     "workbuddy": ("WorkBuddy", (
@@ -84,6 +86,33 @@ def _local_path(path: Path) -> bool:
     return path.is_absolute() and not drive.startswith(("\\", "unc\\"))
 
 
+def codex_package_roots() -> Iterator[Path]:
+    """Query the current user's registered Codex packages, including non-system drives."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    family = "OpenAI.Codex_2p2nqsd0c76g0"
+    kernel = ctypes.windll.kernel32
+    package_count = ctypes.c_uint32()
+    size = ctypes.c_uint32()
+    query = kernel.GetPackagesByPackageFamily
+    # The first call returns ERROR_INSUFFICIENT_BUFFER for an installed package.
+    if query(family, ctypes.byref(package_count), None, ctypes.byref(size), None) != 122:
+        return
+    names = (ctypes.c_wchar_p * package_count.value)()
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if query(family, ctypes.byref(package_count), names, ctypes.byref(size), buffer) != 0:
+        return
+    for name in names[:package_count.value]:
+        location = ctypes.create_unicode_buffer(32768)
+        length = ctypes.c_uint32(len(location))
+        if kernel.GetPackagePathByFullName(name, ctypes.byref(length), location) == 0:
+            root = Path(location.value)
+            if _local_path(root):
+                yield root
+
+
 def persistent_path_directories() -> tuple[Path, ...]:
     """Read saved user and machine Path values instead of a long-running process copy."""
     if winreg is None or not hasattr(winreg, "OpenKey"):
@@ -143,6 +172,46 @@ def _edition_package(directory: Path, expected: str) -> bool:
     return isinstance(folder, str) and folder.casefold() == expected
 
 
+def _workbuddy_app_exists(package: Path) -> bool:
+    app = (package / "WorkBuddy-app.exe").resolve()
+    return app.is_relative_to(package) and app.is_file()
+
+
+def _workbuddy_upgrade(versions: Path, registered: str) -> Path | None:
+    """Recover from an auto-update that removed the registered app without updating Windows."""
+    if not _WORKBUDDY_RELEASE.fullmatch(registered):
+        return None
+    previous = tuple(map(int, registered.split(".")))
+    candidates = {}
+    seen_versions = 0
+    with os.scandir(versions) as entries:
+        for entry in entries:
+            if not _WORKBUDDY_RELEASE.fullmatch(entry.name):
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            seen_versions += 1
+            if seen_versions > _WORKBUDDY_VERSION_LIMIT:
+                return None
+            if tuple(map(int, entry.name.split("."))) <= previous:
+                continue
+            package = Path(entry.path)
+            if package.resolve() == package and _workbuddy_app_exists(package):
+                candidates[entry.name] = package
+
+    if len(candidates) <= 1:
+        return next(iter(candidates.values()), None)
+    # Several releases may coexist during an update. Do not guess based on directory order.
+    record = versions.parent / "activation.record"
+    if record.resolve() != record or not record.is_file():
+        return None
+    with record.open("rb") as stream:
+        lines = stream.read(1024).splitlines()
+    if len(lines) >= 4 and lines[0] == b"WB-ACTIVATION-1" and lines[2] == b"healthy":
+        return candidates.get(lines[3].decode("ascii"))
+    return None
+
+
 def _workbuddy_package(directory: Path, version: str) -> bool:
     try:
         return _edition_package(directory, ".workbuddy")
@@ -152,11 +221,17 @@ def _workbuddy_package(directory: Path, version: str) -> bool:
     # New installers register the launcher in the root and keep the app under versions/.
     if not _WORKBUDDY_VERSION.fullmatch(version):
         return False
-    package = directory / "versions" / version
+    versions = directory / "versions"
+    if versions.resolve() != versions:
+        return False
+    package = versions / version
     if package.resolve() != package:
         return False
-    app = (package / "WorkBuddy-app.exe").resolve()
-    return app.is_relative_to(package) and app.is_file() and _edition_package(package, ".workbuddy")
+    if not _workbuddy_app_exists(package):
+        package = _workbuddy_upgrade(versions, version)
+        if package is None:
+            return False
+    return _edition_package(package, ".workbuddy")
 
 
 def first_launch_executable(host: str, directory: Path) -> Path | None:

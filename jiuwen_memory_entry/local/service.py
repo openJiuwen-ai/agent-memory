@@ -355,8 +355,8 @@ class _LocalHttpServer(HttpServer):
             return security, write_scope
         return _operator_management_context(security), None
 
-    def portal_agent_import_binding(self, security, write_scope):
-        return self._service.agent_import_binding(security, write_scope)
+    def portal_agent_import_binding(self, security, _write_scope):
+        return self._service.agent_import_binding(security)
 
     def _portal_profile_security(self, security, write_scope):
         auth = security.auth
@@ -1925,11 +1925,9 @@ def write_preferred_port(home, port: int) -> None:
 
 @dataclass(frozen=True)
 class _LocalAgentImportTarget:
-    """Adapt Local installation records to the Portal import manager."""
+    """Resolve Local history sources for the service's shared space."""
 
     scope: Scope
-    token_db: str
-    target_install_id: str
     child_runner: Callable | None = None
 
     @property
@@ -1943,33 +1941,6 @@ class _LocalAgentImportTarget:
     @staticmethod
     def prepare_home(_home: MemoryHome) -> None:
         return None
-
-    def installation_active(self, home: MemoryHome, security: RequestSecurityContext) -> bool:
-        install_id = self.target_install_id
-        install = _load_install(home, install_id)
-        if install is None or install.state != STATE_CONNECTED:
-            return False
-        if (install.actor.org, install.project, install.actor.user) != (
-            self.scope.org, self.scope.space, self.scope.user,
-        ):
-            return False
-        token_path = home.installs_dir / install_id / "token"
-        try:
-            token = token_path.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
-            return False
-        store = LocalTokenStore(self.token_db)
-        try:
-            auth = store.resolve(token) if token else None
-            if auth is None or auth.actor != install.actor:
-                return False
-            return (
-                (auth.credential_id, auth.actor, auth.role)
-                == (security.auth.credential_id, security.auth.actor, security.auth.role)
-                and store.install_for_digest(auth.credential_id) == install_id
-            )
-        finally:
-            store.close()
 
     def source_roots(self, home: MemoryHome, source_key: str, *, raise_on_failure: bool = False):
         from jiuwen_memory_entry.local.portal_catalog import ImportSource, SourceProbeError
@@ -2027,18 +1998,6 @@ class _LocalAgentImportTarget:
         )
 
 
-@dataclass(frozen=True)
-class _PortalImportKey:
-    """Identifies one target installation and its bounded import Scope."""
-
-    install_id: str
-    org: str
-    space: str
-    user: str
-    agent: str
-    session: str
-
-
 class LocalService:
     """One resident service process for a data directory."""
 
@@ -2057,13 +2016,14 @@ class LocalService:
         self.home = home
         self._stop = threading.Event()
         self._swarm_generation = ""
+        self._swarm_migration = None
         self._sync_tasks = SyncTaskManager(
             SyncTaskStore(home.data_dir / "local_sync_tasks.db"),
             stopping=lambda: bool(self._swarm_generation) and self._stop.is_set(),
         )
         self._portal_import_lock = threading.Lock()
         self._portal_import_activity = PortalImportActivity()
-        self._portal_imports: dict[_PortalImportKey, object] = {}
+        self._portal_imports = None
         self._swarm_ready = False
         self._worker_check_failed = False
         self._listener = None
@@ -2074,7 +2034,7 @@ class LocalService:
         self._swarm_pending: list[str] = []
         self.agent_connections = PortalAgentConnections(
             home, lambda security, _operation: is_operator(security, self.token_db()),
-            operator_homes=True, before_disconnect=self._portal_import_activity.before_disconnect,
+            operator_homes=True,
             stopping=self._stop, worker_generation=lambda: self._swarm_generation,
             activity=self._portal_import_activity, child_runner=self._run_agent_operation,
         )
@@ -2136,133 +2096,47 @@ class LocalService:
     def install_policy(self, security):
         return self._install_policy(security)
 
-    def agent_import_binding(self, security, write_scope):
-        """Bind history import to the target install selected by an Operator Portal."""
-        from jiuwen_memory_entry.local.portal_agents import operator_destination
-
-        try:
-            destination = operator_destination(
-                self.home, security, self.token_db(), write_scope,
-            )
-        except (AgentMemoryError, OSError, ValueError):
-            return None
-        if destination is None:
-            return None
-        target_security, target_scope = destination
-        try:
-            policy = self._install_policy(target_security)
-        except (AgentMemoryError, OSError, ValueError):
-            return None
-        install = _load_install(self.home, policy.install_id)
-        if (
-            install is None
-            or install.state != STATE_CONNECTED
-            or target_security.auth.actor != install.actor
-        ):
-            return None
-        imports = self._portal_import_manager(policy.install_id, target_scope)
-        return imports, target_security, target_scope
-
-    @staticmethod
-    def _portal_import_key(install_id: str, target_scope: Scope) -> _PortalImportKey:
-        return _PortalImportKey(
-            install_id=install_id,
-            org=target_scope.org,
-            space=target_scope.space,
-            user=target_scope.user,
-            agent=target_scope.agent,
-            session=target_scope.session,
-        )
-
-    def _portal_import_manager(self, install_id: str, target_scope: Scope):
+    def agent_import_binding(self, security):
+        """Use the existing Operator identity and the Local default space."""
+        from jiuwen_memory_entry.local.portal_agents import is_operator
         from jiuwen_memory_entry.local.portal_imports import PortalAgentImports
 
-        key = self._portal_import_key(install_id, target_scope)
+        if not self._supports_project_shared_memory():
+            return None
+        local = self._settings.get("local") or {}
+        project = Scope(org=local.get("org", "local"), space=local.get("default_space", "default"))
+
+        def authorize(current_security, _operation):
+            auth = current_security.auth
+            if auth.role is not Role.USER or auth.delegation_id or auth.actor.org != project.org:
+                return False
+            return is_operator(current_security, self.token_db())
+
+        if not authorize(security, "read"):
+            return None
         with self._portal_import_lock:
-            current = self._portal_imports.get(key)
-            if current is not None:
-                return current
-
-            target = _LocalAgentImportTarget(
-                target_scope, self.token_db(), install_id, self._run_agent_operation,
-            )
-            project = Scope(org=target_scope.org, space=target_scope.space)
-
-            def authorize(current_security, operation):
-                auth = getattr(current_security, "auth", None)
-                if operation not in {"read", "write"}:
-                    return False
-                if auth is None:
-                    return False
-                if auth.auth_method != "local_token":
-                    return False
-                if auth.delegation_id:
-                    return False
-                try:
-                    policy = self._install_policy(current_security)
-                except (AgentMemoryError, OSError, ValueError):
-                    return False
-                return policy.install_id == install_id and target.installation_active(
-                    self.home, current_security,
+            if self._portal_imports is None:
+                self._portal_imports = PortalAgentImports(
+                    self.home,
+                    _LocalAgentImportTarget(project, self._run_agent_operation),
+                    self.api,
+                    authorize,
+                    memory_settings=self._settings.get("memory_api"),
+                    configuration=self._server.configuration,
+                    activity=self._portal_import_activity,
+                    shared_scope=project,
+                    prepare_write=self._prepare_shared_import_write,
                 )
+            return self._portal_imports, security, project
 
-            def readers(operator):
-                return self._shared_space_readers(
-                    project, _operator_management_context(operator),
-                )
-
-            configuration = self._server.configuration if self._server is not None else None
-            imports = PortalAgentImports(
-                self.home,
-                target,
-                self.api,
-                authorize,
-                memory_settings=self._settings.get("memory_api"),
-                configuration=configuration,
-                activity=self._portal_import_activity,
-                shared_scope=project if self._supports_project_shared_memory() else None,
-                readers=readers,
-            )
-            self._portal_imports[key] = imports
-            return imports
-
-    def _shared_space_readers(self, scope: Scope, security):
-        from datetime import UTC, datetime
-
-        members = self.api.list_space_members(
-            scope.org, scope.space, security=security
-        )
-        now = datetime.now(UTC)
-        rows = []
-        for member in members:
-            expires = member.expires_at
-            if expires is not None and expires.tzinfo is None:
-                expires = expires.replace(tzinfo=UTC)
-            if expires is not None and expires <= now:
-                continue
-            role = getattr(member.content_role, "value", str(member.content_role))
-            if role == "none":
-                continue
-            rows.append({
-                "scope": asdict(member.scope),
-                "content_role": role,
-            })
-        return sorted(
-            rows,
-            key=lambda row: (
-                row["scope"]["org"],
-                row["scope"]["space"],
-                row["scope"]["user"],
-                row["scope"]["agent"],
-            ),
-        )
+    def _prepare_shared_import_write(self, project, security):
+        self.ensure_space_membership(project.org, project.space, security.auth.actor)
+        self.api.check_write(project, security=security)
 
     def _prepare_import_close(self):
         with self._portal_import_lock:
-            managers = tuple(self._portal_imports.values())
-            prepared = self._portal_import_activity.prepare_close(managers)
-            self._portal_imports.clear()
-            return prepared
+            manager, self._portal_imports = self._portal_imports, None
+            return self._portal_import_activity.prepare_close((manager,)) if manager else []
 
     def recover_space_admin(self, org: str, space: str, actor: Scope) -> None:
         maintenance = self._space_maintenance
@@ -2651,6 +2525,12 @@ class LocalService:
         from jiuwen_memory_entry.local.swarm_model import load_service_settings
 
         settings = load_service_settings(self.home)
+        if settings.get("local", {}).get("legacy_storage") is not None:
+            raise ValidationError("Swarm HTTP storage must be migrated by its dedicated Worker")
+        if self._swarm_generation and discovery.is_dedicated_swarm_home(self.home):
+            from jiuwen_memory_entry.local._swarm import _validate_storage
+
+            _validate_storage(self.home, settings)
         self._settings = settings
         memory = settings.get("memory_api", {})
         pipeline = (memory.get("pipeline") or {}).get("default")
@@ -3110,7 +2990,11 @@ class LocalService:
                 with self._monitor_service_lifetime():
                     # A crash can leave temporary credentials even on the next manual start.
                     _suspend_clients(self.home, before_start=True)
-                    code = self._serve()
+                    from jiuwen_memory_entry.local.swarm_legacy_storage import storage_session
+
+                    with storage_session(self.home, generation) as migration:
+                        self._swarm_migration = migration
+                        code = self._serve()
                 return code
             finally:
                 if generation:
@@ -3143,8 +3027,13 @@ class LocalService:
                     break
                 try:
                     server.startup_stop_requested = self._stop.is_set
-                    self._publish()
+                    migrating = self._swarm_migration is not None and not self._swarm_migration.done
+                    if not migrating:
+                        self._publish()
                     server.start()
+                    if migrating and self._can_serve():
+                        self._swarm_migration.commit(self)
+                        self._publish()
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise

@@ -431,7 +431,7 @@ def test_confirmed_replacement_cleans_mcp_skill_and_hook_in_one_transaction(
     assert "http://old.example/mcp" not in config.read_text(encoding="utf-8")
     assert "user-owned skill" not in skill.read_text(encoding="utf-8")
     hook_values = json.loads(hooks.read_text(encoding="utf-8"))["hooks"]["Stop"]
-    commands = [item["command"] for item in hook_values]
+    commands = [item["command"] for group in hook_values for item in group["hooks"]]
     assert old_hook["command"] not in commands
     assert any(result.install_id in command for command in commands)
     assert result.install_id == "codex-1111111111111111"
@@ -1976,7 +1976,7 @@ def test_connect_merges_host_entries_and_registers_connector(home, tmp_path):
     assert install_module._find_install(home, "codex").capture == "task"
     hooks = _hooks(tmp_path)
     commands = {
-        item["command"] for item in hooks["hooks"]["UserPromptSubmit"]
+        item["command"] for group in hooks["hooks"]["UserPromptSubmit"] for item in group["hooks"]
     }
     assert any(result.install_id in command for command in commands)
     settings = install_module._settings(home)
@@ -2080,8 +2080,93 @@ def test_connect_uses_config_root_as_part_of_install_identity(home, tmp_path, mo
     remaining = json.loads(first_hooks.read_text(encoding="utf-8"))
     assert any(
         first.install_id in item.get("command", "")
-        for item in remaining["hooks"]["UserPromptSubmit"]
+        for group in remaining["hooks"]["UserPromptSubmit"] for item in group["hooks"]
     ), "disconnecting the second config root must not touch the first"
+
+
+def test_codex_replacement_check_skips_current_hook_in_user_group(home, tmp_path):
+    connected = connect(home, "codex", hooks=True)
+    assert connected.state == "complete", connected.message
+    path = tmp_path / "codex" / "hooks.json"
+    data = _hooks(tmp_path)
+    (group,) = data["hooks"]["Stop"]
+    group["hooks"].append({"type": "command", "command": "my-tool"})
+    original = json.dumps(data).encode()
+    path.write_bytes(original)
+    instance = install_module.InstanceRef("codex", config_root=str(path.parent.resolve()))
+
+    assert install_module.replacement_check(home, "codex", instance) is None
+    assert path.read_bytes() == original
+
+
+def test_codex_reenable_updates_only_recorded_hooks_after_interpreter_change(home, tmp_path):
+    first = connect(home, "codex", hooks=True)
+    assert first.state == "complete", first.message
+    path = tmp_path / "codex" / "hooks.json"
+    data = _hooks(tmp_path)
+    user = {"type": "command", "command": "user-tool"}
+    data["hooks"]["Stop"].append(user)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    interpreter = tmp_path / "new runtime" / "python.exe"
+    home.interpreter_file.write_text(str(interpreter), encoding="utf-8")
+
+    result = set_hooks(home, first.install_id, True)
+    assert result.state == "complete", result.message
+    updated = _hooks(tmp_path)["hooks"]
+    assert updated["Stop"][1:] == [user]
+    record = _load_install(home, first.install_id)
+    entries = [item for item in record.entries if item["layer"] == "hook"]
+    assert len(entries) == 2
+    for item in entries:
+        event = item["section"].removeprefix("hooks.")
+        assert item["value"] == updated[event][0]
+        assert item["raw"] == item["value"]["hooks"][0]["command"]
+        assert str(interpreter) in item["raw"]
+    assert set_hooks(home, first.install_id, False).state == "complete"
+    assert _hooks(tmp_path)["hooks"]["Stop"] == [user]
+
+
+def test_codex_interpreter_change_preserves_user_edits(home, tmp_path):
+    first = connect(home, "codex", hooks=True)
+    assert first.state == "complete", first.message
+    path = tmp_path / "codex" / "hooks.json"
+    data = _hooks(tmp_path)
+    data["hooks"]["Stop"][0]["hooks"][0]["command"] += " --custom"
+    edited = json.dumps(data).encode()
+    path.write_bytes(edited)
+    home.interpreter_file.write_text(str(tmp_path / "new-python.exe"), encoding="utf-8")
+
+    result = set_hooks(home, first.install_id, True)
+
+    assert result.state == "incomplete" and "Stop memory hook was edited" in result.message
+    assert path.read_bytes() == edited
+
+
+def test_codex_reconnect_upgrades_flat_hooks_and_disconnects_cleanly(home, tmp_path):
+    first = connect(home, "codex", hooks=True)
+    assert first.state == "complete"
+    record = install_module._load_install(home, first.install_id)
+    path = tmp_path / "codex" / "hooks.json"
+    legacy = {}
+    for entry in record.entries:
+        if entry["layer"] == "hook":
+            event = entry["section"].removeprefix("hooks.")
+            command = f"jiuwen-memory hook codex {event} --install {first.install_id}"
+            entry["raw"] = command
+            entry["value"] = {"type": "command", "command": command}
+            legacy[event] = [entry["value"]]
+    install_module._write_record(home, record)
+    path.write_text(json.dumps({"hooks": legacy}), encoding="utf-8")
+
+    again = connect(home, "codex", hooks=True)
+    assert again.state == "complete" and again.install_id == first.install_id
+    for event in ("UserPromptSubmit", "Stop"):
+        (group,) = _hooks(tmp_path)["hooks"][event]
+        (hook,) = group["hooks"]
+        assert f"-m jiuwen_memory_entry.local.cli hook codex {event}" in hook["command"]
+        assert "--home" in hook["command"] and str(home.root.resolve()) in hook["command"]
+    assert disconnect(home, first.install_id) == []
+    assert not path.exists()
 
 
 def test_repeated_hook_enable_keeps_entries_and_disable_removes_them(home, tmp_path):

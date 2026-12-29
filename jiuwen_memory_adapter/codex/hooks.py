@@ -3,10 +3,8 @@
 
 Codex invokes ``jiuwen-memory hook codex <event>`` as a short-lived process. This
 module only parses payloads and renders output; all memory decisions belong to the
-local service. Unknown or incomplete payloads are a clean no-op (exit 2) so a turn is
-never interrupted.
-
-Exit codes: 0 = output produced, 2 = deliberate no-op, 1 = handled error.
+local service. The registered command reports a no-op as success because Codex
+reserves exit code 2 for blocking the turn.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ def _neutralize_markers(text: str) -> str:
 
 
 def parse_event(event: str, payload: object) -> dict | None:
-    """Normalize one hook payload; ``None`` means "nothing to do, exit 2"."""
+    """Normalize one hook payload or return None to skip the event."""
     if not isinstance(payload, dict):
         return None
     if event in RECALL_EVENTS:
@@ -93,7 +91,7 @@ def render_recall(view: dict | None, candidates: list[dict], notice: str | None)
 def output(event: str, text: str) -> dict:
     """Codex hook output object (stdout JSON)."""
     if event in RECALL_EVENTS:
-        return {"hookSpecificOutput": {"additionalContext": text}}
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
     return {}
 
 

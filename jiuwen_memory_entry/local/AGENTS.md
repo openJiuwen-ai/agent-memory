@@ -14,9 +14,10 @@
 | cli.py | `init`（交互终端完成后询问扫描授权）/ `portal` / `service` / `connect` / `disconnect` / `cleanup`（核验并清理 DSH 旧记录） / `hook` / `hooks` / `sync`（提交后台任务并轮询结果）/ `scan` / `takeover` / `migrate` / `space` / `op` 子命令 |
 | portal_catalog.py | 从宿主注册表、扫描快照和安装记录生成客户端卡片，按实例关联接入目标 |
 | portal_agents.py | 本机管理链接、浏览器操作、HTTP 定期扫描及独立安装进程 |
-| portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权、读者快照和共享引用；Windows Local 导入核验实际访问的存储 |
+| portal_imports.py | 固定个人 HTTP Portal 与本机 Operator Portal 的历史记忆导入；后者把已确认来源导入项目共享空间，校验来源授权和共享引用；Windows Local 导入核验实际访问的存储 |
 | swarm_video.py | Swarm 托管的默认 Local 服务按安装身份和项目绑定视频目录，加载 Portal 的视频、音频和 Embedding 配置。共享 Embedding 独立校验并保留。视频装配失败时只关闭视频运行能力，保留可用的配置修复入口 |
 | swarm_model.py | 按本机服务配置锁保存 Swarm 全局默认模型，service.yaml 保存受保护的凭据引用 |
+| swarm_legacy_storage.py、_swarm_inventory.py、_swarm_merge.py | 核对 0.2.2 managed-http 归属，合并到标准 Local 路径，记录进度，校验后清理旧库 |
 | http_agents.py | HTTP 实例的 Agent 安装记录、令牌与宿主 MCP 配置 |
 | mcp_check.py | 以宿主配置的解释器和安装身份启动 stdio 桥，完成握手并检查记忆工具列表 |
 | install.py | `connect`/`disconnect` 步骤 0–6：安装 ID、令牌、连接登记、空间成员、reload、状态核对、宿主配置合并 |
@@ -32,9 +33,14 @@
 
 ## 行为铁律
 
+- Codex 优先识别 CLI，找不到时可用 Windows 已登记的 Codex 应用包或 macOS 标识匹配的 Codex.app 及其可执行文件证明安装。仅有配置目录不足以接入。两种入口共享配置根和实例。
+- Codex Hook 使用 MCP 的启动程序和当前 Local 目录，每个事件单独写入命令组。Windows 按 Codex 的默认顺序优先生成 PowerShell 命令，找不到 PowerShell 时回退到 cmd。只读替换预检跳过当前安装的命令和混合命令组，继续列出其他可替换项。合并时在文件锁内复核，拒绝整组替换混合命令或覆盖用户编辑。重连可升级同一安装的标准旧平铺命令。变更启动程序或 shell 时，只有文件路径、事件、安装 ID 和完整单命令组与安装记录匹配才原位更新，断开时按最新记录精确回滚。信任由用户在 Codex 中确认。
+
 - Dreaming 租约竞争由内核在同一进程内执行有界重试。独立入口透传退出码，启动失败或超时指向服务日志。systemd-run 成功移交后只等待原服务就绪，确认该单元停止时提前报错，禁止重复拉起。
 - `ensure_service(home)` 默认只发现存活服务。仅用户主动执行 `service start` 或 `service restart` 时传入 `allow_start=True`。初始化、接入、Portal、校验、同步和迁移不能隐式启动服务。服务不可用时接入和迁移须在写入安装或配置之前失败。
 - `SwarmLocalService` 在专属 Home 启动服务，Worker 持有本次子进程句柄与锁。底层 `swarm_worker` 仅在本次新启动服务时返回 `started_by_worker=True`，借用独立服务时由原宿主管理其生命周期。
+- 仅专属 Worker 可迁移同一数据根目录内的 managed-http 库。已有 Local 数据和此前原地绑定均须迁入标准 Local 路径。只按经核验的安装身份补齐成员资格，禁止推理改写正文。先核验新库对账结果、权限和源文件清单，成功后才清理旧目录。详见 F17 D12。
+- 迁移清单应包含共享经验的配套元数据。原个人 HTTP 的 Portal 覆盖库与配套密钥仅私有归档，清理前复核摘要，禁止覆盖 Local 的生效配置。
 - 运行中的 Worker 锁与临时启动记录共同标识该次启动。CLI 以运行锁释放确认停服完成。旧服务持锁时不得清理其发现文件或拉起替代服务。停服后新到达的请求不参与排空。后台扫描无法核实 Worker 身份时报告错误，在保存快照或自动接入前结束。
 - 所有第三方 MCP、Hook 和 Provider 只发现活服务。CLI 的 `service ensure` 只查状态。本机 MCP 只复用原实例，失去原服务或 Worker 后自行退出。
 - 安装令牌轮换时，用原服务的认证状态核对安装 ID、连接器、主体和项目。只有认证阶段拒绝的请求才可标为 `before_dispatch`，不得让业务执行后的 401 触发写入重放。
@@ -68,16 +74,16 @@
   新接入路径必须显式携带来源；本地 MCP 和 hook 从安装记录/策略注入 host。普通
   add/batch_add 不按旧 `host-<16位小写十六进制>` 安装 Agent ID 做写入归因；格式兼容
   只用于历史读取。个人记忆仍按 HTTP 实例的固定个人主体读写。
-- HTTP Agent 历史导入与 MCP 写入共用宿主装配的写入范围。本机 Operator 绑定目标安装时，历史导入使用该安装的有效令牌、主体与项目范围；未绑定目标安装的普通 Operator 不开放导入。历史来源使用服务端探测生成的不透明键，不依赖来源安装或令牌。预览和确认按源目录复核，导入授权与 CLI 同步授权分开保存。批次和账本按来源、目标安装和完整 Scope 分区，保存在专用私有目录；源端消失的条目默认保留。同摘要的已导入条目仅在账本引用的输出全部确认不存在时可补导，仍存的遗忘或历史版本保留原状态。状态查询读批次及账本，不读取宿主文件。
-- 默认 Local 文档 / SQLite 装配中，绑定目标安装的本机 Operator Portal 将历史导入写入目标项目共享 `Scope(org, space)`，文档 `project` 为空，来源应用由历史来源键记录。未绑定目标的普通 Operator 不开放导入；来源探测不依赖第三方 Agent 接入状态。
-- 共享导入确认前展示目标空间、当前可读成员和数据去向；`profile` 单独提示，成员快照保存在导入授权中，预览后目标或可读成员变化须重新确认。Portal 授权、任务与 CLI 定时同步授权分开保存；共享输出来自一份 `data/local_sync.db`，Portal 来源使用稳定的 `portal` 账本命名空间并与 CLI 共用空间锁及引用表。旧私有导入不迁移；状态查询读批次及账本，不读取宿主文件。
+- 固定个人 HTTP Portal 的导入与 MCP 写入共用宿主装配的个人范围。历史来源使用服务端探测生成的不透明键，不依赖来源安装或令牌。预览和确认按源目录复核，导入授权与 CLI 同步授权分开保存。批次和账本按来源和目标 Scope 分区；源端消失的条目默认保留。同摘要的已导入条目仅在账本引用的输出全部确认不存在时可补导，仍存的遗忘或历史版本保留原状态。状态查询只读批次及账本，不读取宿主文件。
+- 默认 Local 文档 / SQLite 装配中，Operator Portal 将历史导入 `local.org`、`local.default_space` 对应的共享 `Scope(org, space)`，文档 `project` 为空。预览只读，确认复用现有 Operator `USER` 身份和本机空间维护，确保默认空间受信 `portal-operator` 的默认成员资格，不签发导入令牌，不读取目标安装或申请其锁。该默认成员资格不等同于普通共享成员的显式成员管理；单机 Portal 不提供移除默认 Operator 的用户操作。写入沿用标准 MemoryAPI。来源应用由历史来源记录。
+- 共享导入只展示目标空间、数据类型和数据去向，`profile` 单独提示；接口、授权与页面不保存或比较成员快照。任务与授权按项目和来源分区；断开第三方接入不等待或撤销导入，Operator Portal 仍可查询任务。共享输出使用 `data/local_sync.db`，Portal 来源使用稳定的 `portal` 账本命名空间并与 CLI 共用空间锁及引用表。旧私有导入不迁移。
 - Windows 首次初始化为缺失的 `root` 和 `data` 创建当前用户私有目录；已有目录不自动修复。Windows Local 历史导入分别核验实际访问的任务库或账本及其父目录、存在的 SQLite 附属文件，正常缺失不报错，拒绝重解析点。目录归当前用户，数据库及附属文件 Owner 允许当前用户或内置 Administrators，DACL 只授予当前用户。查询不建库或表；确认完成数据库初始化与复核后再创建任务。列表和选项在存储不可用时保留来源，显式操作返回 `AgentImportStorageError`（403）。后台失败时任务库可写则记录中断；不能完成收尾时须修正存储问题并重启服务，由初始化恢复，不自动重跑。
-- Portal 批次重试沿用当前安装的原授权，在账本中筛选该批次仍处于 `retryable` 且摘要未变的来源。重试继续通过冻结计划校验，不扩大来源范围。批次单独记录新建记忆输出数，来源条目数用于详情。
+- Portal 批次重试沿用原来源授权，在账本中筛选该批次仍处于 `retryable` 且摘要未变的来源。重试继续通过冻结计划校验，不扩大来源范围。批次单独记录新建记忆输出数，来源条目数用于详情。
 - 同一服务用共享活动锁串行执行 Portal 导入，确认后的批次先持久化为 `queued` 再进入 FIFO；其他来源和目标值可继续预览并排队，同一来源键与目标范围已有待办时拒绝重复确认。执行时才更新批次开始时间并统计本批账本进度；轮到任务前复核来源、授权、目标范围和去向，变化置为 `changed` 或 `interrupted`。重启无法恢复等待计划，未执行批次标为中断，不自动重放。Portal 断开会设置待执行热重载，服务等待共享 FIFO 队列清空后才关闭旧运行时；进程退出仍沿用关闭规则。
 - 相同 `plan_id` 重放返回已有批次。其他计划重复确认同一来源和目标的待办时，优先返回 `AgentImportBusyError`，包括等待热重载期间。本机来源探测失败或输出无效时，选项查询仍返回可用的任务，预览和确认将 `SourceProbeError` 转为可重试的 `BackendError`，出队时记为 `interrupted`。出队探测确认来源消失或范围变化记为 `changed`。计划变化日志只记录批次、宿主、固定原因或差异计数。
 - Portal 正常关闭中断运行中批次时复用 `interrupted` 状态，最终计数取账本进度。关闭控制信号不得计入条目失败或来源截断；预览与执行确认的来源截断按来源标识合并去重，内部标识不进入任务响应。未开始条目保持未处理，只有账本确认的 `retryable` 来源可进入批次重试。
 - Portal 会话重抽复用已接入来源的 `session_turn` 能力与冻结计划，只选择摘要未变的已处理会话。确认无输出的写入在账本保留已有输出引用，结果未知的条目仍按原回执流程处理。
-- Portal 预览使用临时授权和只读账本，确认后才保存 Portal 导入授权。写入时使用与 CLI 同步共用的来源执行锁，来源安装锁仍只用于断开和同步安装边界。写入前复核导入授权和目标权限。断开来源或无关 Agent 可继续；Portal 断开当前写入目标安装时等该目标的任务全部结束后再撤销凭据。Local 等待共享 FIFO 队列清空后热重载，状态接口以 `reload_deferred` 明示，接入流程不得把它当失败，也不得用旧运行时状态确认新连接；接受 deferred 前仍须校验 `instance_nonce` 与 discovery 一致。状态中的任务列表按当前目标范围过滤，不暴露其他目标的批次。
+- Portal 预览使用临时授权和只读账本，确认后才保存 Portal 导入授权。写入时使用与 CLI 同步共用的来源执行锁，安装锁仅用于接入和 CLI 同步的安装边界。Local 等待共享 FIFO 队列清空后热重载，状态接口以 `reload_deferred` 明示，接入流程不得把它当失败，也不得用旧运行时状态确认新连接；接受 deferred 前仍须校验 `instance_nonce` 与 discovery 一致。状态中的任务列表按当前目标范围过滤，不暴露其他目标的批次。
 - Markdown 扫描区分待写入条目与仅保留旧来源标识的标题。仍存在的裸标题不参与新写入，但可阻止旧同步输出被镜像判删。DSH 旧共享安装的导入标识与单卡断开标识分开。
 - DSH 官方会话按配置根共享，同一配置根的卡片使用一个来源键，不依赖接入、断开或安装标识；其他宿主按规范化探测实例生成来源键，WorkBuddy 项目级安装复用同 edition 的用户级历史来源。完整扫描结果按来源键计数，只有恰好一条 `found`、带历史根与可导入类型的结果才标记来源可导入；计数先于卡片去重，`suspected`/`not_ready` 不能单独开放入口，与 `import_sources()` 的解析条件一致。页面只对 `history_importable` 为真的卡片显示导入入口，任务关联仍保留来源键。DSH `not_ready` profile 可复用同根另一个唯一 `found` profile 的来源；来源未接入或已断开时仍可导入。预览和确认重新探测来源；路径或可选范围变化时要求重新预览。历史安装的单卡断开规则独立于导入来源。CLI 扫描仍只给首个 profile 分配会话来源。
 - Portal 导入确认在活动锁外探测宿主。重新入锁后先返回并发确认已创建的批次，否则复核活动状态、计划、导入授权和来源范围。创建任务、保存授权和入队共用活动锁，入队成功后才移除计划。入队失败时将已创建的批次标记为中断。不能用其他来源替代已预览的来源或 Operator 绑定的写入目标。
@@ -126,7 +132,8 @@
 - Hermes 不再保留静默跳过已修改 Skill 的旁路。标准路径中的 Skill 与有效清单摘要不一致、缺少清单或含旧安装归属时，必须进入完整替换计划并取得用户确认；确认后覆盖为当前版本，保留仍由其他活动安装共用的所有者，取消或失败时保持原文件。后台、非交互和未确认路径仍以 `skill_config_conflict` 或等价冲突失败。受管插件记录实际内容与凭据摘要，只有与当前磁盘内容一致的历史残留才能免确认回收；缺摘要或已修改时回退普通确认，不阻断普通接入、验证或断开；开启 Hook 仍保留用户修改过的插件。
 - `migrate` 授权只来自旧配置或可信导出；无法确认主体时 `unverified` 并列出损失。目标 connector 必须在启用且覆盖目标项目的候选中与已确认 actor 唯一匹配，否则签发前报错；保留每个旧 connector 的 actor/project/enabled。用户存量任务记录迁移前 owner，事件样本按关联 task 补齐 owner，只读比较同一任务迁移前后 owner；未解析 owner 的 403 不算成功，必须有当前主体的读取后备探针；写入探针必须在独立验证任务中执行并检查 close 结果，核对失败恢复原 `service.yaml` 并留下 `service.yaml.failed`。`space recover-admin` 经运行中服务的空间组件维护接口执行，不写第二套存储，也不提升安装令牌。
 
-- DSH 探测的平台证据补充：Windows 的 `desktop` profile 需由注册信息确认桌面程序；macOS/Linux 无此注册信息时，已有 desktop profile 仍按配置痕迹判为 `found`。已有有效 `web` profile 时，可找到 DSH 命令或 Windows 注册的 DSH 安装都可证明 Web 就绪，基础 MCP 接入不要求 CLI；CLI 缺失只影响需要插件命令的 hook。只有 CLI 而 Web profile 尚未初始化时保留 `suspected` 实例和 `client_not_initialized`，不代为创建 profile。WorkBuddy 社区版在 Windows 还需安装登记指向有效程序。注册项指向根目录启动器且清单不在其旁时，按 `DisplayVersion` 到 `versions/<版本>` 核验 `WorkBuddy-app.exe` 和版别清单。未授权时 `probe_all` 返回空，探测仍须遵守 `PathView` 条目预算，dry-run 不写入扫描授权。
+- DSH 探测的平台证据补充：Windows 的 `desktop` profile 需由注册信息确认桌面程序；macOS/Linux 无此注册信息时，已有 desktop profile 仍按配置痕迹判为 `found`。已有有效 `web` profile 时，可找到 DSH 命令或 Windows 注册的 DSH 安装都可证明 Web 就绪，基础 MCP 接入不要求 CLI；CLI 缺失只影响需要插件命令的 hook。只有 CLI 而 Web profile 尚未初始化时保留 `suspected` 实例和 `client_not_initialized`，不代为创建 profile。未授权时 `probe_all` 返回空，探测仍须遵守 `PathView` 条目预算，dry-run 不写入扫描授权。
+- Windows 上 WorkBuddy 社区版需有安装登记指向有效启动器。启动器旁缺少清单时，优先在 `versions/<DisplayVersion>` 核验 `WorkBuddy-app.exe` 和版别清单。登记版本的程序缺失时，只在同一安装的 `versions` 直属目录中寻找更高的数字版本。仅以数字版本号命名的子目录计入 32 个目录的上限，超过上限时放弃回退识别。`.stub` 占位目录、临时目录和普通文件不占用名额。多个候选须由 `activation.record` 中的健康版本确定。程序和社区版清单必须位于同一个未重定向的版本目录内。
 - Portal 的 `verify` 在宿主探测后始终返回本次扫描快照，包括宿主未发现和 MCP 验证失败的结果；Portal 据此刷新卡片，避免成功验证仍显示待验证或卸载后沿用旧的已接入状态。验证不自动断开连接，也不开启定期扫描授权。
 - Portal 在空闲状态下，以本进程已发现的单实例和当前服务为范围，只读核对此前验证过的 MCP 配置。配置不再匹配时返回 `not_connected` 和探测目标，保留本服务的安装记录；接回沿用显式接入和替换确认。核对使用登记的配置根，不读取浏览器提供的路径，不启动桥接或改变扫描授权。
 

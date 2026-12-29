@@ -1,9 +1,9 @@
-"""Offline Local Service configuration and real local-token request contexts."""
+"""Local service fixtures and real local-token request contexts."""
 
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import pytest
 import yaml
@@ -22,6 +22,18 @@ MODEL = ModelSettings(
     embedder_model="offline",
     embedder_api_key_ref="env:OFFLINE_KEY",
 )
+
+
+@contextmanager
+def start_pair(first, second):
+    """Overlap two independent subprocess startups within a single routing test."""
+    # Each startup owns its cleanup, even when the other fails before yielding.
+    with ExitStack() as left, ExitStack() as right:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(left.enter_context, first)
+            other = right.enter_context(second)
+            selected = pending.result()
+        yield selected, other
 
 
 def offline_local_config(home: MemoryHome, actor: Scope) -> dict:

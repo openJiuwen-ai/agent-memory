@@ -111,6 +111,7 @@ class HostInstall:
     checkpoint_skill: Callable[[EntryRef], None] | None = field(
         default=None, repr=False, compare=False
     )
+    recorded_hooks: tuple[EntryRef, ...] = field(default=(), repr=False, compare=False)
 
     def mcp_server(self) -> dict:
         """The managed stdio launch settings shared by host writers and verification."""
