@@ -2502,24 +2502,7 @@ def test_portal_replaces_codex_settings_after_local_service_is_redeployed(tmp_pa
         browser = Browser(f"http://127.0.0.1:{discovery.port}")
         browser.bootstrap(operator_url(home))
         target = browser.perform("scan")[key]["target"]
-        before = config.read_bytes(), hooks.read_bytes()
-        automatic = browser.wait_for_agent_action("enable", browser.agents("enable"))
-        assert automatic["issues"] == ["replacement_required"]
-        assert automatic["confirmation"]["host"] == "codex"
-        assert automatic["confirmation"]["target"] == target
-        assert (config.read_bytes(), hooks.read_bytes()) == before
-        assert not list(home.installs_dir.glob("*/install.json"))
-        disabled = browser.agents("disable")
-        assert not disabled["auto_connect"]
-        assert disabled["confirmation"] is None
-        assert "replacement_required" not in disabled["issues"]
-        automatic = browser.wait_for_agent_action("enable", browser.agents("enable"))
-        new = browser.perform(
-            "connect",
-            target=target,
-            replacement_token=automatic["confirmation"]["replacement_token"],
-            replace=True,
-        )[key]
+        new = browser.perform("connect", target=target)[key]
         assert new["status"] == "connected" and new["target"] != old["target"]
         actual = tomllib.loads(config.read_text(encoding="utf-8"))
         assert actual["model"] == "keep"

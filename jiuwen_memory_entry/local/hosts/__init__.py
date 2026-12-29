@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Protocol
 
+from jiuwen_memory.api import ValidationError
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot
 
 NATIVE_HOST_HOMES = {
@@ -101,6 +102,7 @@ class HostInstall:
     http_url: str = ""
     previous_install_id: str = ""
     previous_install_ids: tuple[str, ...] = ()
+    recoverable_install_ids: tuple[str, ...] = ()
     replacements: tuple[ReplacementItem, ...] = ()
     preserve_skill_install_ids: tuple[str, ...] = ()
     current_install_ids: tuple[str, ...] = ()
@@ -202,13 +204,16 @@ class HostInstall:
 
         Unlike owned_mcp_server, this replaces a different installation ID. Recovery
         requires an explicit matching JIUWEN_MEMORY_HOME and an absolute recognized
-        executable path. Home-less legacy entries and bare commands are outside this
-        automatic recovery contract, even if the old ID is absent here. Recognized
-        home-less entries instead receive migration guidance through
+        executable path. A bridge from another home is accepted only for the legacy
+        default home when its install directory is absent there too; that dead
+        registration cannot serve its host. Home-less legacy entries and bare commands
+        are outside this automatic recovery contract, even if the old ID is absent
+        here. Recognized home-less entries instead receive migration guidance through
         legacy_mcp_without_home; users must verify ownership before updating them.
 
-        This check only permits merge recovery. Rollback ownership remains
-        snapshot-based; only WorkBuddy ignores equivalent host defaults there.
+        This check permits merge recovery and excludes the same entry from
+        replacement preflight. Rollback ownership remains snapshot-based; only
+        WorkBuddy ignores equivalent host defaults there.
         """
         entry = _without_mcp_defaults(entry)
         if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
@@ -235,12 +240,23 @@ class HostInstall:
             re.IGNORECASE,
         ):
             return ""
+        from jiuwen_memory_entry.local.home import default_home
+
         try:
-            if Path(old_home).resolve() != Path(self.memory_home).resolve():
+            old_root = Path(old_home).resolve()
+            if old_root == Path(self.memory_home).resolve():
+                return install_id
+            if old_root != default_home().root.resolve():
                 return ""
-        except (OSError, RuntimeError, ValueError):
+            try:
+                (old_root / "installs" / install_id).lstat()
+                return ""
+            except FileNotFoundError:
+                return install_id
+            except OSError:
+                return ""
+        except (OSError, RuntimeError, ValueError, ValidationError):
             return ""
-        return install_id
 
     def legacy_mcp_without_home(self, entry: object) -> bool:
         """Recognize an ambiguous old bridge for guidance, never for takeover."""

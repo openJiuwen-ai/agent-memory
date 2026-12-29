@@ -68,6 +68,17 @@ WorkBuddy 的服务名按安装 ID 哈希隔离，同哈希冲突仍保留归属
 等价默认字段不视为用户修改；受管条目已从有效配置中删除时，该条视为已清理，不改写文件，
 避免 WorkBuddy 保存配置后仍保留待清理状态并阻止重新接入。
 
+Swarm Worker 改用专属托管 Home 后，旧默认 Local home 留下的 Agent 侧注册可能指向已不存在于
+新旧目录的安装。重连时仅对指向平台旧默认 Local home（Windows `%LOCALAPPDATA%\jiuwen-memory`，
+其他平台 `~/.jiuwen-memory`）且该目录下 `installs/<旧 ID>` 也不存在的标准配置执行上述恢复，
+清理指向死安装的 MCP、hook 与 Skill 归属；旧默认目录中仍有该安装或其他服务目录继续受保护。
+判据只检查旧默认 home 下同 ID 的安装目录，不要求旧默认 home 为空：其他安装目录、`data/tokens.db`
+与 `service.yaml` 等残留不影响恢复；同 ID 安装目录仍在则可能仍是活安装，保持冲突交由用户确认，
+不把旧库是否作废作为推断依据。默认目录无法解析时同样按不恢复处理。接入预检按同一判据排除
+可自动恢复的标准死注册，CLI 与 Portal 的普通重连不再要求替换确认；关联的失效 Skill 归属与
+标准 hook 归属同步清理，重连关闭 hook 时也只移除失效旧归属、不写回新 hook。仍有安装目录、
+自定义配置或归属不明的条目继续进入替换确认。
+
 #### 未记录服务目录的旧版配置迁移
 
 历史写入代码确认旧版 Codex 和 DSH 的 `env` 只有 `JIUWEN_MEMORY_INSTALL`。Hermes 也只写该字段，

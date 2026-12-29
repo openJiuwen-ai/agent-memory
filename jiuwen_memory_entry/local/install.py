@@ -1091,6 +1091,10 @@ def step_hosts(
 
     try:
         mcp = spec.mcp_writer()
+        host_install = replace(
+            host_install,
+            recoverable_install_ids=_recoverable_install_ids(mcp, host_install),
+        )
         pending = list(mcp.merge(host_install))
         if not mcp.verify(host_install):
             if spec.manual_ok and all(entry.section == "manual" for entry in pending):
@@ -1144,6 +1148,20 @@ def step_hosts(
                 checkpoint(kept)
                 if any(entry.cleanup_status == "incomplete" for entry in kept):
                     raise ValueError(f"could not remove {install.host} hook configuration")
+            elif (
+                host_install.recoverable_install_ids
+                and spec.hook_writer is not None
+                and spec.retired_cleaner is None
+            ):
+                hook = spec.hook_writer()
+                if hook.available():
+                    pending = [replace(e, layer="hook") for e in hook.merge(host_install)]
+                    if not hook.verify(host_install):
+                        raise ValidationError(
+                            f"{install.host} hook configuration did not verify"
+                        )
+                    checkpoint(pending)
+                    pending = []
             if spec.retired_cleaner is not None:
                 remaining = spec.retired_cleaner().cleanup_retired(host_install)
                 if remaining:
@@ -2020,6 +2038,16 @@ def _host_install(home: MemoryHome, install: Installation, *, http_url: str = ""
     )
 
 
+def _recoverable_install_ids(writer, install: HostInstall) -> tuple[str, ...]:
+    recover = getattr(writer, "recoverable_install_ids", None)
+    if not callable(recover):
+        return ()
+    ids = recover(install)
+    if not isinstance(ids, (tuple, list)):
+        return ()
+    return tuple(dict.fromkeys(ids))
+
+
 def replacement_check(
     home: MemoryHome, host: str, instance: InstanceRef, *, http_url: str = ""
 ) -> ReplacementCheck | None:
@@ -2075,6 +2103,10 @@ def replacement_check(
         writers.append(spec.skill_writer())
     if spec.hook_writer is not None:
         writers.append(spec.hook_writer())
+    preview = replace(
+        preview,
+        recoverable_install_ids=_recoverable_install_ids(writers[0], preview),
+    )
     items: list[ReplacementItem] = []
     for writer in writers:
         conflicts = getattr(writer, "replacement_conflicts", None)

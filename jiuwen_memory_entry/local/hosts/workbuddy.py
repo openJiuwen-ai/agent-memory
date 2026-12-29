@@ -283,11 +283,20 @@ class WorkBuddyMcpWriter:
             return ()
         if not isinstance(servers, dict):
             raise ValueError(f"{path}: 'mcpServers' is not an object")
+        stale = WorkBuddyMcpWriter._stale_servers(install, servers)
         return tuple(
             ReplacementItem("mcp", str(path), name, value)
             for name, value in servers.items()
-            if _MEMORY_SERVER.fullmatch(name)
+            if _MEMORY_SERVER.fullmatch(name) and name not in stale
         )
+
+    @staticmethod
+    def recoverable_install_ids(install: HostInstall) -> tuple[str, ...]:
+        _edition, _scope, path = workbuddy_mcp_path(install)
+        servers = _jsonc(path).get("mcpServers")
+        if not isinstance(servers, dict):
+            return ()
+        return tuple(dict.fromkeys(WorkBuddyMcpWriter._stale_servers(install, servers).values()))
 
     @staticmethod
     def _lock_path(path: Path) -> Path:
@@ -348,7 +357,7 @@ class WorkBuddyMcpWriter:
                 current_replacements = tuple(
                     ReplacementItem("mcp", str(path), old_name, value)
                     for old_name, value in servers.items()
-                    if _MEMORY_SERVER.fullmatch(old_name)
+                    if _MEMORY_SERVER.fullmatch(old_name) and old_name not in stale
                 )
                 replace_mcp = replacement_allowed(install, "mcp", current_replacements)
                 if not replace_mcp and "jiuwen-memory" in servers and name != "jiuwen-memory":

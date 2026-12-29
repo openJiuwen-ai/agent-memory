@@ -150,12 +150,9 @@ def default_document_root() -> Path:
     return Path.home() / "Documents" / "jiuwen-memory"
 
 
-def resolve_home(env: Mapping[str, str] | None = None) -> MemoryHome:
-    """Resolve the data directory from the environment (``JIUWEN_MEMORY_HOME`` wins)."""
+def default_home(env: Mapping[str, str] | None = None) -> MemoryHome:
+    """Return the platform's default data directory, ignoring ``JIUWEN_MEMORY_HOME``."""
     env = os.environ if env is None else env
-    override = (env.get("JIUWEN_MEMORY_HOME") or "").strip()
-    if override:
-        return MemoryHome(Path(override).expanduser())
     if os.name == "nt":
         local = (env.get("LOCALAPPDATA") or "").strip()
         if not local:
@@ -164,6 +161,15 @@ def resolve_home(env: Mapping[str, str] | None = None) -> MemoryHome:
             )
         return MemoryHome(Path(local) / "jiuwen-memory")
     return MemoryHome(Path.home() / ".jiuwen-memory")
+
+
+def resolve_home(env: Mapping[str, str] | None = None) -> MemoryHome:
+    """Resolve the data directory from the environment (``JIUWEN_MEMORY_HOME`` wins)."""
+    env = os.environ if env is None else env
+    override = (env.get("JIUWEN_MEMORY_HOME") or "").strip()
+    if override:
+        return MemoryHome(Path(override).expanduser())
+    return default_home(env)
 
 
 def _yaml_scalar(value: str) -> str:
