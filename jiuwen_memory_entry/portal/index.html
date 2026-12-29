@@ -1078,7 +1078,7 @@ const messages = {
   agentImportRetry: ["重试失败项", "Retry failed entries"],
   agentImportContinue: ["继续导入未处理项", "Continue importing unprocessed entries"],
   agentImportContinueHint: ["请选择来源和内容，点击「授权读取并预览」继续导入未处理项。普通预览也会列出新增和更新的内容。", "Select sources and content, then allow reading and preview to continue. The preview also includes new and updated entries."],
-  agentImportReimport: ["重新导入未知项", "Re-import unconfirmed entries"],
+  agentImportReimport: ["重试未确定项", "Retry unconfirmed entries"],
   agentImportReimportConfirm: ["确认重新导入", "Confirm re-import"],
   agentImportUnknownSessions: [n => `有 ${n} 条对话的写入结果无法确认。`, n => n === 1 ? "One conversation has an unconfirmed write." : `${n} conversations have unconfirmed writes.`],
   agentImportUnknownEntries: [n => `有 ${n} 项内容的写入结果无法确认。`, n => n === 1 ? "One entry has an unconfirmed write." : `${n} entries have unconfirmed writes.`],
@@ -1096,7 +1096,7 @@ const messages = {
   agentImportDone: ["完成", "Done"],
   agentImportViewDetails: ["查看详情", "View details"],
   agentImportPrevious: [time => `上次导入 · ${time}`, time => `Last import · ${time}`],
-  agentImportReviewPending: ["部分条目的写入结果无法确认。普通导入会跳过这些条目，以免重复写入。", "Some write results are unconfirmed. Normal imports skip these entries to avoid duplicates."],
+  agentImportReviewPending: ["部分条目的写入结果无法确认。普通导入会重新写入这些条目，可能产生重复记忆。", "Some write results are unconfirmed. Normal imports write them again and may create duplicates."],
   agentImportUnconfirmedUnavailable: ["当前无法读取同步账本，未能刷新历史未知项数量。", "Unable to read the sync ledger to refresh unconfirmed counts."],
   agentImportChanged: ["来源、授权或数据去向已变化，请重新预览。", "The source, permission, or data destinations changed. Preview again."],
   agentImportFailed: ["暂时无法完成导入，请重新预览后重试。", "Could not finish the import. Preview again to retry."],
@@ -3760,12 +3760,26 @@ async function runAgentImport(reextract = null, reimport = false) {
       selection.preview = retry || reextract ? null : result;
       const offerReextract = !!selection.preview && selected.includes('session_turn');
       showAgentImportDetails(result, null, false, offerReextract);
-      setText($('agent-import-summary'), pending
+      let summary = pending
         ? msg(reextract ? 'agentImportReextractReady' : 'agentImportReady', pending)
         : reextract ? msg('agentImportReextractNone')
           : offerReextract && result.previously_without_output
             ? msg('agentImportReextractOffer', result.previously_without_output)
-            : msg(retry ? 'agentImportNoRetry' : result.unconfirmed ? 'agentImportPaused' : 'agentImportNoChanges'));
+            : msg(retry ? 'agentImportNoRetry' : result.unconfirmed ? 'agentImportPaused' : 'agentImportNoChanges');
+      if (result.replayed_unconfirmed || result.unconfirmed_unavailable) {
+        const notes = [summary];
+        if (result.replayed_unconfirmed) {
+          notes.push(msg('agentImportReimportRisk'));
+          if (result.unconfirmed_changed) {
+            notes.push(msg('agentImportSourceChanged', result.unconfirmed_changed));
+          }
+        }
+        if (result.unconfirmed_unavailable) {
+          notes.push(msg('agentImportUnavailable', result.unconfirmed_unavailable));
+        }
+        summary = joinText(notes, ' ');
+      }
+      setText($('agent-import-summary'), summary);
       selection.plan = pending ? result.plan_id : null;
       selection.reextractPlan = !!reextract;
       if (retry && !pending) selection.retryUnavailable = true;

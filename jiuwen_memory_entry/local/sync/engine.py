@@ -119,10 +119,15 @@ class ScanSyncMixin:
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         if self._reimport_targets is not None and not dry_run:
-            if (
-                plan is None or not plan.pending_only
-                or plan.writes.keys() != self._reimport_targets.keys()
-            ):
+            matches_plan = plan is not None and plan.pending_only
+            if matches_plan:
+                planned = plan.writes.keys()
+                matches_plan = (
+                    planned == self._reimport_targets.keys()
+                    if self._reimport_only
+                    else self._reimport_targets.keys() <= planned
+                )
+            if not matches_plan:
                 raise PlanChanged("unconfirmed import requires its preview")
         report = SyncReport()
         locks = []
@@ -278,7 +283,9 @@ class ScanSyncMixin:
         prefix = f"{grant.grant_id}|{grant.target_space}|"
         targets = self._reimport_targets
         replaying = (
-            targets is not None or self._reextract is not None or self._retry_writes is not None
+            (targets is not None and self._reimport_only)
+            or self._reextract is not None
+            or self._retry_writes is not None
         )
         seen: set[str] = set()
         legacy_groups: dict[tuple[str, str], dict[str, object]] = {}
@@ -293,8 +300,10 @@ class ScanSyncMixin:
             root = item.root or (grant.roots[0] if grant.roots else "")
             key = f"{prefix}{root}|{item_id}"
             previous = None
-            if targets is not None:
-                if key not in targets or key in seen:
+            if targets is not None and self._reimport_only and key not in targets:
+                continue
+            if targets is not None and key in targets:
+                if key in seen:
                     continue
                 previous = self.ledger.get_source(
                     install_id, root, str(item_id), grant.target_space,
@@ -744,6 +753,7 @@ class SyncEngine(ScanSyncMixin):
         isolate_unconfirmed: bool = False,
         retry_writes: dict[str, str] | None = None,
         reimport_targets: dict[str, tuple[str, str]] | None = None,
+        reimport_only: bool = True,
         reextract: Literal["without_output", "with_output"] | None = None,
     ) -> None:
         self._api = api
@@ -757,6 +767,7 @@ class SyncEngine(ScanSyncMixin):
         self._isolate_unconfirmed = isolate_unconfirmed
         self._retry_writes = retry_writes
         self._reimport_targets = reimport_targets
+        self._reimport_only = reimport_only
         self._reextract = reextract
 
     def target_scope(self, org: str, space: str) -> Scope:
