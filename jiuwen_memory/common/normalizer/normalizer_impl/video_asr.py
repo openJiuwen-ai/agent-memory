@@ -29,8 +29,13 @@ from jiuwen_memory.common._support import (
 from jiuwen_memory.common.base import Plugin, PluginType
 from jiuwen_memory.common.errors import BackendError, HealthCheckError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.ingest_cancellation import check_ingest_cancelled, wait_ingest_cancelled
+from jiuwen_memory.common.ingest_cancellation import (
+    IngestCancelled,
+    check_ingest_cancelled,
+    wait_ingest_cancelled,
+)
 from jiuwen_memory.common.log import get_logger, redact_for_log
+from jiuwen_memory.common.media.video_errors import VideoFailure, model_failure
 
 logger = get_logger(__name__)
 
@@ -71,7 +76,7 @@ class VideoAsrService(Plugin):
 def _executable(name: str) -> str:
     path = shutil.which(name)
     if path is None:
-        raise BackendError(f"required executable is unavailable: {name}")
+        raise VideoFailure("video_media_tools")
     return str(Path(path).resolve())
 
 
@@ -234,11 +239,16 @@ def run_video_asr(video_path: str | Path, config: VideoAsrConfig) -> list[dict[s
         if _has_audio_stream(source_path):
             audio_path = _ensure_audio(source_path, temp_dir)
             check_ingest_cancelled()
-            segments = config.service.transcribe(
-                audio_path,
-                language=config.language,
-                chunk_seconds=max(1, config.chunk_seconds),
-            )
+            try:
+                segments = config.service.transcribe(
+                    audio_path,
+                    language=config.language,
+                    chunk_seconds=max(1, config.chunk_seconds),
+                )
+            except (IngestCancelled, VideoFailure):
+                raise
+            except Exception as exc:
+                raise model_failure("asr", exc) from exc
         else:
             logger.warning(
                 "VideoASR: video has no audio stream; continuing without ASR path=%s",

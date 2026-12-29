@@ -11,11 +11,12 @@ from .embedding_settings import validate_embedding
 class VideoModels:
     def __init__(
         self, store, authorize, *, embedding_defaults=None, model_updates=None,
-        embedding_guard=None, recovery=False,
+        embedding_guard=None, recovery=False, require_pair=False,
     ):
         self.embedding_guard = embedding_guard
         self.embedding_rejected = bool(embedding_guard and embedding_guard.rejected)
         self.recovery = recovery
+        self.require_pair = require_pair
         self.lock = RLock()
         self.model_updates = model_updates
         self.store = store
@@ -26,7 +27,18 @@ class VideoModels:
         self._applied_video = {name: initial.get(name, {}) for name in ("vision", "asr")}
         self._applied_embedding = initial.get("embedding", embedding_defaults)
         if self.model_updates is not None:
-            self.model_updates.configure_enabled(initial)
+            self.model_updates.configure_enabled(self._runtime_values(initial))
+
+    def _runtime_values(self, values):
+        # Swarm Local starts with a dormant route. Never enable an absent client.
+        if not self.require_pair:
+            return values
+        result = dict(values)
+        for name in ("vision", "asr"):
+            item = values.get(name, {})
+            if not item.get("model") or not item.get("base_url"):
+                result[name] = {"enabled": False}
+        return result
 
     def _items(self, values):
         result = {name: values.get(name, {}) for name in ("vision", "asr")}
@@ -72,6 +84,7 @@ class VideoModels:
             "embedding_requires_restart": (
                 snapshot.values.get("embedding", self.embedding_defaults) != self._applied_embedding
             ),
+            "hashing_available": self.embedding_guard is not None,
             "video_hot_update": (
                 self.model_updates is not None and bool(self.model_updates.available)
             ),
@@ -154,7 +167,10 @@ class VideoModels:
                     if asr_provider not in ("openai_transcription", "token_plan"):
                         raise ValidationError("unsupported ASR provider")
                 if name == "embedding":
-                    local = validate_embedding(item, self.embedding_defaults)
+                    local = validate_embedding(
+                        item, self.embedding_defaults,
+                        allow_hashing=self.embedding_guard is not None,
+                    )
                     if local is not None:
                         values[name] = local
                         continue
@@ -203,7 +219,7 @@ class VideoModels:
                 if asr_provider == "token_plan":
                     full = "/api/v1/services/aigc/multimodal-generation/generation"
                     if not url.rstrip("/").endswith(("/api/v1", full)) or item["no_auth"]:
-                        raise ValidationError("Token Plan ASR requires /api/v1 URL and an API key")
+                        raise ValidationError("DashScope ASR requires /api/v1 URL and an API key")
                 if not model or len(model) > 256 or any(ord(char) < 32 for char in model):
                     raise ValidationError("a valid video model name is required")
                 if not isinstance(item["no_auth"], bool):
@@ -236,8 +252,10 @@ class VideoModels:
                 toggles_only = all(set(item) == {"enabled"} for item in body["models"].values())
                 switches_requested = any("enabled" in item for name, item in body["models"].items()
                                          if name in {"vision", "asr"})
-                if toggles_only or (not video_complete and switches_requested):
-                    publication = self.model_updates.prepare_enabled(values)
+                partial_flags = not video_complete and (self.require_pair or switches_requested)
+                if toggles_only or partial_flags:
+                    publication = self.model_updates.prepare_enabled(self._runtime_values(values))
+                    applying_models = self.require_pair and not video_complete
                 elif video_complete:
                     publication = self.model_updates.prepare(
                         self._materialize(values), allow_deferred=True,

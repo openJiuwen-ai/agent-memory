@@ -2752,5 +2752,297 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
             assert sorted(calls[1:]) == [("profile", owner), ("summary", owner)]
 
 
+def test_sdk_preserves_embedding_when_video_overlay_is_damaged(tmp_path, monkeypatch):
+    from jiuwen_memory.common.embedder.embedder_impl.openai_embedder import OpenAIEmbedder
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import sdk_media_location
+
+    security = internal_context(build_dev_authenticator())
+    config = document_config(tmp_path)
+    calls = []
+
+    def embed(self, texts, **kwargs):
+        calls.append(len(texts))
+        return [[0.5] * 64 for _ in texts]
+
+    monkeypatch.setattr(OpenAIEmbedder, "embed", embed)
+
+    def open_provider():
+        return AgentMemoryMemoryProvider(config_dict=config, security_provider=lambda: security)
+
+    async def run():
+        provider = open_provider()
+        await provider.initialize()
+        try:
+            models = provider.runtime.api.video_resources.models
+            models.save({"version": models.read(security)["version"], "models": {"embedding": {
+                "model": "vectors", "provider": "openai", "dimension": 64, "base_url": "https://example.invalid/v1",
+                "no_auth": True, "local_path": "", "api_key": "",
+            }}}, security)
+        finally:
+            await provider.shutdown()
+        directory, _ = sdk_media_location(tmp_path / "shadow.db", "default", security.auth.actor)
+        for damage in (False, True):
+            if damage:
+                (directory / "video-models.db").write_bytes(b"damaged")
+            provider = open_provider()
+            await provider.initialize()
+            try:
+                calls.clear()
+                units = await provider.runtime.api.add_async(
+                    "text with saved vectors", security.auth.actor, security=security,
+                )
+                assert units and calls
+            finally:
+                await provider.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sdk_instances_cannot_mix_embedding_spaces(tmp_path, monkeypatch, legacy):
+    import sqlite3
+
+    from jiuwen_memory.common.embedder.embedder_impl.openai_embedder import OpenAIEmbedder
+
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    security = internal_context(build_dev_authenticator())
+    remote = document_config(tmp_path)
+    remote["embedder"]["default"] = {"target": "openai", "params": {
+        "embedder_dim": 64, "embedder_base_url": "https://example.invalid/v1",
+        "embedder_model": "vectors",
+    }}
+    monkeypatch.setattr(OpenAIEmbedder, "embed", lambda self, texts: [[0.5] * 64 for _ in texts])
+
+    async def write(config, instance, content):
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config, security_provider=lambda: security,
+            portal={"instance_id": instance},
+        )
+        await provider.initialize()
+        try:
+            return await provider.runtime.api.add_async(
+                content, security.auth.actor, security=security,
+            )
+        finally:
+            await provider.shutdown()
+
+    async def run():
+        assert await write(remote, "first", "remote vectors")
+        with closing(sqlite3.connect(tmp_path / "shadow.db")) as db:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            if legacy:
+                db.execute("DROP TABLE memory_vec_space")
+            incompatible = document_config(tmp_path)
+            index_params = incompatible["shadow_index"]["default"]["params"]
+            index_params["confirm_legacy_embedding_space"] = True
+            with pytest.raises(ValidationError, match="embedding space"):
+                await write(incompatible, "second", "incompatible hashing vectors")
+            assert db.execute("SELECT count(*) FROM memory_vec").fetchone() == (1,)
+            assert await write(remote, "third", "compatible remote vectors")
+            assert db.execute("SELECT count(*) FROM memory_vec").fetchone() == (2,)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old_marker", [False, True])
+def test_sdk_confirm_legacy_index_without_portal_pin(tmp_path, old_marker):
+    import sqlite3
+
+    from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
+    from jiuwen_memory.common.factory.factory import Factory
+    from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
+        WhitespaceTokenizer,
+    )
+    from jiuwen_memory.common.type_def import MemoryUnit, Segment
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
+    from jiuwen_memory.storage.types import VectorQuery
+
+    pytest.importorskip("sqlite_vec")
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    tokenizer = WhitespaceTokenizer()
+    encoder = HashingEmbedder(tokenizer, dim=64)
+    index = tmp_path / "shadow.db"
+    query = VectorQuery(vector=encoder.embed(["historical memory"])[0], top_k=5)
+    unit = MemoryUnit(id="original", scope=owner, segments=[Segment(content="historical memory")])
+    with closing(SqliteDocumentShadowIndex(
+        str(index), embedder=encoder, tokenizer=tokenizer,
+    )) as old:
+        old.insert_units(owner, [unit])
+        assert [hit.id for hit in old.search_vector(owner, query)] == [unit.id]
+    if old_marker:
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("CREATE TABLE memory_vec_space(id INTEGER PRIMARY KEY, space TEXT NOT NULL)")
+            db.execute("INSERT INTO memory_vec_space VALUES (1, ?)", (
+                "unverified legacy embedding space",
+            ))
+    assert not list(tmp_path.glob(".portal-media-*/embedding-space.db"))
+
+    async def visit(confirm, *, writable, dimension=64):
+        config = document_config(tmp_path)
+        config["globals"]["embedder_dim"] = dimension
+        if confirm:
+            config["shadow_index"]["default"]["params"]["confirm_legacy_embedding_space"] = True
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config, security_provider=lambda: security, portal={"enabled": False},
+        )
+        stores = []
+        with Factory.observe_builds(stores.append):
+            await provider.initialize()
+        try:
+            shadow = next(store for store in stores if isinstance(store, SqliteDocumentShadowIndex))
+            if writable:
+                assert unit.id in [hit.id for hit in shadow.search_vector(owner, query)]
+                assert await provider.runtime.api.add_async(
+                    "added after upgrade", owner, security=security,
+                )
+                shadow.update_units(owner, [replace(unit, segments=[Segment(content="updated")])])
+            else:
+                if dimension == 64:
+                    assert shadow.search_vector(owner, query) == []
+                with pytest.raises(ValidationError, match="embedding space"):
+                    shadow.update_units(owner, [
+                        replace(unit, segments=[Segment(content="blocked")]),
+                    ])
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(visit(False, writable=False))
+    asyncio.run(visit(True, writable=False, dimension=32))
+    asyncio.run(visit(True, writable=True))
+    asyncio.run(visit(False, writable=True))
+
+
 def _summary_reply(payload):
     return " ".join(payload["memories"]).strip() or "NO_MEMORY"
+
+
+@requires_shared_portal
+def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
+    tmp_path = tmp_path_factory.mktemp("sdk")
+    from jiuwen_memory.common.normalizer.normalizer_impl.video_model_runtime import (
+        VideoModelUpdates,
+    )
+
+    auth = build_dev_authenticator()
+
+    def settings(browser, body=None, instance="default"):
+        request = Request(
+            urljoin(browser.origin, "/v1/portal-videos/settings"),
+            None if body is None else json.dumps(body).encode(),
+            headers={
+                "Origin": browser.origin, "X-Memory-Portal-Browser": "1",
+                "Content-Type": "application/json", "X-Memory-Portal-Instance": instance,
+                **browser.headers,
+            },
+        )
+        try:
+            with browser.opener.open(request, timeout=5) as response:
+                return response.status, json.load(response)
+        except HTTPError as response:
+            return response.code, json.load(response)
+
+    async def visit(stage):
+        provider = AgentMemoryMemoryProvider(
+            config_dict=document_config(tmp_path),
+            security_provider=lambda: internal_context(auth),
+        )
+        owner = internal_context(auth).auth.actor
+        registered = {schema["name"] for schema in provider.get_tool_schemas()}
+
+        async def invoke(name, args):
+            assert name in registered
+            return json.loads(await provider.handle_tool_call(name, args))
+
+        await provider.initialize(
+            scope_id=owner.org, user_id=owner.user, agent_id="main_agent", session_id="chat",
+        )
+        try:
+            browser = await asyncio.to_thread(Browser, provider.portal_url)
+            target = {"instance_id": "default"} if browser.shared else {}
+            code, config = await asyncio.to_thread(browser.call, "read_config", target)
+            assert code == 200 and config["available"], config
+            code, state = await asyncio.to_thread(settings, browser)
+            assert code == 200, state
+            assert set(state["models"]) == {"vision", "asr", "embedding"}
+            assert state["models"]["embedding"]["provider"] == "hashing"
+            if browser.shared:
+                assert (await asyncio.to_thread(settings, browser, None, "other"))[0] != 200
+            if stage == "initial":
+                for asset in ("/portal/video-select.js", "/portal/assets/provider-qwen.svg"):
+                    url = urljoin(browser.origin, asset)
+                    with await asyncio.to_thread(browser.opener.open, url, timeout=5) as response:
+                        assert response.status == 200 and response.read()
+                assert not provider.runtime.api.supports_video_ingest()
+                denied = await invoke(
+                    "agent_memory_video_submit", {"uri": (tmp_path / "chat.mp4").as_uri()},
+                )
+                assert "ASR is disabled" in denied["error"], denied
+                for name in ("vision", "asr"):
+                    item = {
+                        "base_url": "https://example.invalid/v1", "model": name,
+                        "api_key": "private-model-key", "no_auth": False, "enabled": True,
+                    }
+                    code, state = await asyncio.to_thread(settings, browser, {
+                        "version": state["version"], "models": {name: item},
+                    })
+                    assert code == 200 and "private-model-key" not in json.dumps(state), state
+                    assert provider.runtime.api.supports_video_ingest() == (name == "asr")
+                from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+                from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
+                from jiuwen_memory.common.security.protection.local_media import scope_directory
+                from tests.integration.jiuwen_memory_entry.local.test_swarm_video import (
+                    _offline_models,
+                    _video_sample,
+                )
+                _offline_models(monkeypatch, [])
+                monkeypatch.setattr(EchoLLM, "chat", OpenAILLM.chat)
+                scope = Scope(org=owner.org, user=owner.user, agent="main_agent", session="chat")
+                directory, = tmp_path.glob(".portal-media-*/imports")
+                video = scope_directory(directory, owner, scope) / "chat.mp4"
+                video.parent.mkdir(parents=True, mode=0o700)
+                video.write_bytes(_video_sample(tmp_path))
+                job = await invoke("agent_memory_video_submit", {"uri": video.as_uri()})
+                assert job.get("job_id"), job
+                async with asyncio.timeout(30):
+                    while True:
+                        status = await invoke(
+                            "agent_memory_video_status", {"job_id": job["job_id"]},
+                        )
+                        if status.get("status") not in ("running", "pending"):
+                            break
+                        await asyncio.sleep(0.05)
+                assert status["status"] == "succeeded", status
+                code, _ = await asyncio.to_thread(settings, browser, {
+                    "version": state["version"],
+                    "models": {"asr": {**item, "provider": "unsupported"}},
+                })
+                assert code == 400
+                assert provider.runtime.api.supports_video_ingest()
+                assert (await asyncio.to_thread(settings, browser))[1] == state
+            else:
+                assert state["models"]["asr"]["model"] == "asr"
+                assert provider.runtime.api.supports_video_ingest() == (stage == "reload")
+            if stage == "broken":
+                code, added = await asyncio.to_thread(
+                    browser.call, "add", {"content": "text after video failure", "scope": {}}
+                )
+                assert code == 200, added
+            code, page = await asyncio.to_thread(browser.call, "list", personal_list())
+            assert code == 200, page
+            if stage == "broken":
+                assert any(
+                    memory_content(item) == "text after video failure" for item in page["items"]
+                )
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(visit("initial"))
+    asyncio.run(visit("reload"))
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("test failure")
+
+    monkeypatch.setattr(VideoModelUpdates, "prepare", unavailable)
+    asyncio.run(visit("broken"))

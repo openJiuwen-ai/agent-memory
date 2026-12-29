@@ -25,3 +25,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Provider icons (baidu, doubao, openai, openrouter, qwen, zhipu) from JiuwenSwarm (Apache-2.0)
+https://github.com/openJiuwen-ai/jiuwenswarm/tree/main/jiuwenswarm/channels/web/frontend/src/assets/providers

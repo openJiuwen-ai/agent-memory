@@ -375,12 +375,18 @@ def test_native_submit_keeps_stable_payload_and_partial_write_guard(tmp_path, mo
         api.job_status = Mock(
             return_value=SimpleNamespace(
                 status=SimpleNamespace(value="failed"),
-                detail={"partial_write": "true", "retry_requires_reconciliation": "true"},
+                detail={
+                    "error": "https://private.invalid/?api_key=secret",
+                    "partial_write": "true", "retry_requires_reconciliation": "true",
+                },
             )
         )
         with pytest.raises(VideoError):
             library.submit(result["id"], SCOPE, api, None)
         assert api.submit_ingest.call_count == 1, "partial writes must not be blindly resubmitted"
+        detail = library.detail(result["id"], SCOPE, api, None)
+        assert detail["error"] == "video_processing_failed"
+        assert "secret" not in json.dumps(detail), "untrusted diagnostics must not reach cards"
     finally:
         library.close()
 

@@ -26,6 +26,7 @@ from jiuwen_memory.common.errors import (
 )
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.loop_runner import run_coro_sync
+from jiuwen_memory.common.media.video_errors import public_video_error
 from jiuwen_memory.common.security import principal
 from jiuwen_memory.common.security.privacy.base import privacy_operation
 from jiuwen_memory.common.security.types import Action, RequestSecurityContext
@@ -245,8 +246,11 @@ class WriteOpsMixin:
     """Data-plane write: add/batch and write-target resolution."""
 
     async def _finish_video_archive(
-        self, archive, resource_id, scope, security, units=None, failed=False
+        self, archive, resource_id, scope, security, units=None, error=None
     ):
+        failed = bool(error)
+        code = public_video_error(str(error)) if failed else None
+        details = {"error_code": code} if code and code != "video_processing_failed" else {}
         # Core memory has its own commit receipt; archive scheduling cannot roll it back.
         try:
             await self._run_blocking(
@@ -256,6 +260,7 @@ class WriteOpsMixin:
                 scope,
                 units,
                 failed,
+                **details,
             )
             await self._run_blocking(
                 _io_lane(),
@@ -266,6 +271,7 @@ class WriteOpsMixin:
                 security,
                 units,
                 failed,
+                **details,
             )
         except Exception as exc:
             logger.warning("Video archive completion deferred error_type=%s", type(exc).__name__)
@@ -582,9 +588,9 @@ class WriteOpsMixin:
                 **({"event_time": event_time} if event_time is not None else {}),
                 **({"source_ref": source_ref} if source_ref else {}),
             )
-        except BaseException:
+        except BaseException as error:
             if archive_id is not None:
-                await self._finish_video_archive(archive, archive_id, target, security, failed=True)
+                await self._finish_video_archive(archive, archive_id, target, security, error=error)
             raise
         for unit in units:
             _strip_transient_metadata(unit)
@@ -1538,14 +1544,14 @@ class WriteOpsMixin:
                         continue_on_error=continue_on_error,
                         merge_extract=merge_extract,
                     )
-                except BaseException:
+                except BaseException as error:
                     if archive_id is not None:
                         await self._finish_video_archive(
                             archive,
                             archive_id,
                             run[0][1].scope,
                             security,
-                            failed=True,
+                            error=error,
                         )
                     raise
                 for engine_outcome, (index, item, auth) in zip(remapped, run):
@@ -1556,7 +1562,7 @@ class WriteOpsMixin:
                             item.scope,
                             security,
                             engine_outcome.units,
-                            failed=bool(engine_outcome.error),
+                            error=engine_outcome.error,
                         )
                     outcomes[index] = engine_outcome
                     # 去重命中会返回既有单元，无条件记 ``True`` 会把复用误报成新建（同单条）。

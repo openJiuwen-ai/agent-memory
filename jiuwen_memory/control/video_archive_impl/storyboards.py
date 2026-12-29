@@ -138,7 +138,7 @@ class StoryboardLibraryMixin:
         version = item.get("storyboard", {}).get("version", "")
         if len(version) != 20 or any(char not in "0123456789abcdef" for char in version):
             raise ValidationError("storyboard version is invalid")
-        root = self.bindings[self.owner_key(scope)]
+        root = self._binding(scope)
         path = root / f"{item['id']}-frames-{version}"
         if path.is_symlink() or path.resolve().parent != root:
             raise ValidationError("unsafe storyboard directory")
@@ -187,7 +187,7 @@ class StoryboardLibraryMixin:
         if old_recipe != recipe and source.is_file():
             item["storyboard"] = build_archive(
                 source,
-                self.bindings[self.owner_key(scope)],
+                self._binding(scope),
                 item["id"],
                 item["sha256"],
                 recipe,
@@ -228,7 +228,7 @@ class StoryboardLibraryMixin:
                 item["sprite_from_archive"] = True
             sprite_version = generation(item)
             sprite = (
-                self.bindings[self.owner_key(scope)] / f"{item['id']}-sprite-{sprite_version}.jpg"
+                self._binding(scope) / f"{item['id']}-sprite-{sprite_version}.jpg"
             )
             with self.lock:
                 current = self._sync(self._owned(item["id"], scope), scope, api, security)

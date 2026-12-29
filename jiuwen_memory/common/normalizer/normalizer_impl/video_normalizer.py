@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
@@ -17,6 +18,7 @@ from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_inge
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
 from jiuwen_memory.common.log import get_logger, redact_for_log
 from jiuwen_memory.common.media.categories import video_category
+from jiuwen_memory.common.media.video_errors import VideoFailure
 from jiuwen_memory.common.normalizer.base import (
     LocalMediaPreflight,
     Normalizer,
@@ -53,6 +55,7 @@ class VideoNormalizer(Normalizer):
         local_media_roots: object = None,
         backend: VideoMemoryBackend | None = None,
         embedding_ready: bool = True,
+        defer_models: bool = False,
     ) -> None:
         if chunk_seconds <= 0:
             raise ValidationError("chunk_seconds must be greater than zero")
@@ -70,6 +73,9 @@ class VideoNormalizer(Normalizer):
         )
 
         self.model_state = VideoModelState(vlm_port, asr_port)
+        self._defer_models = defer_models
+        if defer_models:
+            self.model_state.set_enabled((False, False))
         self._video_snapshot = ContextVar("video_models", default=None)
         self._asr_port = asr_port
         self._asr_language = asr_language
@@ -128,6 +134,8 @@ class VideoNormalizer(Normalizer):
         if self._backend is not None:
             return
         if self.model_state.current[1] is None:
+            if self._defer_models:
+                return
             raise HealthCheckError("video normalizer requires a configured asr_port")
         self.model_state.current[1].health()
         missing_binaries = [name for name in ("ffmpeg", "ffprobe") if shutil.which(name) is None]
@@ -297,8 +305,10 @@ class VideoNormalizer(Normalizer):
                 _object_list(outputs.get("short_term"), "short_term"),
                 _object_list(outputs.get("medium_term"), "medium_term"),
             )
-        except IngestCancelled:
+        except (IngestCancelled, VideoFailure):
             raise
+        except subprocess.SubprocessError as exc:
+            raise VideoFailure("video_media_failed") from exc
         except Exception as exc:
             logger.exception(
                 "VideoNormalizer: pipeline failed for video=%s",
@@ -377,14 +387,16 @@ def _build(config):
 
 
 def _build_video(config, text):
+    deferred = config.params.get("defer_models") is True
     return VideoNormalizer(
+        defer_models=deferred,
         chunk_seconds=int(config.get("chunk_seconds", 30)),
         vlm_concurrency=config.get("vlm_concurrency", 2),
-        asr_port=VideoAsrProducer.dep(config, "asr_port"),
+        asr_port=None if deferred else VideoAsrProducer.dep(config, "asr_port"),
         asr_language=str(config.get("asr_language", "")),
         asr_chunk_seconds=int(config.get("asr_chunk_seconds", 600)),
         llm_port=text,
-        vlm_port=LlmProducer.dep(config, "vlm_port"),
+        vlm_port=None if deferred else LlmProducer.dep(config, "vlm_port"),
         vlm_max_inline_video_bytes=int(
             config.get("vlm_max_inline_video_bytes", DEFAULT_MAX_INLINE_VIDEO_BYTES)
         ),
