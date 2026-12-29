@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -361,6 +361,7 @@ class DshWriter:
         for owner, record in _plugin_records(path).items():
             if (
                 owner in install.current_install_ids
+                or owner in install.recoverable_install_ids
                 or not profiles.intersection(record.get("profiles", ()))
             ):
                 continue
@@ -831,12 +832,11 @@ class DshMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
-        found: list[ReplacementItem] = []
+    def _memory_entries(install: HostInstall) -> Iterator[tuple[Path, dict]]:
         try:
             files = DshMcpWriter._profile_files(install.profile)
         except ValueError:
-            return ()
+            return
         for _profile, path in files:
             try:
                 data = yaml.safe_load(path.read_bytes()) or []
@@ -856,12 +856,23 @@ class DshMcpWriter:
                     items.extend(item for item in inserted if isinstance(item, dict))
             for item in items:
                 if _memory_mcp_plugin(item):
-                    found.append(
-                        ReplacementItem(
-                            "mcp", str(path), str(item.get("id", "")), item
-                        )
-                    )
-        return tuple(found)
+                    yield path, item
+
+    @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        return tuple(
+            ReplacementItem("mcp", str(path), str(item.get("id", "")), item)
+            for path, item in DshMcpWriter._memory_entries(install)
+            if not install.stale_mcp_install_id(_plugin_launch(item))
+        )
+
+    @staticmethod
+    def recoverable_install_ids(install: HostInstall) -> tuple[str, ...]:
+        ids = (
+            install.stale_mcp_install_id(_plugin_launch(item))
+            for _path, item in DshMcpWriter._memory_entries(install)
+        )
+        return tuple(dict.fromkeys(stale_id for stale_id in ids if stale_id))
 
     @staticmethod
     def _profile_files(profile: str = "", *, root: Path | None = None) -> list[tuple[str, Path]]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import replace
 from tomllib import loads as load_toml
@@ -203,6 +204,72 @@ def test_recovered_codex_hooks_keep_custom_and_other_install_commands(tmp_path, 
         for install in (current, sibling):
             assert any(f"hook codex {event} --install {install.install_id}" in c for c in commands)
     assert custom in hooks["Stop"] and edited in hooks["Stop"]
+
+
+def test_dead_bridge_from_legacy_default_home_recovers(bridge_case, tmp_path, monkeypatch):
+    current, old, writer, path = bridge_case
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        legacy_home = tmp_path / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    legacy_home.mkdir()
+    (legacy_home / "installs" / f"{old.host}-2222222222222222").mkdir(parents=True)
+    (legacy_home / "data").mkdir()
+    (legacy_home / "data" / "tokens.db").write_bytes(b"")
+    (legacy_home / "service.yaml").write_text("legacy\n", encoding="utf-8")
+    old = replace(old, memory_home=str(legacy_home))
+    _write_servers(path, current.host, old.mcp_server())
+
+    entries = writer.merge(current)
+
+    assert writer.verify(current)
+    assert entries[0].value["previous_install_id"] == old.install_id
+    assert _servers(path, current.host)["jiuwen-memory"] == current.mcp_server()
+
+
+def test_live_install_in_legacy_default_home_is_preserved(bridge_case, tmp_path, monkeypatch):
+    current, old, writer, path = bridge_case
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        legacy_home = tmp_path / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    (legacy_home / "installs" / old.install_id).mkdir(parents=True)
+    old = replace(old, memory_home=str(legacy_home))
+    _write_servers(path, current.host, old.mcp_server())
+    before = path.read_bytes()
+
+    with pytest.raises(HostConfigConflict):
+        writer.merge(current)
+
+    assert path.read_bytes() == before
+
+
+def test_unresolvable_legacy_default_home_keeps_conflict(bridge_case, tmp_path, monkeypatch):
+    from jiuwen_memory.api import ValidationError
+    from jiuwen_memory_entry.local import home as local_home
+
+    current, old, writer, path = bridge_case
+    legacy_home = tmp_path / "legacy"
+    legacy_home.mkdir()
+    old = replace(old, memory_home=str(legacy_home))
+    _write_servers(path, current.host, old.mcp_server())
+    before = path.read_bytes()
+
+    def unavailable(env=None):
+        raise ValidationError(
+            "LOCALAPPDATA is unavailable; set JIUWEN_MEMORY_HOME to a data directory"
+        )
+
+    monkeypatch.setattr(local_home, "default_home", unavailable)
+
+    with pytest.raises(HostConfigConflict):
+        writer.merge(current)
+
+    assert path.read_bytes() == before
 
 
 def test_confirmed_replacement_removes_all_jiuwen_hooks_even_when_new_hooks_are_off(
