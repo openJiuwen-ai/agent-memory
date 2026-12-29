@@ -5,11 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -43,7 +40,6 @@ from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.construction.classifier_impl import llm_classifier
 from jiuwen_memory.construction.classifier_impl.llm_classifier import LLMClassifier
 from jiuwen_memory_adapter.continuity.mcp import _apply_local_scope, _LocalConnection
-from jiuwen_memory_entry.local.discovery import live_discovery
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import Installation, _write_record
@@ -56,6 +52,7 @@ from jiuwen_memory_entry.local.sync.model import ImportItem, ItemId, ScanResult
 from jiuwen_memory_entry.local.sync.readers.hermes import HermesReader
 from jiuwen_memory_entry.local.sync.readers.workbuddy import WorkBuddyReader
 from jiuwen_memory_entry.portal.requests import invoke_agent_mcp, invoke_browser_api
+from tests.integration.jiuwen_memory_entry.local.fixtures import running_local_service
 
 pytestmark = pytest.mark.integration
 _ROOT = Path(__file__).resolve().parents[4]
@@ -370,32 +367,6 @@ def _register(home, name, actor, role):
         return token, new_request_context(store.resolve(token), surface=Surface.HTTP)
 
 
-@contextmanager
-def _running_service(service):
-    # LocalService normally runs in its own process and tightens the POSIX umask.
-    previous_mask = os.umask(0o077) if os.name != "nt" else None
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            serving = pool.submit(service.serve)
-            try:
-                deadline = time.monotonic() + 60
-                discovery = live_discovery(service.home)
-                while discovery is None:
-                    if serving.done():
-                        pytest.fail(f"LocalService stopped with code {serving.result()}")
-                    if time.monotonic() >= deadline:
-                        pytest.fail("LocalService did not become ready")
-                    time.sleep(0.05)
-                    discovery = live_discovery(service.home)
-                yield discovery.port
-            finally:
-                service.request_stop()
-            assert serving.result(timeout=15) == 0
-    finally:
-        if previous_mask is not None:
-            os.umask(previous_mask)
-
-
 @pytest.fixture
 def local_service(tmp_path):
     home = MemoryHome(tmp_path / "home")
@@ -404,7 +375,7 @@ def local_service(tmp_path):
     _offline_model(settings["memory_api"])
     home.service_config.write_text(yaml.safe_dump(settings), encoding="utf-8")
     service = LocalService(home)
-    with _running_service(service) as port:
+    with running_local_service(service) as live:
         _, admin = _register(home, "admin", Scope(org="local", user="operator"), Role.ADMIN)
         service.api.create_space(SpaceSpec(org="local", space="init"), security=admin)
         clients = {}
@@ -416,7 +387,7 @@ def local_service(tmp_path):
             token, security = _register(home, name, actor, Role.USER)
             service.api.add_space_member("local", "init", SpaceMember(scope=actor), security=admin)
             clients[host] = (install, token, security)
-        yield service.api, service, port, clients
+        yield service.api, service, live.port, clients
 
 
 def _ordinary_recall(port, token):
@@ -445,6 +416,41 @@ def _local_add(service, port, install, token, content):
         result = bridge.call("add", payload)
     assert isinstance(result, list), result
     return result
+
+
+def test_local_status_withholds_install_id_during_cleanup(local_service):
+    _, service, port, clients = local_service
+    install, token, _ = clients["dsh"]
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{port}", headers={"Authorization": f"Bearer {token}"},
+        trust_env=False,
+    ) as client:
+        assert client.get("/local/status").json()["install_id"] == install.install_id
+        _write_record(service.home, replace(install, swarm_pending="cleanup"))
+        assert client.get("/local/status").json()["install_id"] == ""
+
+
+def test_local_401_marks_only_rejections_before_dispatch(local_service, monkeypatch):
+    from jiuwen_memory.common.errors import AuthenticationError
+    from jiuwen_memory_entry.local.service import _LocalHttpServer
+
+    _, service, port, clients = local_service
+    _, token, _ = clients["dsh"]
+    dispatched = []
+
+    def fail_after_dispatch(*args, **kwargs):
+        dispatched.append(True)
+        raise AuthenticationError("late rejection")
+
+    monkeypatch.setattr(_LocalHttpServer, "invoke_memory_request", fail_after_dispatch)
+    monkeypatch.setattr(service, "handle_hook", fail_after_dispatch)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+        for path in ("/v1/add", "/local/hook/capture"):
+            denied = client.post(path, json={}, headers={"Authorization": "Bearer invalid"})
+            assert denied.status_code == 401 and denied.json()["before_dispatch"] is True
+            late = client.post(path, json={}, headers={"Authorization": f"Bearer {token}"})
+            assert late.status_code == 401 and "before_dispatch" not in late.json()
+    assert len(dispatched) == 2
 
 
 def test_local_mcp_and_import_profiles_are_injected_only_for_their_author(

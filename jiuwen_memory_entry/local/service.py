@@ -445,6 +445,12 @@ class _LocalHttpServer(HttpServer):
                 with service.in_flight():
                     super().handle_one_request()
 
+            def send(self, status, body, **kwargs):
+                # An AuthenticationError from inside a write is not safe to replay.
+                if status == 401 and self.authentication_in_progress and isinstance(body, dict):
+                    body = {**body, "before_dispatch": True}
+                super().send(status, body, **kwargs)
+
             def handle_get(self) -> None:
                 path = self.path.rstrip("/")
                 if path == "/local/health":
@@ -731,6 +737,7 @@ class _LocalHttpServer(HttpServer):
         if runtime is None:
             raise AuthenticationError("authentication unavailable")
         peer = handler.client_address[0] if handler.client_address else ""
+        handler.authentication_in_progress = True
         with authenticated(
             runtime.authenticator,
             credentials_from_headers(handler.headers, peer_address=peer),
@@ -740,6 +747,7 @@ class _LocalHttpServer(HttpServer):
             surface=Surface.HTTP,
             request_id=request_id,
         ) as security:
+            handler.authentication_in_progress = False
             yield security
             self.register_profile_owner(security)
 
@@ -805,6 +813,9 @@ class _LocalHttpServer(HttpServer):
                             for name in ("org", "space", "user", "agent", "session")
                         },
                         "project": (policy.fixed_project or "") if policy else "",
+                        # Reconnect registers the token before the user confirms. It may
+                        # authenticate setup requests, but must not replace a live credential yet.
+                        "install_id": policy.install_id if policy and policy.connected else "",
                         "connector_id": policy.connector_id if policy else "",
                         "collective_document": bool(getattr(self.api, "_document_mode", False)),
                     },
@@ -2373,6 +2384,7 @@ class LocalService:
             org=org,
             actor=security.auth.actor,
             host=host,
+            connected=record.get("state") == STATE_CONNECTED and not record.get("swarm_pending"),
         )
 
     def turn_store(self) -> TurnStore:

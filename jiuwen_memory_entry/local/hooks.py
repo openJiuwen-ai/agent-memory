@@ -149,6 +149,7 @@ class InstallPolicy:
     org: str
     actor: Scope | None = None
     host: str = ""
+    connected: bool = False
 
 
 @dataclass(frozen=True)

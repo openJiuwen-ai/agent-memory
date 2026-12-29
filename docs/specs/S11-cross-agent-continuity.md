@@ -415,6 +415,12 @@ Hook 的请求级 `project` 对应安装授权范围内的 `Scope.space`，用�
 
 本机连接按客户端实例续租和释放服务。多个使用同一安装身份的 SDK 客户端各自持有租约，关闭其中一个时，其他实例可以继续使用服务。
 
+本机 MCP 和 Swarm Local 客户端收到 HTTP 401 后，可从原安装目录重读令牌。仅当令牌已变更，
+且通过原服务实例的 `/local/status` 核实安装 ID、连接器、主体和项目均未变时，才能换用新令牌。
+认证失败不触发重新接入或授予权限。检索、读取和租约续期最多重试一次。写入和轮次 Hook
+还须有[认证阶段拒绝标志](S10-security.md#本机安装令牌local_token本机记忆服务-f17)
+`before_dispatch: true`。无法核实身份或写入是否已执行时，保留原认证失败结果。
+
 本机 `ensure_service(home)` 默认只返回已运行的服务，发现失败时抛出 `ServiceUnavailable`。
 用户显式启动或重启服务时传入 `allow_start=True`。`service ensure` 只查状态。
 本机 MCP、Codex Hook、Hermes Provider、DSH 插件和普通 Swarm Provider 均不能启动或重启服务。
@@ -458,7 +464,7 @@ Worker 启动的 AM 服务子进程进入停服后最多收尾 30 秒。重载�
 
 `capture=off` 只召回，`task` 写已绑定任务，`all` 也写未绑定轮次。写入使用召回阶段冻结的目标，目标变化时拒绝写入。任务创建、绑定和解绑经 `continuity_task`；Hook 请求无需传入 `continuity`。
 
-Swarm 插件的普通场景保留 Work、Code 和 Team 策略。已认证的 `/local/status` 只返回当前请求身份及其安装项目；没有安装记录的受信凭据返回空项目。本机 Team 管理只允许已连接的 Swarm 项目所有者操作该项目中的团队成员，且不把管理权限授予长期安装令牌。其他宿主及通用 HTTP 接入不继承这项能力。
+Swarm 插件的普通场景保留 Work、Code 和 Team 策略。已认证的 `/local/status` 返回当前请求的主体 `actor`、连接器 `connector_id` 和项目 `project`。无法解析安装记录时，连接器和项目为空字符串。仅当安装已连接且无暂挂或待清理标志时才返回非空的 `install_id`。接入期间已登记但尚未确认的令牌不能用于替换运行中客户端的凭证。本机 Team 管理只允许已连接的 Swarm 项目所有者操作该项目中的团队成员，且不把管理权限授予长期安装令牌。其他宿主及通用 HTTP 接入不继承这项能力。
 
 Swarm 本机 Provider 使用同一安装令牌调用轮次 Hook 和显式 /v1 操作。任务工具开放 find、get、create、bind、unbind、close。绑定请求的 context_id 与轮次 Hook 的 host_session_id 相同；绑定经 `/local/hook/bind-task` 同步选择本轮目标。Swarm 使用记忆插件启停自动轮次和显式工具。
 
