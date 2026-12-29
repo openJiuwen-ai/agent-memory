@@ -174,6 +174,45 @@ def _commands(item: object) -> list[str]:
     ]
 
 
+def _standard_hook_entry(item: object, event: str, install_id: str) -> bool:
+    """Whether item is a standard generated hook entry for this event and installation."""
+    legacy = {
+        "type": "command",
+        "command": f"jiuwen-memory hook codex {event} --install {install_id}",
+    }
+    if item == legacy:
+        return True
+    if not isinstance(item, dict) or set(item) != {"hooks"}:
+        return False
+    entries = item["hooks"]
+    if not isinstance(entries, list) or len(entries) != 1:
+        return False
+    entry = entries[0]
+    if not isinstance(entry, dict) or set(entry) != {"type", "command"}:
+        return False
+    if entry.get("type") != "command" or not isinstance(entry.get("command"), str):
+        return False
+    command = entry["command"]
+    try:
+        if sys.platform == "win32" and command.startswith("& '"):
+            args = shlex.split(command[2:])
+        else:
+            args = shlex.split(command, posix=sys.platform != "win32")
+    except ValueError:
+        return False
+    if not args or not args[0]:
+        return False
+    rest = args[2:] if args[1:2] == ["-EP"] else args[1:]
+    expected = [
+        "-m", "jiuwen_memory_entry.local.cli", "hook", "codex", event,
+        "--install", install_id, "--non-blocking",
+    ]
+    if rest[:len(expected)] != expected:
+        return False
+    tail = rest[len(expected):]
+    return not tail or (len(tail) == 2 and tail[0] == "--home" and bool(tail[1]))
+
+
 def _read(path: Path) -> dict:
     """Read the hooks file. A parse failure is an error, never an empty config.
 
@@ -358,22 +397,35 @@ class CodexMcpWriter:
     requires_plugin = False
 
     @staticmethod
-    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+    def _current_entry(install: HostInstall) -> tuple[bool, object]:
         path = _config_path()
         try:
             servers = _config_document(path).get("mcp_servers")
         except FileNotFoundError:
-            return ()
+            return False, None
         if servers is None:
-            return ()
+            return False, None
         if not isinstance(servers, dict):
             raise HostConfigConflict("Codex mcp_servers is not a table")
         if "jiuwen-memory" not in servers:
-            return ()
+            return False, None
         value = servers["jiuwen-memory"]
         if hasattr(value, "unwrap"):
             value = value.unwrap()
-        return (ReplacementItem("mcp", str(path), "jiuwen-memory", value),)
+        return True, value
+
+    @staticmethod
+    def replacement_conflicts(install: HostInstall) -> tuple[ReplacementItem, ...]:
+        present, value = CodexMcpWriter._current_entry(install)
+        if not present or install.stale_mcp_install_id(value):
+            return ()
+        return (ReplacementItem("mcp", str(_config_path()), "jiuwen-memory", value),)
+
+    @staticmethod
+    def recoverable_install_ids(install: HostInstall) -> tuple[str, ...]:
+        _present, value = CodexMcpWriter._current_entry(install)
+        stale_id = install.stale_mcp_install_id(value)
+        return (stale_id,) if stale_id else ()
 
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
@@ -454,6 +506,10 @@ class CodexHookWriter:
                             f"Codex hooks.{event} mixes memory and other hooks"
                         )
                     continue
+                if identity[1] in install.recoverable_install_ids and _standard_hook_entry(
+                    item, event, identity[1]
+                ):
+                    continue
                 items.append(
                     ReplacementItem(
                         "hook",
@@ -472,6 +528,8 @@ class CodexHookWriter:
     @staticmethod
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _hooks_path()
+        if not install.hooks_enabled and not path.exists():
+            return []
         path.parent.mkdir(parents=True, exist_ok=True)
         written: list[EntryRef] = []
         with file_lock(
@@ -508,9 +566,17 @@ class CodexHookWriter:
                 bucket = hooks.setdefault(event, [])
                 if not isinstance(bucket, list):
                     raise ValueError(f"{path}: hooks.{event} is not a list")
-                for previous_id in install.retired_install_ids():
-                    previous = _hook_entries(replace(install, install_id=previous_id), event)
-                    bucket[:] = [item for item in bucket if item not in previous]
+                retired_hook_ids = dict.fromkeys(
+                    (*install.retired_install_ids(), *install.recoverable_install_ids)
+                )
+                for retired_id in retired_hook_ids:
+                    if not install.orphaned_local_install(retired_id):
+                        continue
+                    bucket[:] = [
+                        item
+                        for item in bucket
+                        if not _standard_hook_entry(item, event, retired_id)
+                    ]
                 entry, legacy = _hook_entries(install, event)
                 command = entry["hooks"][0]["command"]
                 bucket[:] = [item for item in bucket if item != legacy]
@@ -560,8 +626,11 @@ class CodexHookWriter:
 
     @staticmethod
     def verify(install: HostInstall) -> bool:
+        path = _hooks_path()
+        if not install.hooks_enabled and not path.exists():
+            return True
         try:
-            data = _read(_hooks_path())
+            data = _read(path)
         except (OSError, ValueError):
             return False
         hooks = data.get("hooks")
