@@ -331,6 +331,8 @@ Command/Engine.write 显式透传 event_time，batch_write 逐项转发 BatchWri
 Scheduler 的实际 job.run 与摄入控制器 task 执行入口使用 common.trace.runtime 的
 background_trace。任务策略在装配时绑定，不读取提交请求覆盖；Job.trace_type 显式声明
 类型（默认 default，内置 evolve/middle_to_long/dreaming），取消路径也成对结束作用域。
+`InProcessScheduler` 在提交调用内执行，向 `background_trace` 传入 `inline=True`。
+异步调度和独立摄入任务使用各自的宿主配置作用域。
 
 文档团队直写的标签/坐标校验由 engine_impl/doc_mode_support.py 统一完成；Agent/Cloud 两引擎共用，API 保留键校验不放宽。
 

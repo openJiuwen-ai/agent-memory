@@ -72,6 +72,14 @@ class PermissionDeniedError(AgentMemoryError):
         super().__init__(message or f"permission denied: {action or 'action'}")
 
 
+class ModelDisabled(PermissionDeniedError):
+    """The managed host has disabled the model."""
+
+
+class AutoExtractionDisabled(PermissionDeniedError):
+    """The managed host has disabled automatic extraction."""
+
+
 class AuthenticationError(AgentMemoryError):
     """
     凭据缺失、格式非法或校验不通过：认证能力（``jiuwen_memory/common/security/authentication/``）产出。

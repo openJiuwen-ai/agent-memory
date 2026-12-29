@@ -273,3 +273,7 @@ L0/L1 分层检索在 content（L2）之外，额外召回预生成的概要（L
 
 检索 trace 使用 common 的三级过滤与局部捕获；PipelineRetriever 与多模态分支共用预算，
 多模态直接线程池逐次复制 context，轨迹按既有分支编排顺序合并。
+
+`PipelineRetriever` 通过可选的 `runtime_params` 回调获取类型化参数。未注入时沿用原生配置。
+召回倍率、上下限、精排预算和最低分读取请求绑定的配置。类型白名单与原过滤取交集，召回与真源复核使用同一约束。
+见[Pod 级配置下发](../../docs/features/config/F03-pod-level-config-delivery.md)。

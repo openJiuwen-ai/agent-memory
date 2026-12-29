@@ -13,11 +13,13 @@ storage 层工厂按配置装配）。
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from time import perf_counter
+from typing import Any
 
 from jiuwen_memory.common._support import as_bool
 from jiuwen_memory.common.errors import (
@@ -37,6 +39,8 @@ from jiuwen_memory.common.trace import (
 )
 from jiuwen_memory.common.type_def import (
     ChannelError,
+    FilterClause,
+    FilterOp,
     MemoryUnit,
     ParsedQuery,
     RecallBatch,
@@ -163,6 +167,7 @@ class PipelineRetriever(StagedRetriever):
         min_results: int = 0,
         *,
         domain_store: DomainStore,
+        runtime_params: Callable[[], Mapping[str, Any]] | None = None,
         schema_temporal_extension: SchemaTemporalPipelineExtension | None = None,
         doc_mode: bool = False,
         # 精排输入限长：与 reranker_timeout 同走 retriever params 通道。
@@ -184,6 +189,7 @@ class PipelineRetriever(StagedRetriever):
         self._discloser = discloser
         self._reader = unit_reader
         self._domain = domain_store
+        self._runtime_params = runtime_params or dict
         self._schema_temporal_extension = schema_temporal_extension
         self._expander: Expander | None = None
         # 选取算子（mem2.0 §2.4）：相关性过滤后、截断 top_k 前的可选阶段。
@@ -426,6 +432,10 @@ class PipelineRetriever(StagedRetriever):
             user_filters = and_merge(
                 query.filters, [*parser_filters, *build_rollup_role_filters(hierarchy)],
             )
+        allowed = self._runtime_params().get("memory_types", [])
+        if allowed:
+            clause = FilterClause("system_metadata.memory_type", FilterOp.IN, allowed)
+            user_filters = and_merge(user_filters, [clause])
         parsed.scalar_filters = and_merge(user_filters, sys_filters)
 
         parsed.include_archived = query.include_archived
@@ -461,10 +471,14 @@ class PipelineRetriever(StagedRetriever):
         # 召回超采样（撒宽网）与精排预算（控成本）解耦：
         #   recall_k = max(top_k*factor, floor)  —— 每路召回宽度
         #   budget_n = max(rerank_max, top_k)    —— recheck+rerank 封顶，永不欠 top_k
-        recall_k = max(query.top_k * self._over_fetch_factor, self._over_fetch_floor)
-        if self._recall_max > 0:
-            recall_k = min(recall_k, self._recall_max)  # 硬上限：封顶后端召回压力
-        budget_n = max(self._rerank_max, query.top_k)
+        params = self._runtime_params()
+        factor = params.get("over_fetch_factor", self._over_fetch_factor)
+        floor = params.get("over_fetch_floor", self._over_fetch_floor)
+        recall_k = max(query.top_k * factor, floor)
+        recall_max = params.get("recall_max", self._recall_max)
+        if recall_max > 0:
+            recall_k = min(recall_k, recall_max)  # 硬上限：封顶后端召回压力
+        budget_n = max(params.get("rerank_max", self._rerank_max), query.top_k)
 
         state.recall_k, state.budget_n = recall_k, budget_n
 
@@ -733,7 +747,7 @@ class PipelineRetriever(StagedRetriever):
             survivors,
             query.top_k,
             calibrated=reranked,
-            min_score=self._min_score,
+            min_score=self._runtime_params().get("min_score", self._min_score),
             min_score_ratio=self._min_score_ratio,
             min_score_ratio_uncalibrated=self._min_score_ratio_uncalibrated,
             min_results=self._min_results,
@@ -1099,6 +1113,7 @@ def _build(config):
         ),
         min_results=int(Factory.cfg_get(config, "min_results", 0)),
         domain_store=domain,
+        runtime_params=config.ctx.retrieval_params,
         schema_temporal_extension=build_schema_temporal_extension(
             config,
             manager,

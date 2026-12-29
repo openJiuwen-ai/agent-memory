@@ -285,7 +285,9 @@ class OpenAILLM(LLM):
 # -- 注册到 LlmProducer（实现自注册，新增无需改 producer/make_plugins） ------ #
 
 
-@LlmProducer.register("openai", config_inspectors={"portal_model_fields": lambda config: True})
+@LlmProducer.register("openai", config_inspectors={
+    "portal_model_fields": lambda _: True, "host_managed_model": lambda _: True,
+})
 def _build(config):
     """从装配 ComponentConfig 构造；注入内核共享的 default ConfigSource（若已装配）。"""
     from jiuwen_memory.config.config_source import ConfigSourceProducer

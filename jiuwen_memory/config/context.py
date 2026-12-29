@@ -176,6 +176,10 @@ class AssemblyContext:
         default=None, init=False, repr=False, compare=False
     )
 
+    retrieval_params: Callable[[], Mapping[str, Any]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
     @classmethod
     def from_dict(
         cls,

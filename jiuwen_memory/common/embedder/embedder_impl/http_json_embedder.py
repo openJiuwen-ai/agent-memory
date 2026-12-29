@@ -14,12 +14,13 @@ from http.client import HTTPException, HTTPSConnection
 from threading import BoundedSemaphore
 from time import monotonic
 from typing import TYPE_CHECKING, Any
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult
 from uuid import uuid4
 
 from jiuwen_memory.common._support import (
     OUTBOUND_CONNECT_TIMEOUT_SECONDS,
     gateway_verify,
+    parse_model_url,
     read_outbound_call_policy,
 )
 from jiuwen_memory.common.base import PluginType
@@ -223,20 +224,12 @@ def _tls_context(config: ComponentConfig) -> ssl.SSLContext:
 
 
 def _gateway_url(address: str) -> SplitResult:
-    try:
-        # urlsplit 会忽略部分控制字符，在解析前校验原始地址。
-        if any(ch.isspace() or not ch.isprintable() for ch in address):
-            raise ValueError
-        url = urlsplit(address)
-        if url.scheme != "https" or not url.hostname or url.port == 0:
-            raise ValueError
-        if url.username is not None or url.query or url.fragment:
-            raise ValueError
-        if not url.path.isascii() or url.path in ("", "/"):
-            raise ValueError
-        return url
-    except ValueError:
-        raise ValidationError("HTTP JSON requires a full HTTPS embedder_base_url") from None
+    url = parse_model_url(address)
+    if url is None or url.scheme != "https":
+        raise ValidationError("HTTP JSON requires a full HTTPS embedder_base_url")
+    if not url.path.isascii() or url.path in ("", "/"):
+        raise ValidationError("HTTP JSON requires a full HTTPS embedder_base_url")
+    return url
 
 
 class _RequestDeadline:
@@ -265,6 +258,15 @@ class _RequestDeadline:
             raise
 
 
+def _dimension(config: ComponentConfig) -> int:
+    dim = config.get("embedder_dim")
+    if isinstance(dim, str) and re.fullmatch(r"[0-9]{1,9}", dim):
+        dim = int(dim)
+    if not isinstance(dim, int) or isinstance(dim, bool) or dim < 1:
+        raise ValidationError("HTTP JSON requires a positive integer embedder_dim")
+    return dim
+
+
 class HttpJsonEmbedder(Embedder):
     def __init__(self, config: ComponentConfig) -> None:
         from jiuwen_memory.config.config_source import ConfigSourceProducer
@@ -277,12 +279,7 @@ class HttpJsonEmbedder(Embedder):
         if not isinstance(self._url, str):
             raise ValidationError("HTTP JSON requires a full HTTPS embedder_base_url")
         self._protocol = _Protocol(config.params)
-        dim = config.get("embedder_dim")
-        if isinstance(dim, str) and re.fullmatch(r"[0-9]{1,9}", dim):
-            dim = int(dim)
-        if not isinstance(dim, int) or isinstance(dim, bool) or dim < 1:
-            raise ValidationError("HTTP JSON requires a positive integer embedder_dim")
-        self._dim = dim
+        self._dim = _dimension(config)
         self._policy = read_outbound_call_policy(config, "embedder")
         # 按出站清单声明的地址绑定凭据，首次装配也不能信任动态覆盖的地址。
         self._gateway = _gateway_url(self._url)
@@ -398,7 +395,20 @@ class HttpJsonEmbedder(Embedder):
                     return raw
 
 
-@EmbedderProducer.register("http_json")
+def _vector_identity(config):
+    from jiuwen_memory.config.active import resolve_bound_value
+    from jiuwen_memory.config.config_source import ConfigSourceProducer
+
+    model = resolve_bound_value(
+        ConfigSourceProducer.get_cached(ctx=config.ctx),
+        namespace=resolve_instance_namespace(NS_EMBEDDER, config.name, config.params),
+        field="model",
+        fallback=config.get("embedder_model") or "",
+    )
+    return model, _dimension(config)
+
+
+@EmbedderProducer.register("http_json", config_inspectors={"vector_identity": _vector_identity})
 def _build(config: ComponentConfig) -> HttpJsonEmbedder:
     embedder = HttpJsonEmbedder(config)
     if config.ctx.register_close is not None:

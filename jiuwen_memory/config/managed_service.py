@@ -12,17 +12,19 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from jiuwen_memory.common._support import (
+    fits_finite_float,
     read_outbound_call_policy,
     read_outbound_ssl,
     require_ca_file,
     require_https,
 )
 from jiuwen_memory.common.errors import ConflictError, RateLimitedError, ValidationError
+from jiuwen_memory.common.llm.gateway import gateway_url, read_llm_headers, validate_sdk_headers
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.types import SecretValue, reveal_secret
 from jiuwen_memory.config.binding import resolve_connection_url
 from jiuwen_memory.config.context import ComponentConfig
-from jiuwen_memory.config.managed_fields import apply_assembly_overrides
+from jiuwen_memory.config.managed_fields import apply_assembly_overrides, supports_host_feature
 from jiuwen_memory.config.overlay_store import OverlaySaveResult
 
 _LOG = get_logger(__name__)
@@ -342,18 +344,28 @@ class ManagedConfigService:
                 require_https(component.get("llm_base_url", ""), component="LLM", param="llm")
                 require_ca_file(ssl.ca_cert, component="LLM", param="llm")
 
-    def _validate_temperature_changes(self, context, values, changed_keys):
+    def _validate_temperature_changes(self, context, changed_keys, values=None):
         for key in changed_keys:
             field = self._fields.fields[key]
             if field.parameter not in {"target", "llm_temperature"}:
                 continue
-            value = values.get(f"llm.{field.instance}.params.llm_temperature")
+            spec = context.lookup("llm", field.instance)
+            if values is None:
+                value = spec.params.get("llm_temperature", context.globals.get("llm_temperature"))
+            else:
+                value = values.get(f"llm.{field.instance}.params.llm_temperature")
             if value is None:
                 continue
-            target = context.lookup("llm", field.instance).target
-            exceeds_openai_limit = target == "openai" and value > 2
-            exceeds_dashscope_limit = target == "dashscope" and value >= 2
-            if value < 0 or exceeds_openai_limit or exceeds_dashscope_limit:
+            if isinstance(value, str):
+                try:
+                    value = float(value)
+                except ValueError:
+                    raise ValidationError("model numeric value is invalid") from None
+            if not fits_finite_float(value) or value < 0:
+                raise ValidationError("model numeric value is invalid")
+            exceeds_openai_limit = spec.target == "openai" and value > 2
+            exceeds_dashscope_limit = spec.target == "dashscope" and value >= 2
+            if exceeds_openai_limit or exceeds_dashscope_limit:
                 raise ValidationError("model numeric value is invalid")
 
     def request_model(self, changes):
@@ -370,6 +382,43 @@ class ManagedConfigService:
             )
             self._validate_context(context)
             return self._source.use_request_model(context, "default")
+
+    def _validate_host_gateway(self, context, address):
+        # A template inherits deployment headers and TLS settings, even across driver changes.
+        spec = self._base.lookup("llm", "default")
+        deployed = ComponentConfig(spec.params, self._base, spec.target, "default")
+        pinned = spec.params.get("llm_headers_env") is not None
+        gateway = supports_host_feature(context, "llm", "gateway_bound_headers")
+        if gateway or pinned:
+            address = gateway_url(address)
+        if gateway:
+            sdk_headers = validate_sdk_headers(read_llm_headers(deployed))
+            pinned = pinned or sdk_headers or spec.params.get("skip_tls_verify", False)
+        if pinned and gateway_url(deployed.get("llm_base_url")) != address:
+            raise ValidationError("Reconfigure LLM headers and TLS before changing the gateway")
+
+    def publish_host(self, model, values, persist, *, retired=None):
+        """Publish a managed host's complete connection independently of Portal overrides."""
+        with self._lock:
+            context = self._base
+            if model and model["enabled"]:
+                changes = {
+                    "llm.default.params.llm_" + name: model[name]
+                    for name in ("model", "base_url", "api_key")
+                }
+                self._fields.validate(changes)
+                changes["llm.default.target"] = model["target"]
+                context = apply_assembly_overrides(context, changes, self._fields.fields)
+                if not supports_host_feature(context, "llm", "host_managed_model"):
+                    raise ValidationError("unsupported LLM target")
+                self._validate_host_gateway(context, model["base_url"])
+                self._validate_temperature_changes(context, changes)
+                self._validate_context(context)
+            if not self._source.apply(
+                context, self._source.version + 1, persist=persist, values=values,
+                retired_out=retired,
+            ):
+                raise ValidationError("configuration not applied")
 
     def update_defaults(self, changes: Mapping[str, Any], *, persist=None):
         """更新宿主提供的完整模型连接；用户覆盖保留，默认凭据不另行落库。"""
@@ -388,13 +437,7 @@ class ManagedConfigService:
             self._base = candidate
             try:
                 context = self.assembly_context(snapshot)
-                temperatures = {}
-                for name in instances:
-                    spec = context.lookup("llm", name)
-                    temperatures[f"llm.{name}.params.llm_temperature"] = spec.params.get(
-                        "llm_temperature", context.globals.get("llm_temperature")
-                    )
-                self._validate_temperature_changes(context, temperatures, changes)
+                self._validate_temperature_changes(context, changes)
                 self._validate_context(context)
                 if candidate != previous:
                     # Invalidate stale Portal previews while retaining only user overrides.
@@ -497,7 +540,7 @@ class ManagedConfigService:
                 }
                 context, _ = self._resolve_overlay(values, strict_instances=strict_instances)
                 self._validate_endpoint_changes(context, snapshot, requested_changes, restore)
-                self._validate_temperature_changes(context, self._active_values(values), keys)
+                self._validate_temperature_changes(context, keys, self._active_values(values))
                 self._validate_context(context)
                 committed = self._store.commit(expected_version, values)
             except Exception:
@@ -599,7 +642,7 @@ class ManagedConfigService:
                 values, strict_instances=strict_instances, ephemeral_credentials=ephemeral,
             )
             self._validate_endpoint_changes(context, snapshot, requested_changes, restore)
-            self._validate_temperature_changes(context, self._active_values(values), keys)
+            self._validate_temperature_changes(context, keys, self._active_values(values))
             self._validate_context(context)
             from jiuwen_memory.config.model_runtime import build_isolated_model
 

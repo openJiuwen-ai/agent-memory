@@ -61,9 +61,11 @@ class OpenAIEmbedder(Embedder):
         config_namespace: ConfigSource key 命名空间，默认 ``embedder``
     """
 
+    DEFAULT_MODEL = "text-embedding-3-small"
+
     def __init__(
         self,
-        model_name: str = "text-embedding-3-small",
+        model_name: str = DEFAULT_MODEL,
         base_url: str | None = None,
         api_key: str = "",
         dimension: int = 1536,
@@ -239,7 +241,19 @@ class OpenAIEmbedder(Embedder):
 # -- 注册到 EmbedderProducer（实现自注册，新增无需改 producer/make_plugins） ------ #
 
 
-@EmbedderProducer.register("openai")
+def _vector_identity(config):
+    from jiuwen_memory.config.active import resolve_bound_value
+    from jiuwen_memory.config.config_source import ConfigSourceProducer
+
+    model = resolve_bound_value(
+        ConfigSourceProducer.get_cached(ctx=config.ctx),
+        namespace=NS_EMBEDDER, field="model",
+        fallback=config.get("embedder_model") or OpenAIEmbedder.DEFAULT_MODEL,
+    )
+    return model, config.get("embedder_dim", 64)
+
+
+@EmbedderProducer.register("openai", config_inspectors={"vector_identity": _vector_identity})
 def _build(config):
     """从装配 ComponentConfig 构造；注入内核共享的 default ConfigSource（若已装配）。"""
     base_url = config.get("embedder_base_url", "")
@@ -251,7 +265,7 @@ def _build(config):
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 
     return OpenAIEmbedder(
-        model_name=config.get("embedder_model") or "text-embedding-3-small",
+        model_name=config.get("embedder_model") or OpenAIEmbedder.DEFAULT_MODEL,
         base_url=base_url,
         api_key=config.get("embedder_api_key") or "",
         dimension=config.get("embedder_dim", 64),

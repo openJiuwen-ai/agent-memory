@@ -44,7 +44,9 @@ def _content_text(content: str | list[dict]) -> str:
 # -- 注册到 LlmProducer（实现自注册，新增无需改 producer/make_plugins） ------ #
 
 
-@LlmProducer.register("echo", config_inspectors={"portal_model_fields": lambda config: True})
+@LlmProducer.register("echo", config_inspectors={
+    "portal_model_fields": lambda _: True, "requires_host_llm_binding": lambda _: True,
+})
 def _build(config):
     from jiuwen_memory.config.config_source import ConfigSourceProducer
 

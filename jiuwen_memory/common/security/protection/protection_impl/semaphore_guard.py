@@ -1,7 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """进程内信号量预算：昂贵安全操作的并发上限（安全能力 F04 §Protection §WorkloadGuard）。
 
-``BoundedSemaphore`` 非阻塞 acquire：有空槽立刻占用，耗尽即返回 ``False`` 让调用方
+使用条件变量保护在途计数，非阻塞 acquire：有空槽立刻占用，耗尽即返回 ``False`` 让调用方
 翻译成 429。不排队——排队会把资源耗尽从 CPU/内存转移到线程与请求队列。
 
 **已知限制**：进程内计数，多副本部署 N 个副本 = N 倍实际并发。故
@@ -28,31 +28,50 @@ _DEFAULT_MAX_CONCURRENT = 4
 
 
 class SemaphoreWorkloadGuard(WorkloadGuard):
-    """进程内并发预算，基于 ``threading.BoundedSemaphore``。"""
+    """Shrink without reclaiming slots held by active requests."""
 
-    def __init__(self, max_concurrent: int) -> None:
-        if max_concurrent < 1:
-            raise ValueError(f"max_concurrent 须 >= 1，得到 {max_concurrent}")
-        self._max = max_concurrent
-        self._sem = threading.BoundedSemaphore(max_concurrent)
+    def __init__(self, max_concurrent: int = _DEFAULT_MAX_CONCURRENT):
+        self._lock = threading.Condition()
+        self._active = 0
+        self.reconfigure(max_concurrent)
 
-    def acquire(self) -> bool:
-        return self._sem.acquire(blocking=False)
+    @property
+    def active(self) -> int:
+        with self._lock:
+            return self._active
 
-    def release(self) -> None:
-        try:
-            self._sem.release()
-        except ValueError:
-            # release 过多次（acquire 失败后误 release）：不抛，但记一笔——
-            # BoundedSemaphore 超过初始值会 ValueError，吞掉会让计数器永久偏。
-            _LOG.error("WorkloadGuard release 越界（acquire 未成功即 release？）", exc_info=True)
+    def reconfigure(self, limit: int) -> None:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("invalid concurrency limit")
+        with self._lock:
+            self._max = limit
 
     @property
     def max_concurrent(self) -> int:
         return self._max
 
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._active >= self._max:
+                return False
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if not self._active:
+                _LOG.error("WorkloadGuard release 越界（acquire 未成功即 release？）")
+                return
+            self._active -= 1
+            if not self._active:
+                self._lock.notify_all()
+
+    def drain(self) -> None:
+        with self._lock:
+            self._lock.wait_for(lambda: not self._active)
+
     def health(self) -> None:
-        return None
+        pass
 
 
 @WorkloadGuardProducer.register("semaphore")

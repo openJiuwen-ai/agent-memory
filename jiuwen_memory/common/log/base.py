@@ -588,3 +588,16 @@ def setup_logging(config=None, *, log_handler: logging.Handler | None = None) ->
                         log_handler, restore_error, operation="formatter restore"
                     )
             raise
+
+
+def set_host_log_level(level: str | None) -> None:
+    """Update the SDK's own destinations, leaving application handlers untouched."""
+    with _STATE_LOCK:
+        state = _LOGGING_STATE
+        if state is None:
+            return
+        value = state.settings.level if level is None else _normalize_level(level)
+        for handler in (state.router, *state.owned_handlers):
+            handler.setLevel(value)
+        for name in _SDK_LOG_ROOTS:
+            logging.getLogger(name).setLevel(value)

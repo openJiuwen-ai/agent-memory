@@ -493,6 +493,18 @@ samples 的每项为上述 Proof 字段；返回体不含事件正文、密钥�
 
 ## 企业版 HTTP 记忆
 
+受管 Pod 的 8137 仅供 AgentServer 使用。配置控制面独立监听 8138，只允许 Runtime 访问。
+部署通过 NetworkPolicy 隔离来源。控制请求与对账使用独立的 Bearer 令牌
+`AGENT_MEMORY_CONTROL_TOKEN`，受管模式缺少令牌或与 `JIUWEN_MEMORY_API_KEY` 相同时拒绝启动。
+控制面凭据不授予数据访问权。状态和错误响应不得包含模型密钥或完整连接。PVC 上的期望与
+已验证快照以 Pod 名称绑定加密上下文。临时文件创建时仅属主可读写，文件数据同步后原子替换。
+版本与恢复语义见 [S08](S08-config.md#受管宿主快照)。
+
+受管宿主复用已装配的 `WorkloadGuard`，通过 `active`、`reconfigure()`、`drain()` 统计在途、
+调整预算与等待排空。`RateLimiter.bucket_defaults()` 返回可原地调整的桶参数，缺省为 None。
+只有 `allows_bucket_override()` 明确允许时才可临时替换限流策略。限流参数与配置撤销规则见 S08。
+受管数据 POST 只申请一次 Pod 并发名额。主认证使用当前生效的限流器，人工查看的独立预算仍单独执行。
+
 受隔离的企业版入口使用 `trusted` 和部署级 `gateway_key`。先校验 Bearer 凭据，再登记用户。
 密钥只验证上游服务，轮换不改变数据归属。缺少密钥时拒绝启动，缺少或错误的请求凭据返回 401。
 上游只允许受信 AgentServer，须在网络层限制入站来源。以身份头中的组织和用户
