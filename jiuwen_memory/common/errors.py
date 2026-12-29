@@ -249,15 +249,14 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
         )
     identifiers = f" {normalized_fields['code']} {normalized_fields['type']} "
     explanations = f" {normalized_fields['message']} {normalized_fields['detail']} "
-    diagnosis = next(
-        (
-            label
-            for source in (identifiers, explanations)
-            for label, phrases in _OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES
-            if any(f" {phrase} " in source for phrase in phrases)
-        ),
-        "",
-    )
+    diagnosis = ""
+    for source in (identifiers, explanations):
+        for label, phrases in _OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES:
+            if any(f" {phrase} " in source for phrase in phrases):
+                diagnosis = label
+                break
+        if diagnosis:
+            break
     if not diagnosis and any(
         f" {phrase} " in identifiers or f" {phrase} " in explanations
         for phrase in _OUTBOUND_INVALID_REQUEST_PHRASES
