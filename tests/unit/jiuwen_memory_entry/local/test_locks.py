@@ -13,14 +13,14 @@ import pytest
 if os.name == "nt":
     import winerror
 
-    _TRANSIENT_FILE_OPEN_ERRORS = (
+    _TRANSIENT_OPEN_ERRORS = [
         winerror.ERROR_ACCESS_DENIED,
         winerror.ERROR_SHARING_VIOLATION,
         winerror.ERROR_LOCK_VIOLATION,
         winerror.ERROR_DELETE_PENDING,
-    )
+    ]
 else:
-    _TRANSIENT_FILE_OPEN_ERRORS = ()
+    _TRANSIENT_OPEN_ERRORS = []
 
 from jiuwen_memory.common.errors import ConflictError, PermissionDeniedError
 from jiuwen_memory_entry.local import locks
@@ -438,7 +438,7 @@ def test_private_file_accepts_normal_disappearance_only_when_optional(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
-@pytest.mark.parametrize("error_code", _TRANSIENT_FILE_OPEN_ERRORS)
+@pytest.mark.parametrize("error_code", _TRANSIENT_OPEN_ERRORS)
 def test_private_file_retries_transient_open_errors_only_when_optional(
     tmp_path, monkeypatch, error_code,
 ):

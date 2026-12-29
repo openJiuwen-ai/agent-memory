@@ -8,6 +8,7 @@ const htmlPath = process.argv[2] || path.resolve(__dirname, '../../../jiuwen_mem
 const html = fs.readFileSync(htmlPath, 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 assert.doesNotMatch(html, /id="tab-search"/);
+assert.doesNotMatch(html, /id="agent-import-readers"/);
 assert.doesNotMatch(html, /id="(?:open-add|add-fields|new-memory-agent|new-memory-project)"/);
 assert.doesNotMatch(source, /openAdd|request\('add'/);
 assert.doesNotMatch(html, /data-i18n="(?:addMemory|memoryGuideAdd)"/);
@@ -3051,20 +3052,22 @@ async function agentImportRequiresPreviewBeforeWriting(changedEgress = false) {
   assert.deepEqual(choices.children.map(group => group.textContent),
     ['导入已有记忆', '从历史对话提取记忆']);
   const submit = page.get('submit-agent-import');
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   await submit.onclick();
   assert.deepEqual(actions, ['options', 'preview']);
-  assert.equal(submit.textContent, '授权读取并预览');
-  assert.match(page.get('agent-import-summary').textContent, /没有待导入/);
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.equal(page.get('agent-import-summary').textContent,
+    '有 1 处来源内容因读取限制未导入。');
   const emptyDetails = page.get('agent-import-job').children[0];
-  assert.match(emptyDetails.textContent, /此前已处理 1.*1 处来源内容因读取限制未导入/);
+  assert.match(emptyDetails.textContent, /此前已导入 1 项.*1 处来源内容因读取限制未导入/);
   assert.doesNotMatch(emptyDetails.textContent, /已导入 4/);
   assert.ok(!page.get('agent-import-types').querySelector('input').disabled);
   empty = false;
   await submit.onclick();
   assert.equal(submit.textContent, '确认导入');
-  assert.equal(page.get('agent-import-summary').textContent, '可导入 2 项内容。');
-  assert.match(page.get('agent-import-job').textContent, /写入结果未知 2/);
+  assert.equal(page.get('agent-import-summary').textContent,
+    '本次待处理 2 项。部分内容的写入结果无法确认。');
+  assert.match(page.get('agent-import-job').textContent, /写入结果未知 2 项/);
   await submit.onclick();
   assert.deepEqual(actions, ['options', 'preview', 'preview', 'apply']);
   assert.equal(page.get('agent-import-dialog').open, true);
@@ -3081,34 +3084,39 @@ async function agentImportRequiresPreviewBeforeWriting(changedEgress = false) {
     job_id:'job', state:'partial', ...counts, failed:1, retryable:1, unconfirmed:2, created_memories:3,
   };
   await poll();
-  assert.equal(page.get('agent-import-summary').textContent, '已导入 3 条记忆，部分内容未完成。');
+  assert.equal(page.get('agent-import-summary').textContent,
+    '本批新建 3 条记忆，部分内容未完成。');
   assert.equal(page.get('agent-import-options').hidden, true);
-  assert.equal(page.get('cancel-agent-import').hidden, true);
-  assert.equal(submit.textContent, '重试失败项');
+  assert.equal(page.get('cancel-agent-import').textContent, '关闭');
+  assert.equal(submit.textContent, '预览重试');
   const details = page.get('agent-import-job').children[0];
   assert.equal(details.tag, 'details');
   assert.ok(!details.open);
   assert.equal(details.children[0].textContent, '查看详情');
-  assert.match(details.textContent, /新增 2.*失败 1.*写入结果未知 2/);
+  assert.match(details.textContent, /新增 2 项.*失败 1 项.*写入结果未知 2 项/);
+  assert.match(details.textContent, /其中 1 项可以安全重试/);
   assert.match(details.textContent, /查看该来源的记忆/);
   retried = true;
   await submit.onclick();
+  assert.deepEqual(actions, ['options', 'preview', 'preview', 'apply', 'preview']);
+  assert.equal(submit.textContent, '确认重试');
+  assert.equal(page.get('agent-import-summary').textContent, changedEgress
+    ? '请核对本次处理范围和数据去向。本次将重试 1 项失败内容。'
+    : '本次将重试 1 项失败内容。');
   if (changedEgress) {
-    assert.deepEqual(actions, ['options', 'preview', 'preview', 'apply', 'preview']);
-    assert.equal(submit.textContent, '确认导入');
     assert.equal(page.get('agent-import-egress').hidden, false);
     assert.match(page.get('agent-import-egress').textContent, /https:\/\/model\.example/);
-    await submit.onclick();
   }
+  await submit.onclick();
   assert.deepEqual(actions, ['options', 'preview', 'preview', 'apply', 'preview', 'apply']);
   assert.equal(page.get('agent-import-summary').textContent, changedEgress
-    ? '已导入 1 条记忆，部分内容的写入结果无法确认。' : '已导入 1 条记忆。');
+    ? '本批新建 1 条记忆，部分内容的写入结果无法确认。' : '本批新建 1 条记忆。');
   assert.equal(submit.textContent, '完成');
   await submit.onclick();
   assert.equal(page.get('agent-import-dialog').open, false);
   state.import_jobs[client.import_target].started_at = 1796697958;
   await invite.onclick();
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   assert.match(page.get('agent-import-job').children[0].children[0].textContent, /^上次导入/);
 }
 
@@ -3117,8 +3125,7 @@ async function agentUnconfirmedNeedsExplicitApproval() {
   const previous = {job_id:'old', started_at:123, state:'interrupted', unprocessed:4,
     failed:1, retryable:1, unconfirmed:1};
   const scope = {source_id:'source', roots:['history'], types:['session_turn'],
-    target:{org:'local', space:'default'},
-    egress:[{destination:'https://model.example'}]};
+    target:{org:'local', space:'default'}, egress:[{destination:'https://model.example'}]};
   const state = {availability:'ready', clients:[], scanned:true, history_import:true, import_jobs:{}};
   const requests = [];
   let job = previous;
@@ -3129,11 +3136,13 @@ async function agentUnconfirmedNeedsExplicitApproval() {
     if (body.action === 'options') return response({...scope, job, unconfirmed_count:1});
     if (body.action === 'preview') {
       if (!body.reimport_unconfirmed) return response({...scope, plan_id:'ordinary',
-        added:1, unconfirmed:0, replayed_unconfirmed:1, unconfirmed_kinds:['session_turn']});
+        added:1, unconfirmed:0, replayed_unconfirmed:1, unconfirmed_kinds:['session_turn'],
+        contains_profile:false});
       return response({...scope, plan_id:unavailable ? null : 'unknown', reimport_unconfirmed:true,
         added:unavailable ? 0 : 1, unconfirmed_changed:unavailable ? 0 : 1,
         unconfirmed_unavailable:unavailable ? 1 : 0,
-        unconfirmed_kinds:body.plan_id ? ['session_turn'] : ['profile', 'session_turn']});
+        unconfirmed_kinds:body.plan_id ? ['session_turn'] : ['profile', 'session_turn'],
+        contains_profile:!body.plan_id});
     }
     assert.deepEqual(body, {action:'apply', source_key:'dsh-import', plan_id:'unknown'});
     job = {state:'complete', job_id:'new', recovered:1, created_memories:0};
@@ -3146,14 +3155,13 @@ async function agentUnconfirmedNeedsExplicitApproval() {
   const submit = page.get('submit-agent-import');
   const summary = page.get('agent-import-summary');
   await open();
-  assert.ok(action('重试失败项'));
+  assert.ok(action('预览重试'));
   assert.ok(action('继续导入未处理项'));
   await action('重试未确定项').onclick();
   assert.deepEqual(requests.at(-1), {action:'preview', source_id:'source', source_key:'dsh-import',
     reimport_unconfirmed:true});
   assert.match(summary.textContent, /1 项内容.*可能产生重复记忆.*最新内容/);
   assert.equal(page.get('agent-import-profile-notice').hidden, false);
-  assert.equal(page.get('agent-import-readers').textContent, '');
   assert.match(page.get('agent-import-egress').textContent, /model.example/);
   assert.equal(submit.textContent, '确认重新导入');
   page.get('cancel-agent-import').onclick();
@@ -3161,9 +3169,9 @@ async function agentUnconfirmedNeedsExplicitApproval() {
 
   job = {...previous, failed:0, retryable:0};
   await open();
-  assert.ok(!action('重试失败项'));
+  assert.ok(!action('预览重试'));
   await action('继续导入未处理项').onclick();
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   assert.match(summary.textContent, /未处理/);
   const history = page.get('agent-import-types').querySelector('input');
   history.checked = true;
@@ -3183,7 +3191,7 @@ async function agentUnconfirmedNeedsExplicitApproval() {
   await open();
   await action('重试未确定项').onclick();
   assert.match(summary.textContent, /1 项.*无法读取/);
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
 }
 
 async function agentImportUsesTerminalUnknownCount(reimport) {
@@ -3235,10 +3243,11 @@ async function agentImportMixedPlanKeepsSelectionsAndProfileNotice() {
     if (body.reimport_unconfirmed) {
       return response({plan_id:'unknown', added:1, replayed_unconfirmed:1,
         reimport_unconfirmed:true, unconfirmed_kinds:['fact'],
-        unconfirmed_unavailable:0, egress:[]});
+        unconfirmed_unavailable:0, contains_profile:false, egress:[]});
     }
     return response({plan_id:'mixed', added:2, unconfirmed:0, replayed_unconfirmed:1,
-      unconfirmed_kinds:['fact'], unconfirmed_unavailable:0, egress:[]});
+      unconfirmed_kinds:['fact'], unconfirmed_unavailable:0,
+      contains_profile:false, egress:[]});
   });
   await page.run(`showAgentImport(${JSON.stringify(client)}, 'Codex')`);
   await page.get('submit-agent-import').onclick();
@@ -3250,11 +3259,41 @@ async function agentImportMixedPlanKeepsSelectionsAndProfileNotice() {
   assert.equal(page.get('submit-agent-import').textContent, '确认导入');
   assert.match(page.get('agent-import-summary').textContent, /可能产生重复记忆/);
 
-  await page.run('runAgentImport(null, true)');
+  await page.run("previewAgentImportSelection('reimport')");
   assert.equal(calls.at(-1).reimport_unconfirmed, true);
   assert.equal(calls.at(-1).plan_id, 'mixed');
   assert.equal(page.get('agent-import-types').hidden, true);
   assert.equal(page.get('agent-import-sources').hidden, true);
+  assert.equal(page.get('agent-import-profile-notice').hidden, true);
+}
+
+async function agentImportRetryProfileUsesFrozenPlan(containsProfile) {
+  const client = {host:'codex', import_target:'codex-import'};
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({clients:[], issues:[], import_jobs:{}});
+    }
+    if (body.action === 'options') {
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    assert.equal(body.action, 'preview');
+    assert.equal(body.retry_job_id, 'partial-job');
+    return response({plan_id:'retry', added:1, contains_profile:containsProfile, egress:[]});
+  });
+  await page.run(`showAgentImport(${JSON.stringify(client)}, 'Codex')`);
+  page.run(`Object.assign(agentImportSelection, {
+    inputs: [],
+    rootInputs: [],
+    job: {job_id:'partial-job', state:'partial', failed:1, retryable:1},
+  })`);
+  await page.run("previewAgentImportSelection('retry')");
+
+  assert.equal(page.get('submit-agent-import').textContent, '确认重试');
+  assert.equal(
+    page.get('agent-import-profile-notice').hidden,
+    !containsProfile,
+    'retry confirmation must use the frozen plan rather than the missing form choices',
+  );
 }
 
 async function agentImportRecoveredWriteShowsRecoveryResult() {
@@ -3358,7 +3397,7 @@ async function agentReimportRestoresOptions(failure, running) {
   await retry().onclick();
   assert.ok(page.get('agent-import-types').querySelector('input'));
   assert.equal(page.get('submit-agent-import').disabled, false);
-  assert.equal(page.get('submit-agent-import').textContent, '授权读取并预览');
+  assert.equal(page.get('submit-agent-import').textContent, '预览导入内容');
   if (failure) assert.ok(page.get('agent-import-error').textContent);
   else assert.match(page.get('agent-import-summary').textContent, /1 项.*无法读取/);
   assert.ok(!details.hidden && retry() && !retry().disabled, 'allow retry in the same dialog');
@@ -3409,26 +3448,33 @@ async function agentReextractsPreviouslyEmptyConversations(host, change = '') {
   await page.run("switchTab('agents')");
   await page.get('agent-cards').children[0].children.flatMap(child => child.children)
     .find(child => child.textContent === '导入历史记忆').onclick();
-  assert.equal(page.get('agent-import-readers').textContent, '');
   assert.equal(page.get('agent-import-target').textContent, '目标共享空间：local / project');
   const history = page.get('agent-import-types').querySelector('input');
   history.checked = true;
   history.onchange();
   const submit = page.get('submit-agent-import');
   await submit.onclick();
-  assert.equal(page.get('agent-import-summary').textContent, '有 3 段对话此前未提取到记忆。');
-  assert.equal(submit.textContent, '重新提取');
-  assert.match(page.get('agent-import-job').textContent, /重新提取 1 段已有结果的对话/);
+  assert.equal(page.get('agent-import-summary').textContent,
+    '有 3 段对话此前未生成记忆，可在详情中预览重新提取。');
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.match(page.get('agent-import-job').textContent, /此前有 3 段对话未生成记忆/);
+  assert.match(page.get('agent-import-job').textContent, /重新提取对话/);
+  const retryButtons = page.get('agent-import-job').children[0].querySelectorAll('button');
+  assert.deepEqual(retryButtons.map(button => button.textContent), [
+    '预览重新提取 3 段未生成记忆的对话', '预览重新提取 1 段已有记忆的对话',
+  ]);
+  assert.equal(actions.at(-1).action, 'preview');
+  await retryButtons[0].onclick();
+  assert.deepEqual(actions.at(-1), {
+    action: 'preview', source_key: client.import_target, source_id: 'source',
+    reextract: 'without_output',
+  });
+  assert.equal(submit.textContent, '确认重新提取');
+  assert.equal(page.get('agent-import-summary').textContent,
+    `本次将重新提取 ${confirmedCount} 段未生成记忆的对话。`);
+  if (change === 'target') assert.match(page.get('agent-import-target').textContent, /other-project/);
+  if (change === 'egress') assert.match(page.get('agent-import-egress').textContent, /new-model/);
   await submit.onclick();
-  const requiresConfirmation = ['count', 'target', 'egress'].includes(change);
-  if (requiresConfirmation) {
-    assert.equal(actions.at(-1).action, 'preview');
-    assert.equal(actions.some(body => body.action === 'apply'), false);
-    assert.equal(submit.textContent, '确认重新提取');
-    assert.equal(page.get('agent-import-summary').textContent, `将重新提取 ${confirmedCount} 段对话。`);
-    if (change === 'target') assert.match(page.get('agent-import-target').textContent, /other-project/);
-    await submit.onclick();
-  }
   assert.deepEqual(actions.map(body => [body.action, body.reextract || body.plan_id]), [
     ['options', undefined], ['preview', undefined], ['preview', 'without_output'],
     ['apply', 'reextract'],
@@ -3436,8 +3482,9 @@ async function agentReextractsPreviouslyEmptyConversations(host, change = '') {
   assert.equal(page.get('agent-import-status').hidden, false);
   expireNotice();
   assert.equal(page.get('agent-import-status').hidden, true);
-  assert.equal(page.get('agent-import-summary').textContent, '没有新增记忆。');
-  assert.ok(page.get('agent-import-job').textContent.includes(`本次处理了 ${confirmedCount} 项，未生成新记忆`));
+  assert.equal(page.get('agent-import-summary').textContent, '处理完成，本次未生成新记忆。');
+  assert.ok(page.get('agent-import-job').textContent.includes(
+    `本次未生成新记忆 ${confirmedCount} 项`));
 }
 
 async function agentImportClearsStalePreviewsAndConfirmsSavedReextraction() {
@@ -3473,12 +3520,12 @@ async function agentImportClearsStalePreviewsAndConfirmsSavedReextraction() {
   history.checked = true;
   history.onchange();
   await submit.onclick();
-  assert.equal(submit.textContent, '重新提取');
+  assert.equal(submit.textContent, '预览导入内容');
 
   fact.checked = true;
   fact.onchange();
-  assert.equal(submit.textContent, '授权读取并预览');
-  assert.equal(page.get('agent-import-summary').textContent, '');
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.equal(page.get('agent-import-summary').textContent, '请重新预览后再确认。');
   assert.equal(page.get('agent-import-job').hidden, true);
   await submit.onclick();
   assert.deepEqual(calls.at(-1).types, ['fact', 'session_turn']);
@@ -3486,21 +3533,22 @@ async function agentImportClearsStalePreviewsAndConfirmsSavedReextraction() {
   assert.ok(!history.disabled);
   history.checked = false;
   history.onchange();
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   assert.equal(page.get('agent-import-job').hidden, true);
   history.checked = true;
   history.onchange();
   await submit.onclick();
   await page.get('agent-import-job').children[0].children
-    .find(child => child.textContent === '重新提取 2 段已有结果的对话').onclick();
+    .flatMap(child => child.children || [])
+    .find(child => child.textContent === '预览重新提取 2 段已有记忆的对话').onclick();
   assert.equal(submit.textContent, '确认重新提取');
-  assert.equal(page.get('agent-import-summary').textContent, '将重新提取 2 段对话。');
+  assert.match(page.get('agent-import-summary').textContent, /本次将重新提取 2 段已有记忆的对话/);
   assert.equal(calls.at(-1).reextract, 'with_output');
   assert.ok(calls.every(call => call.action !== 'apply'));
   await submit.onclick();
   assert.equal(calls.at(-2).plan_id, 'confirmed');
   assert.equal(calls.at(-1).action, 'options');
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   assert.match(page.get('agent-import-error').textContent, /请重新预览/);
   await submit.onclick();
   assert.equal(calls.at(-1).source_id, 'source-3');
@@ -3544,7 +3592,39 @@ async function agentImportPreviewStorageFailurePreservesSelection() {
   assert.equal(page.get('agent-import-error').textContent, '');
 }
 
-async function agentImportApplyStorageFailureKeepsPlanForRetry() {
+async function agentImportReloadingRefreshesOptions() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const calls = [];
+  let optionsCalls = 0;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true, import_jobs:{}});
+    }
+    calls.push(body);
+    if (body.action === 'options') {
+      optionsCalls++;
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    if (body.action === 'preview') return response({plan_id:'plan', added:1, egress:[]});
+    assert.equal(body.action, 'apply');
+    return response({error:'AgentImportReloadingError'}, false, 409);
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  await submit.onclick();
+  assert.equal(page.get('agent-import-error').textContent, '服务正在重载，请稍后重新预览。');
+  assert.equal(page.get('agent-import-options').hidden, false);
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.equal(optionsCalls, 2);
+  assert.deepEqual(calls.map(call => call.action), ['options', 'preview', 'apply', 'options']);
+}
+
+async function agentImportApplyFailureKeepsPlanForRetry(errorCode, status, messageKey) {
   const client = {host:'codex', status:'connected', found:true, target:'codex',
     import_target:'codex', history_importable:true};
   const state = {availability:'ready', clients:[client], scanned:true, busy:false, issues:[],
@@ -3562,7 +3642,7 @@ async function agentImportApplyStorageFailureKeepsPlanForRetry() {
     if (body.action === 'preview') return response({plan_id:'plan', added:1, egress:[]});
     assert.equal(body.action, 'apply');
     assert.equal(body.plan_id, 'plan');
-    if (++applyCalls === 1) return response({error:'AgentImportStorageError'}, false, 403);
+    if (++applyCalls === 1) return response({error:errorCode}, false, status);
     const job = {job_id:'plan', state:'complete', added:1, created_memories:1};
     state.import_jobs[client.import_target] = job;
     return response({job});
@@ -3575,7 +3655,7 @@ async function agentImportApplyStorageFailureKeepsPlanForRetry() {
   assert.equal(submit.textContent, await page.run("msg('agentImportApply')()"));
   await submit.onclick();
   assert.equal(page.get('agent-import-error').textContent,
-    await page.run("msg('agentImportStorage')()"));
+    await page.run(`msg('${messageKey}')()`));
   assert.equal(page.get('agent-import-dialog').open, true);
   assert.ok(!submit.disabled);
   assert.equal(submit.textContent, await page.run("msg('agentImportApply')()"));
@@ -3589,6 +3669,269 @@ async function agentImportApplyStorageFailureKeepsPlanForRetry() {
   assert.equal(requests.filter(request => request.action === 'preview').length, 1);
   assert.equal(state.import_jobs[client.import_target].state, 'complete');
   assert.match(page.get('agent-import-job').textContent, /1/);
+}
+
+async function agentImportUnknownSubmitKeepsSamePlan() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const calls = [];
+  let applyCalls = 0;
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true, import_jobs:{}});
+    }
+    calls.push(body);
+    if (body.action === 'options') {
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    if (body.action === 'preview') return response({plan_id:'same-plan', added:1, egress:[]});
+    assert.equal(body.plan_id, 'same-plan');
+    if (++applyCalls === 1) return response({error:'temporary'}, false, 503);
+    return response({job:{job_id:'same-plan', state:'complete', created_memories:1}});
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(submit.textContent, '确认导入');
+  assert.equal(calls.at(-1).action, 'preview');
+  await submit.onclick();
+  assert.equal(calls.at(-1).action, 'apply');
+  assert.equal(calls.at(-1).plan_id, 'same-plan');
+  assert.equal(page.get('agent-import-error').textContent,
+    await page.run("msg('agentImportSubmitUnknown')()"));
+  assert.equal(submit.textContent, '确认导入');
+  assert.ok(!submit.disabled);
+  const requestCount = calls.length;
+  await submit.onclick();
+  assert.equal(calls.length, requestCount + 1);
+  assert.equal(calls.at(-1).action, 'apply');
+  assert.equal(calls.at(-1).plan_id, 'same-plan');
+  assert.equal(calls.filter(call => call.action === 'preview').length, 1);
+}
+
+async function agentImportPreviewPermissionFailureKeepsSelection() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const calls = [];
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true, import_jobs:{}});
+    }
+    calls.push(body);
+    if (body.action === 'options') {
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    assert.equal(body.action, 'preview');
+    return response({error:'http_403'}, false, 403);
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(page.get('agent-import-error').textContent,
+    await page.run("msg('agentImportPermission')()"));
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.ok(!submit.disabled);
+  assert.equal(page.get('agent-import-options').hidden, false);
+  assert.equal(page.get('agent-import-types').querySelector('input').checked, true);
+  assert.deepEqual(calls.map(call => call.action), ['options', 'preview']);
+}
+
+async function agentImportZeroCandidateKeepsWarningsAndReextractChoices() {
+  const client = {host:'dsh', status:'connected', found:true, target:'dsh',
+    import_target:'dsh', history_importable:true};
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true, import_jobs:{}});
+    }
+    if (body.action === 'options') {
+      return response({source_id:'source', roots:['root'], types:['session_turn'], egress:[]});
+    }
+    assert.equal(body.action, 'preview');
+    return response({
+      plan_id:'empty', added:0, updated:0, previously_without_output:5,
+      processed_sessions_with_output:4, unconfirmed:2, truncated:3, egress:[],
+    });
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const history = page.get('agent-import-types').querySelector('input');
+  history.checked = true;
+  history.onchange();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.equal(page.get('agent-import-summary').textContent,
+    '有 5 段对话此前未生成记忆，可在详情中预览重新提取。部分内容的写入结果无法确认。'
+    + '另有 3 处来源内容因读取限制未纳入。');
+  const job = page.get('agent-import-job');
+  assert.match(job.textContent, /有 3 处来源内容因读取限制未导入/);
+  assert.match(job.textContent, /此前有 5 段对话未生成记忆/);
+  assert.match(job.textContent, /写入结果未知 2 项/);
+  assert.deepEqual(job.querySelectorAll('button').map(button => button.textContent), [
+    '预览重新提取 5 段未生成记忆的对话', '预览重新提取 4 段已有记忆的对话',
+    '重试未确定项',
+  ]);
+}
+
+async function agentImportExplainsIncompletePreviewAndSeparateReextract() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const previews = [];
+  const page = setup((verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true, import_jobs:{}});
+    }
+    assert.equal(verb, 'agent_import');
+    if (body.action === 'options') {
+      return response({source_id:'source', roots:['root'], types:['session_turn'], egress:[]});
+    }
+    assert.equal(body.action, 'preview');
+    previews.push(body);
+    if (body.reextract) {
+      assert.equal(body.plan_id, undefined);
+      return response({plan_id:'reextract-plan', added:8, egress:[]});
+    }
+    return response({
+      plan_id:null, added:73, failed:1, truncated:42, previously_without_output:8, egress:[],
+    });
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const history = page.get('agent-import-types').querySelectorAll('input')
+    .find(input => input.value === 'session_turn');
+  history.checked = true;
+  history.onchange();
+  await page.get('submit-agent-import').onclick();
+  assert.deepEqual(previews, [{
+    action:'preview', source_key:'codex', source_id:'source', types:['session_turn'],
+  }]);
+  assert.equal(page.get('agent-import-error').textContent,
+    '有 1 项无法完成核对，本次没有生成确认计划。另有 42 处来源内容因读取限制未纳入。'
+    + '下方仍可单独预览重新提取此前未生成记忆的对话。');
+  assert.equal(page.get('submit-agent-import').textContent, '预览导入内容');
+  const details = page.get('agent-import-job');
+  const reextract = details.querySelectorAll('button')
+    .find(button => button.textContent.startsWith('预览重新提取 8 段'));
+  assert.ok(reextract);
+  assert.doesNotMatch(reextract.textContent, /messages\[key\]|=>|const \[chinese/);
+
+  page.run("language='en'; applyLanguage()");
+  assert.equal(reextract.textContent,
+    'Preview re-extraction of 8 conversations without memories');
+  page.run("language='zh-CN'; applyLanguage()");
+  await reextract.onclick();
+  assert.deepEqual(previews.at(-1), {
+    action:'preview', source_key:'codex', source_id:'source', reextract:'without_output',
+  });
+  assert.equal(page.get('agent-import-error').textContent, '');
+  assert.equal(page.get('submit-agent-import').textContent, '确认重新提取');
+  assert.match(page.get('agent-import-summary').textContent,
+    /本次将重新提取 8 段未生成记忆的对话/);
+}
+
+async function agentImportSubmitWaitsForReceiptBeforeReturningToSelection() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const jobs = {};
+  let releaseApply;
+  let optionCalls = 0;
+  const page = setup(async (verb, body) => {
+    if (verb === 'agent_connections') {
+      return response({availability:'ready', clients:[client], scanned:true, busy:false,
+        issues:[], history_import:true, import_jobs:jobs});
+    }
+    if (body.action === 'options') {
+      optionCalls += 1;
+      return response({source_id:'source', roots:['root'], types:['fact'], egress:[]});
+    }
+    if (body.action === 'preview') return response({plan_id:'plan', added:1, egress:[]});
+    assert.equal(body.action, 'apply');
+    return new Promise(resolve => {
+      releaseApply = () => {
+        jobs.codex = {job_id:'plan', state:'complete', created_memories:1};
+        resolve(response({job:jobs.codex}));
+      };
+    });
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '导入历史记忆').onclick();
+  const submit = page.get('submit-agent-import');
+  await submit.onclick();
+  const applying = submit.onclick();
+  while (!releaseApply) await Promise.resolve();
+  const cancel = page.get('cancel-agent-import');
+  assert.equal(submit.textContent, '正在提交…');
+  assert.equal(cancel.disabled, true);
+  cancel.onclick();
+  assert.equal(page.get('agent-import-dialog').open, true);
+  assert.equal(submit.textContent, '正在提交…');
+  releaseApply();
+  await applying;
+  assert.equal(cancel.disabled, false);
+  assert.match(page.get('agent-import-summary').textContent, /本批新建 1 条记忆/);
+  const back = page.get('agent-import-job').querySelectorAll('button')
+    .find(button => button.textContent === '返回选择');
+  await back.onclick();
+  assert.equal(page.get('agent-import-options').hidden, false);
+  assert.equal(page.get('agent-import-summary').textContent, '请重新预览后再确认。');
+  assert.equal(submit.textContent, '预览导入内容');
+  assert.equal(optionCalls, 1);
+}
+
+async function agentImportRunningJobReopenRestoresChoices() {
+  const client = {host:'codex', status:'connected', found:true, target:'codex',
+    import_target:'codex', history_importable:true};
+  const state = {availability:'ready', clients:[client], scanned:true, busy:false,
+    issues:[], history_import:true, import_jobs:{
+      codex:{job_id:'running', install_id:'codex', state:'running', processed:1, unprocessed:2},
+    }};
+  let optionCalls = 0;
+  const page = setup(async (verb, body) => {
+    if (verb === 'agent_connections') return response(state);
+    if (body.action === 'options') {
+      optionCalls += 1;
+      return response({source_id:'source', roots:['root'], types:['fact'],
+        egress:[], job:state.import_jobs.codex});
+    }
+    throw new Error(`unexpected ${verb} ${body.action}`);
+  });
+  await page.run("switchTab('agents')");
+  await page.get('agent-cards').children[0].children.flatMap(child => child.children)
+    .find(child => child.textContent === '查看导入进度').onclick();
+  assert.equal(optionCalls, 1);
+  assert.equal(page.get('agent-import-types').querySelectorAll('input').length, 0);
+
+  state.import_jobs.codex = {
+    job_id:'running', install_id:'codex', state:'complete', created_memories:1,
+  };
+  await page.run('loadAgents()');
+  const back = page.get('agent-import-job').querySelectorAll('button')
+    .find(button => button.textContent === '返回选择');
+  assert.ok(back);
+  await back.onclick();
+
+  assert.equal(optionCalls, 2);
+  assert.equal(page.get('agent-import-types').querySelectorAll('input').length, 1);
+  assert.equal(page.get('submit-agent-import').textContent, '预览导入内容');
+  assert.equal(page.get('submit-agent-import').disabled, false);
+  for (const language of ['zh-CN', 'en']) {
+    page.run(`language='${language}'`);
+    const hint = page.run("textOf(msg('agentImportContinueHint'))");
+    assert.match(hint, language === 'en' ? /preview import/i : /预览导入内容/);
+    assert.doesNotMatch(hint, language === 'en'
+      ? /allow reading and preview/i : /授权读取并预览/);
+  }
 }
 
 async function agentImportRetryConflictReturnsToSelection(conflictAt) {
@@ -3611,13 +3954,18 @@ async function agentImportRetryConflictReturnsToSelection(conflictAt) {
   const fact = page.get('agent-import-types').querySelector('input');
   fact.checked = false;
   fact.onchange();
-  await details.children[0].children.find(child => child.textContent === '重试失败项').onclick();
+  await details.children[0].children.find(child => child.textContent === '预览重试').onclick();
+  if (conflictAt === 'apply') {
+    assert.equal(calls.at(-1).action, 'preview');
+    assert.equal(page.get('submit-agent-import').textContent, '确认重试');
+    await page.get('submit-agent-import').onclick();
+  }
   assert.equal(calls.at(-1).action, 'options');
   assert.equal(page.get('agent-import-options').hidden, false);
-  assert.equal(page.get('submit-agent-import').textContent, '授权读取并预览');
+  assert.equal(page.get('submit-agent-import').textContent, '预览导入内容');
   assert.equal(page.get('agent-import-types').querySelector('input').checked, false,
     'preserve an explicit empty selection when the user had a form');
-  assert.doesNotMatch(details.textContent, /重试失败项/);
+  assert.doesNotMatch(details.textContent, /预览重试/);
 }
 
 async function workBuddySelectsProjectRootsBeforePreview() {
@@ -3657,7 +4005,7 @@ async function workBuddySelectsProjectRootsBeforePreview() {
   assert.ok(!projects.open);
   assert.equal(projects.querySelectorAll('input').length, 0);
   const [summary] = projects.children;
-  assert.equal(summary.textContent, '包含项目记忆（已选 2/2）');
+  assert.equal(summary.textContent, '包含用户记忆 · 已选项目 2/2');
   const submit = page.get('submit-agent-import');
   await submit.onclick();
   assert.deepEqual(requests[0].root_ids, ['personal', 'project', 'other']);
@@ -3678,10 +4026,10 @@ async function workBuddySelectsProjectRootsBeforePreview() {
   assert.deepEqual(list.children.map(item => item.hidden), [false, true]);
   all.checked = false;
   all.onchange();
-  assert.equal(summary.textContent, '包含项目记忆（已选 1/2）');
+  assert.equal(summary.textContent, '包含用户记忆 · 已选项目 1/2');
   assert.ok(!project.checked && other.checked);
   assert.equal(sources.children[1].title, 'user\n' + roots[2].path);
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   await submit.onclick();
   assert.deepEqual(requests[1].root_ids, ['personal', 'other']);
   assert.ok(!JSON.stringify(requests[1]).includes('example'));
@@ -3715,7 +4063,7 @@ async function workBuddySelectsProjectRootsBeforePreview() {
   await page.run("showAgentImport({host:'workbuddy',target:'wb'}, 'WorkBuddy')");
   const single = types.children[0].children[2];
   assert.ok(!single.open);
-  assert.equal(single.textContent, '包含项目记忆（已选 1/1）');
+  assert.equal(single.textContent, '包含用户记忆 · 已选项目 1/1');
   single.open = true;
   single.ontoggle();
   const singleInputs = single.querySelectorAll('input');
@@ -3729,7 +4077,7 @@ async function workBuddySelectsProjectRootsBeforePreview() {
   roots.splice(1);
   await page.run("showAgentImport({host:'workbuddy',target:'wb'}, 'WorkBuddy')");
   assert.equal(types.children[0].children.length, 2);
-  assert.equal(sources.textContent, '来源路径user');
+  assert.equal(sources.textContent, '来源详情user');
   await submit.onclick();
   assert.ok(!('root_ids' in requests[4]));
 }
@@ -3844,7 +4192,8 @@ async function agentImportShowsBusyBeforeStatusRefresh(sameSource) {
   await page.run("switchTab('agents')");
 
   const buttons = page.get('agent-cards').children.map(row =>
-    row.children.flatMap(child => child.children).find(child => child.textContent === '导入历史记忆'));
+    row.children.flatMap(child => child.children)
+      .find(child => ['导入历史记忆', '查看导入进度'].includes(child.textContent)));
   await buttons[1].onclick();
   const choices = page.get('agent-import-types');
   assert.deepEqual(choices.children.map(child => child.textContent), ['从历史对话提取记忆']);
@@ -4159,7 +4508,7 @@ async function agentImportConflictFindsQueuedJob(terminal) {
     assert.match(page.get('agent-import-summary').textContent, /请重新预览/);
     assert.equal(submit.textContent, '重新加载选项');
   } else {
-    assert.equal(submit.textContent, '重试失败项');
+    assert.equal(submit.textContent, '预览重试');
   }
   assert.equal(submit.disabled, false);
   await submit.onclick();
@@ -4167,7 +4516,7 @@ async function agentImportConflictFindsQueuedJob(terminal) {
   const choices = page.get('agent-import-types').querySelectorAll('input');
   assert.deepEqual(choices.map(input => [input.value, input.checked]),
     [['fact', true], ['session_turn', false]]);
-  assert.equal(submit.textContent, '授权读取并预览');
+  assert.equal(submit.textContent, '预览导入内容');
   assert.equal(submit.disabled, false);
 }
 
@@ -4194,7 +4543,7 @@ async function agentImportPollsMissingJob(closeBeforeResult) {
   }, undefined, {timers});
   await page.run("switchTab('agents')");
   await page.get('agent-cards').children[0].querySelectorAll('button')
-    .find(child => child.textContent === '导入历史记忆').onclick();
+    .find(child => child.textContent === '查看导入进度').onclick();
   await poll();
   assert.deepEqual(lookups, [], 'the list already contains this job');
   state.clients = [];
@@ -4214,7 +4563,7 @@ async function agentImportPollsMissingJob(closeBeforeResult) {
     assert.equal(submit.textContent, '正在导入', 'the closed dialog ignores late status responses');
   } else {
     assert.equal(submit.textContent, '完成');
-    assert.match(page.get('agent-import-summary').textContent, /已导入 3 条记忆/);
+    assert.match(page.get('agent-import-summary').textContent, /本批新建 3 条记忆/);
     assert.equal(submit.disabled, false);
   }
 }
@@ -4273,7 +4622,8 @@ async function agentImportQueuesAnotherSourceWhileOneRuns(completeBeforeApplyRet
   await page.run("switchTab('agents')");
 
   const buttons = page.get('agent-cards').children.map(row =>
-    row.children.flatMap(child => child.children).find(child => child.textContent === '导入历史记忆'));
+    row.children.flatMap(child => child.children)
+      .find(child => ['导入历史记忆', '查看导入进度'].includes(child.textContent)));
   assert.deepEqual(buttons.map(button => button.disabled), [false, false]);
   await buttons[1].onclick();
   const check = page.get('agent-import-types').querySelector('input');
@@ -4301,7 +4651,7 @@ async function agentImportQueuesAnotherSourceWhileOneRuns(completeBeforeApplyRet
   const reopen = async () => {
     page.get('agent-import-dialog').close();
     const button = page.get('agent-cards').children[1].querySelectorAll('button')
-      .find(child => child.textContent === '导入历史记忆');
+      .find(child => child.textContent === '查看导入进度');
     assert.equal(button.disabled, false);
     await button.onclick();
     assert.equal(page.get('agent-import-options').hidden, true);
@@ -4320,11 +4670,11 @@ async function agentImportQueuesAnotherSourceWhileOneRuns(completeBeforeApplyRet
   state.import_jobs = {'dsh-import':{...queued, state:'running', queue_position:1}};
   state.import_tasks = [{...queued, job_id:'next-in-another-tab'}, completed];
   await poll();
-  assert.match(page.get('agent-import-summary').textContent, /已导入 4 条记忆/);
+  assert.match(page.get('agent-import-summary').textContent, /本批新建 4 条记忆/);
   assert.equal(submit.textContent, '完成');
   state.import_tasks = [completed];
   await poll();
-  assert.match(page.get('agent-import-summary').textContent, /已导入 4 条记忆/);
+  assert.match(page.get('agent-import-summary').textContent, /本批新建 4 条记忆/);
   assert.equal(poll, null, 'the last completed task stops polling');
   page.run("setText($('agent-import-summary'), '新的预览提示')");
   await page.run('loadAgents()');
@@ -4393,10 +4743,10 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
       unconfirmed:0, already_imported:3, created_memories:12});
   await poll();
   assert.equal(page.get('agent-import-status').hidden, false);
-  assert.match(task().textContent, partial ? /导入未全部完成/ : /导入完成/);
+  assert.match(task().textContent, partial ? /部分完成/ : /导入完成/);
   await page.run("switchTab('agents')");
   assert.match(page.get('agent-import-tasks').children[0].textContent, partial
-    ? /导入未全部完成/ : /导入完成/);
+    ? /部分完成/ : /导入完成/);
 }
 
 (async () => {
@@ -4431,10 +4781,31 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   for (const status of ['available', 'disconnected', 'not_connected']) {
     await agentHistoryAndConnectShareOneActionBar(status);
   }
+  for (const language of ['zh-CN', 'en']) {
+    for (const kind of ['without_output', 'with_output']) {
+      for (const pending of [0, 2]) {
+        const page = setup(() => response({}));
+        page.run(`language='${language}'`);
+        const summary = page.run(`agentImportPreviewSummary('${kind}', {unconfirmed:1,truncated:2}, ${pending})`);
+        assert.equal(typeof summary, 'string');
+        assert.doesNotMatch(summary, /\(\) =>|messages\[key\]/);
+        assert.match(summary, language === 'en' ? /read limits/ : /读取限制/);
+        assert.match(summary, language === 'en' ? /could not be confirmed/ : /无法确认/);
+      }
+    }
+  }
+  {
+    const page = setup(() => response({}));
+    const summary = page.run("agentImportPreviewSummary('import', {truncated:1}, 0)");
+    assert.match(summary, /读取限制/);
+    assert.doesNotMatch(summary, /没有待导入/);
+  }
   await agentImportRequiresPreviewBeforeWriting();
   await agentImportRequiresPreviewBeforeWriting(true);
   for (const reimport of [false, true]) await agentImportUsesTerminalUnknownCount(reimport);
   await agentImportMixedPlanKeepsSelectionsAndProfileNotice();
+  await agentImportRetryProfileUsesFrozenPlan(true);
+  await agentImportRetryProfileUsesFrozenPlan(false);
   await agentImportRecoveredWriteShowsRecoveryResult();
   await agentImportUnavailableCountDegradesAndRecovers();
   for (const failure of [null, 'BackendError', 'AgentImportStorageError']) {
@@ -4448,7 +4819,15 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   }
   await agentImportClearsStalePreviewsAndConfirmsSavedReextraction();
   await agentImportPreviewStorageFailurePreservesSelection();
-  await agentImportApplyStorageFailureKeepsPlanForRetry();
+  await agentImportApplyFailureKeepsPlanForRetry('AgentImportStorageError', 403, 'agentImportStorage');
+  await agentImportApplyFailureKeepsPlanForRetry('SpaceUnavailableError', 400, 'agentImportSpaceUnavailable');
+  await agentImportReloadingRefreshesOptions();
+  await agentImportUnknownSubmitKeepsSamePlan();
+  await agentImportPreviewPermissionFailureKeepsSelection();
+  await agentImportZeroCandidateKeepsWarningsAndReextractChoices();
+  await agentImportExplainsIncompletePreviewAndSeparateReextract();
+  await agentImportSubmitWaitsForReceiptBeforeReturningToSelection();
+  await agentImportRunningJobReopenRestoresChoices();
   for (const action of ['preview', 'apply']) await agentImportRetryConflictReturnsToSelection(action);
   await agentImportGroupsExistingMemoryTypesUnderDetails();
   await workBuddySelectsProjectRootsBeforePreview();

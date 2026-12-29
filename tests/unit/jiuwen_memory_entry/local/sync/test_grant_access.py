@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from jiuwen_memory_entry.local.sync.access import AccessDenied, SourceAccess
+from jiuwen_memory_entry.local.sync.access import MAX_READ_BYTES, AccessDenied, SourceAccess
 from jiuwen_memory_entry.local.sync.grant import change_grant, new_grant
 
 pytestmark = pytest.mark.unit
@@ -52,6 +52,30 @@ def test_access_rejects_unauthorized_type(tmp_path):
     with pytest.raises(AccessDenied):
         access.open_text(path, kind="profile")
     assert access.opened == []
+
+
+def test_access_streams_large_authorized_file_without_truncation(tmp_path):
+    path = tmp_path / "large.jsonl"
+    path.write_bytes(b"x" * (MAX_READ_BYTES + 1))
+    grant = new_grant([str(tmp_path)], types={"session_turn"}, target_space="init")
+    access = SourceAccess(grant)
+
+    with access.open_binary(path, kind="session_turn") as stream:
+        assert stream.read(4) == b"xxxx"
+
+    assert stream.closed
+    assert access.opened == [str(path.resolve())]
+    assert not access.truncated
+
+
+def test_access_stream_closes_when_consumer_fails(tmp_path):
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(b"test")
+    access = SourceAccess(new_grant([str(tmp_path)], types={"session_turn"}, target_space="init"))
+    with pytest.raises(RuntimeError, match="consumer failed"):
+        with access.open_binary(path, kind="session_turn") as stream:
+            raise RuntimeError("consumer failed")
+    assert stream.closed
 
 
 @pytest.mark.parametrize("skip_truncated", [False, True])

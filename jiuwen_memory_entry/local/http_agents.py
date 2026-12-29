@@ -56,6 +56,10 @@ class AgentImportBusyError(ConflictError):
     """An active Agent import conflicts with the requested operation."""
 
 
+class AgentImportReloadingError(ConflictError):
+    """The Agent import service is waiting to reload its runtime."""
+
+
 class AgentImportStorageError(PermissionDeniedError):
     """Local import storage does not satisfy the private-storage policy."""
 
