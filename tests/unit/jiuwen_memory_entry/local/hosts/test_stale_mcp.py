@@ -198,10 +198,11 @@ def test_recovered_codex_hooks_keep_custom_and_other_install_commands(tmp_path, 
 
     hooks = json.loads(hooks_path.read_text(encoding="utf-8"))["hooks"]
     for event in ("UserPromptSubmit", "Stop"):
-        commands = [item["command"] for item in hooks[event]]
-        assert f"jiuwen-memory hook codex {event} --install {old.install_id}" not in commands
-        assert f"jiuwen-memory hook codex {event} --install {current.install_id}" in commands
-        assert f"jiuwen-memory hook codex {event} --install {sibling.install_id}" in commands
+        commands = [cmd["command"] for group in hooks[event] for cmd in group.get("hooks", [])]
+        assert len(commands) == 2
+        assert all(old.install_id not in command for command in commands)
+        for install in (current, sibling):
+            assert any(f"hook codex {event} --install {install.install_id}" in c for c in commands)
     assert custom in hooks["Stop"] and edited in hooks["Stop"]
 
 

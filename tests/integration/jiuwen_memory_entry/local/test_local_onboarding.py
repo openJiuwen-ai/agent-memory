@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import time
 
 import pytest
 import yaml
@@ -14,6 +13,7 @@ from jiuwen_memory_entry.local import discovery as discovery_module
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.home import MemoryHome, ModelSettings, init_home
 from jiuwen_memory_entry.local.install import connect, disconnect
+from jiuwen_memory_entry.local.locks import file_lock
 
 pytestmark = pytest.mark.integration
 
@@ -25,7 +25,10 @@ SPACE = "default"
 def _local_only(path) -> None:
     settings = yaml.safe_load(path.read_text(encoding="utf-8"))
     api = settings["memory_api"]
+    # These tests exercise installation and authorization, not file watching or consolidation.
+    api["globals"].update(watch_document=False, memory_consolidation={"enabled": False})
     api["tokenizer"] = {"default": {"target": "whitespace"}}
+    api["shadow_index"]["default"]["params"]["tokenizer"] = "default"
     api["llm"] = {"default": "echo"}
     api["embedder"] = {
         "default": {
@@ -46,13 +49,14 @@ def _stop(home: MemoryHome) -> None:
     discovery = discovery_module.read_discovery(home)
     if discovery is None:
         return
-    try:
-        os.kill(discovery.pid, signal.SIGTERM)
-    except OSError:
-        pass
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline and discovery_module.read_discovery(home):
-        time.sleep(0.1)
+    if discovery_module.live_discovery(home) == discovery:
+        try:
+            os.kill(discovery.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    # On Windows SIGTERM can leave service.json behind. The lock is released on exit.
+    with file_lock(home.run_dir / "local-server.lock", timeout=30):
+        discovery_module.clear_discovery(home, nonce=discovery.instance_nonce)
 
 
 def _token(home: MemoryHome, install_id: str) -> str:

@@ -272,11 +272,11 @@ def agent_executable(*names: str, extra_dirs: Sequence[Path] = ()) -> Path | Non
 
 
 def _probe_codex(view: PathView) -> list[ProbeResult]:
-    from jiuwen_memory_entry.local.hosts.codex import codex_home
+    from jiuwen_memory_entry.local.hosts.codex import codex_home, desktop_executable
 
     home = codex_home()
     root = _visible_dir(view, home)
-    executable = agent_executable("codex")
+    executable = agent_executable("codex") or desktop_executable()
     if root is None and executable is None:
         return []
     markers = _present(view, home, _CODEX_MARKERS) if root is not None else ()
@@ -289,7 +289,7 @@ def _probe_codex(view: PathView) -> list[ProbeResult]:
                 memory_roots=(str(home.resolve()),),
                 importable=_importable("codex"),
                 state="suspected",
-                reason="codex command not found; existing files may be left after uninstall",
+                reason="Codex CLI and desktop app not found; existing files may be left after uninstall",
                 blocker="client_not_installed",
             )
         ]

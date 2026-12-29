@@ -6,12 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from jiuwen_memory_entry.local.hosts import windows_desktop
+from jiuwen_memory_entry.local.hosts import codex, windows_desktop
 
 
 @pytest.fixture(autouse=True)
 def no_registered_desktop_installs(monkeypatch):
     monkeypatch.setattr(windows_desktop, "winreg", None)
+    monkeypatch.setattr(windows_desktop, "codex_package_roots", lambda: ())
+    monkeypatch.setattr(codex, "_mac_applications", lambda: ())
 
 
 @pytest.fixture

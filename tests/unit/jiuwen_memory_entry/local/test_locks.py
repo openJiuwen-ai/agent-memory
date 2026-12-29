@@ -10,6 +10,18 @@ from unittest.mock import Mock
 
 import pytest
 
+if os.name == "nt":
+    import winerror
+
+    _TRANSIENT_FILE_OPEN_ERRORS = (
+        winerror.ERROR_ACCESS_DENIED,
+        winerror.ERROR_SHARING_VIOLATION,
+        winerror.ERROR_LOCK_VIOLATION,
+        winerror.ERROR_DELETE_PENDING,
+    )
+else:
+    _TRANSIENT_FILE_OPEN_ERRORS = ()
+
 from jiuwen_memory.common.errors import ConflictError, PermissionDeniedError
 from jiuwen_memory_entry.local import locks
 from jiuwen_memory_entry.local.locks import (
@@ -423,6 +435,45 @@ def test_private_file_accepts_normal_disappearance_only_when_optional(tmp_path):
     assert _windows_ipc.verify_private_file(missing, optional=True) is None
     with pytest.raises(PermissionDeniedError):
         _windows_ipc.verify_private_file(missing)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
+@pytest.mark.parametrize("error_code", _TRANSIENT_FILE_OPEN_ERRORS)
+def test_private_file_retries_transient_open_errors_only_when_optional(
+    tmp_path, monkeypatch, error_code,
+):
+    import pywintypes
+
+    from jiuwen_memory_entry.portal import _windows_ipc
+
+    directory = initialize_private_directory(tmp_path / "data")
+    path = directory / "local_sync.db-journal"
+    path.write_bytes(b"journal")
+    original = _windows_ipc.win32file.CreateFile
+    attempts = []
+    permanent = False
+
+    def flaky_create(*args, **kwargs):
+        attempts.append(1)
+        if permanent or len(attempts) <= 2:
+            raise pywintypes.error(error_code, "CreateFile", "transient open error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_windows_ipc.win32file, "CreateFile", flaky_create)
+    monkeypatch.setattr(_windows_ipc.time, "sleep", lambda _: None)
+    assert _windows_ipc.verify_private_file(path, optional=True) == path
+    assert len(attempts) == 3
+
+    attempts.clear()
+    permanent = True
+    with pytest.raises(PermissionDeniedError):
+        _windows_ipc.verify_private_file(path, optional=True)
+    assert len(attempts) == 5
+
+    attempts.clear()
+    with pytest.raises(PermissionDeniedError):
+        _windows_ipc.verify_private_file(path)
+    assert len(attempts) == 1
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Local import file permissions")
