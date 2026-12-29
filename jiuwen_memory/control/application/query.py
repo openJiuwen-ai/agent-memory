@@ -26,6 +26,21 @@ class MemoryQueryService:
     def __init__(self, engine: MemoryEngine) -> None:
         self._engine = engine
 
+    @staticmethod
+    def image_source_id(scope, source_ref):
+        from jiuwen_memory.common.type_def.image_evidence import asset_identity
+        return asset_identity(scope, source_ref)
+
+    def image_original(self, unit, expected_revision, *, preview=False):
+        from jiuwen_memory.common.errors import ValidationError
+        port = self._engine.image_projection
+        if port is None:
+            raise ValidationError("image revision storage is not configured")
+        return port.original(unit, expected_revision, preview=preview)
+
+    def supports_image_ingest(self):
+        return self._engine.image_projection is not None
+
     def validate_retrieval_pipeline(self, name: str | None) -> None:
         self._engine.validate_retrieval_pipeline(name)
 

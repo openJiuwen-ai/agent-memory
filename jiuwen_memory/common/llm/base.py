@@ -40,6 +40,12 @@ class LlmProducer(Factory):
 
 
 class LLM(Plugin):
+    def chat_with_identity(self, messages, **options):
+        return self.chat(messages, **options), {
+            "provider": type(self).__name__,
+            "vision_model": None,
+        }
+
     @abstractmethod
     def chat(self, messages: list[ChatMessage], **options: object) -> str:
         """执行一次对话补全，返回助手回复文本。

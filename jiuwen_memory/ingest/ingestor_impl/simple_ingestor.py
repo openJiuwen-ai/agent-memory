@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from jiuwen_memory.common.errors import ValidationError
@@ -83,6 +84,9 @@ def _next_monotonic_utc() -> datetime:
 
 
 class SimpleIngestor(Ingestor):
+    def structured_modalities(self):
+        return self._normalizer.structured_modalities()
+
     """规约 + 转换为记忆单元（不落盘）；超限文本预切分为多个 unit。"""
 
     def __init__(
@@ -91,12 +95,23 @@ class SimpleIngestor(Ingestor):
         max_unit_chars: int = 8000,
         *,
         privacy: PrivacyProtection | None = None,
+        image_admission=None,
     ) -> None:
         self._normalizer = normalizer
         self._max_unit_chars = max_unit_chars
         # 规约器固定，其结构化产物声明在构造期取一次并校验（须是 modalities() 子集）。
         self._structured_modalities = ensure_structured_modalities_declared(normalizer)
         self._privacy = privacy
+        self._image_admission = image_admission
+        self._image_snapshot = None
+
+    def configure_image_snapshot(self, reader):
+        self._image_snapshot = reader
+
+    def prepare_image_query(self, payload):
+        if self._image_admission is None:
+            raise ValidationError("image query admission is not configured")
+        return self._image_admission.prepare(payload)
 
     @staticmethod
     def operator_type() -> IngestOperatorType:
@@ -116,17 +131,29 @@ class SimpleIngestor(Ingestor):
         for payload in payloads:
             check_ingest_cancelled()
             ensure_normalizer_supports(self._normalizer, payload.modality)
+            if payload.modality == Modality.IMAGE and self._image_admission is not None:
+                payload = self._image_admission.prepare(payload)
+                if self._image_snapshot is not None:
+                    payload = self._image_snapshot(payload)
+            if callable(payload.audio_input):
+                payload = replace(payload, audio_input=payload.audio_input())
+            preflight = self._normalizer.local_media_preflight(payload.modality)
+            if preflight is not None:
+                payload = replace(payload, uri=preflight(payload.uri, payload.scope))
             now = _now()
             # 叶提示只声明结构身份；在规约前校验，不允许输入声明父子边。
             hierarchy, base_system_metadata = extract_hierarchy_hints(payload.system_metadata)
-            content = self._normalizer.normalize(payload)
+            normalized = self._normalizer.normalize_result(payload)
+            content = normalized.content
+            if normalized.format not in {"text", "structured"} or not isinstance(content, str):
+                raise ValidationError("normalizer returned an invalid per-call result format")
             check_ingest_cancelled()
             experience_trajectory = (
                 payload.modality == Modality.TEXT
                 and str(base_system_metadata.get("memory_type", "")).strip() == "experience"
                 and str(base_system_metadata.get("infer", "")).strip().lower() == "true"
             )
-            if payload.modality in self._structured_modalities or experience_trajectory:
+            if normalized.format == "structured" or experience_trajectory:
                 # 结构化中间产物：整体交付下游解析，不切分（Normalizer.structured_modalities）
                 logger.debug(
                     "SimpleIngestor: %s 规约结果为结构化产物，跳过预切分", payload.modality
@@ -186,6 +213,8 @@ class SimpleIngestor(Ingestor):
                         ),
                         system_metadata=system_metadata,
                         user_metadata=dict(payload.user_metadata),
+                        image_input=payload.image_input,
+                        audio_input=payload.audio_input,
                         hierarchy=hierarchy,
                     )
                 )
@@ -225,8 +254,12 @@ def _parse_max_unit_chars(raw: object) -> int:
 def _build(config):
     # Normalizer 经 NormalizerProducer 自取（缺省 passthrough）；max_unit_chars
     # 经 globals 下发（与 chunk_size / embedder_max_batch 同通道），非法值显式拒绝。
+    from jiuwen_memory.ingest.image_input import ImageAdmission
+
+    image_params = config.get("image_ingest")
     return SimpleIngestor(
         NormalizerProducer.dep(config, default="passthrough"),
         max_unit_chars=_parse_max_unit_chars(config.get("max_unit_chars")),
         privacy=optional_privacy(config),
+        image_admission=ImageAdmission(**image_params) if image_params is not None else None,
     )

@@ -17,7 +17,7 @@ def _resume_archive(library, scope, api, security):
         library.schedule_expiry(scope, api, security)
         library.kick_native(scope, api, security)
     except (AgentMemoryError, RuntimeError):
-        # A committed job remains committed if background work cannot be admitted.
+        # A committed write remains committed if background work cannot be admitted.
         pass
 
 
@@ -125,7 +125,7 @@ def handle_video_request(handler, server):
                         raise VideoError(400, "empty JSON body required")
                     if route[2] == "ingest":
                         result = library.submit(resource_id, scope, server.api, security)
-                        status = 202
+                        status = 200
                     elif route[2] == "storyboard":
                         result = library.retry_storyboard(resource_id, scope, server.api, security)
                         status = 202

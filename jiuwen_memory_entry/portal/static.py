@@ -12,7 +12,8 @@ def serve_portal_file(handler: BaseHTTPRequestHandler, path: str) -> bool:
         resource = package.joinpath("index.html")
         content_type = "text/html; charset=utf-8"
     elif path in {
-        "/portal/video.js", "/portal/video.css", "/portal/video-preview.js",
+        "/portal/video.js", "/portal/media-cards.js",
+        "/portal/video.css", "/portal/video-preview.js",
         "/portal/task_memory.js", "/portal/task_memory.css",
     }:
         name = path.rsplit("/", 1)[1]

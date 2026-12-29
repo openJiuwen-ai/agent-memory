@@ -20,14 +20,17 @@ VIDEO_SUBMIT_SCHEMA: dict[str, Any] = {
     "name": "agent_memory_video_submit",
     "description": (
         "Submit a local video file URI to the memory engine for analysis and storage. "
-        "Returns a job ID. Use agent_memory_video_status to check completion."
+        "Only call when the user explicitly asks to remember the video. "
+        "Waits for analysis and returns the actual written memory IDs and count. "
+        "Long videos may take time. A timeout or partial write requires checking the result "
+        "before retrying; no background job is created."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "uri": {
                 "type": "string",
-                "description": "file:/// video URI readable by the memory service (no upload)",
+                "description": "file:/// video URI under an approved media root",
             },
             "project": {
                 "type": "string",
@@ -35,16 +38,6 @@ VIDEO_SUBMIT_SCHEMA: dict[str, Any] = {
             },
         },
         "required": ["uri"],
-    },
-}
-
-VIDEO_STATUS_SCHEMA: dict[str, Any] = {
-    "name": "agent_memory_video_status",
-    "description": "Check a submitted video memory job and return its resulting memory IDs.",
-    "parameters": {
-        "type": "object",
-        "properties": {"job_id": {"type": "string"}},
-        "required": ["job_id"],
     },
 }
 

@@ -14,7 +14,7 @@ jiuwen_memory/
 ├── config/         # 配置加载/合并 + ConfigSource 晚绑定（见 S08）
 ├── construction/   # 构建层：落盘 + 多形式索引构建 + 自演进闭环
 ├── control/        # 编排层：MemoryEngine + application ports + Scheduler/Permission/Policy/Governance/Space
-├── ingest/         # 接入层：多模态 → 文本投影 + MemoryUnit，不落盘
+├── ingest/         # 接入层：可信媒体准入 → 规约 + MemoryUnit，不提交记忆本体
 ├── retrieval/      # 检索层：scope 过滤 → 多路召回 → 融合重排 → 渐进式披露
 └── storage/        # 存储层：StoreManager 管理面 + DomainStore 数据面 + 九类 Store，Scope 隔离
 ```
@@ -42,7 +42,7 @@ jiuwen_memory/
 
 ### ingest/ — 接入层
 
-承接多模态信息源，保留原模态资产引用（`MemoryUnit.assets`），规约出可治理文本投影（`content`）。`Source` 连接器 + `Ingestor` 编排。**不落盘**。
+承接多模态信息源，保留原模态资产引用（`MemoryUnit.assets`），规约出可治理文本投影（`content`）。`Source` 连接器 + `Ingestor` 编排。**不提交记忆本体或索引**；音频准入和转录可通过注入能力准备尚未公开的 scoped KV 证据。
 
 ### construction/ — 构建层
 
@@ -84,8 +84,8 @@ Recaller 属于 storage 数据面内部，不是 retrieval 的公共算子。
 1. **接口层不做编排**  
    `MemoryAPI` 是控制层的薄封装：做参数装配与鉴权，编排逻辑全部在 `control`。不要在接口层堆业务逻辑。
 
-2. **接入层不落盘**  
-   `Ingestor` 只负责规约（多模态 → 文本投影）和转换为 `MemoryUnit`；写入存储由构建层调用 `storage` 完成。
+2. **接入层不提交记忆本体或索引**
+   `Ingestor` 负责准入、规约和转换为 `MemoryUnit`；音频可通过注入能力准备 KV 原件与转录附件，但未发布产物不可检索或播放。记忆本体及索引仍由构建层调用 `storage` 提交。
 
 3. **共享插件必须同一实例**  
    构建侧与检索侧使用同一 Tokenizer / Embedder，才能保证同词表 / 同向量空间。插件由装配注入，算子不持有具体后端引用。

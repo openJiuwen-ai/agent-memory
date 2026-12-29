@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime
 from enum import Enum
 
+from .audio_evidence import AudioInput
 from .hierarchy import HierarchyRef
+from .image_evidence import ImageInput
 from .scope import Scope
 
 MetadataValueType = str | int | float | bool | None | list[str]
@@ -278,6 +280,8 @@ class MemoryUnit:
     system_metadata: dict[str, MetadataValueType] = field(default_factory=dict)
     # 用户自定义元数据：内核只存储、索引、过滤和返回，不解释其业务含义。
     user_metadata: dict[str, MetadataValueType] = field(default_factory=dict)
+    image_input: InitVar[ImageInput | None] = field(default=None, kw_only=True, repr=False)
+    audio_input: InitVar[AudioInput | None] = field(default=None, kw_only=True, repr=False)
     lifecycle: LifecycleState = LifecycleState.ACTIVE  # 生命周期状态
     # L2 记忆里由大模型抽取得到的实体文本（明文）。entity linker 建反向索引时
     # 只消费本字段构造 EntityMention（display_name=实体文本，normalized_name 走
@@ -294,6 +298,11 @@ class MemoryUnit:
     hierarchy: HierarchyRef = field(default_factory=HierarchyRef)
     # None 表示未保存完整事实（含旧数据），不能把旧父摘要当成完整事实补入。
     tree_memory: TreeMemoryData | None = None
+
+    def __post_init__(self, image_input, audio_input):
+        # InitVar stays outside dataclasses.asdict, public JSON and memory_codec.
+        self.image_input = image_input
+        self.audio_input = audio_input
 
     @property
     def content(self) -> str:
@@ -386,6 +395,11 @@ CONSOLIDATION_DONE_AT_KEY = "consolidation_done_at"
 # 按标签的批量删除范围。故在写入边界拒绝。
 KERNEL_SYSTEM_METADATA_KEYS = frozenset(
     {
+        "audio_asset_id", "audio_analysis_id", "audio_item_id", "audio_evidence_ref",
+        "audio_start_ms", "audio_end_ms",
+        "media_asset_id",
+        "media_revision",
+        "media_sha256",
         # 调用级写入开关（F10）：由写入边界解释后剥离，绝不允许作为普通系统元数据落盘。
         "merge_extract",
         DIRECT_KIND_KEY,

@@ -25,11 +25,12 @@ class VideoModels:
         initial = store.read().values
         self._applied_video = {name: initial.get(name, {}) for name in ("vision", "asr")}
         self._applied_embedding = initial.get("embedding", embedding_defaults)
+        self._applied_image = initial.get("image", {})
         if self.model_updates is not None:
             self.model_updates.configure_enabled(initial)
 
     def _items(self, values):
-        result = {name: values.get(name, {}) for name in ("vision", "asr")}
+        result = {name: values.get(name, {}) for name in ("vision", "asr", "image")}
         if self.embedding_defaults is not None:
             if self.embedding_rejected:
                 result["embedding"] = self.embedding_defaults
@@ -65,6 +66,7 @@ class VideoModels:
             "requires_restart": self.recovery or self._restart_state(snapshot.values),
             **({"recovery": self.recovery, "embedding_rejected": self.embedding_rejected}
                if self.embedding_guard or self.recovery else {}),
+            "image_requires_restart": snapshot.values.get("image", {}) != self._applied_image,
             "video_requires_restart": self.recovery or any(
                 snapshot.values.get(name, {}) != self._applied_video[name]
                 for name in ("vision", "asr")
@@ -81,13 +83,26 @@ class VideoModels:
                     "base_url": item.get("base_url", ""),
                     "key_configured": bool(item.get("key_ref") or item.get("key_configured")),
                     "no_auth": item.get("no_auth", False),
-                    **({"enabled": item.get("enabled", True)} if name != "embedding" else {}),
-                    **({"provider": item.get("provider", "openai_transcription")}
-                       if name == "asr" else {}),
-                    **({"provider": item.get("provider", "openai")}
-                       if name == "vision" else {}),
-                    **({key: item[key] for key in ("provider", "local_path", "dimension")}
-                       if name == "embedding" else {}),
+                    **(
+                        {"enabled": item.get("enabled", True)}
+                        if name not in {"embedding", "image"}
+                        else {}
+                    ),
+                    **(
+                        {"provider": item.get("provider", "openai_transcription")}
+                        if name == "asr"
+                        else {}
+                    ),
+                    **(
+                        {"provider": item.get("provider", "openai")}
+                        if name in {"vision", "image"}
+                        else {}
+                    ),
+                    **(
+                        {key: item[key] for key in ("provider", "local_path", "dimension")}
+                        if name == "embedding"
+                        else {}
+                    ),
                 }
                 for name, item in self._items(snapshot.values).items()
             },
@@ -97,6 +112,7 @@ class VideoModels:
         return (
             any(values.get(name, {}) != self._applied_video[name] for name in ("vision", "asr"))
             or values.get("embedding", self.embedding_defaults) != self._applied_embedding
+            or values.get("image", {}) != self._applied_image
         )
 
     def save(self, body, security):
@@ -112,11 +128,13 @@ class VideoModels:
         if not isinstance(body["models"], dict):
             raise ValidationError("invalid video model settings")
         names = set(body["models"])
-        allowed = [{"vision"}, {"asr"}, {"vision", "asr"}]
-        if self.embedding_defaults is not None:
-            allowed += [{"embedding"}, {"vision", "asr", "embedding"}]
-        if names not in allowed:
-            raise ValidationError("save vision, asr or embedding settings")
+        if not names or not names <= {
+            "vision",
+            "asr",
+            "image",
+            *(["embedding"] if self.embedding_defaults is not None else []),
+        }:
+            raise ValidationError("save image, vision, asr or embedding settings")
         snapshot = self.store.read()
         values = dict(snapshot.values)
         prepared = []
@@ -142,7 +160,7 @@ class VideoModels:
                         values[name] = {**old, "enabled": enabled}
                         continue
                 vision_provider = None
-                if name == "vision" and isinstance(item, dict):
+                if name in {"vision", "image"} and isinstance(item, dict):
                     item = dict(item)
                     vision_provider = item.pop("provider", "openai")
                     if vision_provider not in ("openai", "token_plan"):
@@ -161,8 +179,9 @@ class VideoModels:
                     extra = {key: item[key] for key in ("provider", "local_path", "dimension")}
                     item = {key: value for key, value in item.items() if key not in extra}
                 else:
-                    extra = {"provider": asr_provider if name == "asr" else vision_provider,
-                             "enabled": enabled}
+                    extra = {"provider": asr_provider if name == "asr" else vision_provider}
+                    if name != "image":
+                        extra["enabled"] = enabled
                 if (
                     not isinstance(item, dict)
                     or set(item)

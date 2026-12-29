@@ -92,6 +92,14 @@ class BGEM3Embedder(Embedder):
         except Exception as exc:
             raise HealthCheckError(f"BGEM3Embedder health check failed: {exc}") from exc
 
+    def space(self) -> str:
+        import hashlib
+        import json
+
+        identity = [self._model_name_or_path, self._dimension, self._max_length,
+                    self._normalize_embeddings, self._use_fp16]
+        return "bge-m3-v1:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
     def dimension(self) -> int:
         return self._dimension
 

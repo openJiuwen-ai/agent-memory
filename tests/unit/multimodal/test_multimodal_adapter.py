@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib
 import json
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -69,8 +68,8 @@ def _dispatch(srv, verb: str, payload: dict[str, Any], *, actor: Scope | None = 
     return handler.dispatch(srv, build_legacy_dispatch_request(verb, payload, security=security))
 
 
-def _unexpected_submit_ingest(*_args, **_kwargs):
-    pytest.fail("submit_ingest must not be called for an invalid video chain")
+def _unexpected_video_add(*_args, **_kwargs):
+    pytest.fail("add must not be called for an invalid video chain")
 
 
 class _JsonResponse:
@@ -470,20 +469,6 @@ def test_video_normalizer_passes_separate_llm_and_vlm_ports(tmp_path, monkeypatc
 
 
 def test_video_caption_uses_base64_video_url(tmp_path, monkeypatch) -> None:
-    monkeypatch.delitem(
-        sys.modules,
-        "jiuwen_memory.common.normalizer.normalizer_impl.video_pipeline",
-        raising=False,
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "jiuwen_memory.common.normalizer.normalizer_impl.video_asr",
-        SimpleNamespace(
-            VideoAsrConfig=object,
-            VideoAsrService=object,
-            run_video_asr=lambda *args, **kwargs: [],
-        ),
-    )
     from jiuwen_memory.common.normalizer.normalizer_impl.video_pipeline import (
         _offline_vu,
     )
@@ -638,7 +623,14 @@ def test_multimodal_config_add_and_search_end_to_end(tmp_path, monkeypatch) -> N
         {"scope": {"org": "org-1", "user": "user-1"}, "root": str(tmp_path)}
     ]
     # This fixture uses non-media bytes to test parsing only; real archiving has its own E2E.
-    settings["globals"]["video_archive"] = False
+    settings.setdefault("globals", {})["video_archive"] = False
+    settings["globals"].pop("image_ingest", None)
+    settings["normalizer"]["default"]["params"]["routes"].pop("image", None)
+    settings.pop("kv_store", None)
+    settings.pop("constructor", None)
+    settings["pipeline"]["default"]["params"]["routes"].pop("audio", None)
+    settings["pipeline"]["default"]["params"]["profiles"].pop("audio", None)
+    settings["engine"]["default"]["params"].pop("audio_ingest", None)
     # Pipeline 被 mock，两个模型端口只需用 echo 完成装配。
     settings["llm"]["video_text"]["target"] = "echo"
     settings["llm"]["video_vision"]["target"] = "echo"
@@ -680,7 +672,7 @@ def test_multimodal_config_add_and_search_end_to_end(tmp_path, monkeypatch) -> N
     } >= {"native", "multimodal_clip", "multimodal_event"}
 
 
-def test_video_add_and_prefixed_job_status_share_handler_route(tmp_path, monkeypatch) -> None:
+def test_video_add_returns_memories_without_ingest_job(tmp_path, monkeypatch) -> None:
     settings = yaml.safe_load(
         (Path(__file__).parents[3] / "examples" / "config_multimodal.yml").read_text(
             encoding="utf-8"
@@ -694,7 +686,14 @@ def test_video_add_and_prefixed_job_status_share_handler_route(tmp_path, monkeyp
         {"scope": {"org": "org-1", "user": "user-1"}, "root": str(tmp_path)}
     ]
     # This fixture uses non-media bytes to test parsing only; real archiving has its own E2E.
-    settings["globals"]["video_archive"] = False
+    settings.setdefault("globals", {})["video_archive"] = False
+    settings["globals"].pop("image_ingest", None)
+    settings["normalizer"]["default"]["params"]["routes"].pop("image", None)
+    settings.pop("kv_store", None)
+    settings.pop("constructor", None)
+    settings["pipeline"]["default"]["params"]["routes"].pop("audio", None)
+    settings["pipeline"]["default"]["params"]["profiles"].pop("audio", None)
+    settings["engine"]["default"]["params"].pop("audio_ingest", None)
     # Pipeline 被 mock，两个模型端口只需用 echo 完成装配。
     settings["llm"]["video_text"]["target"] = "echo"
     settings["llm"]["video_vision"]["target"] = "echo"
@@ -729,50 +728,15 @@ def test_video_add_and_prefixed_job_status_share_handler_route(tmp_path, monkeyp
             },
         )
         assert status == 200
-        assert submitted["accepted"] is True
-        assert submitted["job_id"].startswith("ing_")
-        assert submitted["status"] in {"pending", "running", "succeeded"}
-        assert submitted["reused"] is False
-
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            status, result = _dispatch(
-                srv,
-                "job",
-                {
-                    "tenant_id": "org-1",
-                    "scope": "user-1",
-                    "job_id": submitted["job_id"],
-                },
-            )
-            if result.get("status") == "succeeded":
-                break
-            time.sleep(0.01)
-        assert status == 200
-        assert result["status"] == "succeeded"
-        assert result["item_ids"]
-        assert {item["system_metadata"]["video_id"] for item in result["items"]} == {"video-1"}
-
-        status, reused = _dispatch(
-            srv,
-            "add",
-            {
-                "tenant_id": "org-1",
-                "scope": "user-1",
-                "payload_id": "video-1",
-                "modality": "video",
-                "uri": video_path.as_uri(),
-            },
-        )
-        assert status == 200
-        assert reused["job_id"] == submitted["job_id"]
-        assert reused["status"] == "succeeded"
-        assert reused["reused"] is True
+        assert "job_id" not in submitted
+        assert submitted["item_id"]
+        assert submitted["item"]["system_metadata"]["memory_level"] in {"clm", "elm"}
+        assert not vars(kernel.ingest_jobs).get("_jobs")
     finally:
         kernel.ingest_jobs.close()
 
 
-def test_video_add_requires_uri() -> None:
+def test_video_add_requires_content_or_uri() -> None:
     srv = type("ServerStub", (), {})()
     status, body = _dispatch(
         srv,
@@ -781,13 +745,12 @@ def test_video_add_requires_uri() -> None:
             "tenant_id": "org-1",
             "scope": "user-1",
             "modality": "video",
-            "content": "file:///data/demo.mp4",
         },
     )
 
     assert status == 400
     assert body["error"] == "ValidationError"
-    assert "uri" in body["message"]
+    assert "content" in body["message"]
 
 
 @pytest.mark.parametrize(
@@ -810,7 +773,7 @@ def test_video_add_rejected_when_normalizer_not_assembled(
     """无视频 Normalizer 时返回能力错误，且不提交 ingest job。"""
     srv = SimpleNamespace(
         config=SimpleNamespace(settings=settings),
-        api=SimpleNamespace(submit_ingest=_unexpected_submit_ingest),
+        api=SimpleNamespace(add=_unexpected_video_add),
     )
     status, body = _dispatch(
         srv,
@@ -842,7 +805,7 @@ def test_video_add_rejected_when_evolver_not_assembled() -> None:
     }
     srv = SimpleNamespace(
         config=SimpleNamespace(settings={"memory_api": memory_api_cfg}),
-        api=SimpleNamespace(submit_ingest=_unexpected_submit_ingest),
+        api=SimpleNamespace(add=_unexpected_video_add),
     )
     status, body = _dispatch(
         srv,
@@ -867,7 +830,7 @@ def test_video_add_rejected_when_write_permission_denied() -> None:
 
     class _DeniedAPI:
         @staticmethod
-        def submit_ingest(*args, **kwargs):
+        def add(*args, **kwargs):
             del args, kwargs
             raise PermissionDeniedError("write")
 
@@ -898,34 +861,3 @@ def test_video_add_rejected_when_write_permission_denied() -> None:
         assert not vars(controller).get("_jobs")
     finally:
         controller.close()
-
-
-def test_ingest_job_status_uses_memory_api_read_permission() -> None:
-    """视频任务状态必须经过 MemoryAPI 的 READ 鉴权。"""
-    kernel = build_kernel()
-    owner = Scope(org="org-1", user="owner")
-    outsider = Scope(org="org-1", user="outsider")
-    submission = kernel.ingest_jobs.submit(
-        payload_id="video-1",
-        source_ref="file:///data/demo.mp4",
-        scope=owner,
-        task=lambda: [],
-    )
-    srv = SimpleNamespace(api=kernel.api, ingest_jobs=kernel.ingest_jobs)
-    try:
-        # 身份只来自 security（P1-2）：以 outsider 作为已认证 actor，目标为 owner 的 job。
-        status, body = _dispatch(
-            srv,
-            "job",
-            {
-                "tenant_id": owner.org,
-                "scope": owner.user,
-                "job_id": submission.job.id,
-            },
-            actor=outsider,
-        )
-
-        assert status == 403
-        assert body["error"] == "PermissionDeniedError"
-    finally:
-        kernel.ingest_jobs.close()

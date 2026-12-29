@@ -29,7 +29,6 @@ from tests.support.scoped_authenticator import ScopedAuthenticator
     "mode",
     [
         "add",
-        "submit",
         "batch",
         "shared",
         "document",
@@ -68,6 +67,16 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
     config = yaml.safe_load(
         (Path(__file__).parents[2] / "examples/config_multimodal.yml").read_text(encoding="utf-8")
     )["memory_api"]
+    # Keep the native video path; isolate models/storage unrelated to this test.
+    routes = config["normalizer"]["default"]["params"]["routes"]
+    config["normalizer"]["default"]["params"]["routes"] = {"video": routes["video"]}
+    config["globals"].pop("image_ingest", None)
+    config["pipeline"]["default"]["params"]["routes"].pop("audio", None)
+    config["pipeline"]["default"]["params"]["profiles"].pop("audio", None)
+    config["constructor"] = {"default": {"target": "hybrid"}}
+    config.pop("vision_embedder", None)
+    config["kv_store"] = {"default": {"target": "memory"}}
+    config["embedder"] = {"default": {"target": "hashing"}}
     params = config["normalizer"]["default"]["params"]["routes"]["video"]["params"]
     params.update(
         temp_root=str(tmp_path / "work"),
@@ -78,15 +87,21 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
     config["engine"] = {"default": {"target": "agent"}}
     config["llm"]["video_text"]["target"] = "echo"
     config["llm"]["video_vision"]["target"] = "echo"
+    if mode in {"add", "shared"}:
+        # These cases upload the same generated fixture twice to exercise transport.
+        # Match the SDK video profile's independent CLM/ELM construction policy.
+        config["evolver"]["video"]["params"]["dedup_extract"] = False
     if mode in {"document", "protected_document"}:
         from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import _agent_default_config
 
         base_config = _agent_default_config()
+        # Preserve the document constructor paired with the SDK shadow index.
+        config.pop("constructor")
         for namespace, values in config.items():
             base_config.setdefault(namespace, {}).update(values)
         config = base_config
         documents = tmp_path / "documents"
-        config["globals"].update(embedder_dim=64, watch_document=False)
+        config["globals"].update(embedder_dim=64, write_document=True, watch_document=False)
         config["llm"]["default"] = {"target": "echo"}
         config["embedder"] = {"default": {"target": "hashing", "params": {"tokenizer": "default"}}}
         config["tokenizer"] = {"default": {"target": "whitespace"}}
@@ -153,6 +168,10 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
         )
     else:
         kernel = _build_kernel(config=Config.from_dict(config))
+    assert kernel.api.media_resources.video.archive is not None
+    assert kernel.api.media_resources.capabilities().video_embedding_configured == (
+        mode != "missing_embedding"
+    )
     security = internal_context(ScopedAuthenticator(scope))
     handle = None
     ipc_directory = None
@@ -165,7 +184,7 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
         if mode == "missing_embedding":
             from jiuwen_memory.api import ValidationError
 
-            assert not kernel.api.supports_video_ingest()
+            assert not kernel.api.media_resources.capabilities().video
             with pytest.raises(ValidationError, match="Embedding"):
                 kernel.api.add(
                     source.as_uri(),
@@ -175,12 +194,13 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
                     system_metadata=metadata,
                 )
             assert not calls
-            assert kernel.api.video_resources.list(scope, kernel.api, security)["count"] == 0
+            archive = kernel.api.media_resources.video.archive
+            assert archive.list(scope, kernel.api, security)["count"] == 0
             assert kernel.api.add("text still works", scope, security=security)
             return
         if mode == "archive_error":
             monkeypatch.setattr(
-                kernel.api.video_resources,
+                kernel.api.media_resources.video.archive,
                 "complete_native",
                 lambda *args: (_ for _ in ()).throw(OSError("archive unavailable")),
             )
@@ -205,27 +225,13 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             )
             units = result.outcomes[0].units
         else:
-            job = kernel.api.submit_ingest(
-                source.as_uri(),
-                scope,
-                Modality.VIDEO,
-                security=security,
-                payload_id="test-job",
-                source_ref="test",
-                tags=["red"],
-                system_metadata=metadata,
+            units = kernel.api.add(
+                source.as_uri(), scope, Modality.VIDEO, security=security,
+                tags=["red"], system_metadata=metadata,
             )
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                status = kernel.api.job_status(job.job.id, scope=scope, security=security)
-                if status.status.value not in {"pending", "running"}:
-                    break
-                time.sleep(0.05)
-            assert status.status.value == "succeeded"
-            units = status.detail["unit_ids"].split(",")
         assert len(units) == 2, result if mode == "batch" else units
         if mode == "protected_document":
-            persisted = [kernel.api.get(uid, scope, security=security) for uid in units]
+            persisted = [kernel.api.get(unit.id, scope, security=security) for unit in units]
             paths = {item.system_metadata["md_filename"] for item in persisted}
             assert paths == {"memory/VIDEO.md"}
             video_doc = documents / "memory" / "VIDEO.md"
@@ -254,7 +260,7 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             )
             assert [unit.id for unit in replay] == [unit.id for unit in units]
             assert len(calls) == 1
-            library = kernel.api.video_resources
+            library = kernel.api.media_resources.video.archive
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 items = library.list(scope, kernel.api, security)["items"]
@@ -264,7 +270,7 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
             assert items[0]["storyboard_state"] == "ready", items
             assert len(calls) == 1, "completion recovery cannot rerun perception"
             return
-        library = kernel.api.video_resources
+        library = kernel.api.media_resources.video.archive
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             items = library.list(scope, kernel.api, security)["items"]
@@ -327,6 +333,36 @@ def test_sdk_video_creates_picture_card_without_portal_upload(tmp_path, monkeypa
         assert image.headers["Cache-Control"] == "no-store"
         anonymous = requests.get(urljoin(base, card["slides"][0]["url"]))
         assert anonymous.status_code == 401
+        if mode in {"add", "shared"}:
+            # Exercise actual browser-upload transport into the same native archive,
+            # including the shared IPC hop, real probe and generated JPEG files.
+            r = session.post(f"{base}/v1/portal-videos/resources", headers=headers,
+                             json={"name": "uploaded.mp4", "size": len(original), "tags": ["red"]})
+            assert r.status_code == 201, r.text
+            uploaded_id = r.json()["id"]
+            r = session.put(
+                f"{base}/v1/portal-videos/resources/{uploaded_id}/content",
+                headers={**headers, "Content-Type": "application/octet-stream"}, data=original,
+            )
+            assert r.status_code == 200, r.text
+            r = session.post(f"{base}/v1/portal-videos/resources/{uploaded_id}/ingest",
+                             headers=headers, json={})
+            assert r.status_code == 200, r.text
+            assert r.json()["parse_state"] == "succeeded"
+            assert len(r.json()["unit_ids"]) == 2 and not r.json().get("job_id")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                r = session.get(f"{base}/v1/portal-videos/resources/{uploaded_id}", headers=headers)
+                r.raise_for_status()
+                uploaded = r.json()
+                if uploaded["storyboard_state"] in {"ready", "failed"}:
+                    break
+                time.sleep(0.05)
+            assert uploaded["storyboard_state"] == "ready", uploaded
+            assert uploaded["sprite_state"] == "ready" and uploaded["tags"] == ["red"]
+            picture = session.get(urljoin(base, uploaded["slides"][0]["url"]), headers=headers)
+            assert picture.status_code == 200 and picture.content.startswith(b"\xff\xd8")
+            assert len(calls) == 2, "each upload parses once; image generation must not reparse"
     finally:
         if handle:
             handle.close()

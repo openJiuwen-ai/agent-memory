@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from .audio_evidence import AudioInput
+from .image_evidence import ImageInput
 from .memory import MetadataValueType, Modality
 from .scope import Scope
 
@@ -29,6 +31,8 @@ class RawPayload:
     assets: list[str] = field(default_factory=list)  # 待 Ingestor 映射的资产引用
     # 原始来源定位（接续事件的 source_locator）；空表示沿用 payload.id。
     source_ref: str = field(default="", kw_only=True)
+    image_input: ImageInput | None = field(default=None, kw_only=True, repr=False)
+    audio_input: AudioInput | None = field(default=None, kw_only=True, repr=False)
 
 
 # -- KV key 前缀（未建索引的 infer 原文 / 经验轨迹记录） ---------------------- #

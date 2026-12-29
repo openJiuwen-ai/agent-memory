@@ -33,7 +33,6 @@ from jiuwen_memory.common.type_def import (
     MemoryUnit,
     MetadataValueType,
     Modality,
-    RawPayload,
     Scope,
 )
 from jiuwen_memory.config.document_flag import (
@@ -54,6 +53,7 @@ from jiuwen_memory.construction.index_builder import (
 )
 from jiuwen_memory.construction.message_role import message_role_of
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
+from jiuwen_memory.control.audio_ingest import build_audio_ingest
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine import EngineProducer, MemoryEngine
 from jiuwen_memory.control.engine_impl.evolve_dispatch import (
@@ -239,6 +239,11 @@ def _expand_provenance_descendants(
 class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     """编排接口层各语义；驱动接入/构建/检索算子与真源 Store 完成。"""
 
+    @property
+    def audio_ingest(self):
+        return self._audio_ingest
+
+
     supports_default_memory_consolidation = True
 
     @property
@@ -268,11 +273,20 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         retrieval_pipelines: dict[str, Retriever | RetrievalPipelineBinding] | None = None,
         mode_evolvers: dict[EvolveMode, Evolver | ModeEvolverBinding] | None = None,
         privacy: PrivacyProtection | None = None,
+        audio_ingest=None,
         executor=None,
         domain_store: DomainStore | None = None,
     ) -> None:
+        self._audio_ingest = audio_ingest
         self._ingestor = ingestor
         self._index = index_builder
+        image_port_method = getattr(type(index_builder), "image_revision_port", None)
+        image_port = image_port_method(index_builder) if image_port_method else None
+        from jiuwen_memory.construction.image_revision import require_image_port
+
+        require_image_port(image_port)
+        if image_port is not None:
+            self._ingestor.configure_image_snapshot(image_port.prepare_image_snapshot)
         self._retriever = retriever
         self._retrieval_pipelines = RetrievalPipelines(retriever, retrieval_pipelines)
         self._mode_evolvers = dict(mode_evolvers or {})
@@ -368,6 +382,12 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         def _is_true(key: str) -> bool:
             return str(raw_meta.get(key, "")).strip().lower() == "true"
 
+        if item.source == Modality.IMAGE:
+            raw_meta.update(pipeline="image", infer=False, procedural=False, middle=False)
+        if item.source == Modality.VIDEO:
+            raw_meta.setdefault("infer", True)
+            raw_meta.setdefault("pipeline", "video")
+
         procedural = _is_true("procedural")
         infer = _is_true("infer")
         middle = _is_true("middle")  # 二级开关（仅在 infer=true 下生效）
@@ -385,21 +405,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         # meta 保留原生类型落库（与 CloudEngine 不同——后者走 _normalized_metadata str 化）。
         meta = raw_meta
 
-        is_video = item.source == Modality.VIDEO
-        payload_id = str(meta.get("payload_id", "")).strip() if is_video else ""
-        payload = RawPayload(
-            id=payload_id or str(uuid.uuid4()),
-            scope=item.scope,
-            modality=item.source,
-            data=b"" if is_video else item.content.encode("utf-8"),
-            uri=item.content if is_video else "",
-            assets=list(item.assets or []),
-            system_metadata=meta,
-            user_metadata=dict(item.user_metadata or {}),
-            occurred_at=item.occurred_at,
-            event_time=item.event_time,
-            source_ref=item.source_ref,
-        )
+        payload, audio_binding, infer = self._ingest_payload(item, meta, infer)
         # 三条路径共用：Ingestor 规约。
         check_ingest_cancelled()
         trace_event(type(self).__name__, "write_input", lambda: {
@@ -444,14 +450,15 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             {"units": len(units), "modality": item.source.value, "path": legacy_path_name(path)},
         )
 
-        binding = self._write_binding(units)
+        binding = audio_binding or self._write_binding(units)
         return PreparedWrite(
             item=item,
             units=units,
             path=path,
             evolver=binding.evolver if binding is not None else self._evolver,
             index_builder=binding.index_builder if binding is not None else self._index,
-            classifier=binding.classifier if binding is not None else self._classifier,
+            classifier=(None if item.source == Modality.IMAGE
+                        else binding.classifier if binding is not None else self._classifier),
             binding=binding,
             middle_interval=parse_middle_interval(middle_interval),
             extra={"meta": meta, "infer": infer, "procedural": procedural, "dialogue": dialogue},
@@ -597,7 +604,7 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
         _ensure_local_scope(scope)
         query = self.prepare_retrieval_query(query)
         binding = self._recall_binding(query) if query.pipeline is None else None
-        return self._retrieval_pipelines.retrieve(scope, query, binding)
+        return await self._recall_channels(scope, query, binding)
 
     async def list(
         self,
@@ -764,6 +771,10 @@ class InMemoryEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
             if plan is not None:
                 return await self.commit_update(plan)
         new = _apply_patch(old, patch)
+        if old.source == Modality.IMAGE and old.system_metadata.get("media_asset_id"):
+            new.id = old.id
+            self._index.update([new])
+            return new
         if patch.mode == UpdateMode.OVERWRITE:
             new.id = old.id
             self._index.update([new])
@@ -1163,6 +1174,7 @@ def _build(config):
         pipeline=_opt_pipeline(),
         job_factory=_opt_job_factory(),
         policy=PolicyProducer.build_named("default", config.ctx),
+        audio_ingest=build_audio_ingest(config),
         executor=executor_from_config(config),
         domain_store=domain_store,
     )

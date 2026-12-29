@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-16 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -884,3 +884,26 @@ source=query 时 name 为白名单公开名，source=profile 时为 profile 名�
 查询处理前按同一策略保护查询文本及 `query_context`。通过人的二次认证也不改变 RetrievalQuery、DisclosureLevel 或召回权限。
 原文恢复仅发生在独立用户界面，在正常资源判权后生成当次展示文本，不写回检索或 Agent 上下文。
 原值精确检索及通用原文 recall 不在本轮支持范围；能力与 allow 豁免边界见 S10。
+
+## 整图检索
+
+图片结果使用普通 RetrievalResult/MemoryUnit，不增加 image_groups 或 image_details。
+图片文字召回使用完整正文的文字向量及文字匹配；visual 使用具名整图编码空间，
+image_query_uri 在查询侧也须 Scope 绑定准入，不把本机文件路径视为授权。
+生效 revision、生命周期、过滤器、逐项 READ 均需复核，不交付旧区域/实体/关系投影。
+精确 KV 扫描默认上限为每 Scope 1000 个来源，超限明确失败，不静默省略数据。
+
+
+## 音频事项与时间证据
+
+音频按语义事项进入现有文本召回及融合，不使用图片区域投影。检索结果的 unit_id 是公开 audio_evidence 的授权锚点；该接口按完整 Scope 与 READ 返回同分析版本的 evidence_spans、utterances 和 coverage。未发布的双附件与原件不得参与检索或播放；无原件时仍能返回转录证据。旧 ID 在重启和来源出现新分析后仍读取原已发布版本，不隐式重跑模型。
+
+
+## 多模态 revision 扩展边界
+
+图片文字与视觉候选先去重融合再统一披露。普通 Retriever 已返回披露结果，组合时将 max_tokens 的一半（向下取整，单侧最少 1）分别分给普通侧、图片侧，并在融合后按最终排名统一限制 abstract/overview/content 的总字符数为 4*max_tokens（与默认披露器估算一致，不含元数据，不是精确 tokenizer 计数）。ADAPTIVE 优先升级最终首项，其他项按剩余预算升级；摘要不足时限长并保留 L0，不虚报披露等级。相同 ID 只返回一次；无预算时沿用首项 L1、其他 L0。
+
+
+## 媒体检视整改边界
+
+默认补充图片召回失败时保留已授权的原生文本结果，在 errors 中以 source=image 返回不含底层异常详情的通道错误。显式 visual/hybrid 查询失败仍传播。图片候选沿用 HierarchyQuery 的 kind、role、span_start/span_end，先执行 Scope、生命周期、层级和调用方 filters 复核，再计算精确召回容量、评分和 top_k；墓碑不占容量。普通与图片通道的最终披露预算契约不变。

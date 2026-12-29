@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-25 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -465,7 +465,11 @@ memory / memory_log 的快照交给执行器内部完成处理，未消费则释
 flush / close，不能每个任务关闭共享 handler。设计及配置示例见
 [F11-new-trace.md](../features/common/F11-new-trace.md) 第 8 节。
 
-### IngestJobController（`ingest_job.py`）
+### IngestJobController（`ingest_job.py`，废弃 SDK 迁移层）
+
+2026-12-17 起至下一次破坏性版本发布仅保留进程内 SDK 兼容；不在媒体 add 主链路中。
+直接媒体 add 的请求生命周期由 media_write 管理，无任务回执；取消等待线程收尾，
+异常保留已知 unit_ids 与部分提交/需核对标记。HTTP/MCP 不创建模态任务。
 
 长耗时摄入任务使用独立 Control 算子管理，具体线程池实现位于 `job_impl/`。`status`
 是无缓存副作用的只读查询；payload 幂等映射只在 Scope 一致后维护。接口层通过
@@ -996,3 +1000,27 @@ MemoryAPI 返回用户终端；不把原文附加到 MemoryUnit、普通 get/rec
 目标退出默认召回，真源保留 FORGOTTEN。控制层按真实来源 ID 处理直写分类和合批抽取
 反馈的识别错误。失败来源只返回错误，不保存原文、不进入索引，也不触发遗忘。
 指令和助手确认片段不进入普通构建，同源独立记忆及后续新增记忆分别按自身生命周期处理。
+
+## 图片编排
+
+Engine.write 是图片唯一主编排；构造 IMAGE URI 后交 Ingest 准入，不回调公开 add。
+已授权的来源快照在 VLM 前读取；生成单条正文后由构建器准备并发布，返回实际列表。
+ImageIndexBuilder 在 CAS 发布点声明提交不确定性；前置规约、预算与准备失败不意味着发布成功。
+图片更新保持稳定 ID；读取原件的公开入口必须先完成完整 READ，再委托版本一致读取端口。
+
+
+## 音频直接写入与 KV 证据
+
+音频在一次 Engine.write 中经 Ingest 准入与规约，使用 audio profile 的事项抽取/索引。任务局部取消贯穿所有算子；失败保留已提交 ID 和需对账标志，partial 覆盖不能报告完整成功。
+
+音频 audio_ingest.timeout_seconds（默认 1800 秒）从准入开始覆盖 ASR 各块、语义抽取及构建的累计耗时，不按阶段重置；可用已发布转录继续重试。总超时与取消通过同一写入异常和对账信息传播。协作式取消先排空正在进行的有界厂商调用，再清理本次临时目录，不返回模态任务回执。
+
+
+## 多模态 revision 扩展边界
+
+三个 Engine 在实际执行检索前选择通道。visual 不执行普通 Retriever、文本 Embedder 或普通 QueryParser；hybrid 先准入 URI，再运行普通检索及图片检索。图片文字通道使用非空文本；视觉通道优先使用原件，否则使用视觉编码器文本输入。仅 URI 时跳过图片文字通道。native 默认补充图片文字召回，显式自定义管线保持原契约。
+
+
+## 媒体检视整改边界
+
+图片默认融合的附加通道错误不得使原生文本结果整体不可用；显式图片检索保留错误语义。图片硬删通过存储公开清理边界处理正文与全部媒体版本；音频构建器在 HARD 模式清理共享资产证据后再委托移除事项真源与索引。失败不返回完整成功。

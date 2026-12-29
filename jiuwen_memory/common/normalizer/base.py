@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from ..base import Plugin
 from ..errors import UnsupportedCapabilityError, ValidationError
@@ -20,6 +21,13 @@ from ..factory.factory import Factory
 from ..type_def import Modality, RawPayload, Scope
 
 LocalMediaPreflight = Callable[[str, Scope], str]
+
+
+@dataclass(frozen=True)
+class NormalizationResult:
+    content: str
+    format: str = "text"
+    schema: str = ""
 
 
 class NormalizerProducer(Factory):
@@ -34,6 +42,12 @@ class NormalizerProducer(Factory):
 
 
 class Normalizer(Plugin):
+    def normalize_result(self, payload: RawPayload) -> NormalizationResult:
+        """Return request-local format without inspecting content for JSON heuristics."""
+        content = self.normalize(payload)
+        structured = payload.modality in self.structured_modalities()
+        return NormalizationResult(content, "structured" if structured else "text")
+
     def video_targets(self):
         """Video normalizers owned by this routing tree, for trusted model updates."""
         return ()

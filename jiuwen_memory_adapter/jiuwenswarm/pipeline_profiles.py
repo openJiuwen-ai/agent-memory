@@ -38,6 +38,11 @@ def configure_document_pipelines(config: dict[str, Any]) -> dict[str, Any]:
         "index_builder": "default", "retriever": "default", "evolver": "default",
         "classifier": "default",
     })
+    constructor = result.get("constructor", {}).get("default", {})
+    if isinstance(constructor, dict) and constructor.get("target") == "image_revision":
+        # One-image direct construction uses the normal document index builder.
+        # Preserve its explicit media marker under strict document routing.
+        params.setdefault("routes", {}).setdefault("image", fallback)
     _configure_components(result, baseline)
     profiles.setdefault(DOCUMENT_FACT, {**baseline, "evolver": DOCUMENT_FACT})
     return result

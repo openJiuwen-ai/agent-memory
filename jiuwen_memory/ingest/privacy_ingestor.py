@@ -6,6 +6,9 @@ from jiuwen_memory.ingest.ingestor import Ingestor
 
 
 class PrivacyIngestor(Ingestor):
+    def structured_modalities(self):
+        return self._delegate.structured_modalities()
+
     def __init__(
         self, delegate: Ingestor, privacy: PrivacyProtection, *, allow_media: bool = False,
     ) -> None:
@@ -14,6 +17,12 @@ class PrivacyIngestor(Ingestor):
 
     def operator_type(self):
         return self._delegate.operator_type()
+
+    def configure_image_snapshot(self, reader):
+        self._delegate.configure_image_snapshot(reader)
+
+    def prepare_image_query(self, payload):
+        return self._delegate.prepare_image_query(payload)
 
     def health(self) -> None:
         self._privacy.health()
