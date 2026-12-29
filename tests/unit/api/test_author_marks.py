@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import closing
+
 import pytest
 
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
@@ -9,6 +11,7 @@ from jiuwen_memory.common.security.principal import AUTHOR_AGENT, AUTHOR_PRINCIP
 from jiuwen_memory.common.security.types import Role
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control import BatchWriteItem
+from jiuwen_memory.control.types import MemoryPatch
 from tests.support.scoped_authenticator import ScopedAuthenticator
 from tests.unit.api.fixtures import security_for
 
@@ -67,6 +70,31 @@ def test_author_marks_are_reserved_against_caller_supplied_metadata() -> None:
                 scope,
                 security=internal_context(ScopedAuthenticator(scope)),
                 system_metadata={key: "forged"},
+            )
+
+
+def test_personal_daily_is_reserved_for_authenticated_writes() -> None:
+    scope = Scope(org="acme", user="alice")
+    security = internal_context(ScopedAuthenticator(scope))
+    forged = {"personal_daily": "true"}
+    with closing(build_kernel()) as kernel:
+        api = kernel.api
+        with pytest.raises(ValidationError, match="personal_daily"):
+            api.add("entry", scope, security=security, system_metadata=forged)
+        with pytest.raises(ValidationError, match="personal_daily"):
+            api.batch_add(
+                [BatchWriteItem(content="entry")], scope, security=security, system_metadata=forged,
+            )
+        result = api.batch_add([
+            BatchWriteItem(content="forged", system_metadata=forged),
+            BatchWriteItem(content="ordinary"),
+        ], scope, security=security)
+        denied, accepted = result.outcomes
+        assert denied.error_type == "ValidationError" and not denied.units
+        assert not accepted.error
+        with pytest.raises(ValidationError, match="personal_daily"):
+            api.update(
+                accepted.units[0].id, scope, MemoryPatch(system_metadata=forged), security=security,
             )
 
 
