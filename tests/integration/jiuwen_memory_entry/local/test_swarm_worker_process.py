@@ -771,6 +771,49 @@ def test_portal_confirms_dsh_web_replacement_during_swarm_restore(home, tmp_path
     assert patch_file.is_file()
 
 
+def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_config):
+    """Exercise the same operator session and Portal actions as the Agents page."""
+    worker = ExitStack()
+    try:
+        service = discovery.ensure_service(home, swarm_worker=worker)
+        browser = Browser(f"http://127.0.0.1:{service.port}")
+        browser.bootstrap(operator_url(home))
+        available = browser.perform("scan")["codex", ""]
+        assert available["status"] == "available"
+        connected = browser.perform(
+            "connect", target=available["target"], swarm_restore=True,
+        )["codex", ""]
+        key = connected["target"]
+        assert browser.agents()["swarm_restore"] == [key]
+        original = codex_config.read_text(encoding="utf-8")
+        edited = original.replace("command =", 'extra = "custom"\ncommand =')
+        assert edited != original
+        codex_config.write_text(edited, encoding="utf-8")
+    finally:
+        worker.close()
+    assert _wait_closed(home, service) == [key]
+    assert codex_config.read_text(encoding="utf-8") == edited
+    with ExitStack() as next_worker:
+        restarted = discovery.ensure_service(home, swarm_worker=next_worker)
+        browser = Browser(f"http://127.0.0.1:{restarted.port}")
+        browser.bootstrap(operator_url(home))
+        pending = browser.perform("status", expected_issues=("replacement_required",))["codex", ""]
+        assert pending["status"] == "cleanup"
+        assert not pending["target"] and "verify_target" not in pending
+        assert browser.agents()["swarm_pending"] == [
+            {"host": "codex", "target": key, "state": "cleanup"}
+        ]
+        assert codex_config.read_text(encoding="utf-8") == edited
+        assert browser.perform("scan")["codex", ""]["status"] == "cleanup"
+        codex_config.write_text(original, encoding="utf-8")
+        assert browser.perform("scan")["codex", ""]["status"] == "connected"
+        assert not browser.agents()["swarm_pending"]
+        assert _load_install(home, key).state == "connected"
+        assert "mcp_servers" in codex_config.read_text(encoding="utf-8")
+    assert not _wait_closed(home, restarted)
+    assert codex_config.read_text(encoding="utf-8").strip() == 'model = "user-choice"'
+
+
 def test_swarm_timeout_kills_only_owned_server(home, monkeypatch):
     children = []
 

@@ -179,7 +179,7 @@ def import_sources(
 def client_cards(
     snapshot: dict, installs: list[Installation], grant: ScanGrant | None = None, *,
     scan_current: bool = True, local_home: MemoryHome | None = None,
-    mcp_matches: Callable[[Installation, InstanceRef], bool] | None = None,
+    config_matches: Callable[[Installation, InstanceRef], bool] | None = None,
     restored: dict[str, int] | None = None,
     current_snapshot: dict | None = None,
 ) -> list[dict]:
@@ -314,8 +314,12 @@ def client_cards(
         if detected_here and len(covered_instances(install)) == 1:
             target = probe_target(install.host, asdict(ref))
             result["connect_target"] = target
-            if result["status"] == "connected" and mcp_matches and not mcp_matches(install, ref):
-                result.update(status="not_connected", target=target)
+            if (
+                result["status"] == "connected"
+                and config_matches
+                and not config_matches(install, ref)
+            ):
+                result.update(status="not_connected", target=target, issue="config_changed")
                 del result["verify_target"]
         result["import_target"] = import_target(ref)
         if install.mcp_check in _INSTALL_ERRORS:

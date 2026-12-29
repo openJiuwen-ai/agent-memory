@@ -81,6 +81,7 @@ from jiuwen_memory_entry.local.install import (
     _write_record,
 )
 from jiuwen_memory_entry.local.locks import _cleanup_window, file_lock
+from jiuwen_memory_entry.local.mcp_check import VERIFIED
 from jiuwen_memory_entry.local.portal_agents import PortalAgentConnections, portal_action
 from jiuwen_memory_entry.local.portal_catalog import client_cards
 from jiuwen_memory_entry.local.scan import _blocking_reason
@@ -1695,6 +1696,243 @@ def test_locked_client_is_revoked_and_can_be_retried_by_operator(home, running):
     assert _load_install(home, key).swarm_pending == "paused"
 
 
+@pytest.mark.parametrize("restored", [True, False])
+def test_portal_scan_retries_pending_cleanup_from_current_config(
+    home, running, monkeypatch, restored,
+):
+    record = _codex_before_stop(home)
+    config = home.root.parent / "codex" / "config.toml"
+    original = config.read_bytes()
+    config.write_text(
+        original.decode("utf-8").replace(
+            'args = ["-m", "jiuwen_memory_adapter.continuity.mcp"]',
+            'args = ["-m", "changed.mcp"]',
+        ),
+        encoding="utf-8",
+    )
+    assert _suspend_clients(home) == [record.install_id]
+    if restored:
+        config.write_bytes(original)
+    snapshot = {
+        "at": time.time_ns(),
+        "instances": [{
+            "host": "codex",
+            "instance": asdict(record.instance),
+            "state": "found",
+        }],
+    }
+
+    def run(_args, *, stdout, **_kwargs):
+        stdout.write(json.dumps({"snapshot": snapshot, "issues": []}).encode())
+
+    monkeypatch.setattr(portal_agents.subprocess, "run", run)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    manager = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+
+    status = manager.request({"action": "scan"}, "op")
+
+    card = next(client for client in status["clients"] if client["host"] == "codex")
+    current = _load_install(home, record.install_id)
+    if restored:
+        assert not status["swarm_pending"]
+        assert card["status"] != "cleanup"
+        assert current.swarm_pending == "paused" and not current.entries
+    else:
+        assert status["swarm_pending"][0]["state"] == "cleanup"
+        assert card["status"] == "cleanup"
+        assert current.swarm_pending == "cleanup" and current.entries
+
+
+def test_portal_scan_restores_only_an_explicitly_enabled_connection(
+    home, running, monkeypatch,
+):
+    record = _codex_before_stop(home)
+    _set_restore(home, record.install_id, True)
+    config = home.root.parent / "codex" / "config.toml"
+    original = config.read_bytes()
+    config.write_text(
+        original.decode("utf-8").replace(
+            'args = ["-m", "jiuwen_memory_adapter.continuity.mcp"]',
+            'args = ["-m", "changed.mcp"]',
+        ),
+        encoding="utf-8",
+    )
+    assert _suspend_clients(home) == [record.install_id]
+    config.write_bytes(original)
+    snapshot = {
+        "at": time.time_ns(),
+        "instances": [{
+            "host": "codex",
+            "instance": asdict(record.instance),
+            "state": "found",
+        }],
+    }
+    resumed = []
+
+    def resume(_home, current, _stopping, *, replacement_token=""):
+        assert not replacement_token
+        resumed.append(current.install_id)
+        current = _update_record(
+            home, current, state=install.STATE_CONNECTED,
+            mcp_check=VERIFIED, swarm_pending="", entries=[], worker_scoped=True,
+            bridge_interpreter=sys.executable,
+        )
+        entries = install.HOSTS["codex"].mcp_writer().merge(_host_install(home, current))
+        _update_record(home, current, entries=[_entry_record(entry) for entry in entries])
+
+    def run(_args, *, stdout, **_kwargs):
+        stdout.write(json.dumps({"snapshot": snapshot, "issues": []}).encode())
+
+    monkeypatch.setattr(_swarm_connections, "_resume", resume)
+    monkeypatch.setattr(portal_agents.subprocess, "run", run)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    manager = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+
+    status = manager.request({"action": "scan"}, "op")
+
+    assert resumed == [record.install_id]
+    assert not status["swarm_pending"]
+    current = _load_install(home, record.install_id)
+    assert current.state == install.STATE_CONNECTED
+    assert install.current_config_matches(home, current, current.instance)
+    card = next(client for client in status["clients"] if client["host"] == "codex")
+    assert card["status"] == "connected"
+
+
+@pytest.mark.parametrize("invalid_output", [False, True])
+def test_failed_portal_scan_does_not_retry_cleanup(home, running, monkeypatch, invalid_output):
+    record = _codex_before_stop(home)
+    config = home.root.parent / "codex" / "config.toml"
+    original = config.read_bytes()
+    config.write_text(
+        original.decode("utf-8").replace(
+            'args = ["-m", "jiuwen_memory_adapter.continuity.mcp"]',
+            'args = ["-m", "changed.mcp"]',
+        ),
+        encoding="utf-8",
+    )
+    assert _suspend_clients(home) == [record.install_id]
+    config.write_bytes(original)
+
+    def run(_args, *, stdout, **_kwargs):
+        if invalid_output:
+            stdout.write(b'{"issues": [], "snapshot": {}}')
+            return
+        raise OSError("scan failed")
+
+    monkeypatch.setattr(portal_agents.subprocess, "run", run)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    manager = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+
+    status = manager.request({"action": "scan"}, "op")
+
+    assert status["swarm_pending"][0]["state"] == "cleanup"
+    assert _load_install(home, record.install_id).swarm_pending == "cleanup"
+
+
+def test_scan_cleanup_does_not_resume_other_paused_clients(home, running, monkeypatch):
+    pending = _codex_before_stop(home)
+    other, _ = _install(home, "hermes")
+    _set_restore(home, other.install_id, True)
+    _update_record(
+        home, other, state=install.STATE_DISCONNECTED, worker_scoped=False,
+        swarm_pending="paused", entries=[],
+    )
+    _update_record(home, pending, swarm_pending="cleanup")
+    resumed = []
+    monkeypatch.setattr(_swarm_connections, "_resume", lambda _, item, stop: resumed.append(item))
+    monkeypatch.setattr(
+        portal_agents.subprocess, "run",
+        lambda *args, stdout, **kwargs: stdout.write(
+            json.dumps({"snapshot": {"at": time.time_ns(), "instances": []}, "issues": []}).encode()
+        ),
+    )
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    manager = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+
+    manager.request({"action": "scan"}, "op")
+
+    assert not resumed
+    assert _load_install(home, other.install_id).swarm_pending == "paused"
+    assert _load_install(home, pending.install_id).swarm_pending == "paused"
+
+
+def test_current_config_matches_each_recorded_codex_layer(home):
+    record = _codex_before_stop(home)
+    root = home.root.parent / "codex"
+    config = root / "config.toml"
+    skill = root / "skills" / "jiuwen-memory" / "SKILL.md"
+    hooks = root / "hooks.json"
+
+    assert install.current_config_matches(home, record, record.instance)
+
+    original = config.read_bytes()
+    config.write_text(
+        original.decode("utf-8").replace(
+            'args = ["-m", "jiuwen_memory_adapter.continuity.mcp"]',
+            'args = ["-m", "changed.mcp"]',
+        ),
+        encoding="utf-8",
+    )
+    assert not install.current_config_matches(home, record, record.instance)
+    config.write_bytes(original)
+
+    original = skill.read_bytes()
+    skill.write_bytes(original + b"\nchanged\n")
+    assert not install.current_config_matches(home, record, record.instance)
+    skill.write_bytes(original)
+
+    original = hooks.read_bytes()
+    hooks.write_text(
+        original.decode("utf-8").replace(record.install_id, "codex-other"),
+        encoding="utf-8",
+    )
+    assert not install.current_config_matches(home, record, record.instance)
+    hooks.write_bytes(original)
+    assert install.current_config_matches(home, record, record.instance)
+
+
+def test_portal_scans_report_current_configuration(home, running, monkeypatch):
+    record = _codex_before_stop(home)
+    record = _update_record(home, record, mcp_check=VERIFIED)
+    config = home.root.parent / "codex" / "config.toml"
+    original = config.read_text(encoding="utf-8")
+    snapshot = {
+        "at": time.time_ns(),
+        "instances": [{"host": "codex", "instance": asdict(record.instance), "state": "found"}],
+    }
+
+    def run(_args, *, stdout, **_kwargs):
+        snapshot["at"] = time.time_ns()
+        stdout.write(json.dumps({"snapshot": snapshot, "issues": []}).encode())
+
+    monkeypatch.setattr(portal_agents.subprocess, "run", run)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+    manager = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+
+    def scan_card():
+        status = manager.request({"action": "scan"}, "op")
+        return next(client for client in status["clients"] if client["host"] == "codex")
+
+    assert scan_card()["status"] == "connected"
+    config.write_text(original + '\na = "1"\n', encoding="utf-8")
+    changed = scan_card()
+    assert changed["status"] == "not_connected" and changed["issue"] == "config_changed"
+    config.write_text(original, encoding="utf-8")
+    restored = scan_card()
+    assert restored["status"] == "connected" and "issue" not in restored
+
+
 def test_does_not_suspend_preexisting_installations(home):
     permanent, token = _install(home, "hermes")
     permanent = _update_record(home, permanent, worker_scoped=False)
@@ -1883,7 +2121,7 @@ def test_existing_bridge_keeps_its_interpreter_across_cli_processes(home, monkey
     legacy = _update_record(home, current, worker_scoped=False, bridge_interpreter="")
     home.interpreter_file.write_text(packaged, encoding="utf-8")
     assert _configured_bridge(home, legacy).interpreter == packaged
-    assert install.current_mcp_config_matches(home, legacy, legacy.instance)
+    assert install.current_config_matches(home, legacy, legacy.instance)
     assert _interpreter(home) == sys.executable
     host = _host_install(home, legacy)
     writer = install.HOSTS["codex"].mcp_writer()

@@ -23,6 +23,7 @@ from jiuwen_memory_entry.core.error_response import read_process_stderr
 from jiuwen_memory_entry.local._swarm import _check_connection
 from jiuwen_memory_entry.local._swarm_connections import (
     _restore_clients,
+    _retry_clients,
     _set_restore,
     _suspend_clients,
     restore_replacement_confirmation,
@@ -43,7 +44,7 @@ from jiuwen_memory_entry.local.install import (
     Installation,
     _load_install,
     covered_instances,
-    current_mcp_config_matches,
+    current_config_matches,
     disconnect,
     install_instance_ref,
     lock_instances,
@@ -585,6 +586,7 @@ class PortalAgentConnections:
         self._policy_lock = threading.Lock()
         self._busy = False
         self._snapshot: dict = {}
+        self._snapshot_source = ""
         self._issues: list[str] = []
         self._confirmation: dict | None = None
         self._scan_stop = threading.Event()
@@ -701,6 +703,11 @@ class PortalAgentConnections:
                     if (not isinstance(output, dict) or not isinstance(output.get("issues"), list)
                             or not isinstance(output.get("snapshot", {}), dict)):
                         raise ValueError("invalid Agent worker response")
+                    if action == "scan" and not output["issues"] and not (
+                        isinstance(output.get("snapshot", {}).get("at"), int)
+                        and isinstance(output["snapshot"].get("instances"), list)
+                    ):
+                        raise ValueError("invalid Agent scan snapshot")
                 except (subprocess.CalledProcessError, ValueError) as exc:
                     reason = (
                         f"exit {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError)
@@ -717,6 +724,9 @@ class PortalAgentConnections:
                     if detail:
                         logger.warning("Portal Agent %s reported issues, stderr=%s", action, detail)
                 result = output
+                if action == "scan" and not result["issues"]:
+                    if not self._retry_scan_cleanup():
+                        result["issues"] = ["worker_failed"]
         except subprocess.TimeoutExpired:
             result = {"issues": ["worker_timeout"]}
             logger.warning("Portal Agent worker timed out during %s", action)
@@ -726,6 +736,7 @@ class PortalAgentConnections:
             with self._lock:
                 if "snapshot" in result:
                     self._snapshot = result["snapshot"]
+                    self._snapshot_source = action
                 issues = result["issues"]
                 confirmation = result.get("confirmation")
                 if action != "connect":
@@ -734,6 +745,36 @@ class PortalAgentConnections:
                 self._issues = issues
                 self._confirmation = confirmation
                 self._busy = False
+
+    def _retry_scan_cleanup(self):
+        """Recheck interrupted Swarm cleanup without broadening scan authorization."""
+        activity = self._activity
+        with (activity.lock if activity else nullcontext()):
+            generation = self._generation()
+            if not generation:
+                return True
+            if self._stopping.is_set() or (activity and activity.reload_pending):
+                return False
+            if activity:
+                activity.restoring = True
+        try:
+            _check_connection(self.home, generation)
+            pending = {
+                item.install_id for item in _installs(self.home)
+                if item.swarm_pending == "cleanup"
+            }
+            if pending:
+                restored = _retry_clients(self.home, self._stopping, install_ids=pending)
+                with self._lock:
+                    self._restored.update(restored)
+            return True
+        except Exception as exc:  # noqa: BLE001 - keep the fresh scan result
+            logger.warning("Swarm scan cleanup incomplete (%s)", type(exc).__name__)
+            return False
+        finally:
+            if activity:
+                with activity.lock:
+                    activity.restoring = False
 
     def request(self, payload, security):
         action, target, replace_confirmed, replacement_token = portal_action(payload)
@@ -986,7 +1027,7 @@ class PortalAgentConnections:
 
     def _status(self):
         with self._lock:
-            snapshot, busy = self._snapshot, self._busy
+            snapshot, snapshot_source, busy = self._snapshot, self._snapshot_source, self._busy
             issues = list(self._issues)
             confirmation = self._confirmation
             restored = dict(self._restored)
@@ -1011,8 +1052,10 @@ class PortalAgentConnections:
                 "confirmation": confirmation,
             }
         grant = load_scan_grant(self.home)
-        snapshot = max((snapshot, read_snapshot(self.home)), key=lambda s: s.get("at", 0))
-        if confirmation is None and not busy:
+        persisted_snapshot = read_snapshot(self.home)
+        if persisted_snapshot.get("at", 0) > snapshot.get("at", 0):
+            snapshot, snapshot_source = persisted_snapshot, "background"
+        if confirmation is None and not busy and snapshot_source != "scan":
             confirmation, pending_issues = _pending_replacement_state(
                 self.home, snapshot, grant, self.http,
             )
@@ -1026,8 +1069,8 @@ class PortalAgentConnections:
             else {"service_url": self.http.origin}
         )
 
-        def mcp_matches(install, ref):
-            return current_mcp_config_matches(
+        def config_matches(install, ref):
+            return current_config_matches(
                 self.home, install, ref, http_url=self.http.url if self.http else "",
             )
 
@@ -1046,6 +1089,13 @@ class PortalAgentConnections:
                 "swarm_restore": [i.install_id for i in installs if i.swarm_restore],
                 "swarm_pending": pending,
             }
+        clients = client_cards(
+            snapshot, installs, grant, scan_current=scanned_this_process,
+            restored=restored,
+            local_home=self.home if self.http is None else None,
+            config_matches=None if busy else config_matches,
+            current_snapshot=current_snapshot,
+        )
         return dict(
             availability="ready",
             **location,
@@ -1053,13 +1103,7 @@ class PortalAgentConnections:
             scanned=bool(snapshot),
             auto_connect=grant.allowed and grant.auto_connect,
             busy=busy,
-            clients=client_cards(
-                snapshot, installs, grant, scan_current=scanned_this_process,
-                restored=restored,
-                local_home=self.home if self.http is None else None,
-                mcp_matches=None if busy else mcp_matches,
-                current_snapshot=current_snapshot,
-            ),
+            clients=clients,
             issues=issues,
             confirmation=confirmation,
         )

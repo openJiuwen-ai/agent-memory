@@ -30,6 +30,7 @@ NATIVE_HOST_HOMES = {
     "JIUWEN_WORKBUDDY_HOME": "WORKBUDDY_CONFIG_DIR",
 }
 _RESTORE_HOME: ContextVar[tuple[str, str]] = ContextVar("restore_home", default=("", ""))
+_INSPECT_HOME: ContextVar[tuple[str, str]] = ContextVar("inspect_home", default=("", ""))
 _SCOPED_HOST_HOMES: ContextVar[Mapping[str, str]] = ContextVar(
     "scoped_host_homes", default={}
 )
@@ -71,8 +72,21 @@ def scoped_host_homes(homes: Mapping[str, str]):
         _SCOPED_HOST_HOMES.reset(token)
 
 
+@contextmanager
+def inspect_host_home(name: str, root: str):
+    """Inspect the recorded instance, independently of the service's environment."""
+    token = _INSPECT_HOME.set((name, root))
+    try:
+        yield
+    finally:
+        _INSPECT_HOME.reset(token)
+
+
 def configured_host_home(name: str, env: Mapping[str, str] | None = None) -> str:
     """Resolve explicit env, restore scope, saved grant scope; empty uses the platform default."""
+    variable, root = _INSPECT_HOME.get()
+    if env is None and name == variable:
+        return root
     source = os.environ if env is None else env
     native = NATIVE_HOST_HOMES.get(name, name)
     configured = source.get(name, "").strip() or source.get(native, "").strip()

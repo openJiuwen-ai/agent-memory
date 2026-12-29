@@ -1057,6 +1057,7 @@ const messages = {
   agentAvailable: ["可接入", "Available"],
   agentConnected: ["已接入", "Connected"],
   agentNotConnectedHere: ["未接入此服务", "Not connected to this service"],
+  agentConfigChanged: [host => `${host} 的接入配置已变化，请核对配置或重新接入。`, host => `The connection settings for ${host} have changed. Check them or reconnect.`],
   agentUnverified: ["待验证", "Needs verification"],
   agentCheckFailed: ["接入异常", "Connection failed"],
   agentVerify: ["验证连接", "Verify connection"],
@@ -2807,6 +2808,7 @@ function agentFailureKey(issue) {
     mcp_verifier_missing:'agentVerifierMissing', mcp_start_failed:'agentBridgeStart',
     mcp_service_failed:'agentBridgeService', mcp_timeout:'agentBridgeTimeout',
     mcp_handshake_failed:'agentBridgeHandshake', mcp_config_changed:'agentBridgeConfig',
+    config_changed:'agentConfigChanged',
   }[issue] || 'agentConnectFailed';
 }
 

@@ -2464,23 +2464,43 @@ def replacement_token_value(
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def current_mcp_config_matches(
+def current_config_matches(
     home: MemoryHome, install: Installation, ref: InstanceRef, *, http_url: str = "",
 ) -> bool:
-    """Check a discovered instance's MCP config without using worker environment or launching it."""
+    """Check the recorded host layers without using worker environment or launching them."""
     launch = replace(
         _host_install(home, install, http_url=http_url),
         profile=ref.profile,
         config_root=Path(ref.config_root),
+        hooks_enabled=install.hooks,
     )
-    try:
-        writer = HOSTS[install.host].mcp_writer()
+    spec = HOSTS[install.host]
+    layers = {str(entry.get("layer", "mcp")) for entry in install.entries}
+
+    def mcp_matches() -> bool:
+        writer = spec.mcp_writer()
         if writer.verify(launch):
             return True
         # Match the recorded packaged command under the same rules as explicit verification.
         return bool(launch.previous_interpreter) and writer.verify(
             replace(launch, interpreter=launch.previous_interpreter)
         )
+
+    def layer_matches(layer: str) -> bool:
+        writer = spec.skill_writer() if layer == "skill" else spec.hook_writer()
+        return writer is not None and writer.verify(launch)
+
+    from jiuwen_memory_entry.local.hosts import inspect_host_home
+
+    host = (
+        "codebuddy" if install.host == "workbuddy" and ref.edition == "enterprise" else install.host
+    )
+    try:
+        with inspect_host_home(f"JIUWEN_{host.upper()}_HOME", ref.config_root):
+            return (
+                mcp_matches()
+                and all(layer_matches(layer) for layer in layers if layer in {"skill", "hook"})
+            )
     except (OSError, ValueError, ValidationError):
         return False
 

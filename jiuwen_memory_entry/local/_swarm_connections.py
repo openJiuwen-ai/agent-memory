@@ -87,11 +87,13 @@ def _cleanup(home, install: Installation):
                 raise ConflictError(message="changed host configuration was preserved")
 
 
-def _suspend_clients(home, *, retry_only=False, before_start=False) -> list[str]:
+def _suspend_clients(home, *, retry_only=False, before_start=False, install_ids=None) -> list[str]:
     """Revoke all third-party access first. One locked client cannot spare another."""
     pending = []
     failures = []
     for client in _clients(home):
+        if install_ids is not None and client.install_id not in install_ids:
+            continue
         if client.swarm_pending != "cleanup":
             # Never revoke a user installation that was already active before this run.
             if retry_only or not client.worker_scoped or client.state == STATE_DISCONNECTED:
@@ -347,7 +349,7 @@ def _can_restore(
 
 
 def _restore_clients(
-    home, stopping, *, target: str = "", replacement_token: str = "",
+    home, stopping, *, target: str = "", replacement_token: str = "", install_ids=None,
 ) -> dict[str, int]:
     verified = {}
     replacement_confirmed = bool(target and replacement_token)
@@ -355,6 +357,8 @@ def _restore_clients(
         if stopping.is_set():
             break
         if target and client.install_id != target:
+            continue
+        if install_ids is not None and client.install_id not in install_ids:
             continue
         if not _can_restore(client, replacement_confirmed=replacement_confirmed):
             continue
@@ -388,3 +392,9 @@ def _restore_clients(
         except Exception as exc:  # noqa: BLE001 - isolate clients, do not log secrets
             logger.warning("Swarm restore pending for %s (%s)", client.host, type(exc).__name__)
     return verified
+
+
+def _retry_clients(home, stopping, *, install_ids=None) -> dict[str, int]:
+    """Finish interrupted cleanup, then apply the saved restore preference."""
+    _suspend_clients(home, retry_only=True, install_ids=install_ids)
+    return _restore_clients(home, stopping, install_ids=install_ids)

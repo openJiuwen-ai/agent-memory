@@ -1719,6 +1719,44 @@ def test_saved_auto_scan_ignores_snapshot_without_background_eligibility(
     assert "replacement_required" not in status["issues"]
 
 
+def test_manual_scan_does_not_derive_auto_connect_replacement_confirmation(home, monkeypatch):
+    root = home.root.parent / "JIUWEN_CODEX_HOME"
+    root.mkdir()
+    (root / "config.toml").write_text(
+        '[mcp_servers.jiuwen-memory]\nurl = "http://old.example/mcp"\n',
+        encoding="utf-8",
+    )
+    instance = {"config_root": str(root.resolve())}
+    old_snapshot = {
+        "at": 1,
+        "instances": [{"host": "codex", "instance": instance, "state": "found",
+                       "auto_connect_eligible": True}],
+    }
+    fresh_snapshot = {
+        "at": 2,
+        "instances": [{"host": "codex", "instance": instance, "state": "found",
+                       "auto_connect_eligible": True}],
+    }
+    save_snapshot(home, old_snapshot)
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+    assert manager.request({}, None)["confirmation"] is not None
+
+    def run(_args, *, stdout, **_kwargs):
+        stdout.write(json.dumps({"snapshot": fresh_snapshot, "issues": []}).encode())
+
+    monkeypatch.setattr(portal_agents.subprocess, "run", run)
+    monkeypatch.setattr("threading.Thread.start", lambda worker: worker.run())
+
+    status = manager.request({"action": "scan"}, None)
+
+    assert status["confirmation"] is None
+    assert "replacement_required" not in status["issues"]
+    assert manager.request({}, None)["confirmation"] is None
+    save_snapshot(home, {**fresh_snapshot, "at": 3})
+    assert manager.request({}, None)["confirmation"] is not None
+
+
 def test_auto_worker_confirmation_is_derived_and_clears_when_disabled(
     home, tmp_path, monkeypatch
 ):
