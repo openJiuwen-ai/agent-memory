@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -292,16 +292,19 @@ class SyncLedger:
     def put_source(self, row: SourceRow) -> None:
         row = self._stored_source(row)
         with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO sync_source VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(install_id, root, item_id, target_space) DO UPDATE SET "
-                "digest=excluded.digest, op_id=excluded.op_id, intent=excluded.intent, "
-                "old_refs=excluded.old_refs, refs=excluded.refs, "
-                "pending_refs=excluded.pending_refs, grant_id=excluded.grant_id, "
-                "grant_version=excluded.grant_version, state=excluded.state, "
-                "last_seen=excluded.last_seen",
-                _source_columns(row),
-            )
+            self._put_source_locked(row)
+
+    def _put_source_locked(self, row: SourceRow) -> None:
+        self._conn.execute(
+            "INSERT INTO sync_source VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(install_id, root, item_id, target_space) DO UPDATE SET "
+            "digest=excluded.digest, op_id=excluded.op_id, intent=excluded.intent, "
+            "old_refs=excluded.old_refs, refs=excluded.refs, "
+            "pending_refs=excluded.pending_refs, grant_id=excluded.grant_id, "
+            "grant_version=excluded.grant_version, state=excluded.state, "
+            "last_seen=excluded.last_seen",
+            _source_columns(row),
+        )
 
     def get_source(
         self, install_id: str, root: str, item_id: str, target_space: str
@@ -342,33 +345,27 @@ class SyncLedger:
         release_old: bool = True,
         pending_reason: str = "",
         pending_op: str = "",
+        outputs: list[OutputRow] | None = None,
     ) -> None:
-        """Atomically update references, source row and scan row after a recovery."""
+        """Commit one successful write or recovery, including ownership and cleanup."""
         row = self._stored_source(row)
         source_key = f"{row.grant_id}|{row.target_space}|{row.root}|{row.item_id}"
         old_key = old_key or source_key
         new_refs = set(refs)
-        released: list[str] = []
+        released = [
+            uid for uid in row.old_refs
+            if release_old and (old_key != source_key or uid not in new_refs)
+        ]
         with self._lock, self._conn:
-            for unit_id in row.old_refs if release_old else ():
-                if old_key == source_key and unit_id in new_refs:
-                    continue
-                cursor = self._conn.execute(
-                    "DELETE FROM sync_ref WHERE source_key=? AND unit_id=?",
-                    (old_key, unit_id),
-                )
-                if cursor.rowcount:
-                    self._conn.execute(
-                        "UPDATE sync_output SET refcount=MAX(0, refcount-1) "
-                        "WHERE unit_id=?",
-                        (unit_id,),
-                    )
+            for output in outputs or ():
                 self._conn.execute(
-                    "DELETE FROM sync_pending "
-                    "WHERE unit_id=? AND source_key=? AND namespace=?",
-                    (unit_id, old_key, self._namespace),
+                    "INSERT OR IGNORE INTO sync_output "
+                    "(unit_id, target_space, origin, created_by_op, initial_digest, namespace) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (output.unit_id, output.target_space, output.origin, output.created_by_op,
+                     output.initial_digest, self._namespace),
                 )
-                released.append(unit_id)
+            self._release_refs_locked(old_key, released)
             if pending_reason:
                 for unit_id in released:
                     self._conn.execute(
@@ -385,16 +382,7 @@ class SyncLedger:
                             self._namespace,
                         ),
                     )
-            for unit_id in refs:
-                cursor = self._conn.execute(
-                    "INSERT OR IGNORE INTO sync_ref(source_key, unit_id) VALUES (?,?)",
-                    (source_key, unit_id),
-                )
-                if cursor.rowcount:
-                    self._conn.execute(
-                        "UPDATE sync_output SET refcount=refcount+1 WHERE unit_id=?",
-                        (unit_id,),
-                    )
+            self._add_refs_locked(source_key, refs)
             self._conn.execute(
                 "INSERT INTO sync_ledger "
                 "(install_id, source_key, unit_ids, digest, seen_at, state) "
@@ -403,16 +391,59 @@ class SyncLedger:
                 "seen_at=excluded.seen_at, state='ok'",
                 (row.install_id, source_key, json.dumps(refs), digest, seen_at),
             )
-            self._conn.execute(
-                "INSERT INTO sync_source VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(install_id, root, item_id, target_space) DO UPDATE SET "
-                "digest=excluded.digest, op_id=excluded.op_id, intent=excluded.intent, "
-                "old_refs=excluded.old_refs, refs=excluded.refs, "
-                "pending_refs=excluded.pending_refs, grant_id=excluded.grant_id, "
-                "grant_version=excluded.grant_version, state=excluded.state, "
-                "last_seen=excluded.last_seen",
-                _source_columns(row),
+            self._put_source_locked(row)
+
+    def abandon_source(
+        self, source: SourceRow, *, next_write: SourceRow | None = None,
+        discard: bool = False, now: float,
+    ) -> None:
+        """Finish the previous operation and optionally begin its replacement atomically."""
+        key = f"{source.grant_id}|{source.target_space}|{source.root}|{source.item_id}"
+        known = set(source.refs) | set(source.pending_refs)
+        with self._lock, self._conn:
+            # sqlite3 starts implicit transactions on writes, not on the initial SELECT.
+            self._conn.execute("BEGIN IMMEDIATE")
+            if source.needs_confirmation:
+                known.update(row.unit_id for row in self._outputs_by_op_locked(source.op_id))
+            released = known.copy()
+            if source.needs_confirmation:
+                # Older writers could stop after releasing old refs or attaching only
+                # some new ones. Reused outputs have another creator, so use sync_ref.
+                attached = self._conn.execute(
+                    "SELECT unit_id FROM sync_ref WHERE source_key=?", (key,),
+                )
+                released.update(uid for (uid,) in attached)
+                released.difference_update(source.old_refs)
+                self._add_refs_locked(key, source.old_refs)
+                self._conn.execute(
+                    "DELETE FROM sync_pending WHERE namespace=? AND source_key=? "
+                    "AND blocked_by_op=?", (self._namespace, key, source.op_id),
+                )
+                self._conn.execute(
+                    "UPDATE sync_ledger SET unit_ids=?, state='pending' "
+                    "WHERE install_id=? AND source_key=? AND digest=? AND unit_ids<>?",
+                    (json.dumps(source.old_refs), self._stored_install(source.install_id), key,
+                     source.digest, json.dumps(source.old_refs)),
+                )
+            self._release_refs_locked(key, sorted(released))
+            if discard:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO sync_pending "
+                    "(unit_id,target_space,source_key,reason,blocked_by_op,created_at,namespace) "
+                    "VALUES (?,?,?,'discard',?,?,?)",
+                    [(uid, source.target_space, key, source.op_id, now, self._namespace)
+                     for uid in released],
+                )
+            else:
+                self._conn.executemany(
+                    "UPDATE sync_output SET protected=1, retained_reason=? WHERE unit_id=?",
+                    [("abandoned sync operation", uid) for uid in known & released],
+                )
+            result = next_write or replace(
+                source, state="abandoned", refs=[] if discard else source.refs,
+                pending_refs=sorted(released) if discard else [],
             )
+            self._put_source_locked(self._stored_source(result))
 
     def put_output(self, output: OutputRow) -> None:
         with self._lock, self._conn:
@@ -449,41 +480,47 @@ class SyncLedger:
     def add_refs(self, source_key, unit_ids: list[str]) -> None:
         key = _source_key(source_key)
         with self._lock, self._conn:
-            for unit_id in unit_ids:
-                cursor = self._conn.execute(
-                    "INSERT OR IGNORE INTO sync_ref(source_key, unit_id) VALUES (?,?)",
-                    (key, unit_id),
+            self._add_refs_locked(key, unit_ids)
+
+    def _add_refs_locked(self, key: str, unit_ids: list[str]) -> None:
+        for unit_id in unit_ids:
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO sync_ref(source_key, unit_id) VALUES (?,?)",
+                (key, unit_id),
+            )
+            if cursor.rowcount:
+                self._conn.execute(
+                    "UPDATE sync_output SET refcount=refcount+1 WHERE unit_id=?",
+                    (unit_id,),
                 )
-                if cursor.rowcount:
-                    self._conn.execute(
-                        "UPDATE sync_output SET refcount=refcount+1 WHERE unit_id=?",
-                        (unit_id,),
-                    )
 
     def release_refs(self, source_key, unit_ids: list[str]) -> list[str]:
         key = _source_key(source_key)
-        zeroed: list[str] = []
         with self._lock, self._conn:
-            for unit_id in unit_ids:
-                cursor = self._conn.execute(
-                    "DELETE FROM sync_ref WHERE source_key=? AND unit_id=?", (key, unit_id)
-                )
-                if cursor.rowcount:
-                    self._conn.execute(
-                        "UPDATE sync_output SET refcount=MAX(0, refcount-1) "
-                        "WHERE unit_id=?",
-                        (unit_id,),
-                    )
+            return self._release_refs_locked(key, unit_ids)
+
+    def _release_refs_locked(self, key: str, unit_ids: list[str]) -> list[str]:
+        zeroed = []
+        for unit_id in unit_ids:
+            cursor = self._conn.execute(
+                "DELETE FROM sync_ref WHERE source_key=? AND unit_id=?", (key, unit_id)
+            )
+            if cursor.rowcount:
                 self._conn.execute(
-                    "DELETE FROM sync_pending "
-                    "WHERE unit_id=? AND source_key=? AND namespace=?",
-                    (unit_id, key, self._namespace),
+                    "UPDATE sync_output SET refcount=MAX(0, refcount-1) "
+                    "WHERE unit_id=?",
+                    (unit_id,),
                 )
-                row = self._conn.execute(
-                    "SELECT refcount FROM sync_output WHERE unit_id=?", (unit_id,)
-                ).fetchone()
-                if row is not None and int(row[0]) == 0:
-                    zeroed.append(unit_id)
+            self._conn.execute(
+                "DELETE FROM sync_pending "
+                "WHERE unit_id=? AND source_key=? AND namespace=?",
+                (unit_id, key, self._namespace),
+            )
+            row = self._conn.execute(
+                "SELECT refcount FROM sync_output WHERE unit_id=?", (unit_id,)
+            ).fetchone()
+            if row is not None and int(row[0]) == 0:
+                zeroed.append(unit_id)
         return zeroed
 
     def protect(self, unit_ids: list[str], reason: str) -> None:
@@ -535,6 +572,30 @@ class SyncLedger:
                 (space,),
             ).fetchone())
 
+    def unconfirmed_sources(
+        self, install_id: str, target_space: str, grant_id: str,
+    ) -> list[SourceRow]:
+        """Read-only query of writing/unconfirmed sources for one install grant."""
+        with self._lock:
+            has_table = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_source'",
+            ).fetchone()
+            if not has_table:
+                return []
+            rows = self._conn.execute(
+                "SELECT install_id, root, item_id, target_space, digest, op_id, intent, "
+                "old_refs, refs, pending_refs, grant_id, grant_version, state, last_seen "
+                "FROM sync_source "
+                "WHERE install_id=? AND target_space=? AND grant_id=? "
+                "AND state IN ('writing','unconfirmed')",
+                (self._stored_install(install_id), target_space, grant_id),
+            ).fetchall()
+        return [self._public_source(SourceRow(
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6],
+            json.loads(row[7]), json.loads(row[8]), json.loads(row[9]),
+            row[10], int(row[11]), row[12], float(row[13]),
+        )) for row in rows]
+
 
     def sources_by_op(self, op_id: str) -> list[SourceRow]:
         namespace_sql, namespace_args = self._source_namespace_predicate()
@@ -553,23 +614,28 @@ class SyncLedger:
 
     def outputs_by_op(self, op_id: str) -> list[OutputRow]:
         with self._lock:
-            if self._output_has_namespace():
-                rows = self._conn.execute(
-                    "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
-                    "protected, refcount, retained_reason FROM sync_output "
-                    "WHERE created_by_op=? AND namespace=?",
-                    (op_id, self._namespace),
-                ).fetchall()
+            return self._outputs_by_op_locked(op_id)
+
+    def _outputs_by_op_locked(self, op_id: str) -> list[OutputRow]:
+        if not op_id:
+            return []  # Reused units have no creator operation in this ledger.
+        if self._output_has_namespace():
+            rows = self._conn.execute(
+                "SELECT unit_id, target_space, origin, created_by_op, initial_digest, "
+                "protected, refcount, retained_reason FROM sync_output "
+                "WHERE created_by_op=? AND namespace=?",
+                (op_id, self._namespace),
+            ).fetchall()
+        else:
+            if self._namespace:
+                rows = []
             else:
-                if self._namespace:
-                    rows = []
-                else:
-                    rows = self._conn.execute(
-                        "SELECT unit_id, target_space, origin, created_by_op, "
-                        "initial_digest, protected, refcount, retained_reason "
-                        "FROM sync_output WHERE created_by_op=?",
-                        (op_id,),
-                    ).fetchall()
+                rows = self._conn.execute(
+                    "SELECT unit_id, target_space, origin, created_by_op, "
+                    "initial_digest, protected, refcount, retained_reason "
+                    "FROM sync_output WHERE created_by_op=?",
+                    (op_id,),
+                ).fetchall()
         return [
             OutputRow(
                 row[0], row[1], row[2], row[3], row[4], bool(row[5]),
@@ -684,6 +750,10 @@ class SourceRow:
     @property
     def key(self) -> tuple[str, str, str, str]:
         return (self.install_id, self.root, self.item_id, self.target_space)
+
+    @property
+    def source_key(self) -> str:
+        return f"{self.grant_id}|{self.target_space}|{self.root}|{self.item_id}"
 
     @property
     def needs_confirmation(self) -> bool:

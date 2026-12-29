@@ -213,7 +213,9 @@ def client_cards(
         if installation.swarm_pending == "cleanup":
             installed.extend((installation, ref) for ref in covered_instances(installation))
         elif installation.state == STATE_DISCONNECTED:
-            disconnected.extend(covered_instances(installation))
+            disconnected.extend(
+                (ref, installation.swarm_pending) for ref in covered_instances(installation)
+            )
             if any(e.get("cleanup_status") == "incomplete" for e in installation.entries):
                 pending_cleanup.add(installation.install_id)
         elif installation.state == STATE_CONNECTED:
@@ -322,8 +324,10 @@ def client_cards(
             item.update(import_target=import_target(ref), issue=blocker)
             rows.append(item)
         else:
-            was_removed = key in grant.dismissed or (
-                key not in grant.included and any(other.matches(ref) for other in disconnected)
+            # An earlier scan grant cannot reconnect a client suspended by Swarm.
+            was_removed = key in grant.dismissed or any(
+                other.matches(ref) and (pending or key not in grant.included)
+                for other, pending in disconnected
             )
             item = card(
                 host,

@@ -29,6 +29,25 @@ NATIVE_HOST_HOMES = {
     "JIUWEN_WORKBUDDY_HOME": "WORKBUDDY_CONFIG_DIR",
 }
 _RESTORE_HOME: ContextVar[tuple[str, str]] = ContextVar("restore_home", default=("", ""))
+_SCOPED_HOST_HOMES: ContextVar[Mapping[str, str]] = ContextVar(
+    "scoped_host_homes", default={}
+)
+
+
+def _without_mcp_defaults(entry: object) -> object:
+    """Drop only host-written fields equal to their implicit stdio defaults."""
+    if not isinstance(entry, dict):
+        return entry
+    kept = {}
+    for key, value in entry.items():
+        if key == "disabled" and value is False:
+            continue
+        if key == "enabled" and value is True:
+            continue
+        if key == "transport" and value == "stdio":
+            continue
+        kept[key] = value
+    return kept
 
 
 @contextmanager
@@ -41,14 +60,28 @@ def _restore_host_home(name: str, root: str):
         _RESTORE_HOME.reset(token)
 
 
+@contextmanager
+def scoped_host_homes(homes: Mapping[str, str]):
+    """Provide saved host homes to read-only checks without changing os.environ."""
+    token = _SCOPED_HOST_HOMES.set(homes)
+    try:
+        yield
+    finally:
+        _SCOPED_HOST_HOMES.reset(token)
+
+
 def configured_host_home(name: str, env: Mapping[str, str] | None = None) -> str:
+    """Resolve explicit env, restore scope, saved grant scope; empty uses the platform default."""
     source = os.environ if env is None else env
     native = NATIVE_HOST_HOMES.get(name, name)
     configured = source.get(name, "").strip() or source.get(native, "").strip()
     if configured or env is not None:
         return configured
     variable, root = _RESTORE_HOME.get()
-    return root if name == variable else ""
+    if name == variable:
+        return root
+    scoped = _SCOPED_HOST_HOMES.get()
+    return scoped.get(name, "").strip()
 
 
 @dataclass(frozen=True)
@@ -103,14 +136,23 @@ class HostInstall:
             and entry.get("disabled") is not True
         )
 
-    def owned_mcp_server(self, entry: object, snapshot: dict | None = None) -> bool:
-        """Match an exact entry for this installation, including its legacy shape.
+    def owned_mcp_server(
+        self, entry: object, snapshot: dict | None = None, *, ignore_defaults: bool = False
+    ) -> bool:
+        """Match an entry for this installation, including its legacy shape.
 
+        With ``ignore_defaults`` (WorkBuddy), host-written defaults equivalent to an
+        omitted field do not change ownership; every other difference is preserved as
+        a user modification. Other callers keep exact comparison, including rollback.
         Without a snapshot, both shapes must carry this installation's ID. Accepting
         its home-less legacy entry does not establish ownership of a different ID.
         """
         if snapshot is not None:
+            if ignore_defaults:
+                return _without_mcp_defaults(entry) == _without_mcp_defaults(snapshot)
             return entry == snapshot
+        if ignore_defaults:
+            entry = _without_mcp_defaults(entry)
         launch = self.mcp_server()
         if entry == launch:
             return True
@@ -164,8 +206,10 @@ class HostInstall:
         home-less entries instead receive migration guidance through
         legacy_mcp_without_home; users must verify ownership before updating them.
 
-        This check only permits merge recovery. Rollback ownership remains exact.
+        This check only permits merge recovery. Rollback ownership remains
+        snapshot-based; only WorkBuddy ignores equivalent host defaults there.
         """
+        entry = _without_mcp_defaults(entry)
         if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return ""
         if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
@@ -199,9 +243,10 @@ class HostInstall:
 
     def legacy_mcp_without_home(self, entry: object) -> bool:
         """Recognize an ambiguous old bridge for guidance, never for takeover."""
-        if self.http_url or not isinstance(entry, dict):
+        if self.http_url:
             return False
-        if set(entry) != {"command", "args", "env"}:
+        entry = _without_mcp_defaults(entry)
+        if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return False
         if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
             return False

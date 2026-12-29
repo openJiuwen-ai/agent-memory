@@ -24,6 +24,7 @@ from jiuwen_memory.api import (
     PERSONAL_OPERATOR_VIEW,
     BackendError,
     ConflictError,
+    LLMTimeoutError,
     LocalTokenStore,
     PermissionDeniedError,
     Role,
@@ -73,9 +74,10 @@ from jiuwen_memory_entry.local.portal_imports import (
 )
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES, ProbeResult, ScanReport
 from jiuwen_memory_entry.local.service import LocalService, _LocalAgentImportTarget
+from jiuwen_memory_entry.local.sync.engine import SyncEngine
 from jiuwen_memory_entry.local.sync.grant import SyncGrant, change_grant
 from jiuwen_memory_entry.local.sync.ledger import OutputRow, SourceRow, SyncLedger
-from jiuwen_memory_entry.local.sync.model import SyncReport
+from jiuwen_memory_entry.local.sync.model import ImportItem, ItemId, ScanResult, SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged
 from tests.unit.jiuwen_memory_entry.local.fixtures import probe_programs
 
@@ -287,7 +289,7 @@ class ImportScenario:
 
     @contextmanager
     def endpoint(
-        self, *, authorize=lambda *_: True, activity=None, target=None, **options,
+        self, *, authorize=lambda *_: True, activity=None, target=None, api=None, **options,
     ):
         scenario = self
 
@@ -324,7 +326,8 @@ class ImportScenario:
                 return self._target
 
         imports = ScenarioPortalImports(
-            self.home, target or self.target, SimpleNamespace(receipt_epoch="test"), authorize,
+            self.home, target or self.target, api or SimpleNamespace(receipt_epoch="test"),
+            authorize,
             memory_settings=self.settings, activity=activity, **options,
         )
         try:
@@ -349,8 +352,8 @@ def _scenario(tmp_path, monkeypatch):
     return ImportScenario(tmp_path, monkeypatch)
 
 
-@pytest.fixture
-def private_scenario(scenario, monkeypatch):
+@pytest.fixture(name="private_scenario")
+def _private_scenario(scenario, monkeypatch):
     monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports._WINDOWS_STORAGE", True)
     monkeypatch.setattr(
         "jiuwen_memory_entry.local.portal_imports.initialize_private_directory",
@@ -2118,6 +2121,119 @@ def test_private_job_query_does_not_access_shared_ledger(private_scenario, monke
             scenario.preview(imports, types=["fact"])
 
 
+def test_private_terminal_result_and_recovery_tolerate_unavailable_ledger(
+    private_scenario, monkeypatch,
+):
+    scenario = private_scenario
+    shared_db = scenario.home.data_dir / "local_sync.db"
+    original = portal_imports.verify_private_file
+    denied = False
+
+    def verify(path, *, optional=False):
+        if denied and path == shared_db:
+            raise PermissionDeniedError(message="shared ledger unavailable")
+        return original(path, optional=optional)
+
+    monkeypatch.setattr(portal_imports, "verify_private_file", verify)
+    with scenario.endpoint(shared_scope=Scope(org="local", space="default")) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        first_id = scenario.request(imports, "apply", plan_id=preview["plan_id"])["job"]["job_id"]
+        denied = True
+
+        def fail_before_running(_job_id):
+            raise PermissionDeniedError(message="simulated start failure")
+
+        monkeypatch.setattr(imports, "_mark_job_running", fail_before_running)
+        scenario.workers.pop(0)()
+        first = scenario.request(imports, "status", job_id=first_id)["job"]
+        assert first["state"] == "interrupted"
+        assert first["unconfirmed_count"] is None
+
+        denied = False
+        second_preview = scenario.preview(imports, types=["fact"])
+        second_id = scenario.request(
+            imports, "apply", plan_id=second_preview["plan_id"],
+        )["job"]["job_id"]
+    with sqlite3.connect(scenario.ledger_path) as db, db:
+        row = db.execute(
+            "SELECT install_id, target, started_at, manifest, summary "
+            "FROM portal_import_job WHERE id=?",
+            (second_id,),
+        ).fetchone()
+        queued_summary = json.loads(row[4])
+        queued_summary.pop("unconfirmed_count", None)
+        encoded_summary = json.dumps(queued_summary)
+        db.execute(
+            "UPDATE portal_import_job SET state='queued', summary=? WHERE id=?",
+            (encoded_summary, second_id),
+        )
+        third_id = "b" * 32
+        db.execute(
+            "INSERT INTO portal_import_job VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (third_id, row[0], row[1], row[2] + 1, "queued", row[3], encoded_summary),
+        )
+    denied = True
+    with scenario.endpoint(shared_scope=Scope(org="local", space="default")) as reopened:
+        for job_id in (second_id, third_id):
+            recovered = scenario.request(reopened, "status", job_id=job_id)["job"]
+            assert recovered["state"] == "interrupted"
+            assert recovered["unconfirmed_count"] is None
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["personal", "shared"])
+def test_private_options_reports_none_when_ledger_is_unavailable_and_recovers(
+    private_scenario, monkeypatch, shared,
+):
+    scenario = private_scenario
+    scope = Scope(org="local", space="default") if shared else None
+    ledger_path = scenario.home.data_dir / "local_sync.db" if shared else scenario.ledger_path
+    namespace = "portal" if shared else ""
+    original = portal_imports.verify_private_file
+    denied = False
+
+    def verify(path, *, optional=False):
+        if denied and path == ledger_path:
+            raise PermissionDeniedError(message="ledger unavailable")
+        return original(path, optional=optional)
+
+    monkeypatch.setattr(portal_imports, "verify_private_file", verify)
+
+    def record_unconfirmed(grant):
+        with closing(SyncLedger(ledger_path, namespace=namespace)) as ledger:
+            ledger.put_source(SourceRow(
+                scenario.source_key, scenario.root, scenario.item_ids[0],
+                grant.target_space, "d-1", op_id="op-1",
+                grant_id=grant.grant_id, state="unconfirmed", last_seen=time.time(),
+            ))
+        return SyncReport(unconfirmed=1)
+
+    scenario.apply_scan = record_unconfirmed
+    with scenario.endpoint(shared_scope=scope) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        scenario.workers.pop(0)()
+        before = scenario.request(imports, "options")
+        assert before["unconfirmed_count"] == 1
+        assert before["job"]["unconfirmed"] == 1
+
+        denied = True
+        degraded = scenario.request(imports, "options")
+        assert degraded["unconfirmed_count"] is None
+        if shared:
+            assert degraded["job"] is not None and degraded["job"]["unconfirmed"] == 1
+        else:
+            assert degraded["job"] is None
+        with pytest.raises(AgentImportStorageError):
+            scenario.request(
+                imports, "preview", source_id=degraded["source_id"], reimport_unconfirmed=True,
+            )
+
+        denied = False
+        restored = scenario.request(imports, "options")
+        assert restored["unconfirmed_count"] == 1
+        assert restored["job"]["unconfirmed"] == 1
+
+
 def test_independent_http_import_keeps_original_storage_handling(scenario, monkeypatch):
     monkeypatch.setattr("jiuwen_memory_entry.local.portal_imports._WINDOWS_STORAGE", True)
 
@@ -2773,8 +2889,9 @@ def test_import_restart_distinguishes_completed_failed_unconfirmed_and_unprocess
             )
         with closing(SyncLedger(scenario.ledger_path)) as ledger:
             # The older results have the same digest but belong to an earlier import.
-            ledger.upsert(install_id, keys["b"], ["old-unit"], "b", 1.0)
             ledger.upsert(install_id, keys["c"], ["old-unit"], "c", 1.0)
+            # A legacy writer could commit the output list and stop before finalizing b.
+            ledger.upsert(install_id, keys["b"], ["partial-unit"], "b", time.time())
             ledger.upsert(install_id, keys["a"], ["first-unit"], "a", time.time())
             ledger.upsert(install_id, keys["e"], [], "e", time.time())
             ledger.put_source(SourceRow(
@@ -3056,3 +3173,293 @@ def test_revoked_install_token_is_not_active(tmp_path):
         assert target.installation_active(home, install_id)
         store.revoke(install_id)
         assert not target.installation_active(home, install_id)
+
+
+@pytest.fixture(name="uncertain_import")
+def _uncertain_import(scenario, monkeypatch, request):
+    """Exercise the actual engine, FIFO callbacks and SQLite with controlled source and API."""
+    monkeypatch.setattr(portal_imports, "SyncEngine", SyncEngine)
+    items = {"one": "original", "two": "second"}
+    writes = []
+    receipts = {}
+    outcomes = {}
+    members = []
+
+    def scan(*_, **__):
+        return ScanResult(items=[
+            ImportItem(item_id=ItemId("session_turn", "chat", name), text=text)
+            for name, text in items.items()
+        ])
+
+    def add(text, scope, *, operation_id, **_):
+        writes.append((text, operation_id))
+        result = outcomes.get(text)
+        if isinstance(result, Exception):
+            raise result
+        if result == "empty":
+            return []
+        return [SimpleNamespace(
+            id=operation_id, content=text, system_metadata={"sync_created_by": operation_id},
+        )]
+
+    monkeypatch.setitem(portal_imports.READERS, "codex", lambda: SimpleNamespace(scan=scan))
+    api = SimpleNamespace(
+        receipt_epoch="epoch", add=add, supports_operation_receipt=lambda: True,
+        operation_receipt=lambda op, *_, **__: receipts.get(op),
+        receipt_evicted=lambda *_args, **_kwargs: False,
+        get=lambda *_args, **_kwargs: SimpleNamespace(lifecycle="active"),
+    )
+    shared = getattr(request, "param", True)
+    scope = Scope(org="local", space="default") if shared else None
+    with scenario.endpoint(api=api, shared_scope=scope, readers=lambda _: members) as imports:
+        def preview(**fields):
+            return scenario.preview(imports, **(fields or {"types": ["session_turn"]}))
+
+        def execute(plan):
+            imports.request(
+                {"action": "apply", "source_key": scenario.source_key, "plan_id": plan["plan_id"]},
+                SimpleNamespace(auth=SimpleNamespace(actor=scenario.target.owner)), None,
+            )
+            scenario.workers.pop(0)()
+            return scenario.request(imports, "status", job_id=plan["plan_id"])["job"]
+
+        yield SimpleNamespace(
+            items=items, writes=writes, outcomes=outcomes, members=members, receipts=receipts,
+            preview=preview, execute=execute, options=lambda: scenario.request(imports, "options"),
+            path=scenario.home.data_dir / "local_sync.db" if shared else scenario.ledger_path,
+            api=api, endpoint=imports,
+        )
+
+
+@pytest.mark.parametrize("stage", ["queued", "after_first"])
+def test_interrupted_reimport_keeps_untouched_unknowns_available(scenario, uncertain_import, stage):
+    case = uncertain_import
+    case.outcomes.update(original=RuntimeError(), second=RuntimeError())
+    assert case.execute(case.preview())["unconfirmed"] == 2
+    case.outcomes.clear()
+    plan = case.preview(reimport_unconfirmed=True)
+    if stage == "queued":
+        scenario.request(case.endpoint, "apply", plan_id=plan["plan_id"])
+        case.endpoint.close()
+        job = scenario.request(case.endpoint, "status", job_id=plan["plan_id"])["job"]
+        remaining = 2
+    else:
+        add = case.api.add
+
+        def stop_after_add(*args, **kwargs):
+            result = add(*args, **kwargs)
+            case.endpoint.prepare_close()
+            return result
+
+        case.api.add = stop_after_add
+        job = case.execute(plan)
+        remaining = 1
+    assert job["state"] == "interrupted"
+    assert (job["added"], job["unprocessed"], job["unconfirmed"]) == (2 - remaining, remaining, 0)
+    assert job["unconfirmed_count"] == remaining
+
+
+def test_ordinary_import_clears_unknown_count_on_receipt_recovery(uncertain_import):
+    case = uncertain_import
+    case.outcomes["original"] = RuntimeError()
+    case.execute(case.preview())
+    assert case.options()["unconfirmed_count"] == 1
+    case.items["new"] = "new"
+    plan = case.preview()
+    assert (plan["added"], plan["unconfirmed"]) == (1, 1)
+    case.receipts[case.writes[0][1]] = SimpleNamespace(
+        outputs=[{"unit_id": "saved", "created": True}],
+    )
+    job = case.execute(plan)
+    assert [text for text, _ in case.writes] == ["original", "second", "new"]
+    assert (job["state"], job["added"], job["unconfirmed"]) == ("complete", 1, 0)
+    assert job["unconfirmed_count"] == 0
+
+
+def test_reimport_unconfirmed_survives_later_job_and_only_replays_confirmed_scope(
+    scenario, uncertain_import,
+):
+    case = uncertain_import
+    case.outcomes["original"] = RuntimeError("unknown")
+    assert case.execute(case.preview())["unconfirmed"] == 1
+    original_op = case.writes[0][1]
+    case.items["later"] = "later"
+    assert case.execute(case.preview())["added"] == 1
+    case.items.update(one="edited", fresh="fresh")
+    with closing(SyncLedger(case.path)) as cli:
+        cli.put_source(SourceRow(
+            scenario.source_key, scenario.root, "session_turn|chat|one", "default",
+            "cli", "cli-op", state="writing",
+        ))
+    assert case.options()["unconfirmed_count"] == 1
+    before = case.path.read_bytes()
+    plan = case.preview(reimport_unconfirmed=True)
+    assert plan["unconfirmed_kinds"] == ["session_turn"]
+    assert (plan["added"], plan["updated"], plan["unconfirmed_changed"]) == (1, 0, 1)
+    assert "retry_requires_confirmation" not in plan
+    assert case.preview()["unconfirmed"] == 1
+    assert case.path.read_bytes() == before
+    result = case.execute(plan)
+    assert (result["state"], result["added"], result["created_memories"]) == ("complete", 1, 1)
+    assert [text for text, _ in case.writes] == ["original", "second", "later", "edited"]
+    assert case.writes[-1][1] != original_op
+    assert case.options()["unconfirmed_count"] == 0
+    with closing(SyncLedger(case.path)) as cli:
+        assert cli.unconfirmed_ops("default") == ["cli-op"]
+
+
+@pytest.mark.parametrize("change", ["op", "digest", "text", "missing", "readers"])
+def test_reimport_unconfirmed_rechecks_whole_plan_before_abandon(uncertain_import, change):
+    case = uncertain_import
+    case.outcomes.update(original=RuntimeError(), second=RuntimeError())
+    case.execute(case.preview())
+    plan = case.preview(reimport_unconfirmed=True)
+    if change in {"op", "digest"}:
+        with closing(SyncLedger(case.path, namespace="portal")) as ledger:
+            row = ledger.sources_by_op(case.writes[-1][1])[0]
+            ledger.put_source(replace(row, **{"op_id" if change == "op" else "digest": "new"}))
+    elif change == "missing":
+        del case.items["two"]
+    elif change == "text":
+        case.items["two"] = "changed"
+    else:
+        case.members.append({"role": "reader"})
+        with pytest.raises(ConflictError):
+            case.execute(plan)
+        with pytest.raises(ConflictError):
+            case.preview(reimport_unconfirmed=True)
+        return
+    assert case.execute(plan)["state"] == "changed"
+    assert case.options()["unconfirmed_count"] == 2
+    assert len(case.writes) == 2
+
+
+@pytest.mark.parametrize(
+    "uncertain_import", [True, False], indirect=True, ids=["shared", "private"],
+)
+@pytest.mark.parametrize("changed", [False, True])
+def test_reimport_unconfirmed_receipt_only_confirms_original_text(uncertain_import, changed):
+    case = uncertain_import
+    case.outcomes["original"] = RuntimeError()
+    case.execute(case.preview())
+    if changed:
+        case.items["one"] = "edited"
+    plan = case.preview(reimport_unconfirmed=True)
+    case.receipts[case.writes[0][1]] = SimpleNamespace(
+        outputs=[{"unit_id": "saved", "created": True}],
+    )
+    job = case.execute(plan)
+    assert job["state"] == ("changed" if changed else "complete")
+    assert len(case.writes) == 2
+    assert case.options()["unconfirmed_count"] == 0
+    if changed:
+        assert case.preview()["updated"] == 1
+    else:
+        assert (job["recovered"], job["created_memories"], job["unprocessed"]) == (1, 0, 0)
+
+
+def test_reimport_unconfirmed_reextract_keeps_old_outputs_on_retry_and_empty(uncertain_import):
+    case = uncertain_import
+    del case.items["two"]
+    case.execute(case.preview())
+    old = case.writes[0][1]
+    case.outcomes["original"] = RuntimeError()
+    case.execute(case.preview(reextract="with_output"))
+    plan = case.preview(reimport_unconfirmed=True)
+    assert (plan["added"], plan["updated"]) == (0, 1)
+    case.outcomes["original"] = LLMTimeoutError("timeout", during_extraction=True)
+    failed = case.execute(plan)
+    assert (failed["retryable"], failed["unconfirmed"]) == (1, 0)
+    case.outcomes["original"] = "empty"
+    done = case.execute(case.preview(retry_job_id=failed["job_id"]))
+    assert done["without_output"] == 1
+    with closing(SyncLedger(case.path, namespace="portal")) as ledger:
+        assert ledger.sources_by_op(case.writes[-1][1])[0].refs == [old]
+        assert ledger.get_output(old).refcount == 1
+        assert not ledger.has_unconfirmed_ops("default")
+
+
+def test_reimport_unconfirmed_missing_source_and_renewed_grant(uncertain_import):
+    case = uncertain_import
+    case.outcomes.update(original=RuntimeError(), second=RuntimeError())
+    case.execute(case.preview())
+    del case.items["two"]
+    case.members.append({"role": "reader"})
+    with pytest.raises(ConflictError):
+        case.preview(reimport_unconfirmed=True)
+    ordinary = case.preview()
+    plan = case.preview(reimport_unconfirmed=True, plan_id=ordinary["plan_id"])
+    assert plan["added"] == plan["unconfirmed_unavailable"] == 1
+    case.outcomes.clear()
+    assert case.execute(plan)["added"] == 1
+    assert case.options()["unconfirmed_count"] == 1
+    missing = case.preview(reimport_unconfirmed=True)
+    assert missing["unconfirmed_unavailable"] == 1 and missing["plan_id"] is None
+
+
+def test_reimport_unconfirmed_mixed_receipts_and_retry_do_not_count_old_writes(uncertain_import):
+    case = uncertain_import
+    case.outcomes.update(original=RuntimeError(), second=RuntimeError())
+    case.execute(case.preview())
+    first, second = (op for _, op in case.writes)
+    case.receipts[second] = SimpleNamespace(outputs=[])
+    job = case.execute(case.preview(reimport_unconfirmed=True))
+    assert job["state"] == "partial"
+    assert (job["recovered"], job["unconfirmed"], job["created_memories"]) == (1, 1, 0)
+    assert len(case.writes) == 3 and case.writes[-1][1] != first
+    assert case.options()["unconfirmed_count"] == 1
+
+
+def test_reimport_rolls_back_partial_registration_and_resumes_cleanup(uncertain_import):
+    case = uncertain_import
+    del case.items["two"]
+    case.execute(case.preview())
+    old = case.writes[0][1]
+    case.items["one"] = "replacement"
+    # Force a failure after recording outputs, at the last statement of the transaction.
+    with closing(sqlite3.connect(case.path)) as db, db:
+        db.execute(
+            "CREATE TRIGGER stop_finish BEFORE INSERT ON sync_source "
+            "WHEN NEW.state='cleanup_pending' BEGIN SELECT RAISE(ABORT, 'stop'); END"
+        )
+    assert case.execute(case.preview())["unconfirmed"] == 1
+    op = case.writes[-1][1]
+    with closing(SyncLedger(case.path, namespace="portal")) as ledger:
+        source = ledger.sources_by_op(op)[0]
+        assert ledger.get_output(op) is None
+        assert ledger.get_output(old).refcount == 1
+        assert not ledger.pending_for_space("default")
+        # Simulate the partial reference a pre-fix writer could leave behind.
+        key = f"{source.grant_id}|default|{source.root}|{source.item_id}"
+        ledger.put_output(OutputRow("partial", "default", "sync", op, "digest"))
+        ledger.add_refs(key, ["partial"])
+        ledger.upsert(source.install_id, key, ["partial"], source.digest, time.time())
+    with closing(sqlite3.connect(case.path)) as db, db:
+        db.execute("DROP TRIGGER stop_finish")
+    checked = []
+
+    def record_check(uid, *_args, **_kwargs):
+        checked.append(uid)
+
+    case.api.get = record_check
+    done = case.execute(case.preview(reimport_unconfirmed=True))
+    assert (done["updated"], done["created_memories"], done["unconfirmed"]) == (1, 1, 0)
+    assert checked == [old]
+    with closing(SyncLedger(case.path, namespace="portal")) as ledger:
+        partial_output = ledger.get_output("partial")
+        assert partial_output.protected and partial_output.refcount == 0
+        assert ledger.get_output(old).refcount == 0
+        assert not ledger.pending_for_space("default")
+        assert not ledger.has_unconfirmed_ops("default")
+
+
+@pytest.mark.parametrize("fields", [
+    {"reimport_unconfirmed": False},
+    {"reimport_unconfirmed": True, "reextract": "with_output"},
+    {"reimport_unconfirmed": True, "retry_job_id": "a" * 32},
+    {"reimport_unconfirmed": True, "root_ids": ["root"]},
+    {"reimport_unconfirmed": True, "types": ["session_turn"]},
+])
+def test_unconfirmed_preview_rejects_invalid_combinations(scenario, fields):
+    with scenario.endpoint() as imports, pytest.raises(ValidationError):
+        scenario.preview(imports, **fields)

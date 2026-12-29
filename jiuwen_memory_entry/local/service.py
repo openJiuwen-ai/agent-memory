@@ -1220,6 +1220,8 @@ class _LocalHttpServer(HttpServer):
                             action,
                             replace_choice=choice,
                             space=grant.target_space,
+                            install_id=policy.install_id,
+                            grant=grant,
                         )
                 finally:
                     ledger.close()
