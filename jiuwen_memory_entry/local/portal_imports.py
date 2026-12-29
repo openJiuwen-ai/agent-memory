@@ -15,7 +15,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from dataclasses import field as dataclass_field
@@ -34,7 +34,6 @@ from jiuwen_memory.api import (
 )
 from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, AgentImportStorageError
 from jiuwen_memory_entry.local.locks import (
-    file_lock,
     initialize_private_directory,
     private_directory,
     source_sync_lock_path,
@@ -65,7 +64,6 @@ _RETRY_GRANT_KEY = "_retry_grant_fingerprint"
 _SOURCE_CHANGED = "Agent import source changed; reopen import options"
 _SOURCE_PROBE_FAILED = "Agent import source probe failed"
 _AUTHORIZATION_CHANGED = "Agent import authorization changed; preview again"
-_READERS_CHANGED = "Agent import readers changed; preview again"
 _EGRESS_CHANGED = "import data destinations changed"
 _SOURCE_KEY = re.compile(r"[a-f0-9]{64}")
 _PLAN_ID = re.compile(r"[a-f0-9]{32}")
@@ -133,7 +131,7 @@ def _fingerprint(value) -> str:
 
 def _plan_changed_reason(exc: PlanChanged) -> str:
     # A diff can contain source paths and item identifiers. Only log known messages.
-    if exc.diff in (_SOURCE_CHANGED, _AUTHORIZATION_CHANGED, _READERS_CHANGED, _EGRESS_CHANGED):
+    if exc.diff in (_SOURCE_CHANGED, _AUTHORIZATION_CHANGED, _EGRESS_CHANGED):
         return exc.diff
     if exc.diff == "import preview could not be verified":
         return "import read issues changed"
@@ -190,7 +188,6 @@ class _ImportTask:
     plan_id: str
     install_id: str
     target: str
-    target_install_id: str | None
     run: Callable[[], None]
     done: threading.Event = dataclass_field(
         default_factory=threading.Event, compare=False, repr=False,
@@ -227,7 +224,6 @@ class PortalImportActivity:
 
     def __init__(self):
         self.lock = threading.RLock()
-        self._changed = threading.Condition(self.lock)
         self._queue: deque[_ImportTask] = deque()
         self._current: _ImportTask | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="portal-import")
@@ -235,36 +231,30 @@ class PortalImportActivity:
         self._drain_pending = False
         self.reload_pending = False
         self.restoring = False
-        self._disconnecting: set[str] = set()
 
     def close(self):
         with self.lock:
             if self._closed:
                 return
             self._closed = True
-            self._changed.notify_all()
         self._executor.shutdown(wait=True, cancel_futures=True)
 
     def enqueue(self, task: _ImportTask):
         with self.lock:
-            if (
-                not self._accepts(task.install_id, task.target)
-                or task.target_install_id in self._disconnecting
-            ):
+            if not self._accepts(task.install_id, task.target):
                 raise AgentImportBusyError()
             if not self._drain_pending:
                 # The drain takes this same lock. Publish the task only if submit succeeds.
                 self._executor.submit(self._drain)
                 self._drain_pending = True
             self._queue.append(task)
-            self._changed.notify_all()
 
     def accepts(self, install_id: str, target: str) -> bool:
         with self.lock:
             return self._accepts(install_id, target)
 
     def _accepts(self, install_id: str, target: str) -> bool:
-        if self._closed or self.reload_pending or len(self._queue) >= _MAX_QUEUED:
+        if self._closed or self.reload_starting() or len(self._queue) >= _MAX_QUEUED:
             return False
         return not self.has_target_job(install_id, target)
 
@@ -300,27 +290,9 @@ class PortalImportActivity:
         with self.lock:
             return self._current is not None or bool(self._queue)
 
-    def disconnecting(self, install_id: str | None) -> bool:
+    def reload_starting(self) -> bool:
         with self.lock:
-            return bool(install_id and install_id in self._disconnecting)
-
-    def _target_busy(self, install_id: str) -> bool:
-        tasks = (() if self._current is None else (self._current,)) + tuple(self._queue)
-        return any(task.target_install_id == install_id for task in tasks)
-
-    @contextmanager
-    def before_disconnect(self, install_id: str):
-        with self.lock:
-            self._disconnecting.add(install_id)
-        try:
-            with self.lock:
-                while self._target_busy(install_id):
-                    self._changed.wait()
-            yield
-        finally:
-            with self.lock:
-                self._disconnecting.discard(install_id)
-                self._changed.notify_all()
+            return self.reload_pending and not (self.busy() or self.restoring)
 
     def stop_target(self, target: str) -> tuple[list[_ImportTask], _ImportTask | None]:
         with self.lock:
@@ -332,7 +304,6 @@ class PortalImportActivity:
                 if self._current is not None and self._current.target == target
                 else None
             )
-            self._changed.notify_all()
             return stopped, current
 
     def prepare_close(self, managers):
@@ -362,27 +333,30 @@ class PortalImportActivity:
                 with self.lock:
                     if self._current is task:
                         self._current = None
-                    self._changed.notify_all()
                 task.done.set()
 
 
 class PortalAgentImports:
     def __init__(
         self, home, target, api, authorize, *, memory_settings=None, configuration=None,
-        activity=None, shared_scope: Scope | None = None, readers=None,
+        activity=None, shared_scope: Scope | None = None, prepare_write=None,
     ):
         self._home = home
         self._http = target
         self._scope = target.memory_scope
         self._import_scope = shared_scope or self._scope
         self._shared_import = shared_scope is not None
-        target_identity = {
-            "scope": asdict(self._scope),
-            "install_id": self._http.target_install_id,
-        }
+        target_identity = (
+            ["portal-shared", self._import_scope.org, self._import_scope.space]
+            if self._shared_import else {
+                "scope": asdict(self._scope),
+                "install_id": "",
+            }
+        )
         self._target = f"portal:{_fingerprint(target_identity)}"
         self._api = api
         self._authorize = authorize
+        self._prepare_write = prepare_write
         self._memory_settings = memory_settings
         self._configuration = configuration
         self._db = home.data_dir / "portal-import" / "local_sync.db"
@@ -393,7 +367,6 @@ class PortalAgentImports:
         self._grant_target = (
             self._import_scope.space if self._shared_import else self._target
         )
-        self._readers = readers
         self._activity = activity or PortalImportActivity()
         self._owns_activity = activity is None
         self._lock = self._activity.lock
@@ -465,16 +438,6 @@ class PortalAgentImports:
     def matches_scope(self, write_scope) -> bool:
         return write_scope is None or write_scope == self._scope
 
-    def _reader_rows(self, security) -> list[dict]:
-        if not self._shared_import or self._readers is None:
-            return []
-        rows = self._readers(security.management)
-        return rows if isinstance(rows, list) else []
-
-    @staticmethod
-    def _reader_snapshot(rows: list[dict]) -> tuple[str, ...]:
-        return tuple(_fingerprint(row) for row in rows)
-
     @contextmanager
     def _storage_guard(self):
         if not self._strict_storage:
@@ -486,9 +449,6 @@ class PortalAgentImports:
             if not _storage_access_failed(exc):
                 raise
             self._storage_error(exc)
-
-    def _visible_members(self, security) -> tuple[str, ...]:
-        return self._reader_snapshot(self._reader_rows(security))
 
     def _target_info(self) -> dict | None:
         if not self._shared_import:
@@ -611,7 +571,7 @@ class PortalAgentImports:
                 self._check_job_storage()
             if not self._db.is_file():
                 return {}, []
-            with self._storage_guard(), closing(self._open_db()) as db:
+            with self._storage_guard(), closing(self._open_read_db()) as db:
                 if not _jobs_exist(db):
                     return {}, []
                 marks = ",".join("?" for _ in ids)
@@ -680,7 +640,6 @@ class PortalAgentImports:
         if self._shared_import:
             options.update(
                 target=self._target_info(),
-                readers=self._reader_rows(security),
                 profile_warning="profile" in sources.types,
             )
         return options
@@ -745,11 +704,6 @@ class PortalAgentImports:
         # Only WorkBuddy allows retrying a confirmed subset of the available roots.
         if install.host != "workbuddy" and grant.roots != install.roots:
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
-        if (
-            self._shared_import
-            and grant.visible_snapshot != self._visible_members(security)
-        ):
-            raise ConflictError(message=_READERS_CHANGED)
         return grant
 
     def _unconfirmed_preview(self, sources, payload, security):
@@ -788,7 +742,7 @@ class PortalAgentImports:
             or latest["state"] not in {"partial", "interrupted"}
         ):
             raise ConflictError(message="Agent import result changed; preview again")
-        with self._storage_guard(), closing(self._open_db()) as job_db:
+        with self._storage_guard(), closing(self._open_read_db()) as job_db:
             job = job_db.execute(
                 "SELECT * FROM portal_import_job WHERE id=?", (job_id,)
             ).fetchone()
@@ -832,20 +786,14 @@ class PortalAgentImports:
         if self._strict_storage:
             self._check_job_storage()
         current = self._load_grant(install.install_id)
-        reader_rows = self._reader_rows(security) if self._shared_import else []
-        readers = self._reader_snapshot(reader_rows)
         if authorization is not None:
             prior, grant = authorization
             if current != prior:
                 raise ConflictError(message=_AUTHORIZATION_CHANGED)
-            if self._shared_import and readers != grant.visible_snapshot:
-                raise ConflictError(message=_READERS_CHANGED)
         elif current is None or current.revoked or current.target_space != self._grant_target:
-            # The reader scope is pinned to the roots already checked by the source probe.
             grant = replace(
                 new_grant(
                     [], types=set(types), target_space=self._grant_target,
-                    visible_snapshot=list(readers) if self._shared_import else None,
                 ),
                 roots=roots,
             )
@@ -857,8 +805,6 @@ class PortalAgentImports:
                 current.roots == roots and types <= current.types
             ):
                 changes.update(roots=roots, types=set(types))
-            if self._shared_import and current.visible_snapshot != readers:
-                changes["visible_snapshot"] = list(readers)
             grant = change_grant(current, **changes) if changes else current
         retry_writes = retry.writes if retry is not None else None
         targets = None
@@ -876,9 +822,9 @@ class PortalAgentImports:
         recheck_authorization = retry is not None or reimport
         if recheck_authorization and (
             any(code == "SyncAuthorizationChanged" for _, code in report.failed)
-            or self._grant_conflict(
-                install, current, security, reader_grant=grant, operation="read",
-            ) is not None
+            or not self._grant_matches(
+                install, current, security, operation="read",
+            )
         ):
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
         if report.failed:
@@ -897,7 +843,7 @@ class PortalAgentImports:
                 unconfirmed_unavailable=len(candidates) - len(targets),
             )
         response = {
-            "egress": egress, "target": self._target_info(), "readers": reader_rows,
+            "egress": egress, "target": self._target_info(),
             **summary,
         }
         if targets is not None and not targets:
@@ -934,11 +880,8 @@ class PortalAgentImports:
     def _check_pending(self, source_key, preview):
         if self._activity.has_target_job(source_key, self._target):
             raise AgentImportBusyError()
-        if self._closed or self._activity.reload_pending:
+        if self._closed or self._activity.reload_starting():
             raise ConflictError(message="Agent import service is closing")
-        target_install_id = self._http.target_install_id
-        if self._activity.disconnecting(target_install_id):
-            raise ConflictError(message="Agent import destination is disconnecting")
         if (
             preview is None or preview.plan.install_id != source_key
             or time.time() - preview.plan.created_at > _PLAN_TTL
@@ -996,16 +939,12 @@ class PortalAgentImports:
         plan_id = preview.plan.plan_id
         if preview.egress != self._egress(security):
             raise ConflictError(message="Agent import destinations changed; preview again")
-        target_install_id = self._http.target_install_id or None
         with self._lock:
             self._check_pending(install_id, preview)
-            if (
-                self._shared_import
-                and preview.grant.visible_snapshot != self._visible_members(security)
-            ):
-                raise ConflictError(message=_READERS_CHANGED)
             if not self._activity.accepts(install_id, self._target):
                 raise AgentImportBusyError()
+            if self._prepare_write is not None:
+                self._prepare_write(self._import_scope, security.write)
             if self._strict_storage:
                 self._create_job_with_grant(install_id, preview)
             else:
@@ -1020,7 +959,6 @@ class PortalAgentImports:
                     plan_id=plan_id,
                     install_id=install_id,
                     target=self._target,
-                    target_install_id=target_install_id,
                     run=partial(self._execute_queued, install, preview, security),
                 ))
             except (RuntimeError, AgentImportBusyError):
@@ -1028,24 +966,24 @@ class PortalAgentImports:
                 raise
             self._plans.pop(plan_id)
 
-    def _grant_conflict(
-        self, install, expected_grant, security, *, reader_grant, operation,
-    ) -> str | None:
-        stored_ok = self._load_grant(install.install_id) == expected_grant
+    def _grant_matches(
+        self, install, expected_grant, security, *, operation,
+        on_storage_error=None,
+    ):
+        try:
+            stored_ok = self._load_grant(install.install_id) == expected_grant
+        except AgentImportStorageError as exc:
+            if on_storage_error is not None:
+                on_storage_error(exc)
+            raise
         authorized = self._authorize(security.write, operation)
-        readers_ok = not self._shared_import
-        if not readers_ok:
-            readers_ok = (
-                reader_grant is not None
-                and reader_grant.visible_snapshot == self._visible_members(security)
+        matched = stored_ok and authorized
+        if not matched:
+            logger.debug(
+                "Agent import grant rejected: stored=%s authorized=%s",
+                stored_ok, authorized,
             )
-        if stored_ok and authorized and readers_ok:
-            return None
-        logger.debug(
-            "Agent import grant rejected: stored=%s authorized=%s readers=%s",
-            stored_ok, authorized, readers_ok,
-        )
-        return _READERS_CHANGED if not readers_ok else _AUTHORIZATION_CHANGED
+        return matched
 
     def _run(
         self, install: ImportSource, grant, security, *, expected_grant=None, plan=None,
@@ -1063,64 +1001,55 @@ class PortalAgentImports:
                 stopped_by_close = True
                 return False
 
-            try:
-                return self._grant_conflict(
-                    install, expected_grant, security, reader_grant=grant,
-                    operation="read" if reading else "write",
-                ) is None
-            except AgentImportStorageError as exc:
+            def record_storage_error(exc):
+                nonlocal grant_storage_error
                 if reading:
                     grant_storage_error = exc
-                raise
+
+            return self._grant_matches(
+                install,
+                expected_grant,
+                security,
+                operation="read" if reading else "write",
+                on_storage_error=record_storage_error,
+            )
 
         ledger_grant = self._ledger_grant(install.install_id, grant)
-        with ExitStack() as stack:
-            target_install_id = self._http.target_install_id
-            if not reading and target_install_id:
-                stack.enter_context(file_lock(
-                    self._home.installs_dir / target_install_id / "sync.lock",
-                    timeout=0.05,
-                    conflict_message="an import or sync is running for this Agent",
-                ))
-            with self._storage_guard():
-                stored_ledger = SyncLedger(
-                    self._ledger_db,
-                    read_only=reading,
-                    namespace=self._ledger_namespace,
-                )
-            with closing(stored_ledger) as ledger:
-                engine_ledger = (
-                    _StrictStorageLedger(ledger, self._storage_guard)
-                    if self._strict_storage else ledger
-                )
-                engine = SyncEngine(
-                    self._api, engine_ledger, receipt_epoch=self._api.receipt_epoch,
-                    write_scope=self._import_scope,
-                    check_target_outputs=True, isolate_unconfirmed=True,
-                    retry_writes=retry_writes, reextract=reextract,
-                    reimport_targets=reimport_targets,
-                    lock_path=(None if reading else
-                               self._db.parent / f"{install.install_id}.lock"),
-                    grant_check=grant_check,
-                )
-                manual_grant = replace(
-                    ledger_grant, mirror_deletes=False,
-                    types=(
-                        frozenset({"session_turn"})
-                        if reextract is not None else ledger_grant.types
-                    ),
-                )
-                report = engine.run_scan(
-                    security.write, install, READERS[install.host](),
-                    SourceAccess(manual_grant, skip_truncated=True),
-                    manual_grant, dry_run=reading, plan=plan,
-                    source_lock_path=(
-                        None if reading else source_sync_lock_path(self._home, install.install_id)
-                    ),
-                )
-                if grant_storage_error is not None:
-                    raise grant_storage_error
-                return report, stopped_by_close
+        with self._storage_guard():
+            stored_ledger = SyncLedger(
+                self._ledger_db,
+                read_only=reading,
+                namespace=self._ledger_namespace,
+            )
+        with closing(stored_ledger) as ledger:
+            engine_ledger = (
+                _StrictStorageLedger(ledger, self._storage_guard)
+                if self._strict_storage else ledger
+            )
+            engine = SyncEngine(
+                self._api, engine_ledger, receipt_epoch=self._api.receipt_epoch,
+                write_scope=self._import_scope,
+                check_target_outputs=True, isolate_unconfirmed=True,
+                retry_writes=retry_writes, reextract=reextract,
+                reimport_targets=reimport_targets,
+                lock_path=(None if reading else self._db.parent / f"{install.install_id}.lock"),
+                grant_check=grant_check,
+            )
+            manual_grant = replace(
+                ledger_grant, mirror_deletes=False,
+                types=frozenset({"session_turn"}) if reextract is not None else ledger_grant.types,
+            )
+            report = engine.run_scan(
+                security.write, install, READERS[install.host](),
+                SourceAccess(manual_grant, skip_truncated=True),
+                manual_grant, dry_run=reading, plan=plan,
+                source_lock_path=(
+                    None if reading else source_sync_lock_path(self._home, install.install_id)
+                ),
+            )
+            if grant_storage_error is not None:
+                raise grant_storage_error
+            return report, stopped_by_close
 
     def _execute_queued(self, install, preview, security):
         job_id = preview.plan.plan_id
@@ -1131,15 +1060,13 @@ class PortalAgentImports:
             if not self._authorize(security.write, "write"):
                 self._finish_job(job_id, "interrupted")
                 return
-            conflict = self._grant_conflict(
+            if not self._grant_matches(
                 install,
                 preview.grant,
                 security,
-                reader_grant=preview.grant,
                 operation="write",
-            )
-            if conflict is not None:
-                raise PlanChanged(conflict)
+            ):
+                raise PlanChanged(_AUTHORIZATION_CHANGED)
             sources = self._http.source_roots(
                 self._home, install.install_id, raise_on_failure=True,
             )
@@ -1221,11 +1148,17 @@ class PortalAgentImports:
         db.row_factory = sqlite3.Row
         return db
 
+    def _open_read_db(self):
+        self._check_storage(self._db)
+        db = sqlite3.connect(self._db.absolute().as_uri() + "?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        return db
+
     def _open_ledger_db(self):
-        if self._strict_storage:
-            self._check_storage(self._ledger_db)
-        with self._storage_guard():
-            db = sqlite3.connect(self._ledger_db.absolute().as_uri() + "?mode=ro", uri=True)
+        if self._ledger_db == self._db:
+            return self._open_read_db()
+        self._check_storage(self._ledger_db)
+        db = sqlite3.connect(self._ledger_db.absolute().as_uri() + "?mode=ro", uri=True)
         db.row_factory = sqlite3.Row
         return db
 
@@ -1342,7 +1275,7 @@ class PortalAgentImports:
                 return None
         if not self._db.is_file():
             return None
-        with self._storage_guard(), closing(self._open_db()) as db, db:
+        with self._storage_guard(), closing(self._open_read_db()) as db:
             if not _table_exists(db, "portal_import_grant"):
                 return None
             row = db.execute(
@@ -1465,7 +1398,7 @@ class PortalAgentImports:
             self._check_job_storage()
         if not self._db.is_file():
             return None
-        with self._storage_guard(), closing(self._open_db()) as db:
+        with self._storage_guard(), closing(self._open_read_db()) as db:
             if not _jobs_exist(db):
                 return None
             row = db.execute(

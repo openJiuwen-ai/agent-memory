@@ -310,7 +310,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 
 DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web UI。接入归属以规范化配置根和具体 profile 为单位；不同配置根的同名 profile 是不同实例，各有一张卡片。同一配置根下分别接入的两个客户端使用各自的安装，验证和断开使用各自的标识。只接入 Web UI 时可直接导入同根官方会话。旧 `profile=default` 共享记录不再作为具体 profile 的有效归属：仍占用 profile 的活动记录按冲突卡处理，用户须使用现有断开命令清理旧 ID 后分别接入；无残留且已断开的旧记录不占用 profile，也不参与重新接入。
 
-同一 DSH 实例存在活动的旧共享记录、多条 `connected`/`installing` 记录，或活动安装与跨 profile 的保留条目并存时，服务端在当前管理会话已获准读取该实例状态的前提下合并为一张冲突卡并返回 `conflict: true`、`install_ids`，状态为 `failed`，`issue` 为 `host_config_conflict`。此时 `target` 必须为 `null`，不得返回 `verify_target` 或 `import_target`；`install_ids` 只列出该实例的相关安装标识，不含令牌或其他凭据。客户端必须在 `conflict: true` 时隐藏接入、验证、断开和导入操作，提示用户先核对并清理冲突记录；不得从这些标识中自行选择一条继续操作。只有断开历史而没有活动安装时不伪造冲突卡：单条和多条断开记录都可重连，以最新一条记录作为本次接入身份；当前补丁与唯一记录逐项一致时直接复用，其余同名配置均先返回 `replacement_required`，用户确认后替换。唯一活动连接旁存在同实例的断开记录时仍显示该连接的验证和断开操作，不提供 Portal 旧记录清理入口；旧记录由本机交互式 `jiuwen-memory cleanup <install-id>` 核验清理。
+同一 DSH 实例存在活动的旧共享记录、多条 `connected`/`installing` 记录，或活动安装与跨 profile 的保留条目并存时，服务端在当前管理会话已获准读取该实例状态的前提下合并为一张冲突卡并返回 `conflict: true`、`install_ids`，状态为 `failed`，`issue` 为 `host_config_conflict`。此时 `target` 必须为 `null`，不得返回 `verify_target`；`install_ids` 只列出该实例的相关安装标识，不含令牌或其他凭据。客户端必须在 `conflict: true` 时隐藏接入、验证和断开操作，提示用户先核对并清理冲突记录，不得从这些标识中自行选择一条继续操作。历史导入与接入冲突相互独立：完整扫描结果中存在恰好一条状态为 `found`、带历史根与可导入类型、且具有该卡片归一化来源键的有效来源时，冲突卡仍返回 `import_target` 和 `history_importable: true`，客户端保留导入操作；不存在这类唯一有效来源时不返回 `import_target`，`history_importable` 为假并隐藏导入操作。只有断开历史而没有活动安装时不伪造冲突卡：单条和多条断开记录都可重连，以最新一条记录作为本次接入身份；当前补丁与唯一记录逐项一致时直接复用，其余同名配置均先返回 `replacement_required`，用户确认后替换。唯一活动连接旁存在同实例的断开记录时仍显示该连接的验证和断开操作，不提供 Portal 旧记录清理入口；旧记录由本机交互式 `jiuwen-memory cleanup <install-id>` 核验清理。
 
 断开已撤销连接但清理未完成时，`issues` 返回 `cleanup_incomplete`。本机服务对唯一对应的断开安装记录提供清理命令文本；清理未完成的 DSH 断开历史本身仍给出显式重连入口，进入预检后再确认实际残留或旧记录退役。HTTP 实例及多条冲突记录不凭空生成可执行的清理目标。
 
@@ -327,7 +327,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 确认原连接已废弃且属于当前服务后，用户可在宿主配置中补充真实 `JIUWEN_MEMORY_HOME` 与解释器
 绝对路径，再重新接入。不能以当前目录查不到旧 ID 作为跨服务认领依据。
 
-Codex、DSH、Hermes 和 WorkBuddy 的普通重连可自动恢复指向当前服务目录、旧安装目录已不存在且形态完全标准的历史 Local MCP 配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段；其他服务目录、仍有安装目录及自定义配置继续报冲突。需要替换归属不明、被用户修改或属于其他服务的同名项时，管理 Portal 和交互 CLI 先返回 `replacement_required`，确认后只替换本次展示的配置。恢复不扩大断开或回滚的归属范围。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
+Codex、DSH、Hermes 和 WorkBuddy 的普通重连可自动恢复指向当前服务目录、旧安装目录已不存在且形态完全标准的历史 Local MCP 配置。仅认可生成的宿主安装 ID、标准启动参数和环境字段，宿主补写的等价默认字段（`enabled: true`、`disabled: false`、`transport: "stdio"`）不视为自定义修改，陈旧条目识别、旧版迁移引导与 WorkBuddy 接入预检的归属比较采用同一口径（替换令牌与写入前复核仍精确校验原始配置）；其他服务目录、仍有安装目录及自定义配置继续报冲突。需要替换归属不明、被用户修改或属于其他服务的同名项时，管理 Portal 和交互 CLI 先返回 `replacement_required`，确认后只替换本次展示的配置。恢复不扩大断开或回滚的归属范围；WorkBuddy 合并与回滚的归属比较忽略相同的等价默认字段，其余用户修改保留；Hermes、Codex 回滚与 DSH 有快照时仍精确比较整个条目，不放宽其删除条件。WorkBuddy 的受管条目已从有效配置中删除时视为已清理。恢复共享 Skill 时，仅将本次确认失效的旧安装归属替换为当前安装；原有内容摘要校验、
 其他安装归属与每层失败恢复保持有效，避免断开最后一个有效安装后仍因失效归属保留 Skill。
 
 #### 任务记忆
@@ -344,20 +344,22 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 #### 第三方 Agent 历史记忆导入
 
-固定个人 HTTP Portal，以及绑定了已连接目标安装的本机 Operator Portal，提供浏览器专用
+固定个人 HTTP Portal，以及声明项目共享能力的 Local Operator Portal，提供浏览器专用
 `POST /v1/agent_import`。接口要求当前管理会话及本机回环访问。请求使用来源卡片的
-`source_key`（发现卡片的 `import_target`，不依赖接入状态）；服务端决定来源目录和目标范围。本机 Operator 的导入身份和写入范围必须来自
-入口绑定的目标安装，普通未绑定 Operator 会话不开放该能力。管理会话的
+`source_key`（发现卡片的 `import_target`，不依赖接入状态）；服务端决定来源目录和目标范围。本机 Operator
+使用现有会话身份，目标由 Local 的 `local.org` 和 `local.default_space` 决定。管理会话的
 `agent_connections` 状态附带 `history_import`、按来源键索引的 `import_jobs` 以及当前目标
 范围内的 `import_tasks`。同一目录下的 DSH profile 共用一个来源键。
 声明项目共享记忆能力的 Local Operator Portal 将历史导入目标项目共享
 `Scope(org, space, user="", agent="", session="")`，保留来源应用且文档 `project` 为空；
-预览展示目标空间和当前可读成员，成员快照进入导入授权。
+预览展示目标空间和数据类型。`apply` 记录确认，不签发导入令牌。任务和结果不按第三方安装分区；
+断开 Harness 不等待、不取消导入，Operator 会话仍可查询任务。实际写入沿用标准 MemoryAPI PEP。
+来源应用保存在 `system_metadata.source_app`。
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`、授权内未知项数 `unconfirmed_count`。共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
-| `preview` | `source_id` 和普通选择、失败重试、重新提取或未知项重导之一。普通选择传非空 `types`，WorkBuddy 可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`。仅 `retry_job_id` 重试返回 `retry_requires_confirmation`。共享导入另返回目标和可读成员 |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`、授权内未知项数 `unconfirmed_count`。共享导入另返回目标 `target` 与 `profile_warning` |
+| `preview` | `source_id` 和普通选择、失败重试、重新提取或未知项重导之一。普通选择传非空 `types`，WorkBuddy 可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`。仅 `retry_job_id` 重试返回 `retry_requires_confirmation`；共享导入另返回目标 |
 | `apply` | `plan_id` | `job`，重复确认同一计划返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
@@ -385,15 +387,13 @@ WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profil
 WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。完整扫描确认候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
 预览计划有有效期，只可用于原来源、授权与写入范围。预览不保存或变更授权。`apply` 校验
-来源、数据去向和可用的私有导入目录后，保存按来源键、目标安装与完整目标 Scope
+来源、数据去向和可用的私有导入目录后，保存按来源键与目标范围
 分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
 执行期间与 CLI 同步共用按来源身份选择的执行锁，防止两套账本并发抽取同一历史。每次提交前复核导入授权和目标权限。断开第三方接入不会取消导入，
-Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。若 Portal 请求断开正在使用的写入目标，先等待该目标的任务，
-然后撤销目标凭据；外部直接撤销目标授权仍会停止后续写入。共享导入确认前展示目标空间和当时
-可读成员，成员或目标变化使原确认失效并要求重新预览；快照只作授权展示，后续可见性仍由空间
-当前权限决定。共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
-和 CLI 共用输出引用及实际空间锁。每次提交前复核目标权限、可读成员和有效授权，并在同一账本
-检查其他入口的未确认操作与引用。后台复核发现来源、成员、目标或数据去向变化时，任务置为
+Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。通过正式成员管理接口撤销的非默认成员权限，后续导入写入按标准 MemoryAPI PEP 校验并拒绝；在单机 Local 装配中，`portal-operator` 是默认空间的受信默认成员，由本机空间维护在首次初始化/导入确认时确保存在，它不是单机 Portal 提供给管理员撤销的普通共享成员，移除该内部成员记录不是受支持的产品撤销路径。成员名单、实例数及其快照不属于共享导入的确认内容，成员变化不使原确认失效，页面也不
+新增导入后通过 MCP 检索的提示。共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
+和 CLI 共用输出引用及实际空间锁。每次提交前复核目标权限和有效授权，并在同一账本
+检查其他入口的未确认操作与引用。后台复核发现来源、目标或数据去向变化时，任务置为
 `changed`，上次实际导入记录仍可查询。任务还可处于 `queued`、`running`、`complete`、
 `partial`、`interrupted`。任务返回 `job_id`、`install_id`、`state`、`started_at`
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
@@ -422,7 +422,7 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 服务正常关闭中断运行中批次时，任务进入 `interrupted`。已提交结果、账本确认的失败和写入结果未知分别保留为对应计数，尚未开始的条目计入 `unprocessed`；关闭控制信号本身不得增加 `failed` 或来源截断数，预览与执行扫描已经确认的来源截断仍须按来源标识合并去重，内部标识不进入任务响应。账本外已存在的写入结果未知继续保留，且不因预览与执行报告同时报告而重复计数。最终条目计数以批次账本为准，`retryable` 只包含账本确认可安全重试的条目。
 
-`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权和冻结读者快照，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权或成员变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+`retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
 
 `options.unconfirmed_count` 只统计该 Portal 来源和目标已授权根、类型下的 `writing` 和
 `unconfirmed` 记录，不读取源正文，不依赖最近一次批次。它可能包含已无法读取的条目；账本
@@ -451,7 +451,7 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 历史会话已处理但没有记忆输出时，`previously_without_output` 记录预览时已处理的来源条目，`without_output` 记录本次任务处理完成的来源条目。这两项与 `already_imported` 和本次有输出的 `added`、`updated` 分开。来源内容变化后，普通预览可重新纳入该条目。
 
-对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、完整可读成员及其角色、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
+对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
 
 ### 项目共享记忆能力与 Local 双 Scope 召回
 
@@ -473,8 +473,7 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 坐标时保持原本的单 Scope 路径，不申请双查容量。
 
 同一 HTTP 服务一次只执行一个导入任务；不同来源或目标范围可继续预览并确认排队，同一来源
-与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。断开来源或无关 Agent 不等待
-导入；断开当前写入目标时保留其待办，等该目标的任务全部结束后再撤销凭据。对已创建批次的
+与目标范围的重复确认返回 HTTP 409 和 `AgentImportBusyError`。断开 Harness 不等待导入。对已创建批次的
 重复 `apply` 返回已有任务。未选中的来源类型不参与预览问题统计。
 
 Hermes 的 `roots` 可以包含同一 profile 下的 `memories/` 和单独的 `state.db` 文件。只有发现该 profile 的会话数据库时，`types` 才包含 `session_turn`，用户需显式选择此类型后才会读取会话。

@@ -68,7 +68,6 @@ class HttpAgentTarget:
     owner: Scope
     host: str = "127.0.0.1"
     write_scope: Scope | None = None
-    target_install_id: str = ""
 
     @property
     def memory_scope(self) -> Scope:

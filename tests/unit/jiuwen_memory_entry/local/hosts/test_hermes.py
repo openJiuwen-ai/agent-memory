@@ -57,6 +57,23 @@ def test_mcp_rollback_keeps_servers_under_the_other_key(tmp_path, monkeypatch):
     assert data["mcpServers"] == {"other": {"command": "keep"}}
 
 
+def test_mcp_rollback_keeps_entry_with_explicit_default_field(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
+    writer = HermesMcpWriter()
+    install = HostInstall("test", "hermes", "c", "p")
+    entries = writer.merge(install)
+    path = tmp_path / "config.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["mcp_servers"]["jiuwen-memory"]["enabled"] = True
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    before = path.read_bytes()
+
+    kept = writer.rollback(install, entries)
+
+    assert len(kept) == 1 and kept[0].path == path
+    assert path.read_bytes() == before
+
+
 def test_hook_rollback_removes_config_it_created(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_HERMES_HOME", str(tmp_path))
     writer = HermesHookWriter()

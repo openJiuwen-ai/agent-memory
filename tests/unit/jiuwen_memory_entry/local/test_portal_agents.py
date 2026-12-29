@@ -704,6 +704,58 @@ def test_failed_http_reconnect_persists_mcp_only_policy(tmp_path, monkeypatch):
     assert stored.hooks is False and stored.capture == "off"
 
 
+@pytest.mark.parametrize("pending", ["paused", "restore_failed"])
+@pytest.mark.parametrize(("host", "options"), [
+    ("codex", {}),
+    ("hermes", {"profile": "default"}),
+    ("hermes", {"profile": "work"}),
+    ("workbuddy", {"edition": "community", "scope": "user"}),
+    ("workbuddy", {"edition": "enterprise", "scope": "user"}),
+    ("dsh", {"profile": "desktop"}),
+    ("dsh", {"profile": "web"}),
+])
+def test_included_swarm_client_needs_explicit_reconnect(home, tmp_path, host, options, pending):
+    instance = {"config_root": str(tmp_path / host), **options}
+    record = Installation(
+        "test-client", host, "test-client", Scope(org="local"), "default",
+        state="disconnected", instance=install.canonical_instance(host, instance),
+        swarm_pending=pending, swarm_restore=pending == "restore_failed",
+    )
+    _write_record(home, record)
+    grant = ScanGrant(allowed=True, included=(instance_key(host, instance),))
+    found = ProbeResult(host, instance, (), (), (), "found")
+    report = ScanReport([found], [], [])
+    snapshot = {"instances": [{"host": host, "instance": instance}]}
+    assert not candidates(home, report, grant, persist=False)
+    target = probe_target(host, instance)
+    card = next(c for c in client_cards(snapshot, [record], grant) if c["target"] == target)
+    assert card["found"] and card["status"] == "disconnected"
+    assert "verify_target" not in card
+
+
+def test_suspended_hermes_profile_does_not_block_included_sibling(home, tmp_path):
+    instance = {"config_root": str(tmp_path), "profile": "work"}
+    default = {**instance, "profile": "default"}
+    previous = Installation(
+        "previous", "hermes", "previous", Scope(org="local"), "default",
+        state="disconnected", instance=InstanceRef("hermes", **instance),
+    )
+    paused = Installation(
+        "paused", "hermes", "paused", Scope(org="local"), "default",
+        state="disconnected", instance=InstanceRef("hermes", **default), swarm_pending="paused",
+    )
+    for record in (previous, paused):
+        _write_record(home, record)
+    profiles = [default, instance]
+    grant = ScanGrant(allowed=True, included=tuple(instance_key("hermes", p) for p in profiles))
+    results = [ProbeResult("hermes", p, (), (), (), "found") for p in profiles]
+    assert candidates(home, ScanReport(results, [], []), grant, persist=False) == [results[1]]
+    snapshot = {"instances": [{"host": "hermes", "instance": p} for p in profiles]}
+    cards = client_cards(snapshot, [previous, paused], grant)
+    states = {c["variant"]: c["status"] for c in cards if c["host"] == "hermes"}
+    assert states == {"default": "disconnected", "work": "available"}
+
+
 def test_catalog_selects_newest_failed_install(tmp_path):
     root = str(tmp_path)
     old = Installation(
@@ -807,6 +859,7 @@ def test_dsh_conflict_is_one_card_without_an_action_target():
         "instances": [{
             "host": "dsh",
             "instance": {"config_root": root, "profile": "desktop"},
+            "importable": True,
         }],
     }
 
@@ -817,6 +870,7 @@ def test_dsh_conflict_is_one_card_without_an_action_target():
     assert desktop[0]["conflict"] is True
     assert desktop[0]["target"] is None and "verify_target" not in desktop[0]
     assert set(desktop[0]["install_ids"]) == {"dsh-one", "dsh-two"}
+    assert desktop[0]["history_importable"]
 
 
 def test_multiple_disconnected_dsh_records_remain_reconnectable(tmp_path):

@@ -48,6 +48,14 @@ _DIRECTORY_SHARE = win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE
 _FILE_SHARE = _DIRECTORY_SHARE | win32con.FILE_SHARE_DELETE
 _FILE_OPEN_FLAGS = win32file.FILE_FLAG_OPEN_REPARSE_POINT
 _NOT_FOUND = (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PATH_NOT_FOUND)
+_TRANSIENT_FILE_OPEN_ERRORS = (
+    winerror.ERROR_ACCESS_DENIED,
+    winerror.ERROR_SHARING_VIOLATION,
+    winerror.ERROR_LOCK_VIOLATION,
+    winerror.ERROR_DELETE_PENDING,
+)
+_TRANSIENT_FILE_OPEN_ATTEMPTS = 5
+_TRANSIENT_FILE_OPEN_DELAY = 0.02
 _DIRECTORY_INHERIT_FLAGS = (
     win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
 )
@@ -158,33 +166,42 @@ def verify_private_directory(path, *, optional=False):
 
 def verify_private_file(path, *, optional=False):
     """Verify a Local import data file has an allowed owner and private DACL."""
-    try:
-        with closing(win32file.CreateFile(
-            str(path), win32con.READ_CONTROL, _FILE_SHARE, None,
-            win32con.OPEN_EXISTING, _FILE_OPEN_FLAGS, None,
-        )) as handle:
-            attributes = win32file.GetFileInformationByHandle(handle)[0]
-            if attributes & win32con.FILE_ATTRIBUTE_DIRECTORY:
-                raise PermissionDeniedError(message="Local import file is a directory")
-            if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise PermissionDeniedError(message="Local import file is a reparse point")
-            descriptor = win32security.GetSecurityInfo(
-                handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
-            )
-            owner = _current_user_sid()
-            if descriptor.GetSecurityDescriptorOwner() not in (owner, _administrators_sid()):
-                raise PermissionDeniedError(
-                    message="Local import file owner is not allowed"
+    attempts = _TRANSIENT_FILE_OPEN_ATTEMPTS if optional else 1
+    for attempt in range(attempts):
+        try:
+            with closing(win32file.CreateFile(
+                str(path), win32con.READ_CONTROL, _FILE_SHARE, None,
+                win32con.OPEN_EXISTING, _FILE_OPEN_FLAGS, None,
+            )) as handle:
+                attributes = win32file.GetFileInformationByHandle(handle)[0]
+                if attributes & win32con.FILE_ATTRIBUTE_DIRECTORY:
+                    raise PermissionDeniedError(message="Local import file is a directory")
+                if attributes & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise PermissionDeniedError(message="Local import file is a reparse point")
+                descriptor = win32security.GetSecurityInfo(
+                    handle, win32security.SE_FILE_OBJECT, _DIRECTORY_SECURITY_INFO,
                 )
-            if not _is_private_inherited_descriptor(descriptor, owner):
-                raise PermissionDeniedError(message="Local import file ACL is not private")
-    except pywintypes.error as exc:
-        if optional and exc.winerror in _NOT_FOUND:
-            # SQLite may remove journal files at any time. OPEN_REPARSE_POINT above
-            # ensures a dangling link is opened itself rather than mistaken for absence.
-            return None
-        raise PermissionDeniedError(message="Local import file cannot be accessed") from exc
-    return path
+                owner = _current_user_sid()
+                if descriptor.GetSecurityDescriptorOwner() not in (owner, _administrators_sid()):
+                    raise PermissionDeniedError(
+                        message="Local import file owner is not allowed"
+                    )
+                if not _is_private_inherited_descriptor(descriptor, owner):
+                    raise PermissionDeniedError(message="Local import file ACL is not private")
+                return path
+        except pywintypes.error as exc:
+            if optional and exc.winerror in _NOT_FOUND:
+                # SQLite may remove journal files at any time. OPEN_REPARSE_POINT above
+                # ensures a dangling link is opened itself rather than mistaken for absence.
+                return None
+            if (
+                optional
+                and exc.winerror in _TRANSIENT_FILE_OPEN_ERRORS
+                and attempt + 1 < attempts
+            ):
+                time.sleep(_TRANSIENT_FILE_OPEN_DELAY)
+                continue
+            raise PermissionDeniedError(message="Local import file cannot be accessed") from exc
 
 
 def private_directory(path):

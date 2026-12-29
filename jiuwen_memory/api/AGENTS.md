@@ -1,5 +1,7 @@
 # Agent Memory API（接口层）
 
+专属 Swarm 启动迁移通过 `merge_swarm_documents` 调用存储层的离线合并操作。只处理经启动流程核验的目录和安装身份，不开放 HTTP 或 MCP 迁移入口。
+
 **规约文档**：[S02-memory-api.md](../../docs/specs/S02-memory-api.md)
 
 > 本文档只记录相对稳定的模块本地规约（职责边界、行为铁律、本地约束）。特性设计与方案取舍记录在 `docs/features/` 下。

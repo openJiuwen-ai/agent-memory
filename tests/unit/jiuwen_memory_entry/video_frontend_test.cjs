@@ -12,9 +12,10 @@ async function cancelWhilePreparing(stage) {
   class Element {
     constructor(tag) {
       this.tag = tag; this.children = []; this.events = {}; this.value = '';
+      if (tag === 'select') this.options = [];
       this.classList = {add(){}, remove(){}}; elements.push(this);
     }
-    append(...items) {for(const item of items){item.remove?.();item.parentElement=this;this.children.push(item);}}
+    append(...items) {for(const item of items){item.remove?.();item.parentElement=this;this.children.push(item);if(this.tag==='select'&&item.tag==='option')this.options.push(item);}}
     prepend(item){this.insertBefore(item,this.children[0]||null);}
     remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(item=>item!==this);this.parentElement=null;}}
     replaceWith(item){const parent=this.parentElement;if(parent){parent.insertBefore(item,this);this.remove();}}
