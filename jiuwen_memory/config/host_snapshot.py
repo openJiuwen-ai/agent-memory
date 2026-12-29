@@ -319,13 +319,14 @@ class HostSnapshots:
             for model in retired:
                 self.source.dispose(model)
 
-    def restore_last_good(self):
+    def restore_last_good(self) -> bool:
+        """Report activation only to the caller that actually started the server."""
         with self._publication() as retired:
-            self._restore_last_good(retired)
+            return self._restore_last_good(retired)
 
-    def _restore_last_good(self, retired):
-        if self.stopping or self.server or not self.good:
-            return
+    def _restore_last_good(self, retired) -> bool:
+        if self.stopping or self.server is not None or not self.good:
+            return False
         fallback = dict(self.good["desired_config"])
         self._check_vector_space(fallback)
         desired = self.desired["desired_config"]
@@ -343,6 +344,7 @@ class HostSnapshots:
                 fallback["llm"] = {"enabled": False}
             self._activate(fallback, lambda: None, retired)
         self.applied = self.good["release_revision"]
+        return True
 
     @property
     def accepted(self):
@@ -454,11 +456,18 @@ class HostSnapshots:
         if self.server or self.good or self.index_probe() is not False:
             raise EmbedderChange
 
-    def apply_host_snapshot(self, release_revision, snapshot_hash, desired_config, pod_uid=None):
+    def apply_host_snapshot(
+        self, release_revision, snapshot_hash, desired_config, pod_uid=None,
+        *, on_activation: Callable[[dict], None] | None = None,
+    ):
         _validate_revision(release_revision, snapshot_hash)
         with self._publication() as retired:
+            waiting = self.server is None
             self._apply(release_revision, snapshot_hash, desired_config, pod_uid, retired)
+            activated = waiting and self.server is not None
             report = self._status_locked()
+        if activated and on_activation:
+            on_activation(report)
         report["has_existing_vector_index"] = self.index_probe()
         return report
 

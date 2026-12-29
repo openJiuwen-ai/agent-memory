@@ -246,6 +246,40 @@ def test_status_probe_does_not_block_request_admission(tmp_path, operation):
         assert pending.result(timeout=2)["has_existing_vector_index"] is True
 
 
+def test_activation_callback_does_not_block_request_admission(tmp_path):
+    host = hashing_host(tmp_path, "pod", "uid", Assembly().build, pvc=False)
+    started, release = Event(), Event()
+
+    def on_activation(report):
+        started.set()
+        assert release.wait(5)
+
+    def request():
+        with host.request() as admitted:
+            return admitted
+
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(host.apply_host_snapshot, 1, "a", {}, on_activation=on_activation)
+        try:
+            assert started.wait(2)
+            assert pool.submit(request).result(timeout=2)
+        finally:
+            release.set()
+        assert pending.result(timeout=2)["apply_state"] == "synced"
+
+
+def test_restore_last_good_skips_missing_snapshot_and_stopping_host(tmp_path):
+    host = hashing_host(tmp_path, "pod", "uid", Assembly().build)
+    assert host.restore_last_good() is False
+    host.apply_host_snapshot(1, "a", {})
+
+    cold = hashing_host(tmp_path, "pod", "new", Assembly().build)
+    assert cold.good is not None and cold.server is None
+    cold.stop_admission()
+    assert cold.restore_last_good() is False
+    assert cold.server is None
+
+
 def test_cold_failure_keeps_last_good_and_disabled_model(tmp_path):
     def create():
         return hashing_host(tmp_path, "pod", "uid", Assembly(fail_restart=True).build)
@@ -255,7 +289,7 @@ def test_cold_failure_keeps_last_good_and_disabled_model(tmp_path):
     desired = {"rerank_enabled": False, "llm": {"enabled": False}}
     assert original.apply_host_snapshot(101, "b", desired)["apply_state"] == "restart_required"
     offline = create()
-    offline.restore_last_good()
+    assert offline.restore_last_good() is True
     assert offline.applied == 100 and offline.status()["apply_state"] == "restart_required"
     assert offline.source.fetch("host.llm_enabled") == "false"
     cold = create()

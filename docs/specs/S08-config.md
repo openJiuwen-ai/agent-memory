@@ -6,7 +6,7 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-28 |
+| 最近一次修订日期 | 2026-12-29 |
 | Pod 级配置下发 | [受管宿主 / Pod 级配置下发](../features/config/F03-pod-level-config-delivery.md) |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
@@ -145,6 +145,10 @@ Schema 接口、状态摘要与快照校验使用同一份宿主 Schema，部署
 启动字段与 Desired 的全部热更字段，省略的热更字段恢复默认值。状态保持 `restart_required`，
 已生效版本仍指向 LKG。合法配置启动失败或离线恢复热更字段失败时回退 LKG，保留 Desired 的模型禁用
 限制并上报 `apply_failed`。无 PVC 不写本地快照，也不保留可供回滚或离线启动的 LKG。
+推送、对账和本地恢复并发时，只有实际首次激活服务的调用记录开放 8137 的日志。
+激活日志区分远端装配成功、装配失败回退和超时恢复，使用本次生效的版本号。
+对账故障仅在状态变化时记录 HTTP 状态码或异常类名，恢复正常后同一故障可再次告警。
+持续收到 HTTP 503 时，若推送或本地恢复已激活服务，下一次对账记录一次沿用生效配置的提示。
 在已准入请求内同步执行的任务沿用请求的配置、模型租约和并发名额。独立调度的任务在执行开始时
 固定当时的配置并单独计数，即使执行上下文继承自请求也一样。
 SIGTERM 后受管 Pod 状态为 `stopping`，停止新请求和独立任务准入，等待在途请求及后台任务结束后
