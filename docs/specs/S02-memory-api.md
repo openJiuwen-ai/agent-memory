@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-28 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F20-local-source-attribution-normalization.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -298,7 +298,7 @@ Swarm 的全局默认 LLM 写入本机 service.yaml，凭据通过私有数据�
 已接入且本轮探测确认可用的单实例卡片带有 `connect_target`。显式 `connect` 先只读检查所选实例的记忆 MCP：没有同名项时按普通接入执行；存在其他服务、用户编辑或归属不明的项时，返回
 `issues: ["replacement_required"]` 和 `confirmation: {host, target, items, replacement_token}`，不创建安装记录、令牌或空间，也不修改宿主文件。接入替换的 `items` 每项包含 `layer`（`mcp` / `skill` / `hook`）、`path`、`name` 和 `action`（`replace` / `remove` / `transfer`），只展示可安全呈现的处理对象；不返回完整旧配置、环境变量或凭据。`replacement_token` 是本次完整计划（含会受影响的旧记录范围）的不透明摘要。调用方不得只根据布尔 `replace` 重试，必须原样提交上次结果中的两个值。
 
-确认期间服务端不持有实例锁或文件锁。收到确认后重新探测并核对目标身份和三层完整计划：实例已就绪时按正常接入执行；清单或受影响记录变化时再次返回新确认结果；目标消失或身份变化时返回 `target_changed`；解析、权限、锁定或验证错误保持原错误类型。宿主 writer 在自身文件锁内再核对所属层条目。Hermes 插件计划绑定实际文件摘要和受管凭据摘要，只在令牌中携带内部校验信息；执行前变化时拒绝按旧确认清理。确认后的执行是一个跨层事务：MCP、Skill 和 hook 全部写入并验证成功，并且包含有效条目的 `connected` 记录成功落盘后才算提交；`merge()` 返回或单层验证通过都不是提交点。提交前任一层写入、验证或最终记录保存失败，都恢复写前配置和插件原目录与字节，保留并发修改与全部旧记录。Hermes 备份覆盖这一完整区间；提交前失败仅恢复本次移走或发布的目录，目标被其他操作改变时保留当前目录和原备份并报告未完成，提交后才删除备份；备份删除失败不回滚已提交的连接。其他 MCP、用户自定义 hook、旧服务令牌和记忆不动。扫描、`enable`、后台或无人值守请求不接受替换确认。
+确认期间服务端不持有实例锁或文件锁。收到确认后重新探测并核对目标身份和三层完整计划：实例已就绪时按正常接入执行；清单或受影响记录变化时再次返回新确认结果；目标消失或身份变化时返回 `target_changed`；解析、权限、锁定或验证错误保持原错误类型。宿主 writer 在自身文件锁内再核对所属层条目。Hermes 插件计划绑定实际文件摘要和受管凭据摘要，只在令牌中携带内部校验信息；执行前变化时拒绝按旧确认清理。确认后的执行是一个跨层事务：MCP、Skill 和 hook 全部写入并验证成功，并且包含有效条目的 `connected` 记录成功落盘后才算提交；`merge()` 返回或单层验证通过都不是提交点。提交前任一层写入、验证或最终记录保存失败，都恢复写前配置和插件原目录与字节，保留并发修改与全部旧记录。Hermes 备份覆盖这一完整区间；提交前失败仅恢复本次移走或发布的目录，目标被其他操作改变时保留当前目录和原备份并报告未完成，提交后才删除备份；备份删除失败不回滚已提交的连接。其他 MCP、用户自定义 hook、旧服务令牌和记忆不动。Portal 的 `enable` 和自动扫描在接入前也执行同一只读替换检查；遇到任何非空替换计划都要求用户确认，包括只有一条完全匹配 `disconnected` 记录的 `known_residual=True`，不修改宿主文件、不创建安装记录，也不累计自动接入失败次数。`scan include` 只恢复自动接入资格，不授予免确认替换权。只有用户明确点击 Portal 单卡 `connect`，或前台交互式 CLI 扫描真实提供可交互确认回调时，才可向共享判定授予完全匹配残留的免询问复用能力；`--yes`、无 TTY 前台扫描、后台扫描和 `enable` 都不具备该能力。扫描、`enable`、后台或无人值守请求自身不接受替换确认，不能自动替换。
 
 可证明的系统残留不重复询问：所选实例只有一条 `disconnected` 安装记录，且当前 MCP、受管 Skill 和 hook 与记录保存的受管内容完全一致时，显式 `connect` 清理该残留、复用安装 ID 并换发令牌；共享 Skill 中其他活动安装的合法所有者不算额外残留。Hermes 受管插件还须以实际文件摘要和受管凭据与安装记录一致证明未被修改；缺摘要或无法核验的记录不参与免确认回收，但不阻断普通接入、验证或断开。用户明确确认替换并全部验证成功后，服务端删除同宿主、同实例下被替代的全部旧断开安装记录目录，不再保留混合层记录的局部条目；其他实例和仍被当前安装使用的共享 Skill 所有者继续保留。旧记录删除失败不回滚连接；DSH 唯一定位的当前连接继续提供验证、断开与显式旧记录清理，不把同实例的断开历史当作活动冲突。没有活动连接时，DSH 断开记录（包括上次断开清理未完成）仍允许显式接入进入只读预检，按实际配置返回替换确认或复用原身份，不再在确认前直接判冲突。清理计划仅在当前连接配置完整、剩余记录均属于同一配置根和具体 profile，且实际 MCP、Skill、hook 均已不含旧条目时生成；MCP、hook 和 HTTP 地址须取自当前连接记录及其实际服务，不从浏览器请求补全。用户确认后按明确记录的 ID 删除，不改写宿主配置、不换令牌、不保存上次确认。再次删除失败保留当前连接和新的清理入口。后续断开留下完全匹配的残留时不会因旧断开历史重复询问。未确认的多条断开记录、内容变化、额外受管项或无法核对原记录时回到 `replacement_required`；没有实际残留的断开记录仍按普通重连处理。
 
@@ -318,7 +318,7 @@ DSH 卡片的 `variant` 为 `desktop` 或 `web`，分别对应桌面版和 Web U
 
 卡片上的 `import_target` 是供任务关联和历史导入使用的来源键，不依赖接入状态。`history_importable` 只在完整扫描结果中存在恰好一条状态为 `found`、带历史根与可导入类型的来源具有该归一化键时为真；判定发生在卡片去重之前，与 `import_sources()` 共用同一资格与唯一性规则。只有 `suspected`、`not_ready` 或重复合格结果都不显示导入入口，后端同样拒绝；DSH 同配置根的 `not_ready` profile 可复用另一个唯一 `found` profile 解析出的共享来源。来源键由宿主与规范化后的探测实例字段生成；WorkBuddy 项目作用域安装复用同 edition 的用户级历史来源。请求 `options` 时使用该键；预览、确认和状态查询继续使用它。来源未接入或已断开时仍可预览和导入。每次请求重新探测来源，路径或可选范围变化时返回 409，调用方重新获取选项和预览。
 
-接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。后台或普通写入路径遇到同名宿主配置已被占用或编辑时返回 `connect_failed:<host>:host_config_conflict`；用户主动发起的 `connect` 需要先取得替换确认时返回 `replacement_required` 与 `confirmation`，不能同时报成普通失败或修改配置。
+接入失败时，`issues` 中的 `connect_failed:<host>` 标明受影响的宿主。本机服务拒绝创建项目空间或授予成员资格时返回 `connect_failed:<host>:project_space_denied`，页面据此显示 HTTP 403。Portal 自动接入、用户主动发起的 `connect` 需要先取得替换确认时返回 `replacement_required` 与 `confirmation`，不能同时报成普通失败或修改配置。自动扫描把待替换项作为待确认结果而非失败累计；CLI 后台扫描等待确认返回退出码 `0`，前台扫描等待确认表示本次接入未完成并返回非零，但不改变 `failures`/`manual`。服务重启或定时扫描保存的发现快照在用户打开或刷新 Portal 时仍可生成同一确认。状态查询派生确认与真实后台接入共用同一 `known_residual` 和令牌判定，并只返回首个待确认项；确认并接入后下一轮继续返回下一个。Portal 只缓存手动 `connect` 返回的确认与 `replacement_required`；`enable`、定时扫描和其他自动结果不缓存这两个值，自动确认始终由当前 `grant` 和最新快照派生。关闭自动接入、撤销或修改扫描授权后，下一次状态查询不再生成自动确认及对应提示，手动 `connect` 的操作态不受影响。派生预检只在当前请求上下文使用扫描授权单保存的 `JIUWEN_*_HOME`，不回退原生键、不修改进程环境；显式环境变量优先于恢复范围和授权单目录。真实冲突或不可解析错误映射为已有 `connect_failed:<host>:<code>` 等 issue，不静默吞掉；只有目录或实例已失效的 `ValidationError` 跳过当前候选，不影响客户端列表和其他候选。`suspected`、`not_ready` 和未发现实例不参加预检。无人值守执行本身不能确认替换；没有 Portal 确认入口的后台写入仍保留冲突。
 
 本机 Codex、DSH、Hermes 的标准旧版 MCP 配置若只记录 `JIUWEN_MEMORY_INSTALL` 而没有服务目录，
 且不满足当前安装的精确归属检查，返回 `connect_failed:<host>:legacy_host_config`，卡片的 `issue`
@@ -356,10 +356,19 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`；共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
-| `preview` | `source_id`，以及非空 `types`、`retry_job_id`、`reextract` 三者之一。WorkBuddy 选择 `types` 时可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`；共享导入另返回目标 |
-| `apply` | `plan_id` | `job`；重复确认返回同一任务 |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`、授权内未知项数 `unconfirmed_count`。共享导入另返回目标 `target`、当前可读成员 `readers` 与 `profile_warning` |
+| `preview` | `source_id` 和普通选择、失败重试、重新提取或未知项重导之一。普通选择传非空 `types`，WorkBuddy 可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`。仅 `retry_job_id` 重试返回 `retry_requires_confirmation`。共享导入另返回目标和可读成员 |
+| `apply` | `plan_id` | `job`，重复确认同一计划返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
+
+Local 和 HTTP Portal 的 `options` 返回已探测到的范围并保留可查询的 `job`，无法解析来源时
+`roots`、`types` 为空。来源扫描（含 WorkBuddy 社区版项目目录）遇到读取错误或截断时，
+若无法解析来源、预览的 `source_id` 不匹配，或重试、确认、出队时无法核实已选根目录和
+记忆类型，按探测失败处理。范围仍匹配时继续原有校验。正常越界拒绝不计为读取错误。
+
+探测失败或响应无效时，预览和确认返回可重试的 503 `BackendError`，确认失败不消耗计划，
+可在有效期内使用原 `plan_id` 重试。出队时探测失败则将任务记为 `interrupted`。
+完整扫描确认来源消失时，预览和确认仍返回 409。
 
 Windows Local 导入目标的存储权限与路径类型检查属于接口可用性条件。存储不可用时，
 `agent_connections` 仍返回接入状态和来源，`import_jobs` 返回空对象 `{}`，
@@ -373,7 +382,7 @@ SQLite；确认时存储准备或创建后复核失败，不创建任务或授�
 
 WorkBuddy 的 `options.types` 支持 `fact`（长期事实与经验）、`profile`（用户画像）和 `daily_log`（记忆日志）。长期记忆文件归入 `fact`，本地画像和已识别的画像缓存仅在选择 `profile` 后读取。历史会话不在该来源的导入范围内。
 
-WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
+WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 和项目标记 `project`。服务端按当前来源生成候选，`source_id` 覆盖整个候选集。预览只接受当前集合中非空、不重复的 ID 列表，不接受客户端路径。省略 `root_ids` 沿用原扫描范围 `roots`，不会附加新发现的工作区。完整扫描确认候选集变化后使用旧 `source_id` 预览，或确认时已选来源失效，均返回 409。重试沿用原授权范围，不能另传 `root_ids`。
 
 预览计划有有效期，只可用于原来源、授权与写入范围。预览不保存或变更授权。`apply` 校验
 来源、数据去向和可用的私有导入目录后，保存按来源键、目标安装与完整目标 Scope
@@ -390,11 +399,13 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 及条目计数 `added`、`updated`、`already_imported`、`skipped`、`failed`、`unconfirmed`、
 `unprocessed`、`truncated`。
 
-同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队；同一来源键
-与目标范围已有待办时拒绝重复确认，同一 `plan_id` 重放返回已有批次。入队即创建 `queued`
+同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队。
+同一 `plan_id` 重放返回已有批次。同一来源键与目标范围已有待办时，确认其他计划优先返回
+`AgentImportBusyError`（409），包括等待热重载期间。入队即创建 `queued`
 批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
-来源范围和授权、目标范围、来源归属及去向；目标撤权或失效置为 `interrupted`，来源范围或
-去向变化置为 `changed`。进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
+来源范围和授权、目标范围、来源归属及去向。目标撤权或失效、本机来源探测失败或响应无效时，
+任务置为 `interrupted`。探测确认来源消失、范围变化或复核发现去向变化时，任务置为 `changed`。
+进程重启不能恢复已确认计划的内存上下文，未执行的 `queued` 批次
 置为 `interrupted`，等待用户重新预览确认；运行中批次继续按账本核对。Portal 请求断开会
 设置待执行热重载；服务等待共享 FIFO 队列全部清空后才关闭旧运行时，并用 `reload_deferred`
 明确返回等待状态。进程退出仍沿用关闭规则，不等待热重载。
@@ -402,7 +413,8 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 绑定当前目标范围的 `agent_connections` 状态可返回有限数量的 `import_tasks`，依次列出正在执行、
 按 FIFO 排序的排队及按开始时间倒序排列的最近结束批次，序号只按当前目标计算。它不包含其他
 目标的任务或进度；全部待办不受历史数量上限截断，`import_jobs` 与 `import_tasks` 来自同一次
-状态快照。详情继续按 `job_id` 查询。
+状态快照。来源离开当前客户端目录后，列表可能不再包含该批次，仍可在原目标范围内用
+原 `source_key` 和 `job_id` 调用 `status` 查询详情。
 
 候选抽取阶段发生模型服务错误或超时，且可以确认派生记忆尚未提交时，条目计入 `failed`，用户可重新预览并确认导入。`unconfirmed` 计入写入结果无法核实的来源条目，包括因历史写入结果未知而暂停重试的选中条目。正常写入中的条目仍计入 `unprocessed`。其他符合条件的条目仍可预览和导入。
 
@@ -411,6 +423,29 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 服务正常关闭中断运行中批次时，任务进入 `interrupted`。已提交结果、账本确认的失败和写入结果未知分别保留为对应计数，尚未开始的条目计入 `unprocessed`；关闭控制信号本身不得增加 `failed` 或来源截断数，预览与执行扫描已经确认的来源截断仍须按来源标识合并去重，内部标识不进入任务响应。账本外已存在的写入结果未知继续保留，且不因预览与执行报告同时报告而重复计数。最终条目计数以批次账本为准，`retryable` 只包含账本确认可安全重试的条目。
 
 `retry_job_id` 仅可以引用当前来源最近一次 `partial` 或 `interrupted` 批次。重试计划使用该批次已确认的授权和冻结读者快照，只纳入该批次中仍可重试且源摘要未变化的条目。读取候选前后授权或成员变化时返回 409，用户须重新普通预览，不能把新授权套用到旧批次。原批次未记录数据去向或数据去向已变化时，`retry_requires_confirmation` 为真，Portal 提示重新确认。新批次的 `retryable` 为已确认可重试的来源条目数，`created_memories` 为账本能确认由该批次新建的去重记忆单元数。两者独立于来源条目计数，旧记录可能没有这些字段。
+
+`options.unconfirmed_count` 只统计该 Portal 来源和目标已授权根、类型下的 `writing` 和
+`unconfirmed` 记录，不读取源正文，不依赖最近一次批次。它可能包含已无法读取的条目；账本
+存储不可用时返回 `null`（不返回 `0`），前端回退展示历史批次中已知的 `job.unconfirmed`
+并提示统计不可用，不直接提供未复核的重导入口。服务正在写入时不得发起第二个同来源同目标任务。
+
+任务结束时，`job.unconfirmed_count` 保存同一授权范围当时剩余的未知项数，包含排队或运行
+中断时还未轮到的历史未知项。它独立于批次的 `unconfirmed`、`unprocessed` 和 `processed`，
+不参与批次进度求和。账本不可读时保存为 `null`，不阻断任务终态写入；展示刚结束的任务时以
+该终态值为准，旧记录缺少此字段或值为 `null` 时沿用 `job.unconfirmed`。重新打开弹窗时使用
+最新的 `options.unconfirmed_count`。
+
+`preview(reimport_unconfirmed=true)` 与 `types`、`root_ids`、`retry_job_id`、`reextract` 互斥。
+默认复用已保存的授权，范围或读者变化返回 409。从普通预览进入时可附带该次普通预览的
+`plan_id`，仅沿用其来源与授权范围，重新生成独立重导计划，确认前不保存授权。响应中
+`reimport_unconfirmed=true`，`added` 和 `updated` 仅统计可读的未知项，`unconfirmed_kinds`
+列出这些条目的类型，`unconfirmed_changed` 为其中正文已变化的数量。
+`unconfirmed_unavailable` 统计不能纳入计划的未知项，无可导条目时 `plan_id` 为 null。
+
+未知项必须显式确认后才能 `apply`。执行时核对原操作、源摘要及整个待写范围。完整回执
+确认了同一版本时跳过重写，任务以 `recovered` 单列已核实条目，计入 `processed`，
+不计入本次 `created_memories`。回执只确认旧版、条目消失或计划不匹配时任务置为
+`changed`，不放弃原操作或发起新写入。只有复核后仍未知的目标才按预览冻结的正文重导。
 
 对于账本已提交且摘要相同的来源条目，预览会在原写入范围内核对输出。已有任一可读取输出时计入 `already_imported`，包括已遗忘或被替代的记录。已记录的输出全部确认不存在时计入 `added`。目标查询失败时计入 `failed`。确认时重新核对目标输出，待写入集合变化时任务进入 `changed`。
 

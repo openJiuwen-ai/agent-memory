@@ -1419,12 +1419,14 @@ def _scan_run(home: MemoryHome, args) -> int:
         if not args.background and not args.yes and sys.stdin.isatty()
         else None
     )
-    replacement_options = {"check_replacements": True} if not args.background else {}
+    replacement_options = {"check_replacements": True}
     if replacement_confirm is not None:
         replacement_options["replace_confirm"] = replacement_confirm
+    allow_known_residual_reuse = replacement_confirm is not None
     outcomes = (
         connect_results(
             home, chosen, confirm=_auto_confirm, background=args.background,
+            allow_known_residual_reuse=allow_known_residual_reuse,
             **replacement_options,
         )
         if chosen
@@ -1436,6 +1438,7 @@ def _scan_run(home: MemoryHome, args) -> int:
             reconnecting,
             confirm=_auto_confirm,
             allow_excluded=True,
+            allow_known_residual_reuse=allow_known_residual_reuse,
             **replacement_options,
         )
         if reconnecting
@@ -1449,9 +1452,9 @@ def _scan_run(home: MemoryHome, args) -> int:
         if outcome.message:
             text += f" ({outcome.message})"
         _out(text)
-        failed = (
-            failed
-            or outcome.state in {"incomplete", "aborted", "partial", "needs_confirmation"}
+        failed = failed or (
+            outcome.state in {"incomplete", "aborted", "partial"}
+            or (not args.background and outcome.state == "needs_confirmation")
         )
     if not args.background:
         failed = not _scan_sync_prompts(home, [*chosen, *reconnecting], outcomes) or failed

@@ -822,7 +822,9 @@ def test_scan_skips_unreadable_home_and_reports_other_clients(homes, monkeypatch
         return real_is_dir(self)
 
     monkeypatch.setattr(Path, "is_dir", is_dir)
-    assert [r.host for r in probe_all(_ALLOWED).results] == ["codex"]
+    report = probe_all(_ALLOWED)
+    assert [r.host for r in report.results] == ["codex"]
+    assert report.read_failed
 
 
 def test_missing_host_homes_are_not_reported(homes):
@@ -832,6 +834,7 @@ def test_missing_host_homes_are_not_reported(homes):
         "hosts that are not installed must not appear in the report"
     )
     assert report.skipped == [], f"absent host homes are not access failures: {report.skipped}"
+    assert not report.read_failed
 
 
 def test_probe_without_grant_returns_nothing(homes):
@@ -859,10 +862,26 @@ def test_path_view_refuses_paths_outside_roots(tmp_path):
     assert not view.is_file(outside / "x")
     assert view.list_dir(outside) == []
     assert view.walk_for(outside, ".workbuddy") == []
+    assert not view.read_failed
     assert view.skipped == [
         f"{outside}: outside scan roots",
         f"{outside / 'x'}: outside scan roots",
     ], "each refused path is reported once"
+
+
+def test_path_view_records_resolve_failure_even_for_root_check(tmp_path, monkeypatch):
+    view = PathView([tmp_path], depth=0, max_entries=1)
+    path = tmp_path / "broken"
+    original = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        if self == path:
+            raise RuntimeError("symlink loop")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert not view.within_roots(path)
+    assert view.read_failed and not view.skipped
 
 
 def test_walk_finds_marker_in_root_itself(tmp_path):
@@ -944,6 +963,7 @@ def test_unreadable_directory_is_skipped_not_raised(tmp_path, monkeypatch):
     assert view.walk_for(root, ".workbuddy") == [(root / "open").resolve()], (
         "a denied directory must not abort the walk"
     )
+    assert view.read_failed
     assert any(
         "locked" in note and "Permission denied" in note for note in view.skipped
     ), f"denied directory was not reported: {view.skipped}"

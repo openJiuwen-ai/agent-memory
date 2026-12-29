@@ -472,7 +472,7 @@ class Browser:
         assert code == 200, data
         return data
 
-    def _wait_for_agent_action(self, action, result):
+    def wait_for_agent_action(self, action, result):
         deadline = time.monotonic() + 100
         while result["busy"]:
             assert time.monotonic() < deadline, f"{action} did not finish"
@@ -489,10 +489,10 @@ class Browser:
         return result
 
     def perform(self, action, *, expected_issues=(), confirm_replacement=False, **kwargs):
-        result = self._wait_for_agent_action(action, self.agents(action, **kwargs))
+        result = self.wait_for_agent_action(action, self.agents(action, **kwargs))
         if confirm_replacement and result["issues"] == ["replacement_required"]:
             token = result["confirmation"]["replacement_token"]
-            result = self._wait_for_agent_action(
+            result = self.wait_for_agent_action(
                 action,
                 self.agents(action, replace=True, replacement_token=token, **kwargs),
             )
@@ -1184,9 +1184,9 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
         assert Browser(selected.base).post("/portal/agent-mcp/list", {}, **headers)[0] == 404
 
         other_card = other.perform(
-            "enable", expected_issues=["connect_failed:codex:host_config_conflict"]
+            "enable", expected_issues=["replacement_required"]
         )["codex", ""]
-        assert other_card["status"] == "failed"
+        assert other_card["status"] == "available"
         assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"] == {
             "jiuwen-memory": launch,
         }

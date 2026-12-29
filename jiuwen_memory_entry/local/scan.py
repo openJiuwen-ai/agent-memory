@@ -32,7 +32,7 @@ from jiuwen_memory_entry.local.locks import file_lock
 
 if TYPE_CHECKING:
     from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
-    from jiuwen_memory_entry.local.install import Installation
+    from jiuwen_memory_entry.local.install import Installation, ReplacementCheck
 
 GRANT_FILE = "scan.json"
 SCAN_LAST_FILE = "scan.last"
@@ -361,6 +361,7 @@ class PathView:
         self._notes: set[str] = set()
         self.truncated: list[str] = []
         self.skipped: list[str] = []
+        self.read_failed = False
         self._extra_roots = tuple(_anchor(path) for path in extra_roots)
         self._roots = _unique((*map(_anchor, roots), *self._extra_roots))
 
@@ -370,7 +371,7 @@ class PathView:
         return self._extra_roots
 
     def within_roots(self, path: Path | str) -> bool:
-        """Whether ``path`` resolves inside the roots. Nothing is recorded."""
+        """Check the roots without adding a skip note. Resolution errors still count."""
         return self._admit(path, report=False) is not None
 
     def is_dir(self, path: Path | str) -> bool:
@@ -383,8 +384,8 @@ class PathView:
             return False
         try:
             return real.is_file()
-        except OSError as exc:
-            self._skip(f"{path}: {exc}")
+        except (OSError, RuntimeError) as exc:
+            self._read_error(path, exc)
             return False
 
     def list_dir(self, path: Path | str) -> list[Path]:
@@ -412,8 +413,8 @@ class PathView:
                     truncated = True
                     break
                 children.append(child)
-        except OSError as exc:
-            self._skip(f"{path}: {exc}")
+        except (OSError, RuntimeError) as exc:
+            self._read_error(path, exc)
             return []
         self._seen += len(children)
         if truncated:
@@ -465,29 +466,31 @@ class PathView:
         return matches
 
     def _admit(self, path: Path | str, *, report: bool = True) -> Path | None:
-        reason = "outside scan roots"
         try:
             real = Path(path).expanduser().resolve()
             if any(real.is_relative_to(root) for root in self._roots):
                 return real
         except (OSError, RuntimeError) as exc:
-            reason = str(exc)
-        if report:
-            self._skip(f"{path}: {reason}")
+            self._read_error(path, exc, report=report)
+        else:
+            if report:
+                self._record(self.skipped, f"{path}: outside scan roots")
         return None
 
     def _directory(self, real: Path, display: Path | str) -> bool:
         try:
             return real.is_dir()
-        except OSError as exc:
-            self._skip(f"{display}: {exc}")
+        except (OSError, RuntimeError) as exc:
+            self._read_error(display, exc)
             return False
 
     def _truncated(self, message: str) -> None:
         self._record(self.truncated, message)
 
-    def _skip(self, message: str) -> None:
-        self._record(self.skipped, message)
+    def _read_error(self, path: Path | str, exc: Exception, *, report: bool = True) -> None:
+        self.read_failed = True
+        if report:
+            self._record(self.skipped, f"{path}: {exc}")
 
     def _record(self, notes: list[str], message: str) -> None:
         if message not in self._notes:
@@ -518,6 +521,11 @@ class ScanReport:
     results: list[ProbeResult]
     truncated: list[str]
     skipped: list[str]
+    read_failed: bool = False
+
+    @property
+    def incomplete(self) -> bool:
+        return self.read_failed or bool(self.truncated)
 
 
 def default_locations() -> list[Path]:
@@ -552,7 +560,7 @@ def probe_all(grant: ScanGrant) -> ScanReport:
     for spec in HOSTS.values():
         if spec.probe is not None:
             results.extend(spec.probe(view))
-    return ScanReport(results, list(view.truncated), list(view.skipped))
+    return ScanReport(results, list(view.truncated), list(view.skipped), view.read_failed)
 
 
 @dataclass
@@ -879,6 +887,35 @@ def candidates(
     return classify_and_select(home, report, grant, persist=persist).candidates
 
 
+def replacement_needs_confirmation(
+    checked: ReplacementCheck | None,
+    *,
+    allow_known_residual_reuse: bool,
+    replace_confirmed: bool = False,
+    replacement_token: str = "",
+) -> bool:
+    """Apply one confirmation rule to real execution and status preflight."""
+    if checked is None:
+        return False
+    if checked.known_residual and allow_known_residual_reuse:
+        return False
+    return not replace_confirmed or replacement_token != checked.token
+
+
+def replacement_confirmation(
+    host: str, instance: dict, checked: ReplacementCheck
+) -> dict:
+    """Build the public confirmation shared by execution and status queries."""
+    from jiuwen_memory_entry.local.portal_catalog import probe_target
+
+    return {
+        "host": host,
+        "target": probe_target(host, instance),
+        "items": [item.public() for item in checked.items],
+        "replacement_token": checked.token,
+    }
+
+
 def _connect_one(
     home: MemoryHome,
     result: ProbeResult,
@@ -890,6 +927,7 @@ def _connect_one(
     allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
     background: bool = False,
+    allow_known_residual_reuse: bool = False,
     check_replacements: bool = False,
     replace_confirmed: bool = False,
     replacement_token: str = "",
@@ -971,7 +1009,7 @@ def _connect_one(
         )
     replacements = ()
     checked_token = ""
-    if check_replacements and not background:
+    if check_replacements:
         try:
             ref = InstanceRef(result.host, **result.instance)
             checked = replacement_check(
@@ -990,8 +1028,11 @@ def _connect_one(
                 "connect_failed",
             )
         if checked is not None:
-            if not checked.known_residual and (
-                not replace_confirmed or replacement_token != checked.token
+            if replacement_needs_confirmation(
+                checked,
+                allow_known_residual_reuse=allow_known_residual_reuse,
+                replace_confirmed=replace_confirmed,
+                replacement_token=replacement_token,
             ):
                 return ConnectOutcome(
                     key,
@@ -1000,10 +1041,9 @@ def _connect_one(
                     "needs_confirmation",
                     "existing memory access configuration requires confirmation",
                     "replacement_required",
-                    confirmation={
-                        "items": [item.public() for item in checked.items],
-                        "replacement_token": checked.token,
-                    },
+                    confirmation=replacement_confirmation(
+                        result.host, result.instance, checked
+                    ),
                 )
             replacements = checked.items
             checked_token = checked.token
@@ -1195,6 +1235,7 @@ def _record_outcomes(
                     if offer_sync and outcome.install_id and outcome.install_id not in pending:
                         if _waits_for_sync(offered.get(outcome.key)):
                             pending.append(outcome.install_id)
+                # Waiting for the user to confirm a replacement is not a failed attempt.
                 elif background and outcome.state in FAILED_OUTCOMES:
                     count = failures.get(outcome.key, 0) + 1
                     if count >= MANUAL_AFTER_FAILURES:
@@ -1234,6 +1275,7 @@ def connect_results(
     *,
     confirm: Callable[[str], bool] | None = None,
     background: bool = False,
+    allow_known_residual_reuse: bool = False,
     selected: bool = False,
     allow_excluded: bool = False,
     http: HttpAgentTarget | None = None,
@@ -1296,13 +1338,18 @@ def connect_results(
                 continue
             if checked is not None:
                 confirmed_token = checked.token
-                if not checked.known_residual and not replace_confirm(checked):
-                    outcomes.append(
-                        ConnectOutcome(key, result.host, "", "skipped",
-                                       "replacement was not confirmed")
-                    )
-                    continue
-                if not checked.known_residual:
+                if replacement_needs_confirmation(
+                    checked,
+                    allow_known_residual_reuse=allow_known_residual_reuse,
+                    replace_confirmed=confirmed,
+                    replacement_token=confirmed_token,
+                ):
+                    if not replace_confirm(checked):
+                        outcomes.append(
+                            ConnectOutcome(key, result.host, "", "skipped",
+                                           "replacement was not confirmed")
+                        )
+                        continue
                     confirmed = True
         try:
             with ExitStack() as locks:
@@ -1328,6 +1375,7 @@ def connect_results(
                         home, result, installs, grant, confirm,
                         selected=selected, allow_excluded=allow_excluded,
                         http=http, background=background,
+                        allow_known_residual_reuse=allow_known_residual_reuse,
                         check_replacements=check_replacements,
                         replace_confirmed=confirmed,
                         replacement_token=confirmed_token,

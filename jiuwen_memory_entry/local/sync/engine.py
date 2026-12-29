@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -118,6 +118,12 @@ class ScanSyncMixin:
         source_lock_path: Path | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
+        if self._reimport_targets is not None and not dry_run:
+            if (
+                plan is None or not plan.pending_only
+                or plan.writes.keys() != self._reimport_targets.keys()
+            ):
+                raise PlanChanged("unconfirmed import requires its preview")
         report = SyncReport()
         locks = []
         try:
@@ -170,9 +176,9 @@ class ScanSyncMixin:
                         deletes=plan.deletes if grant.mirror_deletes else frozenset(),
                         read_issues=preview.read_issues,
                     )
+            recovered_ops = frozenset()
             if not dry_run:
-                # A crash leaves an unconfirmed op in the ledger; replay it before a
-                # new scan can allocate another operation id and duplicate the write.
+                # Check receipts before a new scan can allocate another operation id.
                 try:
                     recovery = self.recover_space(
                         security,
@@ -190,6 +196,8 @@ class ScanSyncMixin:
                     report.failed.append(("", "SyncAuthorizationChanged"))
                     report.truncated.append("sync authorization changed")
                     return report
+                if self._reimport_targets is not None:
+                    recovered_ops = frozenset(recovery.recovered)
                 if recovery.unconfirmed and not self._isolate_unconfirmed:
                     report.unconfirmed = len(recovery.unconfirmed)
                     report.truncated.append(
@@ -209,7 +217,7 @@ class ScanSyncMixin:
                     preview = self._run_scan(
                         security, install, result, access, grant,
                         dry_run=True, since=since, limit=limit, target_presence=target_presence,
-                        verify_plan=plan,
+                        verify_plan=plan, recovered_ops=recovered_ops,
                     )
                     if preview.failed:
                         return preview
@@ -241,6 +249,7 @@ class ScanSyncMixin:
         limit: int | None = None,
         target_presence: dict[str, MemoryUnit | None] | None = None,
         verify_plan: SyncPlan | None = None,
+        recovered_ops: frozenset[str] = frozenset(),
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         report = SyncReport()
@@ -267,7 +276,10 @@ class ScanSyncMixin:
         if not result.items and not result.complete:
             report.unrecognized = True
         prefix = f"{grant.grant_id}|{grant.target_space}|"
-        replaying = self._reextract is not None or self._retry_writes is not None
+        targets = self._reimport_targets
+        replaying = (
+            targets is not None or self._reextract is not None or self._retry_writes is not None
+        )
         seen: set[str] = set()
         legacy_groups: dict[tuple[str, str], dict[str, object]] = {}
         blocked_profiles: set[tuple[str, str]] = set()
@@ -280,7 +292,27 @@ class ScanSyncMixin:
                 continue
             root = item.root or (grant.roots[0] if grant.roots else "")
             key = f"{prefix}{root}|{item_id}"
-            if self._isolate_unconfirmed or self._retry_writes is not None:
+            previous = None
+            if targets is not None:
+                if key not in targets or key in seen:
+                    continue
+                previous = self.ledger.get_source(
+                    install_id, root, str(item_id), grant.target_space,
+                )
+                if previous is None or (previous.op_id, previous.digest) != targets[key]:
+                    continue  # Missing from the verification scan, so diff_plan rejects it.
+                if not previous.needs_confirmation:
+                    # A receipt only confirms the original text, never a newer version.
+                    recovered = previous.op_id in recovered_ops and previous.state in {
+                        "ok", "cleanup_pending",
+                    }
+                    if (
+                        verify_plan is not None and recovered
+                        and _digest(filtered_text(item.text)) == previous.digest
+                    ):
+                        report.pending[key] = previous.digest
+                    continue
+            elif self._isolate_unconfirmed or self._retry_writes is not None:
                 # The source identity is stable across grant and content changes.
                 source = self.ledger.get_source(install_id, root, str(item_id), grant.target_space)
                 if source is not None and source.needs_confirmation:
@@ -362,11 +394,8 @@ class ScanSyncMixin:
             if self._retry_writes is not None and self._retry_writes[key] != digest:
                 continue
             report.writes[key] = digest
-            row = self.ledger.get(install_id, key)
-            old_sources: list[tuple[str, list[str]]] = []
-            if row is not None and row.unit_ids:
-                old_sources.append((key, list(row.unit_ids)))
-            old_refs = [unit_id for _, unit_ids in old_sources for unit_id in unit_ids]
+            row = self.ledger.get(install_id, key) if previous is None else None
+            old_refs = list(previous.old_refs) if previous else list(row.unit_ids) if row else []
             seen.add(key)
             missing_outputs = False
             processed = row is not None and row.digest == digest and row.state in {
@@ -417,7 +446,7 @@ class ScanSyncMixin:
                 report.failed.append((key, "SyncAuthorizationChanged"))
                 report.truncated.append("sync authorization changed")
                 return report
-            row_changed = (
+            row_changed = previous.intent == "replace" if previous else (
                 row is not None
                 and bool(old_refs)
                 and (
@@ -446,14 +475,19 @@ class ScanSyncMixin:
                         target_space=grant.target_space,
                         digest=digest,
                         op_id=op_id,
-                        intent="replace" if old_refs else "new",
+                        intent=previous.intent if previous else ("replace" if old_refs else "new"),
                         old_refs=old_refs,
                         grant_id=grant.grant_id,
                         grant_version=grant.version,
                         state="writing",
                         last_seen=_now(),
                     )
-                    self.ledger.put_source(source)
+                    if previous is None:
+                        self.ledger.put_source(source)
+                    else:
+                        self.ledger.abandon_source(
+                            previous, next_write=source, now=source.last_seen,
+                        )
                     source_started = True
                     try:
                         units = _add_sync(
@@ -472,34 +506,16 @@ class ScanSyncMixin:
                     continue
                 if not units:
                     raise RuntimeError("no added unit")
-                refs = [unit.id for unit in units]
-                needs_cleanup = False
-                for old_key, unit_ids in old_sources:
-                    for unit_id in unit_ids:
-                        if unit_id in refs:
-                            continue
-                        self.ledger.release_refs(old_key, [unit_id])
-                        if missing_outputs:
-                            continue
-                        needs_cleanup = True
-                        self.ledger.put_pending(
-                            PendingCleanup(
-                                unit_id, grant.target_space, old_key,
-                                "replaced old output", op_id, _now(),
-                            )
-                        )
-                self.ledger.upsert(install_id, key, refs, digest, _now())
-                self._record_outputs(
-                    install_id, grant, op_id, digest, units, refs, key
-                )
-                self.ledger.put_source(
-                    SourceRow(
-                        install_id, root, item_text, grant.target_space, digest,
-                        op_id, "replace" if old_refs else "new", old_refs, refs,
-                        [], grant.grant_id, grant.version,
-                        "cleanup_pending" if needs_cleanup else "ok", _now(),
-                    )
-                )
+                outputs = []
+                for unit in units:
+                    metadata = getattr(unit, "system_metadata", {}) or {}
+                    created = metadata.get("sync_created_by") == op_id
+                    content = str(getattr(unit, "content", ""))
+                    outputs.append(OutputRow(
+                        unit.id, grant.target_space, "sync" if created else "external",
+                        op_id if created else "", _digest(content) if content else "",
+                    ))
+                _commit_outputs(self, source, outputs, old_key=key, missing_outputs=missing_outputs)
                 if group is not None:
                     group["ok"].add(key)
                 report.updated += int(row_changed)
@@ -517,56 +533,21 @@ class ScanSyncMixin:
                     report.failed.append((key, "SyncAuthorizationChanging"))
                     report.truncated.append("sync authorization is changing")
                     return report
-                pending_source = SourceRow(
-                    install_id, root, item_text, grant.target_space, digest,
-                    op_id, "replace" if old_refs else "new", old_refs, [],
-                    [], grant.grant_id, grant.version, "writing", _now(),
-                )
-                self.ledger.put_source(pending_source)
-                verdict = _recover_source(self, pending_source, security)
+                verdict = _recover_source(self, source, security)
                 if verdict.kind == "receipt" and not verdict.refs and _record_empty_extraction(
-                    self, pending_source,
+                    self, source,
                 ):
                     continue
                 if verdict.kind == "receipt":
-                    _register_receipt_refs(
-                        self,
-                        pending_source,
-                        list(verdict.refs),
-                        verdict.created,
-                        security=security,
-                    )
-                    pending_source.refs = list(verdict.refs)
-                    new_refs = set(pending_source.refs)
-                    released: list[tuple[str, str]] = []
-                    for old_key, unit_ids in old_sources:
-                        for unit_id in unit_ids:
-                            if old_key == key and unit_id in new_refs:
-                                continue
-                            released.append((old_key, unit_id))
-                    pending_source.pending_refs = [unit_id for _, unit_id in released]
-                    pending_source.state = "cleanup_pending" if released else "ok"
-                    old_key = old_sources[0][0] if len(old_sources) == 1 else key
-                    self.ledger.record_recovered(
-                        pending_source,
-                        list(verdict.refs),
-                        digest,
-                        _now(),
-                        old_key=old_key,
-                        pending_reason="recovered replace old output",
-                        pending_op=op_id,
+                    _commit_outputs(
+                        self, source, _receipt_rows(self, source, verdict), old_key=key,
                     )
                     if group is not None:
                         group["ok"].add(key)
                     report.updated += int(row_changed)
                     report.added += int(not row_changed)
-                elif verdict.kind == "resend":
-                    pending_source.state = "retryable"
-                    self.ledger.put_source(pending_source)
-                    report.failed.append((key, type(exc).__name__))
                 else:
-                    pending_source.state = "unconfirmed"
-                    self.ledger.put_source(pending_source)
+                    self.ledger.update_source_state(source, "unconfirmed")
                     report.unconfirmed += 1
                     report.unconfirmed_writes.append((key, type(exc).__name__))
         if progress_callback is not None:
@@ -747,29 +728,6 @@ class ScanSyncMixin:
         return report
 
 
-    def _record_outputs(
-        self, install_id, grant, op_id, digest, units, refs, source_key=""
-    ):
-        del install_id, digest, refs
-        for unit in units:
-            if self.ledger.get_output(unit.id) is None:
-                metadata = getattr(unit, "system_metadata", {}) or {}
-                origin = (
-                    "sync" if metadata.get("sync_created_by") == op_id else "external"
-                )
-                content = str(getattr(unit, "content", ""))
-                self.ledger.put_output(
-                    OutputRow(
-                        unit_id=unit.id,
-                        target_space=grant.target_space,
-                        origin=origin,
-                        created_by_op=op_id if origin == "sync" else "",
-                        initial_digest=_digest(content) if content else "",
-                        refcount=0,
-                    )
-                )
-            self.ledger.add_refs(source_key, [unit.id])
-
 
 class SyncEngine(ScanSyncMixin):
     def __init__(
@@ -785,6 +743,7 @@ class SyncEngine(ScanSyncMixin):
         check_target_outputs: bool = False,
         isolate_unconfirmed: bool = False,
         retry_writes: dict[str, str] | None = None,
+        reimport_targets: dict[str, tuple[str, str]] | None = None,
         reextract: Literal["without_output", "with_output"] | None = None,
     ) -> None:
         self._api = api
@@ -797,6 +756,7 @@ class SyncEngine(ScanSyncMixin):
         self._check_target_outputs = check_target_outputs
         self._isolate_unconfirmed = isolate_unconfirmed
         self._retry_writes = retry_writes
+        self._reimport_targets = reimport_targets
         self._reextract = reextract
 
     def target_scope(self, org: str, space: str) -> Scope:
@@ -823,6 +783,11 @@ class SyncEngine(ScanSyncMixin):
     def api(self):
         """Read-only kernel API view for module-level recovery helpers."""
         return self._api
+
+    @property
+    def reimport_targets(self) -> Mapping[str, tuple[str, str]] | None:
+        """Original operation and digest for each explicitly confirmed source."""
+        return self._reimport_targets
 
     @property
     def receipt_epoch(self) -> str:
@@ -964,16 +929,27 @@ def _install_actor(install):
 class RecoveryVerdict:
     """Read-only classification of one interrupted sync source."""
 
-    kind: Literal["receipt", "partial_clean", "unconfirmed", "resend"]
+    kind: Literal["receipt", "unconfirmed", "resend"]
     refs: tuple[str, ...] = ()
     created: tuple[bool, ...] = ()
-    partial_units: tuple[str, ...] = ()
+    digests: tuple[str, ...] = ()
 
 
-def _receipt_outputs(receipt) -> list[tuple[str, bool]]:
+def _receipt_outputs(receipt) -> list[tuple[str, bool, str]]:
+    unit_digests: dict[str, str] = {}
+    for unit in getattr(receipt, "units", ()) or ():
+        unit_id = str(getattr(unit, "id", "") or "")
+        content = getattr(unit, "content", None)
+        if unit_id and isinstance(content, str) and content:
+            unit_digests[unit_id] = _digest(content)
     outputs = []
     for item in getattr(receipt, "outputs", ()):
-        outputs.append((str(item["unit_id"]), bool(item.get("created", False))))
+        unit_id = str(item["unit_id"])
+        outputs.append((
+            unit_id,
+            bool(item.get("created", False)),
+            unit_digests.get(unit_id, ""),
+        ))
     return outputs
 
 
@@ -1030,11 +1006,10 @@ def _record_empty_extraction(self, source: SourceRow) -> bool:
     """Record a confirmed empty extraction without releasing prior outputs."""
     if not source.item_id.startswith("session_turn|"):
         return False
-    source.intent = "empty_extract"
-    source.state = "ok"
-    source.refs = list(source.old_refs)
-    source.pending_refs = []
-    source.last_seen = _now()
+    source = replace(
+        source, intent="empty_extract", state="ok", refs=list(source.old_refs),
+        pending_refs=[], last_seen=_now(),
+    )
     self.ledger.record_recovered(
         source, source.refs, source.digest, source.last_seen, release_old=False,
     )
@@ -1045,8 +1020,6 @@ def _recover_source(self, source: SourceRow, security=None) -> RecoveryVerdict:
     if source.state in {"prepared", "retryable"}:
         return RecoveryVerdict("resend")
     if source.needs_confirmation:
-        probe_checked = False
-        # 能力先声明再探测：supports_operation_receipt() 为真时三个回执成员必然可调。
         if source.op_id and self.api.supports_operation_receipt():
             probe = self.api.operation_receipt
             try:
@@ -1062,75 +1035,64 @@ def _recover_source(self, source: SourceRow, security=None) -> RecoveryVerdict:
                     receipt = probe(
                         source.op_id, self.target_scope(org, source.target_space)
                     )
-                probe_checked = True
             except Exception:  # noqa: BLE001 - read-only probe
                 receipt = None
             if receipt is not None:
                 outputs = _receipt_outputs(receipt)
                 return RecoveryVerdict(
                     "receipt",
-                    tuple(unit_id for unit_id, _ in outputs),
-                    tuple(created for _, created in outputs),
+                    tuple(unit_id for unit_id, _, _ in outputs),
+                    tuple(created for _, created, _ in outputs),
+                    tuple(initial_digest for _, _, initial_digest in outputs),
                 )
-        outputs = self.ledger.outputs_by_op(source.op_id)
-        if outputs:
-            refs = tuple(row.unit_id for row in outputs)
-            created = tuple(row.origin == "sync" for row in outputs)
-            if all(created):
-                return RecoveryVerdict("receipt", refs, created)
-            return RecoveryVerdict(
-                "partial_clean", refs=refs, created=created, partial_units=refs
-            )
-        if probe_checked:
-            # 回执因容量上限被淘汰：不能证明未提交，同样按未知处理。
-            try:
-                if self.api.receipt_evicted(source.op_id, security=security):
-                    return RecoveryVerdict("unconfirmed")
-            except Exception:  # noqa: BLE001 - an unreadable eviction mark is unknown
-                return RecoveryVerdict("unconfirmed")
-        # A missing receipt is not proof that the write did not commit: the kernel
-        # may have partially written before raising, and reload/restart clears the
-        # in-process table. Only an explicit ``prepared``/``retryable`` row is safe
-        # to resend.
+        # Output ownership omits reused units and can be only partially recorded
+        # by an older writer. Only a complete kernel receipt proves this write.
         return RecoveryVerdict("unconfirmed")
     if source.state == "ok":
         return RecoveryVerdict("receipt", tuple(source.refs))
     return RecoveryVerdict("unconfirmed")
 
 
-def _register_receipt_refs(
-    self,
-    source: SourceRow,
-    refs: list[str],
-    created: tuple[bool, ...] | None = None,
-    *,
-    security=None,
+def _commit_outputs(
+    self, source: SourceRow, outputs: list[OutputRow], *, old_key: str,
+    missing_outputs: bool = False,
 ) -> None:
-    for index, unit_id in enumerate(refs):
-        is_created = True if created is None else bool(created[index])
-        if self.ledger.get_output(unit_id) is None:
-            content = ""
-            if security is not None:
-                try:
-                    unit = self.api.get(
-                        unit_id,
-                        self.target_scope(security.auth.actor.org, source.target_space),
-                        security=security,
-                    )
-                    content = str(getattr(unit, "content", ""))
-                except Exception:  # noqa: BLE001 - attribution still comes from receipt
-                    content = ""
-            self.ledger.put_output(
+    refs = [output.unit_id for output in outputs]
+    new_refs = set(refs)
+    released = [] if missing_outputs else [
+        uid for uid in source.old_refs if old_key != _source_key(source) or uid not in new_refs
+    ]
+    completed = replace(
+        source, refs=refs, pending_refs=released, state="cleanup_pending" if released else "ok",
+        last_seen=_now(),
+    )
+    self.ledger.record_recovered(
+        completed, refs, source.digest, completed.last_seen, old_key=old_key, outputs=outputs,
+        pending_reason="replaced old output" if released else "", pending_op=source.op_id,
+    )
+
+
+def _receipt_rows(self, source: SourceRow, verdict: RecoveryVerdict) -> list[OutputRow]:
+    digests = verdict.digests or ("",) * len(verdict.refs)
+    outputs = []
+    for unit_id, is_created, initial_digest in zip(
+        verdict.refs, verdict.created, digests, strict=True,
+    ):
+        existing = self.ledger.get_output(unit_id)
+        if existing is not None:
+            outputs.append(existing)
+        else:
+            outputs.append(
                 OutputRow(
                     unit_id=unit_id,
                     target_space=source.target_space,
                     origin="sync" if is_created else "external",
                     created_by_op=source.op_id if is_created else "",
-                    initial_digest=_digest(content) if content else "",
+                    initial_digest=initial_digest,
                     refcount=0,
                 )
             )
-        # References are applied atomically by ``record_recovered``.
+    return outputs
 
 
 def _get_output(api, unit_id: str, scope: Scope, security):
@@ -1247,6 +1209,11 @@ def _recover_space(
                 if install_id is not None and source.install_id != install_id:
                     other_install = True
                     continue
+                if self.reimport_targets is not None and (
+                    self.reimport_targets.get(_source_key(source)) != (op_id, source.digest)
+                ):
+                    other_blocked = True
+                    continue
                 # cleanup_pending is already a conclusive state. Replaying the
                 # receipt here would add a new ref and release the old one again.
                 if source.state in {"cleanup_pending", "ok"}:
@@ -1258,42 +1225,11 @@ def _recover_space(
                     report.recovered.append(op_id)
                     continue
                 if verdict.kind == "receipt":
-                    _register_receipt_refs(
-                        self, source, list(verdict.refs), verdict.created, security=security
-                    )
-                    source.refs = list(verdict.refs)
-                    old_key = _old_refs_key(self, source)
-                    released: list[str] = []
-                    if source.intent == "replace" and source.old_refs:
-                        new_refs = set(source.refs)
-                        released = [
-                            unit_id
-                            for unit_id in source.old_refs
-                            if old_key != _source_key(source) or unit_id not in new_refs
-                        ]
-                        source.pending_refs = list(released)
-                        source.state = "cleanup_pending" if released else "ok"
-                    else:
-                        source.pending_refs = []
-                        source.state = "ok"
-                    self.ledger.record_recovered(
-                        source,
-                        list(verdict.refs),
-                        source.digest,
-                        _now(),
-                        old_key=old_key,
-                        pending_reason="recovered replace old output",
-                        pending_op=op_id,
+                    _commit_outputs(
+                        self, source, _receipt_rows(self, source, verdict),
+                        old_key=_old_refs_key(self, source),
                     )
                     report.recovered.append(op_id)
-                elif verdict.kind == "partial_clean":
-                    source.pending_refs = list(verdict.partial_units)
-                    source.state = "cleanup_pending"
-                    self.ledger.put_source(source)
-                    report.partial.append(op_id)
-                elif verdict.kind == "resend":
-                    source.state = "retryable"
-                    self.ledger.put_source(source)
                 else:
                     unresolved = True
                     report.unconfirmed.append(op_id)
@@ -1301,7 +1237,8 @@ def _recover_space(
                 other_blocked = True
             if unresolved and not continue_on_unconfirmed:
                 break
-        if report.unconfirmed or other_blocked:
+        # For targeted imports, let the verified scan perform cleanup after diff_plan.
+        if report.unconfirmed or other_blocked or self.reimport_targets is not None:
             scoped_pending = []
             for row in self.ledger.pending_for_space(space):
                 if pending_prefix is None or row.source_key.startswith(pending_prefix):
@@ -1366,31 +1303,130 @@ def _recover_space(
     return report
 
 
+def _source_matches_resolve_scope(
+    source: SourceRow, *, space: str | None, install_id: str | None, grant,
+) -> bool:
+    if space is not None and source.target_space != space:
+        return False
+    if install_id is not None and source.install_id != install_id:
+        return False
+    if grant is None:
+        return True
+    kind = source.item_id.partition("|")[0]
+    return (
+        source.target_space == grant.target_space
+        and source.root in grant.roots
+        and kind in grant.types
+    )
+
+
+def _has_output_reason(ledger: SyncLedger, unit_ids, reason: str) -> bool:
+    for uid in unit_ids:
+        output = ledger.get_output(uid)
+        if output is not None and output.retained_reason == reason:
+            return True
+    return False
+
+
+def _check_resolved_source(
+    self, source: SourceRow, op_id: str, action: str, replace_choice: str | None,
+) -> None:
+    if source.state == "cleanup_pending":
+        if action != "adopt":
+            raise ConflictError(f"sync operation {op_id} is already adopted and pending cleanup")
+        if source.intent == "replace" and replace_choice is None:
+            raise ValueError("replace adopt requires replace_choice")
+        if source.intent == "replace" and replace_choice != "cleanup_old":
+            raise ConflictError(f"sync operation {op_id} is already adopted for cleanup")
+        return
+    if source.state == "ok":
+        if action != "adopt":
+            raise ConflictError(f"sync operation {op_id} is already complete")
+        if source.intent == "replace" and replace_choice is None:
+            raise ValueError("replace adopt requires replace_choice")
+        if source.intent == "replace":
+            old_key = _old_refs_key(self, source)
+            new_refs = set(source.refs)
+            replaceable = [
+                uid for uid in source.old_refs
+                if old_key != _source_key(source) or uid not in new_refs
+            ]
+            if replaceable:
+                kept = _has_output_reason(self.ledger, replaceable, "replaced output kept")
+                if replace_choice == "cleanup_old" and kept:
+                    raise ConflictError(f"sync operation {op_id} already kept replaced outputs")
+                if replace_choice == "keep_old" and not kept:
+                    raise ConflictError(
+                        f"sync operation {op_id} already cleaned up replaced outputs"
+                    )
+        return
+    if source.state == "abandoned":
+        if action == "adopt":
+            raise ConflictError(f"sync operation {op_id} was already abandoned")
+        was_discard = bool(source.pending_refs)
+        known_uids = set(source.refs) | {row.unit_id for row in self.ledger.outputs_by_op(op_id)}
+        was_abandon = _has_output_reason(self.ledger, known_uids, "abandoned sync operation")
+        if action == "abandon" and was_discard:
+            raise ConflictError(f"sync operation {op_id} was already discarded")
+        if action == "discard" and was_abandon:
+            raise ConflictError(f"sync operation {op_id} was already abandoned")
+        return
+    raise ConflictError(
+        f"sync operation {op_id} is in state '{source.state}' and cannot be resolved"
+    )
+
+
 def _resolve(
     self,
     security,
     op_id: str,
     action: Literal["adopt", "abandon", "discard"] | None = None,
-    *,
-    replace_choice: Literal["keep_old", "cleanup_old"] | None = None,
-    space: str | None = None,
+    **options,
 ) -> list[str]:
+    unknown_options = set(options) - {"replace_choice", "space", "install_id", "grant"}
+    if unknown_options:
+        raise TypeError(f"unexpected resolve options: {sorted(unknown_options)}")
+    replace_choice = options.get("replace_choice")
+    space = options.get("space")
+    install_id = options.get("install_id")
+    grant = options.get("grant")
     if action is None and op_id in {"adopt", "abandon", "discard"}:
         security, op_id, action = None, str(security), op_id
     if action is None:
         raise ValueError("resolve action is required")
-    sources = self.ledger.sources_by_op(op_id)
-    if not sources:
+    if action not in {"adopt", "abandon", "discard"}:
+        raise ValueError(f"unknown resolve action: {action}")
+    if replace_choice not in {None, "keep_old", "cleanup_old"}:
+        raise ValueError(f"unknown replace_choice: {replace_choice}")
+    matched = [
+        source for source in self.ledger.sources_by_op(op_id)
+        if _source_matches_resolve_scope(source, space=space, install_id=install_id, grant=grant)
+    ]
+    if not matched:
         raise ValueError(f"unknown sync operation: {op_id}")
+    if grant is not None and grant.revoked and action == "adopt":
+        raise ConflictError("sync grant is revoked; only abandon or discard is allowed")
+    for source in matched:
+        if not source.needs_confirmation:
+            _check_resolved_source(self, source, op_id, action, replace_choice)
+        elif action == "adopt" and source.intent == "replace" and replace_choice is None:
+            raise ValueError("replace adopt requires replace_choice")
     changed: list[str] = []
-    for source in sources:
-        if space is not None and source.target_space != space:
+    for source in matched:
+        if not source.needs_confirmation:
             continue
         if action == "adopt":
             verdict = _recover_source(self, source, security)
-            refs = list(verdict.refs) or list(source.pending_refs) or list(source.refs)
-            if source.intent == "replace" and replace_choice is None:
-                raise ValueError("replace adopt requires replace_choice")
+            if verdict.kind == "receipt":
+                refs = list(verdict.refs)
+                outputs = _receipt_rows(self, source, verdict)
+            else:
+                # Manual adoption may use known references without claiming creation.
+                refs = list(dict.fromkeys([
+                    *source.refs, *source.pending_refs,
+                    *(row.unit_id for row in self.ledger.outputs_by_op(op_id)),
+                ]))
+                outputs = []
             if source.intent == "replace" and replace_choice == "keep_old":
                 self.ledger.protect(source.old_refs, "replaced output kept")
             old_key = _old_refs_key(self, source)
@@ -1402,10 +1438,6 @@ def _resolve(
                     for unit_id in source.old_refs
                     if old_key != _source_key(source) or unit_id not in new_refs
                 ]
-            if refs:
-                _register_receipt_refs(
-                    self, source, refs, verdict.created, security=security
-                )
             source.refs = refs
             source.pending_refs = list(released)
             source.state = "cleanup_pending" if released else "ok"
@@ -1415,37 +1447,12 @@ def _resolve(
                 source.digest,
                 _now(),
                 old_key=old_key,
-                release_old=replace_choice != "keep_old",
+                release_old=replace_choice != "keep_old", outputs=outputs,
                 pending_reason="replaced old output",
                 pending_op=op_id,
             )
             changed.append(source.item_id)
-        elif action == "abandon":
-            self.ledger.protect(
-                list(dict.fromkeys([*source.refs, *source.pending_refs])),
-                "abandoned sync operation",
-            )
-            self.ledger.release_refs(_source_key(source), source.refs)
-            source.pending_refs = []
-            source.state = "abandoned"
-            self.ledger.put_source(source)
-            changed.append(source.item_id)
-        elif action == "discard":
-            key = _source_key(source)
-            discarded = list(dict.fromkeys([*source.refs, *source.pending_refs]))
-            self.ledger.release_refs(key, discarded)
-            for unit_id in discarded:
-                self.ledger.put_pending(
-                    PendingCleanup(
-                        unit_id, source.target_space, key, "discard",
-                        op_id, _now(),
-                    )
-                )
-            source.pending_refs = list(dict.fromkeys([*source.refs, *source.pending_refs]))
-            source.refs = []
-            source.state = "abandoned"
-            self.ledger.put_source(source)
-            changed.append(source.item_id)
         else:
-            raise ValueError(f"unknown resolve action: {action}")
+            self.ledger.abandon_source(source, discard=action == "discard", now=_now())
+            changed.append(source.item_id)
     return changed

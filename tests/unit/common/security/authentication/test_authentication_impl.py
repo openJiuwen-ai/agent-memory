@@ -257,6 +257,7 @@ def test_api_key_store_is_revoked_drives_revocation(key_store) -> None:
     assert key_store.is_revoked(ctx.credential_id) is True
 
 
+@pytest.mark.usefixtures("alice_key")
 def test_trusted_credential_id_changes_with_gateway_key(key_store) -> None:
     """网关凭据轮换后，同主体得到不同 credential_id（P2-1）。
 
