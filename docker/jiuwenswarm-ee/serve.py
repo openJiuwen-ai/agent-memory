@@ -204,7 +204,25 @@ class EnterpriseHttpServer(HttpServer):
             raise PermissionDeniedError("Membership requests cannot bind document coordinates")
         coordinates = normalize_collective_coordinates(coordinates)
         _check_coordinates(security.auth.actor, coordinates)
-        return super().bind_request_collective(security, credentials, coordinates, verb, payload)
+        bound = super().bind_request_collective(security, credentials, coordinates, verb, payload)
+        if verb != "add" or set(coordinates) != {"project", "team"}:
+            return bound
+        metadata = payload.get("system_metadata") if isinstance(payload, dict) else None
+        if not isinstance(metadata, dict) or metadata.get("record_kind") != "personal_daily":
+            return bound
+        # Only this gateway knows how it namespaces collective dimensions. The ordinary
+        # project is derived from the verified binding, never from tool arguments.
+        prefix = quote(bound.auth.actor.user, safe="") + ":"
+        project = coordinates["project"].removeprefix(prefix)
+        if (
+            project in {".", ".."} or project.strip() != project
+            or any(c in project for c in "/\\\0")
+        ):
+            raise PermissionDeniedError("Invalid project binding")
+        return new_request_context(
+            bound.auth, surface=bound.surface, peer=bound.peer, request_id=bound.request_id,
+            attributes={**bound.attributes, "collective.ordinary_project": project},
+        )
 
     def _check_write(self, verb, args):
         if verb == "add" and "sources" in (args.get("system_metadata") or {}):

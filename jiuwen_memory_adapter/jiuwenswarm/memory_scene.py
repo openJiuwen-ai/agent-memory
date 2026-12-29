@@ -32,6 +32,8 @@ class MemorySceneContext:
     sidebar: str = ""
     member: str = ""
     collective: Mapping[str, str] | None = None
+    ordinary_project: str = ""
+    personal_daily_source: Callable[[], str] | None = None
 
 
 class MemoryScene(Protocol):

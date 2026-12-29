@@ -56,6 +56,8 @@
 - 经验检索不按 experience_capabilities 或 tier 排除条件动作；该清单只用于非空时的技能同步筛选。空间授权及经验类型、类别过滤保持生效。
 
 - Team 显式工具支持 kind=daily，提交 infer=False、record_kind=daily 的单源项目日记；auto 和自动回写保留抽取。工具回执包含 written 和 status，零新增为 no_new_memory，不能向用户宣称新增成功；客户端计数来自完整返回数组，不能用首条 ID 估算。
+- 企业版 Work 主成员的普通项目加上 URL 编码的用户前缀后须与群体项目一致，团队也须属于该用户。工具注册时检查宿主配置和原文回调，初始化后还要求空 session。配置不匹配时关闭个人日程写入和普通项目补查，保留原有群体查询。未配置这项能力的 Team 仍按原项目补查普通事实。
+- 主 Agent 依据完整消息判断本人日程、保存意图、取消及撤回，含糊时先确认。适配器只忽略首尾空白，要求 kind=personal_daily 的内容与宿主完整原文一致，拒绝省略保存指令、截句或改写。按宿主原文提交单条 user 来源，项目、来源角色和个人标记都不接受模型指定。预取和主动检索只补查普通项目的长期事实及标记过的个人日程。
 - Work 和 Code 的显式事实写入与普通对话自动回写均使用 `source_app="jiuwenswarm"`，`agent_label` 取自当前作用域的 `agent`。
 - Team 自动回写和主动提炼通过 add 的 `system_metadata["sources"]` 提交材料。用户原文、派单和交付均由宿主标记来源。
 - 普通 Work/Coding/Team 后台 `sync_turn` 捕获写入异常、记录警告并返回，不自动重试；面向 LLM 的显式读写工具统一返回 `{"success": true, ...}`（含 0 抽取/去重或 0 命中检索）或 `{"success": false, "error": "<安全原因>"}`，不再暴露 `stored`/`item_id`；HTTP/SDK 检索失败抛出异常，显式工具返回失败；普通 SDK 未开启文档模式时跳过群体项目补查；预取按来源独立降级；视频和 continuity 工具的调用错误带 `success: false`，作业状态、接续回执与未注册内部工具保留原格式；任务取消继续向上传播。

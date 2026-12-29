@@ -131,15 +131,25 @@ class CollectiveOpsMixin:
         if options.keys() - {"infer", "shareable", "pipeline", "source_app", "record_kind"}:
             raise ValidationError("unsupported collective add system metadata")
         record_kind = options.pop("record_kind", None)
-        if record_kind is not None and record_kind != "daily":
-            raise ValidationError("collective record_kind must be daily")
+        if record_kind not in (None, "daily", "personal_daily"):
+            raise ValidationError("collective record_kind must be daily or personal_daily")
+        personal = record_kind == "personal_daily"
+        if personal:
+            ordinary_project = security.attributes.get("collective.ordinary_project")
+            if not ordinary_project or not bound.get("team") or scope.agent != "main_agent":
+                raise PermissionDeniedError("Personal schedules require the owner's Work binding")
+            # _require_collective_subject already checked the direct actor against the scope.
+            if not security.auth.actor.user or security.auth.delegation_id:
+                raise PermissionDeniedError("Personal schedules require a direct user")
+            if "shareable" in options:
+                raise ValidationError("Personal schedules do not accept sharing options")
         source_app = options.get("source_app", "")
         if not isinstance(source_app, str):
             raise ValidationError("source_app must be a string")
         if options.get("pipeline", "collective_turn") != "collective_turn":
             raise ValidationError("collective add requires the collective_turn pipeline")
         infer = str(options.get("infer", True)).lower()
-        if record_kind == "daily" and infer != "false":
+        if record_kind and infer != "false":
             raise ValidationError("explicit daily records require infer=False")
         if record_kind is None and infer != "true":
             raise ValidationError("collective add requires infer=True")
@@ -153,8 +163,10 @@ class CollectiveOpsMixin:
             and isinstance(sources[0], Mapping)
             and "selection" not in sources[0]
         )
-        if record_kind == "daily" and not daily_plain_source:
+        if record_kind and not daily_plain_source:
             raise ValidationError("explicit daily records require one plain source")
+        if personal and sources[0].get("role") != "user":
+            raise ValidationError("Personal schedules require a user source")
         source_time = occurred_at if isinstance(occurred_at, datetime) else None
         if isinstance(source_time, datetime) and source_time.utcoffset() is None:
             source_time = source_time.replace(tzinfo=UTC)
@@ -211,7 +223,7 @@ class CollectiveOpsMixin:
         current = set(dimensions_of(scope, coordinates))
         active = current.intersection(members.active_dimensions(scope))
         destinations = {dimension.kind: dimension.id for dimension in active}
-        if record_kind == "daily" and (
+        if record_kind and (
             "project" not in destinations
             or not set(dimensions_of(scope, bound)).issubset(members.active_dimensions(scope))
         ):
@@ -232,7 +244,7 @@ class CollectiveOpsMixin:
                 security.request_id, len(segments), len(destinations),
             )
             return []
-        if record_kind == "daily":
+        if record_kind:
             # Keep relative wording anchored without inventing an event date or completion.
             # Prefer the source's own calendar day; without an occurred_at, use the
             # deployment's local day so the anchor matches the daily file's date suffix.
@@ -241,8 +253,11 @@ class CollectiveOpsMixin:
                 if source_time is not None
                 else datetime.now(UTC).astimezone().date().isoformat()
             )
+            # Edits and shadow reconciliation identify a block by its body, not its
+            # heading. Keep a same-day ordinary diary distinct. This label grants no access.
+            prefix = f"[{anchor}] [个人日程]" if personal else f"[{anchor}]"
             candidates = [MemoryUnit(
-                segments=[Segment(content=f"[{anchor}] {unit.content}")],
+                segments=[Segment(content=f"{prefix} {unit.content}")],
                 system_metadata={
                     "collective_destination": "project", "memory_class": "daily_memory",
                 },
@@ -287,7 +302,15 @@ class CollectiveOpsMixin:
                 if not set(dimensions_of(scope, bound)).issubset(members.active_dimensions(scope)):
                     skipped_member += 1
                     continue
-                metadata.update(memory_class="daily_memory", shareable=False)
+                if personal:
+                    # Retain the authenticated owner Scope and the date anchor, but no
+                    # team destination, parent keys or collective visibility flags.
+                    metadata = {
+                        "project": ordinary_project, "memory_class": "daily_memory",
+                        "personal_daily": "true", "source_app": source_app.strip(),
+                    }
+                else:
+                    metadata.update(memory_class="daily_memory", shareable=False)
             for field in ("team_label", MD_TITLE_KEY):
                 if candidate.system_metadata.get(field):
                     metadata[field] = candidate.system_metadata[field]
