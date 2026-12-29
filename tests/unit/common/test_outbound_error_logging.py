@@ -828,3 +828,21 @@ def test_safe_outbound_error_maps_status_and_payload_to_controlled_diagnosis(
 
     assert f"diagnosis={expected}" in text
     assert f"HTTP {status_code}" in text
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message", "expected"),
+    [
+        (502, "invalid input: account balance is low", "upstream_error"),
+        (400, "unauthorized", "invalid_request"),
+    ],
+)
+def test_safe_outbound_error_does_not_classify_echoed_message(
+    status_code: int, message: str, expected: str
+) -> None:
+    error = _http_status_error(status_code, {"error": {"message": message}})
+
+    text = safe_outbound_error(error, request_texts=(message,))
+
+    assert f"diagnosis={expected}" in text
+    assert message not in text
