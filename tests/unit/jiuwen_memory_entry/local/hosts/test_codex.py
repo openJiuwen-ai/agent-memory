@@ -380,8 +380,6 @@ def test_hook_writer_verify_reports_false_on_a_broken_file(tmp_path, monkeypatch
 def test_hook_writer_verify_accepts_missing_file_only_when_hooks_are_off(
     tmp_path, monkeypatch
 ):
-    from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter
-
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
     off = replace(INSTALL, hooks_enabled=False)
     assert CodexHookWriter.verify(off) is True

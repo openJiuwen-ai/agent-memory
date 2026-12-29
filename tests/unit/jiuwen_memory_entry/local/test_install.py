@@ -2919,12 +2919,11 @@ def test_cli_reconnect_recovers_dead_legacy_default_home_registration(
     assert launch["env"]["JIUWEN_MEMORY_INSTALL"] == stored.install_id
     assert launch["env"]["JIUWEN_MEMORY_HOME"] == str(home.root.resolve())
     hooks = json.loads((host_home / "hooks.json").read_text(encoding="utf-8"))["hooks"]
-    commands = [
-        item["command"]
-        for bucket in hooks.values()
-        for group in bucket
-        for item in group["hooks"]
-    ]
+    commands = []
+    for bucket in hooks.values():
+        for group in bucket:
+            for item in group["hooks"]:
+                commands.append(item["command"])
     assert all(old_id not in command for command in commands)
     assert all(
         any(
