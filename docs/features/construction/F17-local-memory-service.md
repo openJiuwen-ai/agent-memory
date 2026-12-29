@@ -8,7 +8,7 @@
 | 状态 | 实现中（本机服务、hook 核心、MCP/Skill/Codex/JiuwenSwarm/DSH 接入已落地）；D14（MCP 默认 / hook 可选，新增 Hermes、WorkBuddy）已完成仓库内可验证实现；D15（宿主记忆同步）尚有回执持久化未完成；授权版本逐次核对已落地，详见「实现状态」；D16（授权后扫描本机 Agent 并自动接入）已完成仓库内可验证实现，Windows 两款桌面版本的首次识别已通过实际运行时验证。其他版本和“接管自带记忆”配置项的验收范围见「验证」 |
 | 影响范围 | `jiuwen_memory_entry/`（新增本机服务入口、宿主 hook 端点，抽取 Portal 的启动锁与私有目录工具）、`jiuwen_memory_entry/cli/`（`service` / `connect` / `hook` / `task` 子命令）、`jiuwen_memory_adapter/jiuwenswarm/`（Provider 本机连接模式）、`jiuwen_memory_adapter/continuity/`（MCP 桥与共享 Skill 资产）、`jiuwen_memory_adapter/codex/`、新增 DeepSeek Harness 插件目录、`jiuwen_memory/common/security/authentication/`（本机令牌认证器）、`jiuwen_memory/api/memory_api_impl/continuity_ops.py`（连接自绑定授权）、`jiuwen_memory/storage/watchdog_impl/`（启动对账）、`jiuwen_memory_entry/local/hosts/`（MCP、Skill 与 hook 分层写入）、`jiuwen_memory_entry/local/maintenance.py`（一次性本地空间维护授权）、`jiuwen_memory_entry/local/sync/`（宿主记忆同步，D15）、`jiuwen_memory_entry/local/scan.py` 与宿主注册表 `probe`（本机 Agent 扫描与自动接入，D16）、`pyproject.toml`（打包与 `local` 依赖组）；`docs/specs/S11-cross-agent-continuity.md`、`docs/specs/S10-security.md`、`docs/specs/S02-memory-api.md` 与 `docs/specs/S06-storage.md`（D15 所需的原子条件删除与创建时归属字段）、安全能力 F04、角色记忆 F11 |
 | 测试基线 | 原设计归档时 `pytest -m unit` 通过；本机服务集成测试 `tests/integration/jiuwen_memory_entry/local`（含真实旧服务数据迁移/恢复、同步端点、冻结计划、增量与镜像删除、Hermes/WorkBuddy 临时目录双次同步与跨主体召回）；DSH 插件 `node --test` 原有 9 项，增加禁止自行启动服务的用例后共 10 项。完整真机矩阵见「验证」 |
-| Refs | #502（DSH/WorkBuddy 重连清理） |
+| Refs | #502（DSH/WorkBuddy 重连清理），#540（WorkBuddy 清理容忍宿主默认字段） |
 
 ## 背景
 
@@ -19,9 +19,13 @@
 即使重新扫描和重试也无法恢复。旧解释器还可能来自已经替换的桌面包或临时虚拟环境。
 
 恢复仅覆盖相同 Local 服务目录、旧安装目录确实不存在且启动形态完全为标准本地桥接的配置。
-不以服务名相同作为覆盖依据；其他服务目录、HTTP 连接、仍存在的安装目录和带自定义字段的
-配置继续报冲突。新配置仍先通过正常 MCP 握手，再写入并核对宿主文件。每层合并保留既有快照事务，
-回滚继续按实际写入内容精确判断归属。
+宿主自动补写的等价默认字段（`enabled: true`、`disabled: false`、`transport: "stdio"`）不视为
+自定义修改，陈旧条目识别、旧版迁移引导与 WorkBuddy 接入预检归属比较采用同一口径，替换令牌
+与写入前复核仍精确校验原始配置。不以服务名相同作为覆盖依据；
+其他服务目录、HTTP 连接、仍存在的安装目录和其余自定义字段的配置继续报冲突。新配置仍先通过
+正常 MCP 握手，再写入并核对宿主文件。每层合并保留既有快照事务；仅 WorkBuddy 的归属比较
+（合并、接入预检与回滚）忽略宿主补写的等价默认字段，其余修改保留并上报；Hermes、Codex 回滚与有快照的 DSH
+仍精确比较快照，不放宽删除条件。
 
 MCP 层将旧安装 ID 存为恢复元数据，供后续重试继承。Codex 开启 hook 时只移除与该 ID 对应的
 标准回调，避免新安装接入后仍执行旧令牌的命令；用户自定义回调继续保留。
@@ -60,7 +64,9 @@ profile。回滚仅卸载本次新增的插件，卸载失败的 profile 由当�
 本机 Portal 对唯一的待清理安装显示 CLI 重试命令，保留冲突卡片的操作限制。
 WorkBuddy 的服务名按安装 ID 哈希隔离，同哈希冲突仍保留归属校验；重连写入时同步清理同一配置文件中
 服务名与完整安装 ID 哈希一致、指向当前 Local 服务目录且旧安装目录已不存在的标准旧条目，
-并移交 Skill 清单归属，其余服务目录、仍存在的旧安装或自定义条目保持原状。
+并移交 Skill 清单归属，其余服务目录、仍存在的旧安装或自定义条目保持原状。接入预检与回滚时宿主自动补写的
+等价默认字段不视为用户修改；受管条目已从有效配置中删除时，该条视为已清理，不改写文件，
+避免 WorkBuddy 保存配置后仍保留待清理状态并阻止重新接入。
 
 Swarm Worker 改用专属托管 Home 后，旧默认 Local home 留下的 Agent 侧注册可能指向已不存在于
 新旧目录的安装。重连时仅对指向平台旧默认 Local home（Windows `%LOCALAPPDATA%\jiuwen-memory`，
@@ -79,8 +85,11 @@ Swarm Worker 改用专属托管 Home 后，旧默认 Local home 留下的 Agent 
 解释器未指定时还会使用裸 `python`。因此上述自动恢复不能代表所有旧版重装都可直接重连。
 这些配置未记录原服务目录，缺少旧安装目录只说明当前服务内没有该 ID，不能证明它不属于另一服务。
 
-`owned_mcp_server()` 与 `stale_mcp_install_id()` 的适用身份不同：前者仅认可当前安装 ID 的精确
-配置或其旧版形态；后者要将另一旧安装 ID 替换为当前 ID，须额外确认原服务目录及绝对启动路径。
+`stale_mcp_install_id()` 与 `legacy_mcp_without_home()` 忽略宿主补写的等价默认字段；
+`owned_mcp_server()` 仅对显式启用该规则的 WorkBuddy 调用忽略默认字段，其余调用保持精确比较，
+并仅认可当前安装 ID 的配置或其旧版形态；
+`stale_mcp_install_id()` 要将另一旧安装 ID 替换为当前 ID，须额外确认原服务目录及绝对启动路径；
+`legacy_mcp_without_home()` 仅用于迁移引导，不会据此认领配置。
 因此，不带 `JIUWEN_MEMORY_HOME` 或使用裸解释器命令的旧版条目不在自动恢复范围内；
 当前安装的旧形态兼容不构成对其他安装的归属证据。两处 docstring 已明确这一边界。
 

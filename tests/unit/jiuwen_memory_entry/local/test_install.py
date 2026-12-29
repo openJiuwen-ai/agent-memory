@@ -1808,6 +1808,40 @@ def test_workbuddy_confirmed_replacement_keeps_dead_registration_out_of_plan(
     assert launch["env"]["JIUWEN_MEMORY_INSTALL"] == result.install_id
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "replacement_expected"),
+    [
+        ("enabled", True, False),
+        ("disabled", False, False),
+        ("transport", "stdio", False),
+        ("enabled", False, True),
+    ],
+)
+def test_workbuddy_replacement_check_ignores_host_defaults(
+    home, tmp_path, monkeypatch, field, value, replacement_expected
+):
+    root = tmp_path / "workbuddy"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(root))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(tmp_path / "codebuddy"))
+
+    first = connect(home, "workbuddy", edition="community", confirm=lambda _: True)
+    assert first.state == "complete", first.message
+    config = root / "mcp.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    (entry,) = data["mcpServers"].values()
+    entry[field] = value
+    config.write_text(json.dumps(data), encoding="utf-8")
+    stored = install_module._load_install(home, first.install_id)
+    instance = install_module.install_instance_ref(stored)
+
+    checked = install_module.replacement_check(home, "workbuddy", instance)
+
+    assert (checked is not None) is replacement_expected
+    if checked is not None:
+        assert not checked.known_residual
+
+
 def test_connected_dsh_reconnect_reports_modified_mcp_without_rewriting(
     home, tmp_path, monkeypatch
 ):
