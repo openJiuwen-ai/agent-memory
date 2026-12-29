@@ -1036,7 +1036,10 @@ jiuwen-memory scan revoke
 - 确认接入后，WorkBuddy 只写所选 edition 用户目录中的 `mcp.json` 和 Skill；DSH 写对应 profile 的 `cordis.patch.yml`，用 `insert` 新增一条由 DSH 内置 MCP 客户端加载的记忆连接，并写共享 Skill。首次创建 desktop 后，断开时只在该目录仍为空时清理它；宿主已生成其他文件则保留。`web` 在首次使用 Web UI 后可由下一次扫描单独发现。
 - **WorkBuddy 项目日志并入对应 edition 的用户级安装**：项目里的 `.workbuddy/memory/` 加入社区版来源根，`.codebuddy/memory/` 加入企业版来源根。不为每个项目新建项目作用域安装，也不往项目里写 `.workbuddy/memory`。
 
-- Portal 扫描完成后，已有安装若不在本次发现快照中，卡片降为 `unverified`；进程重启后持久化快照仅作历史展示，在本进程完成扫描或验证前保持待验证。Codex、Hermes 配置目录不能单独证明程序仍安装。命令行探测从当前 PATH、标准用户脚本目录、Windows 用户及系统持久化 `Path`、Windows npm 目录或 Hermes 自身的 `bin` 中发现匹配命令（支持 `hermes`、`hermes-agent`）。Codex 未找到命令时，Windows 核对当前用户注册的 `OpenAI.Codex_2p2nqsd0c76g0` 包和包内程序，macOS 核对系统或用户 Applications 目录下 `Codex.app` 的 `com.openai.codex` 标识及可执行文件。桌面版与 CLI 共用同一个实例。探测每次都重新解析，WorkSwarm 启动后安装客户端不需要重启它。DSH 桌面版在 Windows 上须由安装登记解析到桌面程序才为 `found`，仅有 CLI 不能证明桌面版仍安装；macOS/Linux 没有此安装登记接口，已有 desktop profile 保持按配置痕迹判定 `found`，因此这些平台暂不据此确认桌面版卸载。DSH Web 已有有效 profile 时，CLI 或 Windows 注册的 DSH 安装均可作为安装证据；基础 MCP 直接写 profile，不依赖 hook CLI。只有 CLI 而 Web profile 尚未初始化时保留 Web 实例并标为 `client_not_initialized`。WorkBuddy 社区版和 CodeBuddy 企业版在 Windows 上须有有效安装登记，并用 `dataFolderName` 清单确认版别。未满足对应平台安装证据要求的残留配置标为 `suspected`，不能接入；Portal 保留这些带识别证据的未就绪实例、实例键和原因，显示为无接入目标的 `not_ready`，不让历史断开记录重新给出无效的“重新接入”。
+- Portal 扫描完成后，已有安装若不在本次发现快照中，卡片降为 `unverified`；进程重启后持久化快照仅作历史展示，在本进程完成扫描或验证前保持待验证。Codex、Hermes 配置目录不能单独证明程序仍安装。命令行探测从当前 PATH、标准用户脚本目录、Windows 用户及系统持久化 `Path`、Windows npm 目录或 Hermes 自身的 `bin` 中发现匹配命令（支持 `hermes`、`hermes-agent`）。Codex 未找到命令时，Windows 核对当前用户注册的 `OpenAI.Codex_2p2nqsd0c76g0` 包和包内程序；桌面版与 CLI 共用同一个实例。探测每次都重新解析，WorkSwarm 启动后安装客户端不需要重启它。DSH 桌面版在 Windows 上须由安装登记解析到桌面程序才为 `found`，仅有 CLI 不能证明桌面版仍安装；macOS/Linux 没有此安装登记接口，已有 desktop profile 保持按配置痕迹判定 `found`，因此这些平台暂不据此确认桌面版卸载。DSH Web 已有有效 profile 时，CLI 或 Windows 注册的 DSH 安装均可作为安装证据；基础 MCP 直接写 profile，不依赖 hook CLI。只有 CLI 而 Web profile 尚未初始化时保留 Web 实例并标为 `client_not_initialized`。WorkBuddy 社区版和 CodeBuddy 企业版在 Windows 上须有有效安装登记，并用 `dataFolderName` 清单确认版别。未满足对应平台安装证据要求的残留配置标为 `suspected`，不能接入；Portal 保留这些带识别证据的未就绪实例、实例键和原因，显示为无接入目标的 `not_ready`，不让历史断开记录重新给出无效的“重新接入”。
+- 安装证据、配置痕迹和启动器路径按三个事实处理。macOS 只在扫描授权后读取 `/Applications` 与 `~/Applications` 顶层应用包的 `Info.plist`，每个文件最多读取 1 MiB，按 Host 适配器声明的发行渠道 bundle ID 集合和包内可执行文件校验安装观察证据；单个超限、畸形或无法解析的应用包只记入跳过项，不中断其他应用的发现。应用包本身、配置目录残留或用户指定路径都不单独获得后台自动接入资格。Codex、Hermes、DSH 只有安装观察证据但没有可用配置时保持 `client_not_initialized`，只有配置或会话痕迹时报告 `installation_unverified`，不再误报 `client_not_installed`。应用包或用户路径带来的候选在前台显式接入后才可使用，后台扫描通过 `auto_connect_eligible=false` 跳过它。启动器公共名称由 `HostSpec.launcher_names` 声明，自动发现、手动校验、安装和 Portal 使用同一声明；Hook writer 的 `available(install=None)` 使用统一契约，并通过 `unavailable_code` 区分启动器缺失与本宿主不支持或未验证 Hook。`launcher_overrides` 必须按规范化实例键保存，写入和扫描消费时都重新校验目标 Host 公共可执行名称、绝对路径与执行权限，路径展开或解析失败按普通校验失败处理；该覆盖只修正启动器，不写入安装证据。DSH 缺少 `dsh` 时基础 MCP 和 Skill 仍可写入，显式要求 Hook 必须在任何 Host 配置写入前返回 `launcher_unavailable`；WorkBuddy Hook 不可验证仍按 Hook 不可用拒绝，不报告启动器缺失。扫描授权文件使用独立 `schema_version`，版本不匹配时不静默重建或丢弃设置，必须由 Operator 明确重新授权；状态和后台扫描明确提示需要重新授权。不兼容版本中已保存的 `host_homes` 仅作为非授权目录提示只读恢复，供启动刷新定位已接入宿主，不据此恢复扫描授权，也不改写旧文件。
+- macOS 应用清单默认启用；测试隔离或运维需要显式关闭时设置 `JIUWEN_MACOS_APP_SCAN=0`，该开关只移除标准 Applications 元数据来源，不影响宿主配置根、现有 PATH 探测或用户显式启动器覆盖。
+- 前台 `scan run --yes` 是显式非交互确认，可让应用包或手动启动器候选进入连接流程，但不覆盖 `auto-connect=false`；后台扫描仍只消费 `auto_connect_eligible=true`。Portal 的 `set_launcher` 先取得既有操作槽位并复核停止状态与 Worker generation，再写入实例覆盖并启动一次扫描；Worker 未被接受时恢复原授权状态。已有安装被本轮未就绪探测结果匹配时，其 `unverified` 或 `failed` 卡片保留同一实例的 `instance_target`，可复用该入口补录启动器；目标只来自当前 Portal 进程完成的扫描或验证，磁盘历史快照只用于展示，不能生成目标或绕过工作进程校验。DSH 的启动器缺失诊断按当前 profile 实际解析出的启动器判断，不读取其他 profile 或全局 PATH 的状态。
 - 用户点击“验证连接”时，宿主探测结果同时刷新当前 Portal 进程的发现快照，成功、握手失败与宿主未发现三个分支均返回快照。重启后直接验证或重新安装后验证，无需再单独扫描；卸载后验证也会将旧的已接入状态降为待验证，提示未发现客户端并保留接入配置。
 
 **5. 插件化**
@@ -1052,7 +1055,7 @@ jiuwen-memory scan revoke
 - 后台自动接入失败（如宿主配置无法写入或解析）只记录原因，下一周期再试；连续失败三次转为"需手动处理"，不再自动重试。需要替换旧配置时，桌面自动接入和后台扫描都先识别为待确认，不按失败累计、不修改宿主文件；Portal 开启自动接入时立即返回替换确认，服务启动或定时扫描后则从最新发现快照生成同一确认。状态查询核对快照时使用扫描授权保存的宿主目录，但不修改 Portal 进程环境；目录失效或目录核验失败的候选只跳过该候选，不影响状态列表和其他候选。用户点击确认前不替换，无人值守执行本身不能确认替换。同一客户端实例被其他接入操作锁定时，本轮跳过且不增加失败计数。
 
 - 自动接入和后台扫描对任何非空替换计划都返回 `needs_confirmation`，包括只有一条完全匹配的 `disconnected` 记录（`known_residual=True`）。`scan include` 只恢复自动接入资格，不授予免确认替换；只有 Portal 单卡 `connect` 或真实可交互的前台 CLI 扫描可使用完全匹配残留的免询问路径，`--yes` 和无 TTY 前台扫描不授予该能力。`needs_confirmation` 不累计 `failures/manual`；CLI 后台扫描等待确认时退出码为 0，前台扫描等待确认表示本次接入未完成，退出码为非零。
-- 状态查询从快照派生确认时与后台执行共用同一判定和确认构造；真实冲突映射为现有 `connect_failed:<host>:<code>` 等 issue，只有目录失效的 `ValidationError` 跳过当前候选。一次状态只返回首个待确认项，确认并接入后下一轮返回下一个；`suspected`、`not_ready` 和未发现实例不参加预检。
+- 状态查询从快照派生确认时与后台执行共用同一判定和确认构造；真实冲突映射为现有 `connect_failed:<host>:<code>` 等 issue，只有目录失效的 `ValidationError` 跳过当前候选。一次状态只返回首个待确认项，确认并接入后下一轮返回下一个；`suspected`、`not_ready` 和未发现实例不参加预检。内部发现快照保存实例的 `auto_connect_eligible`，待替换预检从快照恢复该值并只消费后台候选；缺字段或非布尔值按 `false` 处理，不能因快照恢复增加后台资格。该字段不进入公开卡片响应，也不扩大后台实际执行的最终资格检查。
 
 **7. 与宿主自带记忆并存**
 
@@ -1111,6 +1114,8 @@ D14 随本版交付；D15 先交付不含持久化回执的同步实现，逐次
 WorkBuddy 尚未核实的 hook 与会话格式按 D14 的能力表返回"不支持"，不影响上述两项核心功能在本版交付。
 
 D16 已完成仓库内实现与自动化测试；四家宿主的特征文件、默认路径与接管配置项在选定版本真机实测后再宣称完整交付。
+
+手动启动器覆盖只向 Host 注册表声明的 Codex、DSH、Hermes 开放，自动发现与手动校验共用公共 Host 文件名和原扩展名规则；WorkBuddy 明确拒绝该覆盖而不产生无效配置。Portal 单次扫描可在不授予后台扫描权的情况下保存本实例覆盖并重新扫描；Swarm 恢复只检查原批准实例时仍携带相同的启动器覆盖和 macOS 应用证据，不扩大到其他实例。DSH 只有一个最终 `found` profile 拥有共享会话导入范围，应用包证据与 CLI/注册表证据具有相同资格。
 
 JiuwenSwarm 启用本机模式时使用 Local home 的默认存储路径，在服务运行后完成接入。安装后须能从干净环境运行 CLI、显式启动并发现服务，并使用本机模板中已装配组件的数据去向声明。
 

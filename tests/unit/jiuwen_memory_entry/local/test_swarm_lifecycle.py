@@ -3,6 +3,7 @@
 
 import json
 import os
+import plistlib
 import sys
 import threading
 import time
@@ -560,6 +561,52 @@ def test_restore_home_only_applies_to_current_operation(
     with pytest.raises(ConflictError, match="probe failed"):
         _resume(home, approved, threading.Event())
     assert not configured_host_home(variable)
+
+
+@pytest.mark.parametrize("evidence", ["launcher", "macos_bundle"])
+def test_resume_keeps_foreground_installation_evidence(home, tmp_path, monkeypatch, evidence):
+    record, _ = _install(home)
+    root = Path(record.instance.config_root)
+    (root / "config.toml").touch()
+    if evidence == "launcher":
+        launcher = tmp_path / "bin" / "codex"
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        scan.save_scan_grant(home, scan.ScanGrant(launcher_overrides={
+            scan.instance_key("codex", asdict(record.instance)): str(launcher),
+        }))
+    else:
+        applications = tmp_path / "Applications"
+        bundle = applications / "Codex.app"
+        executable = bundle / "Contents" / "MacOS" / "codex"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"")
+        executable.chmod(0o755)
+        (bundle / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "com.openai.codex",
+            "CFBundleExecutable": "codex",
+        }))
+        monkeypatch.setattr(
+            _swarm_connections,
+            "application_roots",
+            lambda: (applications,),
+        )
+    monkeypatch.setattr(_swarm_connections, "_clients", lambda _home: ())
+    monkeypatch.setattr(_swarm_connections, "live_discovery", lambda _home: None)
+    monkeypatch.setattr(_swarm_connections, "_settings", lambda _home: {
+        "memory_api": {"globals": {"continuity_connectors": {
+            record.connector_id: {
+                "enabled": True,
+                "actor": asdict(record.actor),
+                "source_app": "codex",
+                "projects": [record.project],
+            },
+        }}},
+    })
+
+    with pytest.raises(ConflictError, match="service unavailable"):
+        _resume(home, record, threading.Event())
 
 
 @pytest.mark.parametrize(

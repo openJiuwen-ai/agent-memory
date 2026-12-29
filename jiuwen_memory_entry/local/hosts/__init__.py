@@ -100,6 +100,7 @@ class HostInstall:
     project_root: str = ""
     memory_home: str = ""
     http_url: str = ""
+    launcher_override: str = ""
     previous_install_id: str = ""
     previous_install_ids: tuple[str, ...] = ()
     recoverable_install_ids: tuple[str, ...] = ()
@@ -293,6 +294,12 @@ class HostConfigConflict(ValueError):
     code = "host_config_conflict"
 
 
+class LauncherUnavailableError(RuntimeError):
+    """A host operation needs a local executable that could not be resolved."""
+
+    code = "launcher_unavailable"
+
+
 class LegacyHostConfigConflict(HostConfigConflict):
     """An old bridge lacks the service directory needed to establish ownership."""
 
@@ -473,8 +480,9 @@ class HookWriter(HostWriter, Protocol):
     """Optional automatic-recall layer for a host."""
 
     requires_plugin: bool
+    unavailable_code: str
 
-    def available(self) -> bool:
+    def available(self, install: HostInstall | None = None) -> bool:
         ...
 
     def preflight(self, install: HostInstall) -> list[str]:
