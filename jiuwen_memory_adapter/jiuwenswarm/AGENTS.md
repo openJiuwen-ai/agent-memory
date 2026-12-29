@@ -65,6 +65,7 @@
 - 普通 Work/Coding 按场景策略执行；文档模式且已启用 Dreaming 的 SDK 会话可通过宿主共享 Runtime 登记个人任务。接续预取与回写保持优先，SDK 接续只注册任务/恢复工具，不将文档工具交给接续客户端。
 - 普通进程内 SDK 和 HTTP 的前台预读经本人授权读取 Dreaming 画像，将非空正文作为独立小节追加到原有预读。画像读取失败或不可用时保留原结果。HTTP 画像请求不改变普通记忆读写的熔断状态。USER.md 与相关记忆召回继续沿用各场景策略。
 - Local Provider 的自动轮次走本机 Hook，显式工具走同一服务的 /v1。服务按安装令牌核验项目并执行 Team 权限检查。普通轮次由服务复用 Work/Code/Team 场景策略。Portal 使用短时启动凭据。
+- Local Provider 的 Hook、显式工具和租约共享已验证的安装凭证。按 [S11](../../docs/specs/S11-cross-agent-continuity.md) 处理轮换，认证重试最多一次，不能改换项目或主体，也不能重放执行状态不明的写入。
 - 0.2.2 文档迁移后，文档、Team 成员关系和任务统一使用 Local 安装身份和固定项目空间。Provider 不再切换到旧 HTTP 用户。
 - Local Provider 的 `local_home` 可绑定宿主选择的专属目录；未传时沿用环境中的目录。关闭 Local 客户端时禁止自动重连，并与正在建立的连接串行；Provider 仅释放租约和客户端，独立服务的所有权与退出等待由常驻 Worker 持有。
 - Local 场景的 recall 和 capture 请求级 project 均取安装空间。recall 的 scene.project 沿用 SDK/HTTP 的业务项目解析，Team 优先使用群体项目坐标，缺失时沿用构造项目。capture 只传 scene_route 摘要用于匹配，复用该轮已保存的场景。Team 构造项目回退仅用于普通项目补召，不得补入可信群体坐标。

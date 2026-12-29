@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -3002,7 +3003,8 @@ class _HttpClient(_AgentMemoryClient):
                     raise AgentMemoryClientError(
                         f"{path} rejected: HTTP {resp.status_code}: {resp.text[:300]}"
                     )
-                if track_health:
+                local_auth_failure = resp.status_code == 401 and isinstance(self, _LocalClient)
+                if track_health and not local_auth_failure:
                     self._record_failure()
                 logger.warning(
                     "[AgentMemoryMemoryProvider/http] %s -> HTTP %s", path, resp.status_code,
@@ -3751,8 +3753,6 @@ class _SharedSDKClient(_AgentMemoryClient):
         return handle
 
     async def initialize(self) -> None:
-        import threading
-
         from jiuwen_memory_adapter.jiuwenswarm.sdk_runtime import _SDK_RUNTIME_POOL, principal_key
 
         async with self._lock:
@@ -4642,6 +4642,10 @@ class _LocalClient(_HttpClient):
         self._home = home
         self._closing = False
         self._lease_id = f"{install_id}:{uuid.uuid4().hex}"
+        self._rotation_lock = threading.Lock()
+        self._credential_lock = threading.Lock()
+        self._rotated_from = None
+        self._connected_home = None
         self._service = None
         self._turn_id = ""
         self._active_turns: dict[str, dict[str, float]] = {}
@@ -4670,9 +4674,15 @@ class _LocalClient(_HttpClient):
                 return
             await self._connect_local_locked()
 
+    def _installation_identity(self) -> dict:
+        return {
+            "actor": self._actor, "connector_id": self._connector_id,
+            "project": self._project,
+        }
+
     async def _connect_local_locked(self) -> None:
         from jiuwen_memory_entry.local.client import ServiceClient
-        from jiuwen_memory_entry.local.discovery import ensure_service
+        from jiuwen_memory_entry.local.discovery import ServiceUnavailable, ensure_service
         from jiuwen_memory_entry.local.home import resolve_home
 
         old_http = self._http
@@ -4682,14 +4692,25 @@ class _LocalClient(_HttpClient):
         token_path = home.installs_dir / self._install_id / "token"
         token = (await asyncio.to_thread(token_path.read_text, encoding="utf-8")).strip()
         discovery = await asyncio.to_thread(ensure_service, home)
+        previous = self._service
+        rotating = previous is not None and token != self._api_key
+        if rotating and not previous.same_instance(discovery):
+            raise ServiceUnavailable("the original memory service has stopped")
         service = ServiceClient(discovery, token)
         status = await asyncio.to_thread(service.status)
+        if rotating and not previous.matches_installation(
+            status, self._install_id, self._installation_identity(),
+        ):
+            raise ServiceUnavailable("the original installation is unavailable")
         self._base_url = f"http://127.0.0.1:{discovery.port}"
-        self._service = service
-        self._actor = status["actor"]
-        self._project = status["project"]
-        self._connector_id = status.get("connector_id", "")
-        self._api_key = token
+        with self._credential_lock:
+            self._rotated_from = None
+            self._service = service
+            self._connected_home = home
+            self._api_key = token
+            self._actor = status["actor"]
+            self._project = status["project"]
+            self._connector_id = status.get("connector_id", "")
         await _HttpClient.initialize(self)
         self.collective_document = bool(status.get("collective_document"))
         if old_http is not None and old_http is not self._http:
@@ -4698,8 +4719,31 @@ class _LocalClient(_HttpClient):
             except Exception as exc:
                 logger.debug("[AgentMemoryMemoryProvider/local] old http close failed: %s", exc)
 
+    def _refresh_auth(self, expected):
+        """Refresh the shared Local credential off the event loop, including sync leases."""
+        from jiuwen_memory_entry.local.client import ServiceClient
+
+        with self._rotation_lock:
+            with self._credential_lock:
+                if self._closing or self._connected_home is None or expected is None:
+                    return None
+                if self._service is not expected:
+                    return self._service if self._rotated_from is expected else None
+                home = self._connected_home
+                identity = self._installation_identity()
+            token = expected.rotated_token(home, self._install_id, identity)
+            with self._credential_lock:
+                if self._closing or not token or self._service is not expected:
+                    return None
+                self._service = ServiceClient(expected.discovery, token)
+                self._rotated_from = expected
+                self._api_key = token
+                return self._service
+
     async def _post(self, path: str, **kwargs: Any):
         import httpx
+
+        from jiuwen_memory_adapter.continuity.client import _replayable_401
 
         http = self._http
         if http is None or not self._is_initialized:
@@ -4707,8 +4751,16 @@ class _LocalClient(_HttpClient):
             raise httpx.ConnectError(
                 "local memory client is not initialized", request=request,
             )
+        # Override the original default per request. Do not close an in-flight HTTP pool
+        # or mutate shared headers for a token-only rotation.
+        with self._credential_lock:
+            service = self._service
+            if self._api_key:
+                kwargs["headers"] = {
+                    **(kwargs.get("headers") or {}), "Authorization": f"Bearer {self._api_key}",
+                }
         try:
-            return await http.post(path, **kwargs)
+            response = await http.post(path, **kwargs)
         except (httpx.ConnectError, httpx.ConnectTimeout) as connect_error:
             try:
                 await self._connect_local(http)
@@ -4723,7 +4775,17 @@ class _LocalClient(_HttpClient):
             http = self._http
             if http is None or not self._is_initialized:
                 raise connect_error
-            return await http.post(path, **kwargs)
+        else:
+            if not _replayable_401(response, path):
+                return response
+            refreshed = await asyncio.to_thread(self._refresh_auth, service)
+            if refreshed is None or self._closing or self._http is not http:
+                return response
+        if self._api_key:
+            kwargs["headers"] = {
+                **(kwargs.get("headers") or {}), "Authorization": f"Bearer {self._api_key}",
+            }
+        return await http.post(path, **kwargs)
 
     def supports_project_shared_search(self) -> bool:
         return True
@@ -4861,10 +4923,11 @@ class _LocalClient(_HttpClient):
         from jiuwen_memory_entry.local.client import is_connection_refused
         from jiuwen_memory_entry.local.discovery import ServiceUnavailable
 
-        if self._service is None:
+        service = self._service
+        if service is None:
             return 503, {}
         try:
-            return await asyncio.to_thread(self._service.post, path, payload)
+            result = await asyncio.to_thread(service.post, path, payload)
         except (OSError, ServiceUnavailable) as exc:
             if not is_connection_refused(exc):
                 raise
@@ -4878,19 +4941,28 @@ class _LocalClient(_HttpClient):
                     exc_info=True,
                 )
                 return 503, {}
-            if self._service is None:
-                return 503, {}
-            try:
-                return await asyncio.to_thread(self._service.post, path, payload)
-            except (OSError, ServiceUnavailable) as retry_error:
-                if not is_connection_refused(retry_error):
-                    raise
-                logger.warning(
-                    "[AgentMemoryMemoryProvider/local] retry still refused for %s: %s",
-                    path,
-                    type(retry_error).__name__,
-                )
-                return 503, {}
+            service = self._service
+        else:
+            status, body = result
+            before_dispatch = isinstance(body, dict) and body.get("before_dispatch") is True
+            if status != 401 or not before_dispatch:
+                return result
+            service = await asyncio.to_thread(self._refresh_auth, service)
+            if service is None or self._closing:
+                return result
+        if service is None:
+            return 503, {}
+        try:
+            return await asyncio.to_thread(service.post, path, payload)
+        except (OSError, ServiceUnavailable) as retry_error:
+            if not is_connection_refused(retry_error):
+                raise
+            logger.warning(
+                "[AgentMemoryMemoryProvider/local] retry still refused for %s: %s",
+                path,
+                type(retry_error).__name__,
+            )
+            return 503, {}
 
     async def prefetch_local(
         self,
@@ -4983,8 +5055,18 @@ class _LocalClient(_HttpClient):
         return body
 
     def lease(self) -> None:
-        if self._service is not None:
-            self._service.lease(self._lease_id)
+        from jiuwen_memory_entry.local.client import LeaseUnauthorized
+
+        service = self._service
+        if service is None:
+            return
+        try:
+            service.lease(self._lease_id)
+        except LeaseUnauthorized:
+            service = self._refresh_auth(service)
+            if service is None or self._closing:
+                raise
+            service.lease(self._lease_id)
 
     def release(self) -> None:
         if self._service is not None:
@@ -4993,7 +5075,8 @@ class _LocalClient(_HttpClient):
     async def close(self) -> None:
         self._closing = True
         async with self._connect_lock:
-            self._service = None
+            with self._credential_lock:
+                self._service = None
             self._active_turns.clear()
             await super().close()
 
