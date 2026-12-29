@@ -465,8 +465,11 @@ class CodexHookWriter:
 
     @staticmethod
     def verify(install: HostInstall) -> bool:
+        path = _hooks_path()
+        if not install.hooks_enabled and not path.exists():
+            return True
         try:
-            data = _read(_hooks_path())
+            data = _read(path)
         except (OSError, ValueError):
             return False
         hooks = data.get("hooks")

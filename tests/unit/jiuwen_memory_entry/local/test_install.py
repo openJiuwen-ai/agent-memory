@@ -49,6 +49,8 @@ from jiuwen_memory_entry.local.scan import (
 pytestmark = pytest.mark.unit
 
 MODEL = ModelSettings(llm_base_url="https://api.deepseek.com", llm_model="m")
+_REAL_CODEX_MCP_VERIFY = CodexMcpWriter.verify
+_REAL_CODEX_HOOK_VERIFY = CodexHookWriter.verify
 DISCOVERY = discovery_module.Discovery(
     pid=1,
     port=1,
@@ -1740,6 +1742,72 @@ def test_workbuddy_reconnect_cleans_removed_local_install_and_transfers_skill(
     _assert_workbuddy_recovery(home, root, second.install_id)
 
 
+def test_workbuddy_confirmed_replacement_keeps_dead_registration_out_of_plan(
+    home, tmp_path, monkeypatch
+):
+    from jiuwen_memory_entry.local.hosts import HostInstall
+    from jiuwen_memory_entry.local.hosts.workbuddy import WorkBuddyMcpWriter
+
+    root = tmp_path / "workbuddy"
+    root.mkdir()
+    monkeypatch.setenv("JIUWEN_WORKBUDDY_HOME", str(root))
+    monkeypatch.setenv("JIUWEN_CODEBUDDY_HOME", str(tmp_path / "codebuddy"))
+    local_app_data = tmp_path / "localappdata"
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        legacy_home = local_app_data / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    legacy_home.mkdir(parents=True)
+    old = HostInstall(
+        "workbuddy-0000000000000000",
+        "workbuddy",
+        "connector",
+        "project",
+        interpreter=sys.executable,
+        memory_home=str(legacy_home),
+        edition="community",
+        scope="user",
+    )
+    writer = WorkBuddyMcpWriter()
+    writer.merge(old)
+    path = root / "mcp.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    dead_name = next(name for name in data["mcpServers"] if name.startswith("jiuwen-memory-"))
+    data["mcpServers"]["jiuwen-memory"] = {"url": "http://old.example/mcp"}
+    data["mcpServers"]["other"] = {"command": "keep"}
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    instance = install_module.InstanceRef(
+        "workbuddy",
+        config_root=str(root.resolve()),
+        edition="community",
+        scope="user",
+    )
+
+    checked = install_module.replacement_check(home, "workbuddy", instance)
+
+    assert checked is not None and not checked.known_residual
+    assert [(item.layer, item.name) for item in checked.items] == [
+        ("mcp", "jiuwen-memory")
+    ]
+    result = connect(
+        home,
+        "workbuddy",
+        edition="community",
+        scope="user",
+        replacements=checked.items,
+        replacement_token=checked.token,
+        confirm=lambda _: True,
+    )
+    assert result.state == "complete", result.message
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["other"] == {"command": "keep"}
+    assert "jiuwen-memory" not in servers and dead_name not in servers
+    launch = servers[writer._server_name_for_id(result.install_id)]  # pylint: disable=protected-access
+    assert launch["env"]["JIUWEN_MEMORY_INSTALL"] == result.install_id
+
+
 def test_connected_dsh_reconnect_reports_modified_mcp_without_rewriting(
     home, tmp_path, monkeypatch
 ):
@@ -2823,6 +2891,43 @@ def test_no_hooks_reconnect_cleans_dead_legacy_codex_hooks(home, tmp_path, monke
     assert old.install_id not in hooks
     stored = install_module._find_install(home, "codex")
     assert stored is not None and stored.state == "connected"
+
+
+def test_no_hooks_reconnect_without_codex_hooks_file_succeeds(home, tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.hosts import HostInstall
+
+    monkeypatch.setattr(CodexMcpWriter, "verify", staticmethod(_REAL_CODEX_MCP_VERIFY))
+    monkeypatch.setattr(CodexHookWriter, "verify", staticmethod(_REAL_CODEX_HOOK_VERIFY))
+    local_app_data = tmp_path / "localappdata"
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+        legacy_home = local_app_data / "jiuwen-memory"
+    else:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        legacy_home = tmp_path / ".jiuwen-memory"
+    legacy_home.mkdir(parents=True)
+    old = HostInstall(
+        "codex-0000000000000000",
+        "codex",
+        "connector",
+        "project",
+        interpreter=sys.executable,
+        memory_home=str(legacy_home),
+    )
+    CodexMcpWriter().merge(old)
+
+    result = cli.main(
+        ["connect", "codex", "--home", str(home.root), "--no-hooks", "--yes"]
+    )
+
+    assert result == 0
+    stored = install_module._find_install(home, "codex")
+    assert stored is not None and stored.state == "connected"
+    assert not (tmp_path / "codex" / "hooks.json").exists()
+    launch = load_toml(
+        (tmp_path / "codex" / "config.toml").read_text(encoding="utf-8")
+    )["mcp_servers"]["jiuwen-memory"]
+    assert launch["env"]["JIUWEN_MEMORY_INSTALL"] == stored.install_id
 
 
 def test_default_hermes_reconnect_cleans_dead_legacy_hook(home, tmp_path, monkeypatch):

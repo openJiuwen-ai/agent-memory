@@ -357,7 +357,7 @@ class WorkBuddyMcpWriter:
                 current_replacements = tuple(
                     ReplacementItem("mcp", str(path), old_name, value)
                     for old_name, value in servers.items()
-                    if _MEMORY_SERVER.fullmatch(old_name)
+                    if _MEMORY_SERVER.fullmatch(old_name) and old_name not in stale
                 )
                 replace_mcp = replacement_allowed(install, "mcp", current_replacements)
                 if not replace_mcp and "jiuwen-memory" in servers and name != "jiuwen-memory":
