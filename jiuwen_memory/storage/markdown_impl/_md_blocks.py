@@ -27,7 +27,15 @@ import os
 from typing import Any
 
 from jiuwen_memory.common.errors import NotFoundError, PermissionDeniedError, ValidationError
-from jiuwen_memory.common.type_def import COORDS_KEY, MD_TITLE_KEY, MemoryUnit
+from jiuwen_memory.common.type_def import COORDS_KEY, MD_TITLE_KEY, LifecycleState, MemoryUnit
+from jiuwen_memory.common.type_def.memory import MD_BLOCK_RETIRED_KEY
+
+
+def has_document_block(unit: MemoryUnit) -> bool:
+    """An ordinary archive keeps its block, a Dreaming duplicate only keeps history."""
+    if unit.lifecycle is LifecycleState.ARCHIVED:
+        return unit.system_metadata.get(MD_BLOCK_RETIRED_KEY) is not True
+    return unit.lifecycle is LifecycleState.ACTIVE
 
 
 def memory_block_title(unit: MemoryUnit, *, daily: bool) -> str:

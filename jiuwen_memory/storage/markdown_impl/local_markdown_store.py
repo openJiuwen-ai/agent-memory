@@ -47,10 +47,9 @@ from jiuwen_memory.storage.markdown import MarkdownProducer, MarkdownStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
 from jiuwen_memory.storage.markdown_impl._md_blocks import edited_document_text, memory_block_title
 from jiuwen_memory.storage.markdown_impl._md_path import (
-    collective_document_lineage,
+    collective_diary_path,
     collective_document_path,
     is_collective_diary_path,
-    is_diary_filename,
 )
 
 # memory_class → (子路径模板, 是否进 project 子目录)
@@ -637,24 +636,12 @@ class LocalMarkdownStore(MarkdownStore):
             key = unit.scope.agent if destination == "agent" else metadata.get(destination)
             if not isinstance(key, str) or not key:
                 raise ValidationError("collective document requires a destination key")
-            filename = "MEMORY.md"
             if metadata.get("memory_class") == "daily_memory":
-                filename = f"{datetime.date.today().isoformat()}.md"
-            path = collective_document_path(
-                destination, key, filename,
-                project=str(metadata.get("collective_parent_project") or ""),
-                team=str(metadata.get("collective_parent_team") or ""),
-            )
-            if filename != "MEMORY.md" and unit.supersedes:
-                previous = str(metadata.get(MD_FILENAME_KEY, "")).replace("\\", "/")
-                previous_directory, _, previous_name = previous.rpartition("/")
-                if (
-                    previous_directory == path.rpartition("/")[0]
-                    and is_diary_filename(previous_name)
-                    and collective_document_lineage(previous)
-                ):
-                    return previous
-            return path
+                if destination != "project":
+                    raise ValidationError("Only Project supports collective diary files")
+                previous = metadata.get(MD_FILENAME_KEY, "") if unit.supersedes else ""
+                return collective_diary_path(key, previous)
+            return collective_document_path(destination, key)
         memory_class = self._resolved_memory_class(metadata)
         project = self._project_of(unit)
         if memory_class == "team_memory":

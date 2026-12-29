@@ -40,6 +40,7 @@ def _initialized(tmp_path) -> tuple[MemoryHome, dict]:
 def test_template_has_no_memory_backends(tmp_path):
     _, settings = _initialized(tmp_path)
     memory = settings["memory_api"]
+    assert "llm_max_tokens" not in memory["globals"], "模板不应将普通调用默认值写成显式上限"
     for namespace in ("kv_store", "audit", "permission"):
         for name, spec in memory[namespace].items():
             assert spec["target"] != "memory", f"{namespace}.{name} uses an in-memory backend"
@@ -47,6 +48,22 @@ def test_template_has_no_memory_backends(tmp_path):
             assert db_path != ":memory:", f"{namespace}.{name} uses a transient database"
     assert memory["kv_store"]["registry"]["params"]["fixed_path"] is True
     assert memory["continuity"]["default"]["params"]["registry_store"] == "registry"
+
+
+@pytest.mark.parametrize("dedicated", [True, False])
+def test_only_swarm_home_separates_the_chat_default(tmp_path, dedicated):
+    from jiuwen_memory_entry.local.swarm_model import load_service_settings
+
+    home = MemoryHome(tmp_path / "home")
+    init_home(home, document_root=home.root / "documents", model=MODEL, swarm_managed=dedicated)
+    settings = yaml.safe_load(home.service_config.read_text(encoding="utf-8"))
+    settings["memory_api"]["globals"]["llm_max_tokens"] = 4096
+    original = yaml.safe_dump(settings)
+    home.service_config.write_text(original, encoding="utf-8")
+    defaults = load_service_settings(home)["memory_api"]["globals"]
+    assert defaults["llm_max_tokens"] == 4096
+    assert defaults.get("llm_max_tokens_as_default", False) is dedicated
+    assert home.service_config.read_text(encoding="utf-8") == original
 
 
 @pytest.mark.parametrize("frozen", [True, False])

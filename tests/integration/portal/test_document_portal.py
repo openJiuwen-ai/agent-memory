@@ -34,6 +34,14 @@ from jiuwen_memory.api import (
     internal_context,
     new_request_context,
 )
+from jiuwen_memory.api.collective import (
+    COLLECTIVE_CONTEXT_HEADER,
+    COLLECTIVE_MANAGER_ID,
+    Dimension,
+    Member,
+    bind_collective_context,
+)
+from jiuwen_memory.common.security.types import AuthContext, Role
 from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import (
     AgentMemoryMemoryProvider,
     _agent_default_config,
@@ -277,16 +285,16 @@ def test_http_profile_prefetch_is_owner_bound(tmp_path, built_component):
             segments=[Segment(content="Existing preference: use simple charts.")],
             system_metadata={"memory_class": "user_profile"},
         )])
-        for project in ("project-one", "其他项目"):
+        for project in ("", "project-one", "其他项目"):
             identifier = f"summary-{project}"
             unit = MemoryUnit(
                 id=identifier, scope=owner, tier=MemoryTier.SEMANTIC,
-                segments=[Segment(content=f"{project} 长期发布约束")],
+                segments=[Segment(content=f"{project or '个人'} 长期发布约束")],
                 system_metadata={"memory_class": "long_term_memory", "project": project},
             )
             store.add(owner, [unit])
         summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda messages: _summary_reply(json.loads(messages[-1].content)),
+            chat=lambda messages, **_options: _summary_reply(json.loads(messages[-1].content)),
         ))
         personal = Scope(org=owner.org, user=owner.user)
         summary.summarize_documents(
@@ -308,8 +316,6 @@ def test_http_profile_prefetch_is_owner_bound(tmp_path, built_component):
 
 
 def _check_http_profile_prefetch(base_url, profiles, server):
-    from jiuwen_memory.api.collective import COLLECTIVE_CONTEXT_HEADER
-
     opener = build_opener(ProxyHandler({}))
     url = urljoin(base_url, "/v1/profile-summary-prefetch")
     for user, expected in profiles.items():
@@ -378,9 +384,12 @@ def _check_http_profile_prefetch(base_url, profiles, server):
             ordinary, separator, profile = text.partition("\n\n## Dreaming user profile\n")
             assert separator, text
             assert "Existing preference: use simple charts." in ordinary
+            assert "## Personal long-term memory" in ordinary
+            assert "个人 长期发布约束" in ordinary
             assert profile == profiles["alice"]
             project_text = await provider.prefetch("怎么发版？", project="project-one")
             assert "## Project long-term memory" in project_text
+            assert "## Personal long-term memory" not in project_text
             assert "project-one 长期发布约束" in project_text
             assert "其他项目 长期发布约束" not in project_text
             named_project_text = await provider.prefetch("怎么发版？", project="其他项目")
@@ -404,8 +413,6 @@ def _check_http_profile_prefetch(base_url, profiles, server):
 def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_component):
     from http.server import ThreadingHTTPServer
 
-    from jiuwen_memory.api.collective import COLLECTIVE_MANAGER_ID, Dimension, Member
-    from jiuwen_memory.common.security.types import AuthContext, Role
     from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.construction.evolver_impl.long_term_memory_summary import (
         LongTermMemorySummary,
@@ -419,8 +426,9 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
     from jiuwen_memory_entry.http_server.__main__ import HttpServer, load_config
 
     team = "support-team"
-    owner = Scope(org="local", user="alice", agent="main_agent")
+    owner = Scope(org="local", user="alice", agent="expert")
     rule = "团队发布前需要第二位同事确认"
+    lesson = "使用流水线日志定位发布阻塞"
     memory = document_config(tmp_path)
     memory["security"] = {"default": {
         "target": "standard",
@@ -437,19 +445,20 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
             ),
         )
         store = built_component(MemoryEngine).document_store
-        store.add(owner, [MemoryUnit(
-            id="team-rule", scope=owner, tier=MemoryTier.SEMANTIC,
-            segments=[Segment(content=rule)],
-            system_metadata=collective_landing_metadata("team", team, shareable=True),
-        )])
-        summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
-            chat=lambda _: rule,
-        ))
-        summary.summarize_documents(
-            owner, [owner], collective_document_path("team", team),
-            lambda _: True, lambda _: True, lambda: None, StorageAccessContext(actor=owner),
-            authorize_publish=lambda: None,
-        )
+        for kind, key, text in (("team", team, rule), ("agent", owner.agent, lesson)):
+            store.add(owner, [MemoryUnit(
+                id=kind, scope=owner, tier=MemoryTier.SEMANTIC,
+                segments=[Segment(content=text)],
+                system_metadata=collective_landing_metadata(kind, key, shareable=True),
+            )])
+            summary = LongTermMemorySummary(store, lambda: SimpleNamespace(
+                chat=lambda messages, **_options: _summary_reply(json.loads(messages[-1].content)),
+            ))
+            summary.summarize_documents(
+                owner, [owner], collective_document_path(kind, key),
+                lambda _: True, lambda _: True, lambda: None, StorageAccessContext(actor=owner),
+                authorize_publish=lambda: None,
+            )
 
         async def prefetch(base_url):
             provider = AgentMemoryMemoryProvider(
@@ -459,8 +468,8 @@ def test_trusted_http_prefetch_reads_bound_team_summary(tmp_path, built_componen
             await provider.initialize(user_id=owner.user, scope_id=owner.org, agent_id=owner.agent)
             try:
                 text = await provider.prefetch("有什么规定？")
-                assert "## Team long-term memory\n# 长期记忆摘要" in text
-                assert rule in text
+                assert f"## Team long-term memory\n# 长期记忆摘要\n\n{rule}" in text
+                assert "## Agent long-term memory" not in text
                 other = await provider.prefetch("有什么规定？", team="other-team")
                 assert "## Team long-term memory" not in other
             finally:
@@ -1216,7 +1225,7 @@ def test_long_term_summary_preserves_unreadable_sources_but_clears_deleted_ones(
     with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
         unit = runtime.api.add("Use Markdown", owner, security=security)[0]
         store = built_component(MemoryEngine).document_store
-        model = SimpleNamespace(chat=lambda messages: "保留 Markdown 格式。")
+        model = SimpleNamespace(chat=lambda messages, **_options: "保留 Markdown 格式。")
         summary = LongTermMemorySummary(store, lambda: model)
 
         def generate():
@@ -1960,6 +1969,56 @@ def test_default_kv_dreaming_updates_memory_units_without_a_profile(
     assert not list(tmp_path.rglob("user_profile.md"))
 
 
+@pytest.mark.parametrize("cap,expected", [(None, 16384), (4096, 4096)])
+def test_swarm_dreaming_request_limits(tmp_path, monkeypatch, built_component, cap, expected):
+    from jiuwen_memory.api import EvolveMode, assemble_runtime
+    from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
+    from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
+    from jiuwen_memory.control.engine import MemoryEngine
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
+
+    config = document_config(tmp_path)
+    config["globals"].update(llm_max_tokens=4096, llm_api_key="dummy")
+    config["llm"] = {"default": "openai"}
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    requests = set()
+
+    def respond(*, messages, max_tokens, **_kwargs):
+        payload = json.loads(messages[-1]["content"])
+        if "pairs" in payload:
+            requests.add(("dedup", max_tokens))
+            content = json.dumps({
+                "decisions": [{**pair, "action": "keep"} for pair in payload["pairs"]],
+            })
+        elif "new_memories" in payload:
+            requests.add(("profile", max_tokens))
+            content = "## 偏好\n喜欢苹果"
+        else:
+            requests.add(("summary", max_tokens))
+            content = _summary_reply(payload)
+        choice = SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")
+        return SimpleNamespace(choices=[choice])
+
+    def embed(_index, _scope, texts, **_kwargs):
+        return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(OpenAILLM, "max_output_tokens", cap)
+    monkeypatch.setattr(SqliteDocumentShadowIndex, "consolidation_vectors", embed)
+    with patch("openai.OpenAI") as client, closing(assemble_runtime(config=config)) as runtime:
+        client.return_value.chat.completions.create.side_effect = respond
+        store = built_component(MemoryEngine).document_store
+        for key, text in (("a", "喜欢吃苹果"), ("b", "喜欢吃脆苹果")):
+            store.add(owner, [MemoryUnit(
+                id=key, scope=owner, tier=MemoryTier.SEMANTIC, segments=[Segment(content=text)],
+                system_metadata={"memory_class": "long_term_memory"},
+            )])
+        job_id = runtime.api.evolve(owner, EvolveMode.MEMORY_CONSOLIDATE, security=security)
+        job = _wait_for_memory_consolidation(runtime.api, job_id, owner, security)
+        assert job.status.value == "succeeded", job.detail
+    assert requests == {("dedup", expected), ("profile", expected), ("summary", expected)}
+
+
 def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
     tmp_path, monkeypatch, built_component,
 ):
@@ -1979,15 +2038,16 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
     )
 
     attempts = 0
+    operations = set()
 
     def respond(_model, messages, **options):
         nonlocal attempts
+        assert options["max_tokens"] == 2048, "各阶段的请求和重试均须遵守模型配置"
         payload = json.loads(messages[-1].content)
         if "new_memories" in payload:
+            operations.add("profile")
             return "## 偏好\n" + "\n".join(payload["new_memories"])
-        if "未来仍值得查阅" in messages[0].content:
-            return "NO_MEMORY"
-        assert "max_tokens" not in options
+        operations.add("dedup")
         attempts += 1
         if attempts == 1:
             raise LLMServiceError(empty_response=True, empty_content=True)
@@ -2016,6 +2076,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
             time.sleep(0.01)
         pytest.fail("Dreaming did not finish")
 
+    monkeypatch.setattr(EchoLLM, "output_token_limit", 2048, raising=False)
     monkeypatch.setattr(EchoLLM, "chat", respond)
     monkeypatch.setattr(SqliteDocumentShadowIndex, "consolidation_vectors", embed)
     with closing(assemble_runtime(config=config)) as first:
@@ -2046,6 +2107,7 @@ def test_dreaming_reuses_persisted_clusters_and_moves_an_edited_member(
             "fruit": original["apple"], "run": original["run"], "apple": original["run"],
         }
         assert store.get(owner, ["apple"])[0].content == "我每天早上跑步"
+        assert operations == {"dedup", "profile"}
 
 
 def test_consolidation_defers_if_two_markdown_blocks_have_the_same_body(
@@ -2100,7 +2162,6 @@ def test_personal_dreaming_replays_owned_private_collective_records(
     from datetime import UTC, datetime
 
     from jiuwen_memory.api import EvolveMode, assemble_runtime
-    from jiuwen_memory.common.security.types import AuthContext, Role
     from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.storage.markdown_impl._md_path import collective_landing_metadata
@@ -2154,19 +2215,213 @@ def test_personal_dreaming_replays_owned_private_collective_records(
         assert wrong.lifecycle is unrelated.lifecycle is LifecycleState.ACTIVE
 
 
+def _collective_contexts(owner, *, surface=Surface.INTERNAL):
+    actor = replace(owner, agent="")
+    admin = replace(actor, user=COLLECTIVE_MANAGER_ID)
+    return (
+        new_request_context(AuthContext(actor=actor, role=Role.USER), surface=surface),
+        new_request_context(AuthContext(actor=admin, role=Role.ADMIN), surface=Surface.INTERNAL),
+    )
+
+
+def test_collective_documents_follow_team_and_expert_across_projects(tmp_path, monkeypatch):
+    from jiuwen_memory.api import assemble_runtime
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+
+    rules = {"Release checklist for the team": "team", "Expert review method": "agent"}
+
+    def extract(_self, messages, **_kwargs):
+        [source] = json.loads(messages[-1].content)["source_segments"]
+        destination = rules.get(source["text"])
+        assert destination is not None, "Unexpected collective memory source"
+        return json.dumps([{
+            "content": source["text"], "kind": "experience", "source_id": source["id"],
+            "evidence": source["text"], "destination": destination,
+        }])
+
+    monkeypatch.setattr(EchoLLM, "chat", extract)
+    owner = Scope(org="local", user="alice", agent="expert")
+    caller, admin = _collective_contexts(owner)
+    with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
+        api = runtime.api
+        for kind, key in (("project", "p1"), ("project", "p2"), ("team", "t1"), ("team", "t2")):
+            api.init_collective_dimension(
+                Dimension(owner.org, "", kind, key), [Member(owner)], security=admin,
+            )
+        first = bind_collective_context(caller, {"project": "p1", "team": "t1"})
+        for text, target in rules.items():
+            team, directory = ("t1", "teams/t1") if target == "team" else ("t2", "agents/expert")
+            second = bind_collective_context(caller, {"project": "p2", "team": team})
+            source = {"id": target, "role": "assistant", "text": text}
+            [item] = api.add("", owner, security=first, system_metadata={"sources": [source]})
+            assert item.system_metadata["project"] == "p1"
+            assert item.system_metadata["team"] == "t1"
+            repeated = {**source, "id": f"{target}-again"}
+            assert not api.add("", owner, security=second, system_metadata={"sources": [repeated]})
+            context = Context(scope=owner, extensions={"collective_target": target})
+            [found] = api.read_md_file(context, "MEMORY.md", security=second)
+            assert found.id == item.id
+            path = tmp_path / "memory/team_memory" / directory / "MEMORY.md"
+            assert path.read_text(encoding="utf-8").count(text) == 1
+
+
+def test_portal_dreaming_publishes_project_and_team_summaries(
+    tmp_path, monkeypatch, built_component,
+):
+    from jiuwen_memory.api import assemble_runtime
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+    from jiuwen_memory.common.type_def import MemoryUnit, Segment
+    from jiuwen_memory.control.engine import MemoryEngine
+    from jiuwen_memory.storage.markdown_impl._md_path import collective_landing_metadata
+    from jiuwen_memory_entry.portal.requests import invoke_browser_api
+
+    owner = Scope(org="local", user="alice")
+    caller, admin = _collective_contexts(owner, surface=Surface.HTTP)
+    main, lead = (replace(owner, agent=name) for name in ("main_agent", "designer:leader"))
+    documents = {
+        ("project", "pa"): (main, "交付前核查清单"),
+        ("project", "pb"): (lead, "优先考虑可维护性"),
+        ("team", "ta"): (main, "例会使用中文"),
+        ("team", "tb"): (lead, "交接时写明风险"),
+    }
+
+    def model(_self, messages, **options):
+        payload = json.loads(messages[-1].content)
+        if "memories" in payload:
+            assert options["max_tokens"] == 8192, "项目和团队摘要使用端点声明的输出上限"
+            return _summary_reply(payload)
+        return '{"decisions": []}' if "pairs" in payload else "用户画像"
+
+    monkeypatch.setattr(EchoLLM, "max_output_tokens", 8192)
+    monkeypatch.setattr(EchoLLM, "chat", model)
+    with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
+        api = runtime.api
+        store = built_component(MemoryEngine).document_store
+        store.add(owner, [MemoryUnit(
+            id="preference", scope=owner, segments=[Segment(content="偏好简短回复")],
+            system_metadata={"memory_class": "user_profile"},
+        )])
+        for (kind, key), (author, text) in documents.items():
+            api.init_collective_dimension(
+                Dimension(owner.org, "", kind, key), [Member(main), Member(lead)], security=admin,
+            )
+            store.add(author, [MemoryUnit(
+                id=key, scope=author, segments=[Segment(content=text)],
+                system_metadata=collective_landing_metadata(kind, key),
+            )])
+        former = Dimension(owner.org, "", "team", "former")
+        api.init_collective_dimension(former, [Member(main)], security=admin)
+        store.add(main, [MemoryUnit(
+            id="former", scope=main, segments=[Segment(content="已退出团队的约定")],
+            system_metadata=collective_landing_metadata("team", "former"),
+        )])
+        api.remove_collective_members(former, [main], security=admin)
+        result = invoke_browser_api(api, "evolve", {}, security=caller)
+        job = _wait_for_memory_consolidation(api, result["job_id"], owner, caller)
+        assert job.status.value == "succeeded", job.detail
+        assert (tmp_path / job.detail["profile_path"]).is_file()
+        assert not (tmp_path / "memory/memory_summary.md").exists()
+        assert not (tmp_path / "memory/team_memory/teams/former/memory_summary.md").exists()
+        for (kind, key), (reader, text) in documents.items():
+            path = f"memory/team_memory/{kind}s/{key}/memory_summary.md"
+            assert job.detail.get("summary_paths", []).count(path) == 1, job.detail
+            assert (tmp_path / path).with_name("MEMORY.md").is_file()
+            body = (tmp_path / path).read_text(encoding="utf-8")
+            assert body.strip() == f"# 长期记忆摘要\n\n{text}"
+            trusted = new_request_context(caller.auth, surface=Surface.INTERNAL)
+            summary = api.read_md_file(
+                Context(scope=reader, extensions={"collective_target": kind}),
+                "memory_summary.md", whole_document=True,
+                security=bind_collective_context(trusted, {kind: key}),
+            )
+            assert text in summary["body"]
+
+
+def test_team_dreaming_keeps_editable_facts_and_departed_contributions(tmp_path, monkeypatch):
+    from jiuwen_memory.api import EvolveMode, assemble_runtime
+    from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
+
+    def model(_self, messages, **_kwargs):
+        payload = json.loads(messages[-1].content)
+        if "source_segments" in payload:
+            [source] = payload["source_segments"]
+            return json.dumps([{
+                "content": source["text"], "kind": "experience", "source_id": source["id"],
+                "evidence": source["text"], "destination": "team",
+            }])
+        if "pairs" in payload:
+            return '{"decisions": []}'
+        return _summary_reply(payload)
+
+    monkeypatch.setattr(EchoLLM, "chat", model)
+    actor = Scope(org="local", user="alice")
+    caller, admin = _collective_contexts(actor)
+    team = Dimension(actor.org, "", "team", "reviewers")
+    current, former = (replace(actor, agent=name) for name in ("expert:qa", "expert:dev"))
+    first = bind_collective_context(caller, {"project": "p1", "team": team.id})
+    second = bind_collective_context(caller, {"project": "p2", "team": team.id})
+    context = Context(scope=current, extensions={"collective_target": "team"})
+
+    def add(owner, security, text):
+        source = {"id": f"{owner.agent}-{text}", "role": "assistant", "text": text}
+        [item] = api.add("", owner, security=security, system_metadata={"sources": [source]})
+        assert item.content == text
+
+    def dream():
+        job_id = api.evolve(current, EvolveMode.MEMORY_CONSOLIDATE, security=first)
+        return _wait_for_memory_consolidation(api, job_id, current, first).detail
+
+    def summary(reader=context, security=first):
+        return api.read_md_file(
+            reader, "memory_summary.md", whole_document=True, security=security,
+        )["body"]
+
+    with closing(assemble_runtime(config=document_config(tmp_path))) as runtime:
+        api = runtime.api
+        api.init_collective_dimension(team, [Member(current), Member(former)], security=admin)
+        for key, owner in (("p1", current), ("p2", former)):
+            api.init_collective_dimension(
+                Dimension(actor.org, "", "project", key), [Member(owner)], security=admin,
+            )
+        facts = ("team verify builds", "team log changes")
+        for text in facts:
+            add(current, first, text)
+            add(former, second, text)
+        history = "team document the rollback plan"
+        add(former, second, history)
+        with pytest.raises(ValidationError):
+            api.edit_md_file(context, "MEMORY.md", facts[0], "ambiguous", security=first)
+        assert len(dream()["archived_ids"]) == 2
+        path = tmp_path / "memory/team_memory/teams/reviewers/MEMORY.md"
+        assert all(path.read_text(encoding="utf8").count(text) == 1 for text in facts)
+        items = api.read_md_file(context, "MEMORY.md", security=first)
+        assert sorted(item.content for item in items) == sorted([*facts, history])
+        assert all(item.lifecycle.value == "active" for item in items)
+        removed = next(item.id for item in items if item.content == facts[1])
+        deleted = api.delete_md_file(context, "MEMORY.md", item_id=removed, security=first)
+        assert deleted == [removed]
+        revised = "team verify release builds"
+        api.edit_md_file(context, "MEMORY.md", facts[0], revised, security=first)
+        dream()
+        assert history in summary()
+        assert api.remove_collective_members(team, [former], security=admin) == 1
+        assert history in summary()
+        with pytest.raises(PermissionDeniedError):
+            summary(Context(scope=former, extensions=context.extensions), second)
+        latest = "team check dependencies"
+        add(current, first, latest)
+        assert "memory/team_memory/teams/reviewers/memory_summary.md" in dream()["summary_paths"]
+        result = summary()
+        assert all(text in result for text in (history, revised, latest))
+        assert all(text not in result for text in facts)
+
+
 @pytest.mark.parametrize("document_mode", [True, False])
 def test_memory_consolidation_uses_only_bound_collective_memory(
     tmp_path, document_mode, monkeypatch, built_component,
 ):
     from jiuwen_memory.api import EvolveMode, assemble_runtime
-    from jiuwen_memory.api.collective import (
-        COLLECTIVE_MANAGER_ID,
-        Dimension,
-        Member,
-        bind_collective_context,
-    )
     from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
-    from jiuwen_memory.common.security.types import AuthContext, Role
     from jiuwen_memory.common.type_def import LifecycleState, MemoryTier, MemoryUnit, Segment
     from jiuwen_memory.control.engine import MemoryEngine
     from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -2175,12 +2430,7 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
     )
 
     owner = Scope(org="local", user="alice", agent="main_agent")
-    administrator = Scope(org=owner.org, user=COLLECTIVE_MANAGER_ID)
-    admin = new_request_context(
-        AuthContext(actor=administrator, role=Role.ADMIN), surface=Surface.INTERNAL,
-    )
-    actor = Scope(org=owner.org, user=owner.user)
-    caller = new_request_context(AuthContext(actor=actor, role=Role.USER), surface=Surface.INTERNAL)
+    caller, admin = _collective_contexts(owner)
     binding = {"project": "fruit-shop", "team": "stock-takers"}
     authorized = bind_collective_context(caller, binding)
     reviews = []
@@ -2217,10 +2467,14 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
         ) for index in range(33)])
         for kind, key in [*binding.items(), ("team", "another-team")]:
             for index in range(2):
+                metadata = collective_landing_metadata(kind, key)
+                if document_mode:
+                    source = "team" if kind == "project" else "project"
+                    metadata[source] = f"source-{index}"
                 store.add(owner, [MemoryUnit(
                     id=f"{key}-{index}", scope=owner, tier=MemoryTier.SEMANTIC,
                     segments=[Segment(content=f"进货时按 {key} 的规程检查苹果")],
-                    system_metadata=collective_landing_metadata(kind, key),
+                    system_metadata=metadata,
                 )])
         store.add(owner, [MemoryUnit(
             id="transient", scope=owner, tier=MemoryTier.SEMANTIC,
@@ -2228,41 +2482,28 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
             system_metadata=collective_landing_metadata("project", binding["project"]),
         )])
 
-        shared_child = "子团队可共享的操作规程"
-        private_child = "只在子团队可见的操作规程"
+        team_rules = ["可共享的团队操作规程", "只在团队可见的交接规程"]
+        agent_lesson = "专家专属的库存检查方法"
         if document_mode:
-            for shareable, text in [(True, shared_child), (False, private_child)]:
-                metadata = collective_landing_metadata("team", binding["team"], shareable=shareable)
-                metadata["collective_parent_project"] = binding["project"]
+            for index, text in enumerate(team_rules):
+                metadata = collective_landing_metadata(
+                    "team", binding["team"], shareable=index == 0,
+                )
+                metadata["project"] = binding["project"] if index == 0 else "another-project"
                 store.add(owner, [MemoryUnit(
-                    id=f"child-{shareable}", scope=owner, tier=MemoryTier.SEMANTIC,
+                    id=f"rule-{index}", scope=owner, tier=MemoryTier.SEMANTIC,
                     segments=[Segment(content=text)], system_metadata=metadata,
                 )])
-            descendants = (
-                ("同项目其他团队", binding["project"], "other-team"),
-                ("本团队其他代理", binding["project"], binding["team"]),
-                ("同团队其他项目", "another-project", binding["team"]),
-            )
-            for key, project, team in descendants:
-                child_scope = replace(owner, agent="child-agent")
-                metadata = collective_landing_metadata("agent", "child-agent")
-                metadata.update(
-                    collective_parent_project=project,
-                    collective_parent_team=team,
-                )
-                store.add(child_scope, [MemoryUnit(
-                    id=key, scope=child_scope, tier=MemoryTier.SEMANTIC,
-                    segments=[Segment(content=key)], system_metadata=metadata,
-                )])
+            expert = replace(owner, agent="expert")
+            metadata = collective_landing_metadata("agent", expert.agent)
+            metadata.update(binding)
+            store.add(expert, [MemoryUnit(
+                id="lesson", scope=expert, tier=MemoryTier.SEMANTIC,
+                segments=[Segment(content=agent_lesson)], system_metadata=metadata,
+            )])
 
         job_id = api.evolve(owner, EvolveMode.MEMORY_CONSOLIDATE, security=authorized)
-        deadline = time.monotonic() + 5
-        while True:
-            job = api.job_status(job_id, scope=owner, security=authorized)
-            if job.status.value not in {"pending", "running"}:
-                break
-            assert time.monotonic() < deadline, job.detail
-            time.sleep(0.01)
+        job = _wait_for_memory_consolidation(api, job_id, owner, authorized)
 
         assert job.status.value == "succeeded", job.detail
         assert set(job.detail["archived_ids"]) == {"fruit-shop-1", "stock-takers-1"}
@@ -2275,10 +2516,7 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
                 ).as_posix()
                 for kind, key in binding.items()
             }
-            nested = PurePosixPath(collective_document_path(
-                "team", binding["team"], project=binding["project"],
-            )).with_name("memory_summary.md")
-            assert set(paths) == direct_paths | {nested.as_posix()}
+            assert set(paths) == direct_paths
             for path in direct_paths:
                 body = (tmp_path / path).read_text(encoding="utf-8")
                 key = PurePosixPath(path).parent.name
@@ -2286,24 +2524,17 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
                 assert body.startswith("# 长期记忆摘要\n\n") and key in body
                 assert "今天下午" not in body and "another-team" not in body
                 assert all(other not in body for other in binding.values() if other != key)
-            project_summary = PurePosixPath(collective_document_path(
-                "project", binding["project"],
-            )).with_name("memory_summary.md")
-            project_text = (tmp_path / project_summary).read_text(encoding="utf-8")
-            assert shared_child in project_text and private_child not in project_text
-            assert "同项目其他团队" in project_text and "本团队其他代理" in project_text
-            assert "同团队其他项目" not in project_text
-            nested_text = (tmp_path / nested).read_text(encoding="utf-8")
-            assert shared_child in nested_text and private_child in nested_text
-            assert "本团队其他代理" in nested_text and "同项目其他团队" not in nested_text
-            assert "同团队其他项目" not in nested_text
+                assert agent_lesson not in body
+                for rule in team_rules:
+                    assert (rule in body) == (key == binding["team"])
             project_context = Context(
                 scope=owner, extensions={"collective_target": "project"},
             )
             snapshot = api.read_md_file(
                 project_context, "memory_summary.md", whole_document=True, security=authorized,
             )
-            assert shared_child in snapshot["body"] and private_child not in snapshot["body"]
+            assert binding["project"] in snapshot["body"]
+            assert all(rule not in snapshot["body"] for rule in team_rules)
             assert "<!--" not in snapshot["body"]
             team_context = Context(scope=owner, extensions={"collective_target": "team"})
             for target in ("team", "group", "agent"):
@@ -2313,14 +2544,13 @@ def test_memory_consolidation_uses_only_bound_collective_memory(
             team_snapshot = api.read_md_file(
                 team_context, "memory_summary.md", whole_document=True, security=authorized,
             )
-            assert "本团队其他代理" in team_snapshot["body"]
-            assert "同团队其他项目" in team_snapshot["body"]
-            assert "同项目其他团队" not in team_snapshot["body"]
+            assert all(rule in team_snapshot["body"] for rule in team_rules)
+            assert agent_lesson not in team_snapshot["body"]
             with pytest.raises(PermissionDeniedError):
                 api.read_md_file(
                     project_context, "memory_summary.md", whole_document=True, security=caller,
                 )
-            assert len(reviews) == 3
+            assert len(reviews) == 2
         else:
             assert "summary_paths" not in job.detail
             assert not reviews
@@ -2387,25 +2617,19 @@ def test_dreaming_partitions_daily_memory_and_summarizes_owned_documents(
         add("other-evidence", "project-b", "检查远端仓库的备份配置")
         today = date(2026, 12, 9)
         other_day = add("other-day", "project-a")
-        agent_note = MemoryUnit(
-            id="agent-note", scope=agent, tier=MemoryTier.WORKING,
-            segments=[Segment(content="核对 Agent 的配置入口")],
-            system_metadata={
-                "memory_class": "agent_memory", "collective_destination": "agent",
-                "collective_parent_project": "project-a", "collective_parent_team": "team-t",
-                "shareable": True,
-            },
-        )
-        store.add(agent, [agent_note])
+        lessons = {"project-a": "核对 Agent 的配置入口", "project-b": "复核导出文件的内容"}
+        for project, text in lessons.items():
+            store.add(agent, [MemoryUnit(
+                id=f"agent-note-{project}", scope=agent, tier=MemoryTier.WORKING,
+                segments=[Segment(content=text)],
+                system_metadata={
+                    "memory_class": "agent_memory", "collective_destination": "agent",
+                    "project": project, "team": f"team-{project}", "shareable": True,
+                },
+            )])
 
         job_id = api.evolve(owner, EvolveMode.MEMORY_CONSOLIDATE, security=security)
-        deadline = time.monotonic() + 5
-        while True:
-            job = api.job_status(job_id, scope=owner, security=security)
-            if job.status.value not in {"pending", "running"}:
-                break
-            assert time.monotonic() < deadline, job.detail
-            time.sleep(0.01)
+        job = _wait_for_memory_consolidation(api, job_id, owner, security)
 
         assert job.status.value == "succeeded", job.detail
         assert job.detail["archived_ids"] == ["today-b"]
@@ -2414,15 +2638,30 @@ def test_dreaming_partitions_daily_memory_and_summarizes_owned_documents(
         assert (tmp_path / other_day).read_text(encoding="utf-8").count(first) == 1
         archived = store.get(agent, ["today-b"])[0]
         assert archived.lifecycle is LifecycleState.ARCHIVED
-        personal = (tmp_path / "memory/memory_summary.md").read_text(encoding="utf-8")
-        assert first in personal and "检查远端仓库的备份配置" in personal
+        assert not (tmp_path / "memory/memory_summary.md").exists()
+        project_b = (tmp_path / "memory/project-b/memory_summary.md").read_text(encoding="utf-8")
+        assert first in project_b and "检查远端仓库的备份配置" in project_b
         project_summary = tmp_path / "memory/project-a/memory_summary.md"
         project_body = project_summary.read_text(encoding="utf-8")
         assert first in project_body and "检查远端仓库的备份配置" not in project_body
-        agent_summary = (tmp_path / agent_note.system_metadata["md_filename"]).with_name(
-            "memory_summary.md",
-        )
-        assert "核对 Agent 的配置入口" in agent_summary.read_text(encoding="utf-8")
+        assert all(text not in project_body for text in lessons.values())
+        documents = list((tmp_path / "memory/team_memory/agents").glob("*/MEMORY.md"))
+        assert len(documents) == 1
+        summary = documents[0].with_name("memory_summary.md").read_text(encoding="utf-8")
+        assert all(text in summary for text in lessons.values())
+        context = Context(scope=agent, extensions={"collective_target": "agent"})
+        with pytest.raises(PermissionDeniedError):
+            api.read_md_file(context, "memory_summary.md", whole_document=True, security=security)
+        for project in lessons:
+            trusted = bind_collective_context(security, {"team": f"team-{project}"})
+            snapshot = api.read_md_file(
+                context, "memory_summary.md", whole_document=True, security=trusted,
+            )
+            assert snapshot["body"].strip() == summary.strip()
+        other = Context(scope=replace(agent, agent="agent-y"), extensions=context.extensions)
+        assert not api.read_md_file(
+            other, "memory_summary.md", whole_document=True, security=trusted,
+        )["body"]
         from jiuwen_memory.storage.types import IndexRemoveMode
 
         store.delete(agent, ["today-b"], mode=IndexRemoveMode.HARD)
@@ -2575,9 +2814,9 @@ def test_consolidation_cancellation_keeps_already_committed_results(
             system_metadata={"memory_class": "long_term_memory", "project": "orchard"},
         ) for identifier in ("a", "b")])
         store.add(owner, [MemoryUnit(
-            id="profile-input", scope=owner, tier=MemoryTier.SEMANTIC,
+            id="root-fact", scope=owner, tier=MemoryTier.SEMANTIC,
             segments=[Segment(content="喜欢用表格")],
-            system_metadata={"memory_class": "user_profile"},
+            system_metadata={"memory_class": "long_term_memory"},
         )])
         job_id = runtime.api.evolve(owner, EvolveMode.MEMORY_CONSOLIDATE, security=security)
         job = _wait_for_memory_consolidation(runtime.api, job_id, owner, security)
@@ -2718,12 +2957,14 @@ def test_dreaming_assembly_replaces_only_consolidation_and_long_term_summary(
         def read(self, scope, source, authorize_read, access):
             return {"body": "", "revision": ""}
 
-    def merge(_model, messages):
+    def merge(_model, messages, *, max_tokens):
+        assert max_tokens == 16384
         assert json.loads(messages[-1].content)["new_memories"]
         documents.wait()
         calls.append(("profile", owner))
         return "## 偏好\n- 喜欢用表格"
 
+    monkeypatch.setattr(EchoLLM, "max_output_tokens", 32768)
     monkeypatch.setattr(EchoLLM, "chat", merge)
     config = document_config(tmp_path)
     config["memory_consolidation"] = {"replacement": "test_cluster"}

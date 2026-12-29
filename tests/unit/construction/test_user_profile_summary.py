@@ -17,6 +17,41 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize(
+    ("configured", "explicit", "capability", "expected"),
+    [
+        (None, None, None, 16384), (None, 4096, 32768, 4096), (2048, 4096, None, 2048),
+        (6000, None, 8192, 6000), (None, None, 8192, 8192), (None, None, 32768, 16384),
+        (None, 32768, None, 32768), (32768, None, None, 32768), (32768, 4096, None, 4096),
+        (None, None, 4096, 4096),
+    ],
+)
+def test_profile_retries_with_consolidation_budget(
+    configured, explicit, capability, expected, monkeypatch,
+):
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", lambda _: None)
+    model = Mock(output_token_limit=explicit, max_output_tokens=capability, context_window=None)
+    model.chat.side_effect = ["", "偏好中文。"]
+    merger = LLMProfileMerge(lambda: model, max_tokens=configured)
+    assert merger.merge("", ["中文交流。"]) == "偏好中文。"
+    assert [call.kwargs["max_tokens"] for call in model.chat.call_args_list] == [expected, expected]
+    assert model.output_token_limit == explicit
+
+
+def test_profile_reserves_space_for_previous_body_and_evidence():
+    model = Mock(context_window=16384, output_token_limit=16384, count_tokens=len)
+    model.chat.return_value = "偏好中文。"
+    merger = LLMProfileMerge(lambda: model)
+    assert merger.merge("旧画像" * 2500, ["中文交流。" * 400]) == "偏好中文。"
+    messages = model.chat.call_args.args[0]
+    remaining = model.context_window - sum(len(message.content) for message in messages) - 64
+    assert 0 < remaining < model.context_window // 2
+    assert model.chat.call_args.kwargs["max_tokens"] == remaining
+    with pytest.raises(ValidationError, match="context window"):
+        merger.merge("", ["测" * 16384])
+    model.chat.assert_called_once()
+
+
+@pytest.mark.parametrize(
     "output", ["##", "# 用户画像", "## 用户画像", "用户画像\n---", "-", "1.", "<!-- note -->"],
 )
 @pytest.mark.parametrize("multiple_batches", [False, True])

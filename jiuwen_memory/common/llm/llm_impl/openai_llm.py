@@ -32,11 +32,12 @@ from jiuwen_memory.common._support import (
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.errors import HealthCheckError, LLMServiceError, LLMTimeoutError
-from jiuwen_memory.common.llm.base import LlmProducer, chat_usage
+from jiuwen_memory.common.llm.base import LlmProducer, chat_usage, uses_chat_token_default
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import ChatMessage
 
 from ..base import LLM
+from ._status_error import model_status_error
 
 if TYPE_CHECKING:
     from jiuwen_memory.config.config_source import ConfigSource
@@ -67,7 +68,7 @@ class OpenAILLM(LLM):
         base_url: str | None = None,
         api_key: str = "",
         default_temperature: float = 0.0,
-        default_max_tokens: int = 4096,
+        default_max_tokens: int | None = None,
         timeout: float = DEFAULT_OUTBOUND_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_OUTBOUND_MAX_RETRIES,
         ssl_verify: bool = False,
@@ -75,13 +76,17 @@ class OpenAILLM(LLM):
         config_source: ConfigSource | None = None,
         config_namespace: str = "llm",
         context_window: int | None = None,
+        chat_default_only: bool = False,
     ) -> None:
         if context_window is not None and (type(context_window) is not int or context_window <= 0):
             raise ValueError("llm_context_window must be a positive integer")
         self.context_window = context_window
         self._fallback_model = model_name
         self._default_temperature = default_temperature
-        self._default_max_tokens = default_max_tokens
+        self._default_max_tokens = (
+            int(default_max_tokens) if default_max_tokens is not None else None
+        )
+        self._chat_default_only = chat_default_only
         self._fallback_api_key = api_key
         self._fallback_base_url = base_url or None  # 空串视作未配置 → 用官方端点
         self._timeout = timeout
@@ -97,8 +102,8 @@ class OpenAILLM(LLM):
         self._client_fingerprint: tuple[str, str | None, bool, str | None] | None = None
 
     @property
-    def output_token_limit(self) -> int:
-        return self._default_max_tokens
+    def output_token_limit(self) -> int | None:
+        return None if self._chat_default_only else self._default_max_tokens
 
     @property
     def client(self) -> openai.OpenAI:
@@ -167,7 +172,7 @@ class OpenAILLM(LLM):
 
         # 合合默认参数 + 调用方 override
         temperature = options.get("temperature", self._default_temperature)
-        max_tokens = options.get("max_tokens", self._default_max_tokens)
+        max_tokens = options.get("max_tokens", self._default_max_tokens or 4096)
         model = self._endpoint().model
         logger.info(
             "OpenAILLM chat started: model=%s timeout=%.3fs max_retries=%d",
@@ -208,7 +213,7 @@ class OpenAILLM(LLM):
             raise LLMServiceError() from exc
         except openai.APIStatusError as exc:
             logger.error("OpenAILLM: upstream HTTP %s", exc.status_code)
-            raise LLMServiceError(exc.status_code) from exc
+            raise model_status_error(exc.status_code, exc.body) from exc
         except openai.APIError as exc:
             logger.error("OpenAILLM: invalid model service response")
             raise LLMServiceError(response_error=True) from exc
@@ -309,7 +314,8 @@ def _build(config):
         base_url=base_url,
         api_key=config.get("llm_api_key") or "",
         default_temperature=config.get("llm_temperature", 0.0),
-        default_max_tokens=config.get("llm_max_tokens", 4096),
+        default_max_tokens=config.get("llm_max_tokens"),
+        chat_default_only=uses_chat_token_default(config),
         context_window=config.get("llm_context_window"),
         timeout=call_policy.timeout,
         max_retries=call_policy.max_retries,

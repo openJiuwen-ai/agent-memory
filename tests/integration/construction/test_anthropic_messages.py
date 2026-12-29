@@ -44,6 +44,11 @@ def gateway(monkeypatch, request):
 
     async def send(self, request):
         state.requests.append(request)
+        if state.status == "output_limit":
+            state.status = 200
+            return http.Response(400, json={"error": {
+                "message": "max_tokens: 16384 > 4096, sensitive-body",
+            }})
         if state.status == "retry_once":
             state.status = 200
             return http.Response(503, headers={"retry-after-ms": "1"}, json={})
@@ -149,6 +154,16 @@ def test_status_without_response_body_or_redirect(gateway, status, caplog):
     assert err.value.upstream_status == status
     assert err.value.retryable == (status in (429, 500))
     assert "sensitive-body" not in str(err.value) + str(err.value.__cause__) + caplog.text
+
+
+def test_dreaming_uses_sanitized_output_limit(gateway, caplog, monkeypatch):
+    from jiuwen_memory.construction.profile_merge_impl.llm_profile_merge import LLMProfileMerge
+
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", lambda _: None)
+    gateway.status = "output_limit"
+    assert LLMProfileMerge(lambda: gateway.model).merge("", ["test"]) == "OK"
+    assert [json.loads(req.content)["max_tokens"] for req in gateway.requests] == [16384, 4096]
+    assert "sensitive-body" not in caplog.text
 
 
 def test_sdk_timeout(gateway):

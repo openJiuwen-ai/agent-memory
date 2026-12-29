@@ -95,11 +95,13 @@ def test_indexed_diary_requires_matching_project_team_and_group(indexed):
 
 def test_same_collective_text_respects_landing_and_author(indexed, monkeypatch):
     api, user, bound = indexed
-    api.init_collective_dimension(
-        Dimension(HOME.org, HOME.space, "project", "other"),
-        [Member(HOME, "manager")], security=ROOT_SECURITY,
-    )
-    other = bind_collective_context(user, {**COORDS, "project": "other"})
+    for kind in ("project", "team"):
+        api.init_collective_dimension(
+            Dimension(HOME.org, HOME.space, kind, "other"),
+            [Member(HOME, "manager")], security=ROOT_SECURITY,
+        )
+    other_project = bind_collective_context(user, {**COORDS, "project": "other"})
+    other_team = bind_collective_context(user, {**COORDS, "team": "other"})
     text = "retail transfer standard approved"
 
     def extract(_self, messages, **_kwargs):
@@ -116,12 +118,14 @@ def test_same_collective_text_respects_landing_and_author(indexed, monkeypatch):
             "shareable": shareable, "sources": [{"id": "turn", "role": "user", "text": text}],
         })
 
-    assert len(submit(HOME, bound)) == 1
+    decision, = submit(HOME, bound)
+    assert submit(HOME, other_project) == []
+    assert _recall(api, HOME, other_project) == {decision.id}
+    assert len(submit(HOME, other_team)) == 1
     assert len(submit(PEER, bound)) == 1
-    assert len(submit(HOME, other)) == 1
     assert len(submit(HOME, bound, shareable=True)) == 1
     assert submit(HOME, bound) == []
-    assert submit(HOME, other) == []
+    assert submit(HOME, other_team) == []
 
 
 def test_only_current_sources_can_supply_collective_evidence(indexed, monkeypatch):

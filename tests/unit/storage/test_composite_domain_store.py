@@ -632,17 +632,20 @@ def test_edit_rejects_foreign_blocks_before_writing(tmp_path, monkeypatch, axis,
     assert ds.get(other, ["victim"])[0].lifecycle is LifecycleState.ACTIVE
 
 
-@pytest.mark.parametrize("foreign_duplicate", [False, True])
-def test_edit_rejects_unknown_or_ambiguous_ownership(tmp_path, foreign_duplicate):
+@pytest.mark.parametrize("foreign_state", [None, LifecycleState.ACTIVE, LifecycleState.ARCHIVED])
+def test_edit_rejects_unknown_or_ambiguous_ownership(tmp_path, foreign_state):
     ds = _build_doc_store(tmp_path)
     _write_unit(ds, "own", "known fact", metadata={MEMORY_CLASS_KEY: "user_profile"})
     profile = tmp_path / "USER.md"
-    if foreign_duplicate:
+    if foreign_state is not None:
         other = Scope(org="acme", user="another")
         ds._raw_shadow_index().insert_units(other, [MemoryUnit(
-            id="other", scope=other, segments=[Segment(content="known fact")],
+            id="other", scope=other, lifecycle=foreign_state,
+            segments=[Segment(content="known fact")],
             system_metadata={MEMORY_CLASS_KEY: "user_profile", "md_filename": "USER.md"},
         )])
+        [visible] = ds.read_md_file(other, "USER.md")
+        assert visible.id == "other" and visible.lifecycle is foreign_state
         old_text = "known fact"
     else:
         profile.write_text(profile.read_text(encoding="utf-8") + "# manual\nunknown fact\n\n",

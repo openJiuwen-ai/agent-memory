@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-23 |
+| 最近一次修订日期 | 2026-12-29 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/construction/F07-memory-write-entry.md，docs/features/construction/F19-dedup-batch-vector-search-and-build.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F05-cloud-engine-design.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F05-storage-retrieval-pipelines.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/storage/F02-postgres-backend.md，docs/features/storage/F03-storage-ssl.md，docs/features/storage/F04-unified-storage-design.md，docs/features/storage/F06-composite-recaller-assembly.md，docs/features/storage/F07-storage-manager-domain-store-split.md，docs/features/storage/F08-document-memory.md，docs/features/storage/F10-es-entity-refresh-and-semantic-capability.md，docs/features/storage/F11-elasticsearch-7x-compat.md，docs/features/storage/F12-mysql-kv-backend.md，docs/features/storage/F14-mariadb-vector-backend.md，docs/features/storage/F15-mysql-fulltext-backend.md |
 ## Markdown 块更新契约
@@ -766,8 +766,10 @@ shadow 索引；同进程的写入、`edit_md_file` 及完整对账须在读取�
 契约见 F08-document-memory.md（§2 MarkdownStore / §3 影子索引 / §4 写入路径分流 / 决策四写失败
 补偿）。**scope 原生隔离**：影子索引 `memory_unit` 表加 org/space/user/agent/session 五列
 （对齐 KV 五段等值 WHERE），与 project+category 列隔离正交——project 是收窄维
-（`IN ['', value]`），scope 是身份隔离维。`list_units_by_md`（看门狗跨 scope
-诊断）/`delete_units`（幂等按 unit_id）例外不限 scope。
+（`IN ['', value]`），scope 是身份隔离维。`list_units_by_md`（看门狗跨 scope 诊断）、
+`list_published_blocks`（跨 scope 核验块归属）和 `delete_units`（幂等按 unit_id）例外不限 scope。
+前者保留全部历史行供对账。`list_published_blocks` 只返回有效条目和仍有正文的普通归档条目的
+ID 与正文哈希。去重归档后带有 `md_block_retired=true` 的历史条目不参与文档读取、编辑和删除定位。
 
 普通文件对账在删除前用 `latest_scope_by_md` 跨范围查询该文件最近插入且 org 非空的
 Scope，无有效历史返回 None。可唯一定位的一对一替换优先继承原条目。当最终 Scope 缺少
@@ -776,7 +778,7 @@ org、文件从对账失败中恢复，或有无主正文消失时，所有未�
 正文完全消失时删除全部匹配的 active 条目。已知历史和无主正文都不自动补登。
 
 无主块只按相对路径（以 `/` 分隔）和正文 hash 持久化，不参与列表、召回或写入去重。
-Windows 上，`list_units_by_md`、`latest_scope_by_md` 和 `document_units` 按与无主块
+Windows 上，`list_units_by_md`、`list_published_blocks`、`latest_scope_by_md` 和 `document_units` 按与无主块
 相同的规则匹配路径，忽略大小写和分隔符差异。生命周期过滤和最新归属选择覆盖同一文件的
 全部拼写。POSIX 上记忆条目仍按原路径精确查询。路径匹配不改写存储的文件名或项目名。
 Windows 普通文档按大小写不敏感的文件名和固定目录名识别类别，项目名保留原拼写。
@@ -1350,14 +1352,14 @@ KV 是分片归属的唯一事实来源：只有分片 KV 在 `insert` 新的 `/
 
 ## 群体文档坐标
 
-群体长期文档使用 `memory/team_memory/{projects,teams,groups,agents}/{encoded_key}/MEMORY.md`。群体项目日记使用 `memory/team_memory/projects/{encoded_key}/daily_memory/YYYY-MM-DD.md`，普通项目日记使用 `memory/{project}/daily_memory/YYYY-MM-DD.md`。团队和 Group 目录键独立于项目。专家键中的冒号显示为下划线，字面下划线以百分号编码区分，原始专家身份可从规范路径反推。结构化落点标记和群体文档路径均可识别群体条目。已识别的群体条目若缺少布尔分享状态，按未分享处理。按已授权作者 scope 做内容哈希反查后精确核对文件名。通过 API 更新共享正文时，原条目所在 scope 是版本链的写入范围。
+群体长期文档使用 `memory/team_memory/{projects,teams,groups,agents}/{encoded_key}/MEMORY.md`。群体项目日记使用 `memory/team_memory/projects/{encoded_key}/daily_memory/YYYY-MM-DD.md`，普通项目日记使用 `memory/{project}/daily_memory/YYYY-MM-DD.md`。各维度平级存放。团队和 Group 目录键独立于项目，Agent 目录键独立于团队和项目。来源坐标保存在条目元数据中。专家键中的冒号显示为下划线，字面下划线以百分号编码区分，原始专家身份可从规范路径反推。结构化落点标记和群体文档路径均可识别群体条目。已识别的群体条目若缺少布尔分享状态，按未分享处理。按已授权作者 scope 做内容哈希反查后精确核对文件名。通过 API 更新共享正文时，原条目所在 scope 是版本链的写入范围。
 
 群体项目日记继续按项目和日期共用 Markdown。project、team、group 和 shareable 由影子索引保留，正文文件无需额外标记。显式文档编辑沿用原条目的来源坐标。文件仍存在时，看门狗保留旧索引，仅在能确认同一用户归属时恢复手改的新正文，并清空 team 和 group。凭据分类按可能被改写的原条目保守继承。
 日期文件名在 Windows 上忽略扩展名大小写，在 POSIX 上仍要求小写 `.md`。
 
 不同来源坐标的独立新增可在同一群体日记文件中产生完全相同的正文块。对这些独立条目的改写、遗忘或删除要求正文块与有效索引条目能唯一对应。多个块匹配同一正文，或仅剩一个块但仍对应多个有效索引条目时，拒绝操作。若文件内已无该正文，授权的遗忘或删除可按目标 ID 清理其残留索引。
 
-Shadow 使用项目投影及 JSON 元数据判定团队、Group 和分享状态。归属字段缺省为空串；普通文档缺分享信息时视为可分享，群体目录缺显式分享信息时视为不可分享。前置 SQLite 筛选与回读使用同样的缺省规则。成员名册及主体反查通过同一个 CAS 更新保存在文档根下的持久 SQLite KV 中。
+Shadow 使用项目投影及 JSON 元数据判定团队、Group 和分享状态。归属字段缺省为空串；普通文档缺分享信息时视为可分享，群体目录缺显式分享信息时视为不可分享。前置 SQLite 筛选与回读使用同样的缺省规则。成员名册及主体反查通过同一个 CAS 更新保存在文档根下的持久 SQLite KV 中。`owner_memberships` 按同一快照返回该组织和空间内本人各维度的在籍主体，包含尚未写入记忆的成员。
 
 ### #472 上游基线文档坐标
 

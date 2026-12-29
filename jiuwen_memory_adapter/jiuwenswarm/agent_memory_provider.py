@@ -411,7 +411,8 @@ def _agent_default_config(experience_space: str = "") -> dict[str, Any]:
             "llm_api_key": os.getenv("JIUWEN_MEMORY_API_KEY", ""),
             "llm_model": os.getenv("JIUWEN_MEMORY_MODEL", "deepseek-v4-pro"),
             "llm_temperature": float(os.getenv("JIUWEN_MEMORY_TEMPERATURE", "0.0")),
-            "llm_max_tokens": int(os.getenv("JIUWEN_MEMORY_MAX_TOKENS", "4096")),
+            # Swarm supplies a global chat default even when no model limit was set.
+            "llm_max_tokens_as_default": True,
             # 单次 LLM 出站等待上限（秒）：agent 场景默认 120s，独立于 HTTP 写入等待；
             # 限制单次模型调用，避免 infer=true 抽取卡死时占满线程池。
             "llm_timeout": float(os.getenv("JIUWEN_MEMORY_TIMEOUT", "120")),
@@ -593,6 +594,9 @@ def _agent_default_config(experience_space: str = "") -> dict[str, Any]:
         "space": {"default": {"target": "kv", "params": {}}},
         "config_source": {"default": "yaml_defaults"},
     }
+    tokens = os.getenv("JIUWEN_MEMORY_MAX_TOKENS")
+    if tokens is not None:
+        config["globals"]["llm_max_tokens"] = int(tokens)
     if not experience_space:
         return config
     # ---- 经验段（mem2.0 §2.3「配置了才启用，缺省关闭」）----------------------- #

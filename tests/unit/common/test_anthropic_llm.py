@@ -209,6 +209,23 @@ def test_blank_credentials(calls, field):
     assert not calls
 
 
+@pytest.mark.parametrize("defaults,ordinary", [
+    ({}, 4096),
+    ({"llm_max_tokens": 3072, "llm_max_tokens_as_default": True}, 3072),
+])
+def test_implicit_max_tokens_applies_only_to_ordinary_calls(calls, defaults, ordinary):
+    model = LlmProducer.build(
+        "anthropic", {"llm_model": "sample", "llm_api_key": "dummy"},
+        AssemblyContext(globals=defaults),
+    )
+    try:
+        assert model.output_token_limit is None
+        assert model.generate("hi") == "OK"
+        assert calls[0][2] == ordinary
+    finally:
+        model.close()
+
+
 def test_named_rotation_health_and_text_contract(calls):
     ctx = Config.from_yaml_str("""
 llm:
@@ -231,6 +248,7 @@ llm:
         source.put("llm.alt.api_key", "rotated")
         source.put("llm.alt.base_url", "https://gateway.example/prefix")
         llm.health()
+        assert llm.output_token_limit == 1024
         assert calls[0][0].model == "sample" and calls[0][2] == 1024
         ep, turns, budget, policy = calls[1]
         assert (ep.model, ep.api_key, ep.base_url) == (
