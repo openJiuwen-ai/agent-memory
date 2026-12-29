@@ -2833,13 +2833,85 @@ def test_sdk_instances_cannot_mix_embedding_spaces(tmp_path, monkeypatch, legacy
             sqlite_vec.load(db)
             if legacy:
                 db.execute("DROP TABLE memory_vec_space")
+            incompatible = document_config(tmp_path)
+            index_params = incompatible["shadow_index"]["default"]["params"]
+            index_params["confirm_legacy_embedding_space"] = True
             with pytest.raises(ValidationError, match="embedding space"):
-                await write(document_config(tmp_path), "second", "incompatible hashing vectors")
+                await write(incompatible, "second", "incompatible hashing vectors")
             assert db.execute("SELECT count(*) FROM memory_vec").fetchone() == (1,)
             assert await write(remote, "third", "compatible remote vectors")
             assert db.execute("SELECT count(*) FROM memory_vec").fetchone() == (2,)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("old_marker", [False, True])
+def test_sdk_confirm_legacy_index_without_portal_pin(tmp_path, old_marker):
+    import sqlite3
+
+    from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
+    from jiuwen_memory.common.factory.factory import Factory
+    from jiuwen_memory.common.tokenizer.tokenizer_impl.whitespace_tokenizer import (
+        WhitespaceTokenizer,
+    )
+    from jiuwen_memory.common.type_def import MemoryUnit, Segment
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import SqliteDocumentShadowIndex
+    from jiuwen_memory.storage.types import VectorQuery
+
+    pytest.importorskip("sqlite_vec")
+    security = internal_context(build_dev_authenticator())
+    owner = security.auth.actor
+    tokenizer = WhitespaceTokenizer()
+    encoder = HashingEmbedder(tokenizer, dim=64)
+    index = tmp_path / "shadow.db"
+    query = VectorQuery(vector=encoder.embed(["historical memory"])[0], top_k=5)
+    unit = MemoryUnit(id="original", scope=owner, segments=[Segment(content="historical memory")])
+    with closing(SqliteDocumentShadowIndex(
+        str(index), embedder=encoder, tokenizer=tokenizer,
+    )) as old:
+        old.insert_units(owner, [unit])
+        assert [hit.id for hit in old.search_vector(owner, query)] == [unit.id]
+    if old_marker:
+        with closing(sqlite3.connect(index)) as db, db:
+            db.execute("CREATE TABLE memory_vec_space(id INTEGER PRIMARY KEY, space TEXT NOT NULL)")
+            db.execute("INSERT INTO memory_vec_space VALUES (1, ?)", (
+                "unverified legacy embedding space",
+            ))
+    assert not list(tmp_path.glob(".portal-media-*/embedding-space.db"))
+
+    async def visit(confirm, *, writable, dimension=64):
+        config = document_config(tmp_path)
+        config["globals"]["embedder_dim"] = dimension
+        if confirm:
+            config["shadow_index"]["default"]["params"]["confirm_legacy_embedding_space"] = True
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config, security_provider=lambda: security, portal={"enabled": False},
+        )
+        stores = []
+        with Factory.observe_builds(stores.append):
+            await provider.initialize()
+        try:
+            shadow = next(store for store in stores if isinstance(store, SqliteDocumentShadowIndex))
+            if writable:
+                assert unit.id in [hit.id for hit in shadow.search_vector(owner, query)]
+                assert await provider.runtime.api.add_async(
+                    "added after upgrade", owner, security=security,
+                )
+                shadow.update_units(owner, [replace(unit, segments=[Segment(content="updated")])])
+            else:
+                if dimension == 64:
+                    assert shadow.search_vector(owner, query) == []
+                with pytest.raises(ValidationError, match="embedding space"):
+                    shadow.update_units(owner, [
+                        replace(unit, segments=[Segment(content="blocked")]),
+                    ])
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(visit(False, writable=False))
+    asyncio.run(visit(True, writable=False, dimension=32))
+    asyncio.run(visit(True, writable=True))
+    asyncio.run(visit(False, writable=True))
 
 
 def _summary_reply(payload):

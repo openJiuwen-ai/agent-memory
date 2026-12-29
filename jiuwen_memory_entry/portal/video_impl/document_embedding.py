@@ -2,6 +2,7 @@
 """Preserve the embedding space of a managed document index across model changes."""
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -18,6 +19,10 @@ from jiuwen_memory.api import (
 )
 
 logger = get_logger(__name__)
+_UNVERIFIED = "unverified legacy embedding space"  # Written by earlier SDK versions.
+_AWAITING_CONFIRMATION = "legacy embedding space awaiting confirmation"
+_UNREADABLE = "unreadable legacy embedding history"
+_CONFIRM_SETTING = "confirm_legacy_embedding_space"
 _REBUILD = (
     "Document embedding space differs from the existing index. Restore the previous provider, "
     "model and endpoint or rebuild the index from documents in a new Local home."
@@ -80,19 +85,26 @@ def _space(embedding):
     ])
 
 
-def sdk_embedding_space(config):
-    """Attach the effective encoder identity to the selected SDK document index."""
+def _sdk_index_embedding(config):
     if not isinstance(config, dict) or _document_index_probe(config) is None:
-        return config
+        return None
     shadow = config.get("shadow_index", {}).get("default")
     if not isinstance(shadow, dict) or shadow.get("target") != "sqlite":
-        return config
+        return None
     if (shadow.get("params", {}).get("embedder") != "default"
             or not config.get("embedder", {}).get("default")):
+        return None
+    return _embedding_defaults(config)
+
+
+def sdk_embedding_space(config):
+    """Attach the effective encoder identity to the selected SDK document index."""
+    embedding = _sdk_index_embedding(config)
+    if embedding is None:
         return config
     candidate = deepcopy(config)
     params = candidate["shadow_index"]["default"]["params"]
-    params["embedding_space"] = _space(_embedding_defaults(config))
+    params["embedding_space"] = _space(embedding)
     return candidate
 
 
@@ -109,12 +121,41 @@ def _legacy_index_space(index):
                 ).fetchone()
         except (OSError, sqlite3.Error):
             # Old vectors cannot safely be attributed when a historical pin is unreadable.
-            return "unverified legacy embedding space"
+            return _UNREADABLE
         if row and row[0]:
             spaces.add(row[0])
     if len(spaces) > 1:
         return "conflicting legacy embedding spaces"
-    return next(iter(spaces), "unverified legacy embedding space")
+    return next(iter(spaces), None)
+
+
+def _confirmed_legacy_space(config, schema):
+    """Accept a trusted operator's original model declaration only for a matching vec0 dimension."""
+    embedding = _sdk_index_embedding(config)
+    if embedding is None:
+        return None
+    dimension = embedding["dimension"]
+    if embedding["provider"] == "bge_m3" and dimension == 64:
+        dimension = 1024  # BGE-M3's effective default.
+    declared = re.search(r"\bembedding\s+float\s*\[\s*(\d+)\s*\]", schema, re.I)
+    if not declared or int(declared.group(1)) != dimension:
+        logger.warning("Legacy Embedding confirmation rejected: index dimension differs.")
+        return None
+    return _space(embedding)
+
+
+def _legacy_vector_schema(db, confirm):
+    rows = dict(db.execute(
+        "SELECT name, sql FROM sqlite_master WHERE name IN ('memory_vec', 'memory_vec_space')"
+    ))
+    schema = rows.get("memory_vec")
+    if not schema or "memory_vec_space" not in rows:
+        return schema
+    if confirm:
+        row = db.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
+        if row and row[0] in (_UNVERIFIED, _AWAITING_CONFIRMATION):
+            return schema
+    return None
 
 
 def migrate_sdk_embedding_space(config):
@@ -123,19 +164,38 @@ def migrate_sdk_embedding_space(config):
     if probe is None or not Path(probe[0]).is_file():
         return
     index = Path(probe[0])
-    query = "SELECT name FROM sqlite_master WHERE name IN ('memory_vec', 'memory_vec_space')"
+    shadow = config.get("shadow_index", {}).get("default")
+    params = shadow.get("params", {}) if isinstance(shadow, dict) else {}
+    confirm = params.get(_CONFIRM_SETTING) is True
     with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute(query).fetchall() != [("memory_vec",)]:
+        if not _legacy_vector_schema(db, confirm):
             return
     with closing(sqlite3.connect(index.as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        if db.execute(query).fetchall() != [("memory_vec",)]:
+        schema = _legacy_vector_schema(db, confirm)
+        if not schema:
             return
-        space = _legacy_index_space(index)
         db.execute(
-            "CREATE TABLE memory_vec_space(id INTEGER PRIMARY KEY CHECK(id=1), space TEXT NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS memory_vec_space("
+            "id INTEGER PRIMARY KEY CHECK(id=1), space TEXT NOT NULL)"
         )
-        db.execute("INSERT INTO memory_vec_space VALUES (1, ?)", (space,))
+        previous = db.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
+        # Pins created after the first migration cannot identify the pre-upgrade encoder.
+        pending = previous and previous[0] == _AWAITING_CONFIRMATION
+        history = None if pending else _legacy_index_space(index)
+        space = previous[0] if previous else (history or _AWAITING_CONFIRMATION)
+        if space == _UNREADABLE:
+            space = _UNVERIFIED
+        if confirm and space in (_AWAITING_CONFIRMATION, _UNVERIFIED):
+            confirmed = _confirmed_legacy_space(config, schema)
+            if confirmed and history in (None, confirmed):
+                space = confirmed
+        if space in (_AWAITING_CONFIRMATION, _UNVERIFIED):
+            logger.warning(
+                "Legacy vector index needs confirmation. Verify the original Embedding config, "
+                "then set shadow_index.default.params.confirm_legacy_embedding_space to true."
+            )
+        db.execute("INSERT OR REPLACE INTO memory_vec_space VALUES (1, ?)", (space,))
 
 
 @dataclass(repr=False)
