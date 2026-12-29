@@ -2314,12 +2314,17 @@ def _preserved_skill_install_ids_for_ref(
 
 
 def retire_replaced_records(
-    home: MemoryHome, host: str, instance: InstanceRef, keep_install_id: str
-) -> None:
+    home: MemoryHome, host: str, instance: InstanceRef, keep_install_id: str,
+    *, record_ids: tuple[str, ...] | None = None,
+) -> tuple[str, ...]:
     """Remove superseded disconnected records after the full replacement commits."""
     ref = canonical_instance(host, asdict(instance))
+    remaining = set(record_ids or ()) - {keep_install_id}
+    failed = set()
     for record in _all_installs(home):
         if record.install_id == keep_install_id:
+            continue
+        if record_ids is not None and record.install_id not in remaining:
             continue
         if record.host != host or record.state != STATE_DISCONNECTED:
             continue
@@ -2330,13 +2335,24 @@ def retire_replaced_records(
             continue
         try:
             shutil.rmtree(_install_dir(home, record.install_id))
+            remaining.discard(record.install_id)
         except OSError as exc:
+            failed.add(record.install_id)
             logger.warning(
                 "could not retire replaced %s install record %s: %s",
                 host,
                 record.install_id,
                 exc,
             )
+    if record_ids is not None:
+        for item in tuple(remaining):
+            try:
+                _install_dir(home, item).lstat()
+            except FileNotFoundError:
+                remaining.discard(item)
+            except OSError:
+                logger.warning("could not verify replaced install record %s", item)
+    return tuple(sorted(remaining | failed))
 
 
 def dsh_record_cleanup_plan(

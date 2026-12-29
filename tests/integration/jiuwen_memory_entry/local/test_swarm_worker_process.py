@@ -30,6 +30,7 @@ from jiuwen_memory_entry.local.portal_catalog import save_snapshot
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES
 from jiuwen_memory_entry.local.service import LocalService
 from jiuwen_memory_entry.local.sync.tasks import SyncTaskStore
+from tests.integration.jiuwen_memory_entry.local import portal_server
 from tests.integration.jiuwen_memory_entry.local.fixtures import (
     MODEL,
     offline_local_config,
@@ -37,7 +38,10 @@ from tests.integration.jiuwen_memory_entry.local.fixtures import (
     start_pair,
 )
 from tests.integration.jiuwen_memory_entry.local.portal_server import check_launch
-from tests.integration.jiuwen_memory_entry.local.test_portal_connections import Browser
+from tests.integration.jiuwen_memory_entry.local.test_portal_connections import (
+    Browser,
+    agent_launcher,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -633,46 +637,138 @@ def test_shutdown_revokes_codex_and_reconnects_only_with_consent(home, codex_con
     assert not _load_install(home, key).swarm_pending
 
 
-def test_portal_restores_only_after_conflicting_config_is_resolved(home, codex_config):
-    """Exercise the same operator session and Portal actions as the Agents page."""
+def test_portal_confirms_dsh_web_replacement_during_swarm_restore(home, tmp_path, monkeypatch):
+    """Replace an edited DSH Web UI entry only after the Portal confirms the current plan."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with portal_server.isolated_launchers():
+        agent_launcher(tmp_path, "dsh")
+    web = tmp_path / "JIUWEN_DSH_HOME" / "profiles" / "web"
+    web.mkdir(parents=True)
+    (web / "cordis.yml").write_text("[]\n", encoding="utf-8")
+    patch_file = web / "cordis.patch.yml"
+    unrelated = {"id": "user", "name": "user-plugin"}
+    patch_file.write_text(yaml.safe_dump([unrelated]), encoding="utf-8")
+
     worker = ExitStack()
     try:
         service = discovery.ensure_service(home, swarm_worker=worker)
         browser = Browser(f"http://127.0.0.1:{service.port}")
         browser.bootstrap(operator_url(home))
-        available = browser.perform("scan")["codex", ""]
+        available = browser.perform("scan")["dsh", "web"]
         assert available["status"] == "available"
         connected = browser.perform(
             "connect", target=available["target"], swarm_restore=True,
-        )["codex", ""]
+        )["dsh", "web"]
         key = connected["target"]
         assert browser.agents()["swarm_restore"] == [key]
-        original = codex_config.read_text(encoding="utf-8")
-        edited = original.replace("command =", 'extra = "custom"\ncommand =')
-        assert edited != original
-        codex_config.write_text(edited, encoding="utf-8")
+        before = _load_install(home, key)
+        patches = yaml.safe_load(patch_file.read_text(encoding="utf-8"))
+        plugin = None
+        for item in patches:
+            if not isinstance(item, dict):
+                continue
+            inserts = item.get("insert")
+            if not inserts:
+                continue
+            candidate = inserts[0]
+            if candidate.get("config", {}).get("serverName") == "jiuwen-memory":
+                plugin = candidate
+                break
+        assert plugin is not None
+        plugin["config"]["user_note"] = "edited"
+        patch_file.write_text(yaml.safe_dump(patches), encoding="utf-8")
+        edited = patch_file.read_bytes()
     finally:
         worker.close()
     assert _wait_closed(home, service) == [key]
-    assert codex_config.read_text(encoding="utf-8") == edited
+    assert patch_file.read_bytes() == edited
+
     with ExitStack() as next_worker:
         restarted = discovery.ensure_service(home, swarm_worker=next_worker)
         browser = Browser(f"http://127.0.0.1:{restarted.port}")
         browser.bootstrap(operator_url(home))
-        pending = browser.perform("status")["codex", ""]
+        agents = browser.agents()
+        pending = next(
+            card for card in agents["clients"]
+            if card["host"] == "dsh" and card["variant"] == "web"
+        )
         assert pending["status"] == "cleanup"
         assert not pending["target"] and "verify_target" not in pending
-        assert browser.agents()["swarm_pending"] == [
-            {"host": "codex", "target": key, "state": "cleanup"}
+        confirmation = agents["confirmation"]
+        assert agents["swarm_pending"] == [
+            {"host": "dsh", "target": key, "state": "cleanup"}
         ]
-        assert codex_config.read_text(encoding="utf-8") == edited
-        codex_config.write_text(original, encoding="utf-8")
-        browser.perform("retry_swarm")
+        assert confirmation["operation"] == "restore"
+        assert confirmation["install_id"] == key
+        assert confirmation["variant"] == "web"
+        assert len(confirmation["items"]) == 1
+        replacement = confirmation["items"][0]
+        assert replacement["layer"] == "mcp"
+        assert replacement["action"] == "replace"
+        assert replacement["name"].startswith("jiuwen-memory-")
+        assert replacement["path"] == str(patch_file.resolve())
+        assert patch_file.read_bytes() == edited
+
+        plugin["config"]["user_note"] = "changed-again"
+        patch_file.write_text(yaml.safe_dump(patches), encoding="utf-8")
+        changed = patch_file.read_bytes()
+        stale = browser.wait_for_agent_action(
+            "retry_swarm",
+            browser.agents(
+                "retry_swarm",
+                target=key,
+                replace=True,
+                replacement_token=confirmation["replacement_token"],
+            ),
+        )
+        assert not stale["busy"]
+        assert stale["confirmation"]["operation"] == "restore"
+        assert stale["confirmation"]["replacement_token"] != confirmation["replacement_token"]
+        assert patch_file.read_bytes() == changed
+
+        latest = stale["confirmation"]["replacement_token"]
+        confirmed = browser.wait_for_agent_action(
+            "retry_swarm",
+            browser.agents(
+                "retry_swarm", target=key, replace=True, replacement_token=latest,
+            ),
+        )
+        assert not confirmed["busy"]
+        assert "replacement_required" not in confirmed["issues"]
+        assert confirmed["confirmation"] is None
         assert not browser.agents()["swarm_pending"]
         assert _load_install(home, key).state == "connected"
-        assert "mcp_servers" in codex_config.read_text(encoding="utf-8")
+        final = yaml.safe_load(patch_file.read_text(encoding="utf-8"))
+        assert unrelated in final
+        restored = _load_install(home, key)
+        assert (
+            restored.install_id,
+            restored.actor,
+            restored.project,
+            restored.capture,
+            restored.hooks,
+            restored.sync,
+            restored.swarm_restore,
+        ) == (
+            before.install_id,
+            before.actor,
+            before.project,
+            before.capture,
+            before.hooks,
+            before.sync,
+            before.swarm_restore,
+        )
+        restored_plugins = []
+        for patch in final:
+            if not isinstance(patch, dict):
+                continue
+            restored_plugins.extend(patch.get("insert", []))
+        assert all(
+            "user_note" not in item.get("config", {})
+            for item in restored_plugins
+        )
     assert not _wait_closed(home, restarted)
-    assert codex_config.read_text(encoding="utf-8").strip() == 'model = "user-choice"'
+    assert patch_file.is_file()
 
 
 def test_swarm_timeout_kills_only_owned_server(home, monkeypatch):
