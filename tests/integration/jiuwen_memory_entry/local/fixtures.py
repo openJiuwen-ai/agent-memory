@@ -85,7 +85,9 @@ def running_local_service(service):
                 yield discovery
             finally:
                 service.request_stop()
-            assert serving.result(timeout=15) == 0
+            exit_code = serving.result(timeout=15)
+            if exit_code != 0:
+                pytest.fail(f"LocalService stopped with code {exit_code}")
     finally:
         if previous_mask is not None:
             os.umask(previous_mask)
