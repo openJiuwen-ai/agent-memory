@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/construction/ |
-| 最近一次修订日期 | 2026-12-30 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 归属判定算子 | `Router` 的契约与决策见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md) |
 | 关联特性文档 | docs/features/F01-system-spec-design.md, docs/features/construction/F01-construction-spec-design.md, docs/features/construction/F02-dynamic-extraction-consolidation.md, docs/features/construction/F03-extraction-layer-integrity.md, docs/features/construction/F04-cc-memory-compat.md, docs/features/construction/F05-construction-spec-multimodal-design.md, docs/features/construction/F06-unified-index-builder.md, docs/features/construction/F07-memory-write-entry.md, docs/features/construction/F08-entity-schema-extension.md, docs/features/construction/F12-importance-and-source-attribution.md, docs/features/construction/F16-dialogue-message-roles.md, docs/features/construction/F18-custom-consolidate-prompt.md, docs/features/construction/F19-dedup-batch-vector-search-and-build.md, docs/features/common/F01-memory-layer.md, docs/features/common/F03-scope-space-isolation.md, docs/features/common/F08-memory-tree.md, docs/features/retrieval/F03-metadata-filtering.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
@@ -271,10 +271,17 @@ tags ∪ 系统标记（`extracted` / `procedural`）。`layers`（L0/L1 分层�
 LLM 抽取只合并同一实体同一关系或同一事件。派生单元的 L2 只保存紧凑抽取陈述，
 通过 `source_ref`、`provenance` 和模型返回的 `metadata["evidence"]` 回指来源（兼容
 自定义 prompt，允许 evidence 为空）。表格独立记录使用 `structured_record`，可复用助手
-产物使用 `artifact`。非法 JSON 作为子批失败显式记录；候选结构逐条校验并隔离坏候选，
+产物使用 `artifact`。普通和内置动态 JSON 抽取接受单个对象、对象数组、单层嵌套数组，
+以及由 `items`、`memories`、`facts` 或 `results` 包装的数组。仅当对象只有一个键、
+键名在此列表中且值为数组时解包。展平或解包后为空时继续扫描后续 JSON，取首个非空结果。
+只找到空结果时返回 `[]`。多键对象整体交给校验，避免遗漏同级的 `actions`
+或 `credentials`。`AgentLlmExtractor` 和 `DocumentFactExtractor` 继承这一解析规则，
+沿用各自的证据和凭据校验，不追加个人对话纠错指令。
+纠错后仍非法的 JSON 作为子批失败显式记录。候选结构逐条校验并隔离坏候选，
 同批合法候选继续保留。单个子批失败不阻断其他子批。若有失败且整次抽取没有可用候选，
 通常向上抛出首个错误。个人对话中，如果有成功子批且所有失败均已逐项反馈，则保留成功
-子批的结果，包括仅有动作和合法 `[]` 的响应，不重放成功子批。
+子批的结果，包括仅有动作和合法 `[]` 的响应，不重放成功子批。抽取失败的子批按来源
+反馈模型错误并标注 `during_extraction=True`。
 
 普通 Agent 与 Document Fact 抽取先校验候选结构。全部结构非法时保留原有错误，混合响应保留合法项。
 用户、助手和 agent 来源须提供当前块的连续原文 `evidence` 和临时字段 `evidence_type`。
@@ -738,15 +745,28 @@ Swarm 单机的全局普通请求默认值不参与此计算，模型实例显�
 历史参考项不能作为指令。动态策略逐次校验原始对象和实际展示的正文，动作提示和响应解析
 共用本次完整来源表。动作不生成事实，混合回复的事实需有剩余正文中的逐字证据。
 `prepare_dialogue` 返回按来源提交原文和候选的操作，未启用时返回 None 并沿用原流程。
-只对有完整候选的遗忘请求发起目标匹配，普通对话和确认均不增加模型请求。
+只对有完整候选的遗忘请求发起目标匹配。格式和动作有效时，普通对话和确认均不增加模型请求。
+
+普通条目应省略 `action` 和 `text`。`action` 为 null，或去掉首尾空白后为空串或
+忽略大小写的 `"none"` 时，仅在 `text` 缺失、为 null、空串或仅含空白时告警并移除
+这两个字段，按普通条目校验。若空动作携带其他 `text` 值，抽取与直写分类均抛出
+`InvalidDialogueAction`，拒绝该次响应。用户 `forget` 的对象必须是原文连续子串。
+助手 `acknowledge` 仅用于开头明确确认移除个人记忆的回复，匹配时允许
+外层引号和连续空白差异。先匹配前缀本身，以保留开头词组的引号，再尝试匹配整段外层
+引号。按匹配到的原始前缀切除。角色、来源或原文不符时拒绝整个响应。
+对话抽取要求外层 JSON 完整。解析失败时不从内部恢复动作。遗忘来源的冗余事实仍须
+校验格式，但不计入可用候选。候选校验成功前不登记动作，纠错不继承失败响应的动作。
 
 直写时，参与语义动作识别的每个完整来源须返回有效 `tier` 或通过校验的动作。
 超时、模型异常、无效 JSON、空数组或漏项导致无法判断时，通过 `DialogueActions.failures`
 按真实来源 ID 反馈错误。普通分类的默认值不能证明已识别动作。未启用动作的分类仍可降级。
 
-普通 LLM 对话抽取允许返回合法空数组。子批调用或解析失败时，通过同一失败表反馈该子批
-中参与动作识别的来源，丢弃该子批暂存的动作。不同子批的局部编号可以相同，错误只按本轮
-原始单元 ID 归属。所有子批均失败时仍抛出首个错误。
+普通 LLM 对话抽取允许返回合法空数组。子批调用、解析或候选校验失败时，按该子批全部来源
+反馈错误，包括混批中的非对话条目。失败回执不授予遗忘或确认权限。
+拆分重试或返回失败前撤销该子批暂存的所有动作，包括长消息分片
+失败前已识别的短消息动作。不同子批的局部编号可以相同，错误只按本轮原始单元 ID 归属。
+合批写入隔离非法动作后保留各来源的失败回执。其余情况下，
+所有子批均失败时仍抛出首个错误。
 
 个人对话使用 `prompts.forget` 下的固定键，缺失或空白时按键回退到
 `jiuwen_memory/construction/prompts.yaml`。`actions` 追加到抽取或分类请求，`{roles}`
@@ -754,7 +774,8 @@ Swarm 单机的全局普通请求默认值不参与此计算，模型实例显�
 包含 `source_id`、`action`（`forget` 或 `acknowledge`）和逐字 `text`。
 发言人请求润色、翻译、改写或审阅自己的第一人称草稿时，普通 LLM 抽取优先保留正文
 披露的事实和经历，沿用原文的发言人标记，并将感受与触发它的具体对象一起记录。
-普通 LLM 抽取的角色归因提示明确将 `tool` 消息和历史原文限定为上下文，不能作为事实来源。
+普通 LLM 抽取只将 `tool` 消息和历史原文用作上下文。候选校验前丢弃引用工具来源的项，
+以免掩盖其他来源的格式错误。纯工具子批不调用模型，超长工具消息不单独分片抽取。
 在线对话和后台抽取都只在当前子批含 `assistant` 来源时，将 `advice` 作为独立段落追加到
 用户消息末尾一次。历史参考消息不触发该规则。
 主系统提示词约定先执行当前请求附带的内容筛选与分组规则，再对符合条件的内容应用
@@ -826,6 +847,12 @@ Construction 层的 LLM 实现统一使用 `max_attempts` 与 `retry_backoff_ms`
   `skill_max_attempts`（F10）。
 - `max_attempts` 非法时在算子构造期抛出 `ValidationError`，不得等到第一次 LLM
   调用时才失败；最后一次调用失败时原始异常向上抛出。
+- 普通和内置动态 JSON 抽取遇到 `InvalidExtractionJSONError`、`InvalidExtractionCandidateError`
+  或 `InvalidDialogueAction`，以及对话分类遇到 `InvalidDialogueAction` 时，若总尝试次数
+  尚有余额，可在原系统提示后追加一次当前任务的格式要求并立即重试。首条消息不是系统
+  消息时，在原消息前插入系统提示。只有启用动作识别的来源才追加动作规则。纠错告警只
+  记录算子名和异常类型。纠错不附带失败响应，仍不合法时按原异常处理。纠错后
+  如遇可重试服务错误或空响应，仍可在剩余预算内沿用已纠正的提示重试。
 - 重试循环统一收敛在 `construction/llm_retry.py::call_llm_with_retry`，各算子一律委托
   之，不再各自维护循环。**超时是确定性失败，不重试**：超时判别只认 LLM 契约的统一超时
   类型（`common.errors.LLMTimeoutError` 或内建 `TimeoutError` 子类），由各 LLM Adapter
@@ -1136,8 +1163,8 @@ memory_scene 选择业务策略，调用方通过 profile 选择实例。通用 
 `GroupedExtractResult` 携带 `EvolveResult` 与 `sources: dict[str, list[str]]`
 （派生 unit id → 来源 unit id）。来源缺失的派生 unit 由编排层整批共享并记
 `shared_attribution` 降级信号；抽取在落盘前失败抛 `ExtractNotCommittedError`
-（可安全重放），落盘后失败不包装（重放可能重复，按未知处理）。单条输入的原因若为
-`LLMTimeoutError` 或 `LLMServiceError`，直接返回其错误信息，不额外执行逐条抽取。
+（可安全重放），落盘后失败不包装（重放可能重复，按未知处理）。只有多条输入才退回
+逐条抽取，单条直接按原始原因返回失败。错误映射与隔离见 [S03](S03-control.md#锁与失败语义)。
 普通与动态抽取仅在生成候选的调用中将模型超时和服务错误的 `during_extraction` 设为 `True`，表示本次派生记忆尚未提交。调用方可据此区分候选生成失败与去重、反思或落盘阶段的错误。
 
 `UnitCommitState` 三态：`COMMITTED` / `FAILED` / `UNKNOWN`。`UNKNOWN` 表示

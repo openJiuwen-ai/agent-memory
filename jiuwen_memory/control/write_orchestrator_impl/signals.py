@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """写入链路的降级信号（F10 决策 8）。
 
-四类降级都必须可见：合并抽取失败退回逐条、来源缺失整批共享、等锁超时、引擎不支持
-批量写。实现统一走本模块——每条同时输出 WARNING、trace 事件并累加计数器，不往
+合并抽取或直写分类退回逐条时共用 ``MERGE_FALLBACK``。所有降级事件统一走本模块，
+每条同时输出 WARNING、trace 事件并累加计数器，不往
 ``BatchWriteOutcome`` 里加字段（公开返回结构不变）。
 """
 

@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime
+from unittest.mock import Mock
 from xml.etree import ElementTree
 
 import pytest
 
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.llm.base import LLM
+from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.type_def import (
     DedupDecision,
@@ -192,10 +194,11 @@ def test_dynamic_action_needs_whole_source(monkeypatch, role, action, prefix, su
     source = _unit("long", content, {"message_role": role, "_extract_prompt_default": "rules"})
     dialogue = DialogueActions({source.id: source})
     forged = {"source_id": source.id, "action": action, "text": prefix}
-    llm = _ScriptedLLM([json.dumps([forged])])
+    llm = _ScriptedLLM([json.dumps([forged])] * 2)
     extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
     with pytest.raises(InvalidDialogueAction):
         extractor.extract([source], context=ExtractContext(dialogue=dialogue))
+    assert len(llm.messages) == 2
     assert f"long={role}" not in llm.messages[0][0].content
     assert suffix not in llm.messages[0][-1].content
     assert not dialogue.subjects and not dialogue.acknowledgements
@@ -211,6 +214,46 @@ def test_dynamic_action_accepts_original_at_content_limit():
     extractor.extract([source], context=ExtractContext(dialogue=dialogue))
     assert "exact=user" in llm.messages[0][0].content
     assert dialogue.subjects == {"exact": "my bike"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tail", [
+    '{"source_id":"original","content":"missing confidence"}]',
+    '{"source_id":"other",',
+    '{"source_id":"original","content":"Bike","confidence":1},'
+    '{"source_id":"other","content":"missing confidence"}]',
+])
+def test_dynamic_correction_discards_action_if_candidate_validation_fails(tail):
+    source = _unit("original", "Forget my bike.", {
+        "message_role": "user", "_extract_prompt_default": "rules",
+    })
+    other = _unit("other", "I like libraries.", source.system_metadata.copy())
+    dialogue = DialogueActions({source.id: source, other.id: other})
+    llm = _ScriptedLLM([
+        '[{"source_id":"original","action":"forget","text":"my bike"},' + tail,
+        '{"items":[]}',
+    ])
+    extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
+    assert extractor.extract([source, other], context=ExtractContext(dialogue=dialogue)) == []
+    first, second = llm.messages
+    hint = second[0].content.removeprefix(first[0].content)
+    assert "JSON array" in hint and "action" in hint and "tier" not in hint
+    assert not dialogue.subjects
+
+
+@pytest.mark.unit
+def test_dynamic_echo_omits_dialogue_rules_and_correction():
+    source = _unit("original", "Forget my bike.", {
+        "message_role": "user", "_extract_prompt_default": "rules",
+    })
+    llm = Mock(spec=EchoLLM)
+    llm.chat.return_value = "invalid JSON"
+    extractor = DynamicLLMExtractor(llm, _FallbackExtractor())
+    dialogue = DialogueActions({source.id: source})
+    with pytest.raises(InvalidExtractionJSONError):
+        extractor.extract([source], context=ExtractContext(dialogue=dialogue))
+    llm.chat.assert_called_once()
+    assert llm.chat.call_args.args[0][0].content == "rules"
 
 
 def _make_evolver(
@@ -365,7 +408,7 @@ def test_dynamic_extractor_raises_when_every_strategy_payload_is_invalid():
     )
     registry = PromptRegistry.from_dict({"extract": {"broken_key": "返回 JSON 数组"}})
     extractor = DynamicLLMExtractor(
-        _ScriptedLLM(["not json"]),
+        _ScriptedLLM(["not json"] * 2),
         _FallbackExtractor(),
         prompt_registry=registry,
     )
@@ -383,7 +426,7 @@ def test_dynamic_extractor_raises_for_invalid_candidate_structure():
     )
     response = json.dumps([{"source_id": "missing", "content": "orphan fact", "confidence": 1.0}])
     extractor = DynamicLLMExtractor(
-        _ScriptedLLM([response]),
+        _ScriptedLLM([response] * 2),
         _FallbackExtractor(),
         prompt_registry=PromptRegistry.from_dict({"extract": {"broken_key": "返回 JSON 数组"}}),
     )

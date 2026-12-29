@@ -43,7 +43,7 @@ def owner_messages(evolver):
     return private_method(evolver, "_list_messages")(OWNER)
 
 
-def responses(api, actions, *, targets=(), invalid=None):
+def responses(api, actions, *, targets=(), invalid=None, max_attempts=1):
     """Drive only the two LLM ports. All writes, lookups and transitions use the SDK."""
     from unittest.mock import Mock
 
@@ -51,8 +51,9 @@ def responses(api, actions, *, targets=(), invalid=None):
 
     evolver = get_evolver(api)
     model = Mock()
-    model.chat.side_effect = [json.dumps(batch) for batch in actions]
-    set_private(evolver, "_extractor", ExtractorImpl(llm=model, max_attempts=1))
+    model.chat.side_effect = [json.dumps(batch) if isinstance(batch, list) else batch
+                              for batch in actions]
+    set_private(evolver, "_extractor", ExtractorImpl(llm=model, max_attempts=max_attempts))
     set_private(get_classifier(api), "_llm", model)
     observed = []
 
@@ -66,8 +67,8 @@ def responses(api, actions, *, targets=(), invalid=None):
     return observed
 
 
-@pytest.fixture
-def api():
+@pytest.fixture(name="api")
+def _make_api():
     runtime = assemble_server_runtime(
         config={
             "globals": {"vector_enabled": False},
@@ -468,10 +469,31 @@ def test_no_target_skips_selection(api):
 @pytest.mark.parametrize("infer", [True, False])
 def test_reject_invalid_action_without_replaying_or_deleting(api, infer):
     old, = write(api, ADVICE, "assistant")
+    # Match the extractor's one-call budget for both paths in this no-replay case.
+    set_private(get_classifier(api), "_max_attempts", 1)
     seen = responses(api, [[forget("fountain pen"), forget("absent", source=2)]])
     with pytest.raises(ValidationError):
         write(api, WITHDRAW, "user", infer=infer)
     assert not seen and classifier_model(api).chat.call_count == 1
+    assert lifecycle(api, old) == LifecycleState.ACTIVE
+
+
+def test_truncated_extraction_cannot_commit_partial_withdrawal(api):
+    old, = write(api, ADVICE, "assistant")
+    truncated = '[{"source_id":1,"action":"forget","text":"fountain pen"},{"source_id":1,'
+    seen = responses(api, [truncated, []], targets=[ADVICE], max_attempts=2)
+    assert not write(api, WITHDRAW, "user", infer=True)
+    assert classifier_model(api).chat.call_count == 2 and not seen
+    assert lifecycle(api, old) == LifecycleState.ACTIVE
+
+
+def test_classifier_correction_cannot_commit_partial_withdrawal(api):
+    old, = write(api, ADVICE, "assistant")
+    invalid = [forget("fountain pen"), forget("absent", source=2)]
+    seen = responses(api, [invalid, invalid], targets=[ADVICE])
+    with pytest.raises(ValidationError):
+        write(api, WITHDRAW, "user")
+    assert classifier_model(api).chat.call_count == 2 and not seen
     assert lifecycle(api, old) == LifecycleState.ACTIVE
 
 
@@ -588,6 +610,53 @@ def test_failed_dialogue_classification_never_indexes_control_text(api, role, re
     else:
         assert len(seen) == 1 and lifecycle(api, old) == LifecycleState.FORGOTTEN
         assert not hits
+
+
+@pytest.mark.parametrize("infer", [True, False])
+@pytest.mark.parametrize("case", ["single", "timeout", "merged"])
+def test_invalid_action_retries_only_failed_multi_source_batch(api, infer, case):
+    from jiuwen_memory.control.types import BatchWriteItem
+
+    set_private(get_classifier(api), "_importance_category_prompt_enabled", True)
+    notes = [f"Workshop note {i}" for i in range(10)]
+    first = [
+        {"source_id": i, "tier": "semantic", "tags": ["prior"], "importance_category": "rule",
+         "content": text, "confidence": 1}
+        for i, text in enumerate(notes, 1)
+    ]
+    texts = [*notes, WITHDRAW]
+    invalid = [forget("absent")]
+    replies = [TimeoutError() if case == "timeout" else first, invalid, invalid]
+    if case == "merged":
+        texts = [*notes, GENERAL, WITHDRAW, ADVICE]
+        bad_batch = [forget("absent", source=2)]
+        single = {"source_id": 1, "tier": "episodic", "tags": ["kept"], "confidence": 1}
+        replies = [first, bad_batch, bad_batch, [{**single, "content": GENERAL}],
+                   invalid, invalid, [{**single, "content": ADVICE}]]
+    seen = responses(api, replies, max_attempts=2)
+    result = api.batch_add(
+        [BatchWriteItem(content=text, system_metadata={"role": "user", "infer": infer})
+         for text in texts],
+        scope=OWNER, security=internal_context(ScopedAuthenticator(OWNER)),
+        system_metadata={"merge_extract": True}, continue_on_error=True,
+    )
+    assert classifier_model(api).chat.call_count == len(replies) and not seen
+    failed = result.outcomes[texts.index(WITHDRAW)]
+    assert failed.error_type == "InvalidDialogueAction" and not failed.units
+    if case == "timeout":
+        timed_out = result.outcomes[:10]
+        assert all(item.error_type == "LLMTimeoutError" and not item.units for item in timed_out)
+        return
+    succeeded = [item for item in result.outcomes if item is not failed]
+    assert all(not item.error for item in succeeded)
+    stored = [item.units[0] for item in succeeded]
+    assert [u.content for u in stored] == [text for text in texts if text != WITHDRAW]
+    if not infer:
+        assert all(u.tier.value == "semantic" and u.tags == ["prior"] for u in stored[:10])
+        assert all(u.system_metadata["importance"] == "0.90" for u in stored[:10])
+        assert all(u.tier.value == "episodic" and u.tags == ["kept"] for u in stored[10:])
+        assert all(u.system_metadata["importance"] == "0.50" for u in stored[10:])
+    assert WITHDRAW not in recalled(api, "fountain pen workshop")
 
 
 def test_missing_classification_fails_only_unresolved_sources(api):

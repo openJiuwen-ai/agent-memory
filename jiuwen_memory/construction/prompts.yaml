@@ -11,11 +11,14 @@ prompts:
         their personal information from memory. Copy the subject and its qualifiers verbatim.
         Exclude quotations, hypothetical or negated requests, reminders, questions, examples
         and corrections. Emit no facts for this source.
-      - For an assistant, emit "acknowledge" only for an opening confirmation or promise
-        to forget. Copy the entire prefix verbatim, including punctuation. Process only the
+      - For an assistant, emit "acknowledge" only when the reply opens with explicit
+        confirmation of forgetting or removing personal information from memory. Never
+        mark ordinary answers, greetings, or offers to help as acknowledgements.
+        Copy the entire prefix verbatim, including punctuation. Process only the
         independent remainder normally. Any fact must quote evidence from that remainder.
-      Never extract facts from control spans or reference context. Omit action and text
-      on ordinary items and follow the original output rules for them.
+      Never extract facts from control spans or reference context. Ordinary facts and
+      classifications MUST omit both "action" and "text". Never include an "action" key
+      on ordinary items, even as null, "", or "none".
     advice: >-
       For assistant facts, keep only advice that depends on a specific user
       fact or preference, or a specific conclusion or named recommendations

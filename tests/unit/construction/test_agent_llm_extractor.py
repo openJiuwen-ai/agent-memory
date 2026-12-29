@@ -20,7 +20,7 @@ from jiuwen_memory.common.type_def import MD_TITLE_KEY, MEMORY_CLASS_KEY, Memory
 from jiuwen_memory.config import AssemblyContext
 from jiuwen_memory.construction.base import ExtractContext
 from jiuwen_memory.construction.common import importance_category_prompt
-from jiuwen_memory.construction.extractor import ExtractorProducer
+from jiuwen_memory.construction.extractor import ExtractorProducer, InvalidExtractionCandidateError
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import (
     _EXTRACT_SYSTEM_PROMPT_CN,
     _EXTRACT_SYSTEM_PROMPT_EN,
@@ -39,6 +39,7 @@ from jiuwen_memory.construction.extractor_impl.llm_extractor import (
     _format_context_block,
 )
 from jiuwen_memory.construction.extractor_impl.team_llm_extractor import TeamLlmExtractor
+from jiuwen_memory.construction.message_role import DialogueActions
 from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS
 from tests.unit.construction.fixtures import MockLLM, create_test_unit
 
@@ -288,6 +289,19 @@ def test_batch_dedup_uses_effective_class(source_class, candidate_class, explici
     assert len(result) == 1, "同一最终类别内应折叠大小写与空白差异"
     assert result[0].system_metadata[MEMORY_CLASS_KEY] == explicit_class
     assert result[0].content == first["content"]
+
+
+@pytest.mark.parametrize("extractor_type", [AgentLlmExtractor, DocumentFactExtractor])
+def test_sibling_credentials_reject_wrapper_without_dialogue_correction(extractor_type):
+    source = create_test_unit("u", "Sample-A")
+    source.system_metadata["role"] = "user"
+    fact = dict(source_id=1, content="Sample-A", confidence=1, project_fact=False)
+    reply = {"memories": [fact], "credentials": [dict(fact, is_credential=True)]}
+    extractor, llm = _make([json.dumps(reply), "[]"], extractor_type=extractor_type)
+    dialogue = DialogueActions({source.id: source})
+    with pytest.raises(InvalidExtractionCandidateError):
+        extractor.extract([source], context=ExtractContext(dialogue=dialogue))
+    assert llm.call_count == 1 and "1=user" not in llm.calls[0][0].content
 
 
 @pytest.mark.parametrize("credential_first", [True, False])

@@ -219,7 +219,7 @@ agent-memory 的错误体系是**两层结构**（区别于数字错误码）：
 
 | 异常 | 触发点 | 含义 |
 |---|---|---|
-| `InvalidExtractionJSONError` / `InvalidExtractionCandidateError` | LLM 抽取环节 | LLM 抽取输出不是合法 JSON / 候选结构不合法；内部有重试，最终失败才上抛（HTTP 面落 500） |
+| `InvalidExtractionJSONError` / `InvalidExtractionCandidateError` | LLM 抽取环节 | 模型返回的 JSON 或候选结构无效。普通及内置动态 JSON 抽取在剩余调用预算内最多纠错一次。仍失败时，分组写入将该错误映射为 `LLMServiceError`（HTTP 502）。 |
 | `LockError` / `LockTimeoutError` / `LockLostError` | 分布式锁 | 多实例并发写同一 scope 时锁竞争/租约失效 |
 
 ### A.3 错误信息脱敏说明

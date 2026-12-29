@@ -3,11 +3,17 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from jiuwen_memory.common.errors import WriteIncompleteError
+from jiuwen_memory.common.errors import LLMServiceError, WriteIncompleteError
+from jiuwen_memory.common.normalizer.normalizer_impl.passthrough_normalizer import (
+    PassthroughNormalizer,
+)
+from jiuwen_memory.common.security.principal import AUTHOR_PRINCIPAL
 from jiuwen_memory.common.type_def import (
     MemoryUnit,
     Modality,
@@ -16,12 +22,22 @@ from jiuwen_memory.common.type_def import (
     Temporal,
     memory_key,
 )
-from jiuwen_memory.common.type_def.memory_codec import dumps
+from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.construction.evolver import EvolveResult, GroupedExtractResult
+from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import OrchestratingEvolver
+from jiuwen_memory.construction.extractor import InvalidExtractionCandidateError
+from jiuwen_memory.construction.extractor_impl.llm_extractor import ExtractorImpl
 from jiuwen_memory.construction.index_builder import UnitCommitState, UnitCommitStatus
+from jiuwen_memory.construction.index_builder_impl.forward_index_builder import ForwardIndexBuilder
+from jiuwen_memory.construction.message_role import InvalidDialogueAction
 from jiuwen_memory.control.engine_impl.in_memory_engine import InMemoryEngine
+from jiuwen_memory.control.ingest_job import ingest_forget
 from jiuwen_memory.control.types import BatchWriteItem
+from jiuwen_memory.ingest.ingestor_impl.simple_ingestor import SimpleIngestor
+from jiuwen_memory.storage.kv import list_units
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
+from tests.conftest import make_storage
+from tests.unit.construction.fixtures import MockLLM
 
 # 用例直接驱动内核私有入口（API/引擎/校验器），按仓库既有做法整文件豁免。
 # pylint: disable=protected-access
@@ -149,6 +165,114 @@ def test_merge_extract_false_calls_per_item() -> None:
 
     assert evolver.grouped_calls == [], "关闭合并时不得调用合并抽取"
     assert len(evolver.single_calls) == 2, "关闭合并时逐条抽取"
+
+
+def _write_dialogue(llm, items):
+    kv = InMemoryKVStore()
+    storage = make_storage(kv=kv)
+    builder = ForwardIndexBuilder(storage)
+    evolver = OrchestratingEvolver(
+        extractor=ExtractorImpl(llm, max_attempts=1), abstractor=None, associator=None,
+        storage=storage, index_builder=builder, message_store=kv, llm=llm,
+        dedup=None, dedup_extract=False, related_memories_top_k=0,
+    )
+    engine = _engine(evolver, builder, SimpleIngestor(PassthroughNormalizer()))
+    for item in items:
+        item.system_metadata.update({"role": "user", AUTHOR_PRINCIPAL: "user:u1"})
+    token = ingest_forget.set(lambda scope: pytest.fail("invalid actions cannot trigger deletion"))
+    try:
+        outcomes = _run(engine.write_group(items, merge_extract=True))
+    finally:
+        ingest_forget.reset(token)
+    return outcomes, kv, engine.write_signals.counters()
+
+
+@pytest.mark.parametrize(("source_ref", "action"), [("", "acknowledge"), ("doc:1", "forget")])
+def test_merged_invalid_dialogue_action_isolated_before_any_commit(source_ref, action):
+    items = _items(3)
+    items[1].source_ref = source_ref
+    invalid = {"source_id": 2, "action": action, "text": "记忆1"}
+    llm = MockLLM([
+        json.dumps([invalid]),
+        '[{"source_id":1,"content":"first","confidence":1}]',
+        json.dumps([{**invalid, "source_id": 1}]),
+        '[{"source_id":1,"content":"last","confidence":1}]',
+    ])
+    outcomes, kv, counters = _write_dialogue(llm, items)
+    first, failed, last = outcomes
+    assert not first.error and not last.error
+    assert isinstance(failed.error_obj, InvalidDialogueAction) and not failed.units
+    assert [unit.content for unit in first.units + last.units] == ["first", "last"]
+    assert sorted(u.content for u in list_units(kv, _SCOPE)[0]) == ["first", "last"]
+    assert sorted(loads(raw).content for _, raw in kv.scan(_SCOPE, "/messages/")) == [
+        "记忆0", "记忆2",
+    ]
+    assert counters == {"merge_fallback": 1} and llm.call_count == 4
+
+
+@pytest.mark.parametrize("first", ["fact", "empty", "acknowledge"])
+@pytest.mark.parametrize(("failure", "error_type"), [
+    (TimeoutError, "LLMTimeoutError"),
+    ("{bad json", "LLMServiceError"),
+    ('[{"source_id":1,"content":"missing confidence"}]', "LLMServiceError"),
+])
+def test_mixed_extract_reports_non_dialogue_failure_without_replay(first, failure, error_type):
+    items = _items(11)  # 前十条合批，带外部来源的最后一条单独抽取。
+    items[0].system_metadata["message_role"] = "assistant"
+    items[-1].source_ref = "doc:1"
+    replies = {
+        "fact": '[{"source_id":1,"content":"first","confidence":1}]',
+        "empty": "[]",
+        "acknowledge": '[{"source_id":1,"action":"acknowledge","text":"记忆0"}]',
+    }
+    llm = Mock()
+    # 逐条重放时也给出合法响应，避免测试替身提前耗尽掩盖重复调用。
+    llm.chat.side_effect = [replies.get(first), failure] + ["[]"] * len(items)
+    outcomes, kv, counters = _write_dialogue(llm, items)
+    *prior, failed = outcomes
+    assert llm.chat.call_count == 2 and not counters
+    assert all(not outcome.error for outcome in prior)
+    assert failed.error_type == error_type and failed.error_obj.during_extraction
+    assert not failed.units
+    assert [u.content for u in list_units(kv, _SCOPE)[0]] == (["first"] if first == "fact" else [])
+    messages = {loads(raw).content for _, raw in kv.scan(_SCOPE, "/messages/")}
+    expected = items[1:-1] if first == "acknowledge" else items[:-1]
+    assert messages == {item.content for item in expected}
+
+
+def test_single_invalid_dialogue_action_never_replays_or_commits():
+    llm = MockLLM(['[{"source_id":1,"action":"acknowledge","text":"记忆0"}]'])
+    (outcome,), kv, counters = _write_dialogue(llm, _items(1))
+    assert llm.call_count == 1 and not counters
+    assert isinstance(outcome.error_obj, InvalidDialogueAction)
+    assert not outcome.units and not list_units(kv, _SCOPE)[0]
+    assert not list(kv.scan(_SCOPE, "/messages/"))
+
+
+def test_grouped_candidate_error_is_reported_without_internal_traceback(caplog):
+    class _InvalidEvolver(_Evolver):
+        def evolve_grouped(self, units):
+            raise InvalidExtractionCandidateError("private candidate")
+
+    engine = _engine(evolver=_InvalidEvolver())
+    outcomes = _run(engine.write_group(_items(2), merge_extract=True))
+    for outcome in outcomes:
+        assert isinstance(outcome.error_obj, LLMServiceError)
+        assert outcome.error_obj.during_extraction
+    assert not any(record.exc_info for record in caplog.records)
+    assert "private candidate" not in caplog.text
+
+
+@pytest.mark.parametrize("response", ['["no new facts"]', "not JSON"])
+def test_single_extraction_response_error_never_replays_or_writes_raw(response):
+    llm = MockLLM([response])
+    (outcome,), kv, counters = _write_dialogue(llm, _items(1))
+    assert llm.call_count == 1 and not counters
+    assert outcome.error_type == "LLMServiceError"
+    assert isinstance(outcome.error_obj, LLMServiceError)
+    assert outcome.error == str(LLMServiceError(response_error=True))
+    assert not outcome.units and not list_units(kv, _SCOPE)[0]
+    assert not list(kv.scan(_SCOPE, "/messages/"))
 
 
 def test_attribution_covered_and_uncovered() -> None:

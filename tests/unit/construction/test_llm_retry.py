@@ -18,6 +18,7 @@ from jiuwen_memory.common.llm.base import chat_usage
 from jiuwen_memory.common.trace.runtime import current_job_id
 from jiuwen_memory.common.type_def import ChatMessage
 from jiuwen_memory.construction.dreaming import parallel
+from jiuwen_memory.construction.extractor import InvalidExtractionJSONError
 from jiuwen_memory.construction.llm_retry import (
     ReplyCheck,
     call_llm_with_retry,
@@ -89,6 +90,32 @@ def test_recovers_after_transient_failure() -> None:
     assert call_llm_with_retry(chat, [], max_attempts=3, backoff_ms=0,
                                logger=_logger(), label="T") == "ok"
     assert chat.calls == 2
+
+
+def test_correction_preserves_user_message_and_logs_only_failure_type(caplog):
+    user = ChatMessage(role="user", content="private input")
+    chat = Mock(side_effect=["private response", "[]"])
+    parse = Mock(side_effect=[InvalidExtractionJSONError("private error"), []])
+    assert call_llm_with_retry(
+        chat, [user], max_attempts=2, backoff_ms=0, logger=_logger(), label="Extractor",
+        parse_items=parse, correction="Return JSON.",
+    ) == []
+    first, second = chat.call_args_list
+    assert first.args[0] == [user]
+    assert second.args[0] == [ChatMessage(role="system", content="Return JSON."), user]
+    assert caplog.messages == [
+        "Extractor: invalid response (InvalidExtractionJSONError), requesting correction",
+    ]
+
+
+def test_reply_parsers_are_mutually_exclusive():
+    chat = Mock()
+    with pytest.raises(ValueError, match="reply_check.*parse_items"):
+        call_llm_with_retry(
+            chat, [], max_attempts=1, backoff_ms=0, logger=_logger(), label="T",
+            reply_check=ReplyCheck(str.strip, "personal", 1), parse_items=str.strip,
+        )
+    chat.assert_not_called()
 
 
 def test_options_forwarded_to_chat() -> None:

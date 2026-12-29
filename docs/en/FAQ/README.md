@@ -219,7 +219,7 @@ Unknown verb: 404 `{"error": "UnknownVerb"}`.
 
 | Exception | Trigger point | Meaning |
 |---|---|---|
-| `InvalidExtractionJSONError` / `InvalidExtractionCandidateError` | LLM extraction | LLM extraction output isn't valid JSON / candidate structure is invalid; retried internally, only raised after final failure (maps to 500 over HTTP) |
+| `InvalidExtractionJSONError` / `InvalidExtractionCandidateError` | LLM extraction | The model returned invalid JSON or malformed candidates. Standard and built-in dynamic JSON extractors can request one correction within the remaining call budget. If extraction still fails, grouped writes report `LLMServiceError` (HTTP 502). |
 | `LockError` / `LockTimeoutError` / `LockLostError` | Distributed lock | lock contention / lease expiry when multiple instances concurrently write the same scope |
 
 ### A.3 Error Message Redaction

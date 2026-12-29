@@ -47,6 +47,7 @@ import json
 import re
 import uuid
 from collections import Counter
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -89,6 +90,7 @@ from jiuwen_memory.construction.common import (
 from jiuwen_memory.construction.dedup import is_credential_unit
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
 from jiuwen_memory.construction.message_role import (
+    ACTION_CORRECTION,
     InvalidDialogueAction,
     fence_role_content,
     filter_effective_units,
@@ -96,6 +98,7 @@ from jiuwen_memory.construction.message_role import (
     has_message_role,
     ingest_sort_key,
     message_role_of,
+    source_batches,
 )
 from jiuwen_memory.construction.prompt_guard import (
     CONTENT_MAX_UNIT_CHARS,
@@ -105,7 +108,12 @@ from jiuwen_memory.construction.prompt_registry import PHASE_FORGET, PromptRegis
 
 from ..base import ExtractContext, OperatorType
 from ..common import merge_unit_tags, parse_tags, validate_llm_attempt_policy
-from ..extractor import Extractor, ExtractorProducer
+from ..extractor import (
+    Extractor,
+    ExtractorProducer,
+    InvalidExtractionCandidateError,
+    InvalidExtractionJSONError,
+)
 from .observation_time import observation_sources
 
 logger = get_logger(__name__)
@@ -114,14 +122,6 @@ logger = get_logger(__name__)
 # ---------------------------------------------------------------------------
 # 内部类型（实现层，不暴露到 __init__.py）
 # ---------------------------------------------------------------------------
-
-
-class InvalidExtractionJSONError(ValueError):
-    """LLM 抽取结果不是合法 JSON；与模型明确返回 ``[]`` 区分。"""
-
-
-class InvalidExtractionCandidateError(ValueError):
-    """LLM 抽取候选不满足最小结构契约。"""
 
 
 class ExtractionTarget(str, Enum):
@@ -667,7 +667,7 @@ class ExtractorImpl(Extractor):
                 "Extraction sources require nonempty, unique IDs"
             )
             if dialogue:
-                dialogue.record_failure(rejected_sources, error)
+                dialogue.record_failure(rejected_sources, error, during_extraction=True)
             if not valid_sources:
                 raise error
             logger.warning(
@@ -675,18 +675,25 @@ class ExtractorImpl(Extractor):
             )
             accepted = valid_sources
         failures_reported = True
-        for start in range(0, len(accepted), self._extract_batch_size):
-            end = start + self._extract_batch_size
-            sub_batch = accepted[start:end]
+        isolated = False
+        pending = source_batches(accepted, self._extract_batch_size)
+        while pending:
+            start, sub_batch = pending.popleft()
             try:
                 batch_context = self._context_for_batch(context, accepted, start)
                 batch_candidates = self._llm_extract_batch(sub_batch, context=batch_context)
-            except (InvalidDialogueAction, IngestCancelled):
+            except InvalidDialogueAction as exc:
+                if not dialogue:
+                    raise
+                dialogue.isolate_invalid(start, sub_batch, exc, pending)
+                isolated = True
+                continue
+            except IngestCancelled:
                 raise
             except Exception as exc:
                 failed_batches.append(exc)
                 if dialogue:
-                    dialogue.record_failure(sub_batch, exc)
+                    dialogue.record_failure(sub_batch, exc, during_extraction=True)
                 if not dialogue or any(u.id not in dialogue.failures for u in sub_batch):
                     failures_reported = False
                 logger.warning(
@@ -702,7 +709,8 @@ class ExtractorImpl(Extractor):
             all_candidates.extend(batch_candidates)
 
         # 成功子批可以只有动作或合法 []。失败均已逐项反馈时，不触发整批降级重放。
-        if failed_batches and not all_candidates and not (successful_batches and failures_reported):
+        handled = failures_reported and (successful_batches or isolated)
+        if failed_batches and not all_candidates and not handled:
             first_error = failed_batches[0]
             logger.error(
                 "Extractor: no usable candidates after %d successful and %d failed "
@@ -751,12 +759,15 @@ class ExtractorImpl(Extractor):
 
     def build_candidates(
         self, items: list[dict], units: list[MemoryUnit],
+        *, forgotten: Collection[str] = (),
     ) -> list[ExtractionCandidate]:
         """校验已解析的候选，并绑定到本批 source units。"""
-        valid = self._validated_items(items, units)
+        valid = self._validated_items(items, units, forgotten=forgotten)
         return self._make_candidates(valid, units)
 
-    def _validated_items(self, items: list[dict], units: list[MemoryUnit]) -> list[dict]:
+    def _validated_items(
+        self, items: list[dict], units: list[MemoryUnit], *, forgotten: Collection[str] = (),
+    ) -> list[dict]:
         """先处理模型协议错误，再由各实现判断通过阈值的候选是否有业务依据。"""
         unit_map = {u.id for u in units}
         valid = []
@@ -802,7 +813,8 @@ class ExtractorImpl(Extractor):
             if not isinstance(evidence, str):
                 invalid_reasons.append(f"item {item_index} has non-string evidence")
                 continue
-            if confidence >= self._min_confidence:
+            # 遗忘来源仍需校验格式，但它的冗余事实不能掩盖其他来源的错误。
+            if confidence >= self._min_confidence and source_id not in forgotten:
                 valid.append({**item, "confidence": confidence})
 
         if invalid_reasons:
@@ -914,10 +926,22 @@ class ExtractorImpl(Extractor):
         _ = (item, source)
         return {MEMORY_CLASS_KEY: memory_class} if memory_class else {}
 
-    def call_llm_with_retry(self, messages: list, max_tokens: int = 8192) -> str:
-        return self._call_llm_with_retry(messages, max_tokens=max_tokens)
+    def call_llm_with_retry(
+        self, messages: list, max_tokens: int = 8192, *, parse_items: Callable | None = None,
+        dialogue: bool = False,
+    ) -> str | list:
+        correction = (
+            "Return only a JSON array of objects with current source_id values. "
+            "Include content and confidence for facts."
+        )
+        return self._call_llm_with_retry(
+            messages, max_tokens=max_tokens, parse_items=parse_items,
+            correction=correction + (ACTION_CORRECTION if dialogue else ""),
+        )
 
-    def parse_llm_response(self, response: str) -> list[dict]:
+    def parse_llm_response(
+        self, response: str, *, require_complete_root: bool = False,
+    ) -> list[dict]:
         """从响应中恢复最靠左的非空 JSON 对象或数组。"""
         cleaned = self._strip_non_json(response)
         decoder = json.JSONDecoder()
@@ -934,21 +958,26 @@ class ExtractorImpl(Extractor):
             start = min(starts)
             try:
                 parsed, end = decoder.raw_decode(cleaned, start)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                if require_complete_root:
+                    # 禁止从截断数组或对象内部恢复孤立的遗忘动作。
+                    raise InvalidExtractionJSONError("invalid dialogue JSON") from exc
                 start += 1
                 continue
 
-            if isinstance(parsed, list):
-                if parsed:
-                    self._log_trailing_json_text(cleaned, end)
-                    return parsed
-                empty_json_seen = True
-            elif isinstance(parsed, dict):
-                if parsed:
-                    self._log_trailing_json_text(cleaned, end)
-                    return [parsed]
-                empty_json_seen = True
-            start += 1
+            # 只解包一层，保留多键对象中的同级动作和凭据。
+            if isinstance(parsed, dict) and len(parsed) == 1:
+                key, value = next(iter(parsed.items()))
+                if key in ("items", "memories", "facts", "results") and isinstance(value, list):
+                    parsed = value
+            elif isinstance(parsed, list) and all(isinstance(group, list) for group in parsed):
+                parsed = [item for group in parsed for item in group]
+
+            if parsed:
+                self._log_trailing_json_text(cleaned, end)
+                return parsed if isinstance(parsed, list) else [parsed]
+            empty_json_seen = True
+            start = end
 
         if empty_json_seen:
             return []
@@ -1125,8 +1154,18 @@ class ExtractorImpl(Extractor):
 
     def _build_batch_candidates(
         self, items: list[dict], units: list[MemoryUnit], context: ExtractContext | None,
+        *, forgotten: Collection[str] = (),
     ) -> list[ExtractionCandidate]:
-        """Keep the two-argument extension point for existing extractors."""
+        """普通抽取按真实来源过滤工具候选，动态策略仍复用 build_candidates。"""
+        tool_ids = {u.id for u in units if message_role_of(u).casefold() == "tool"}
+        if tool_ids:
+            # 工具项不能计入有效候选，否则会掩盖其他来源的格式错误。
+            items = [
+                item for item in items
+                if not isinstance(item, dict) or item.get("source_id") not in tool_ids
+            ]
+        if forgotten:
+            return self.build_candidates(items, units, forgotten=forgotten)
         return self.build_candidates(items, units)
 
     def _llm_extract_batch(
@@ -1135,17 +1174,16 @@ class ExtractorImpl(Extractor):
         *,
         context: ExtractContext | None = None,
     ) -> list[ExtractionCandidate]:
-        """内容型完整消费：≤ 上限的 unit 合并单批调用；超限 unit 无损分批逐批调用。
+        """可抽取的短消息合批，超长消息无损分片。工具消息只随短消息合批提供上下文。
 
-        候选经 ``source_id`` 回指原 unit（分片副本保留 id），跨批天然可加合并；
-        中段截断会静默漏事实，故超限内容一律分批而不截断。
+        候选经 ``source_id`` 回指原 unit（分片副本保留 id），跨批天然可加合并。
         """
         candidates: list[ExtractionCandidate] = []
         normal = [u for u in units if len(u.content) <= CONTENT_MAX_UNIT_CHARS]
-        if normal:
+        if any(message_role_of(u).casefold() != "tool" for u in normal):
             candidates.extend(self._llm_extract_once(normal, context=context))
         for u in units:
-            if len(u.content) > CONTENT_MAX_UNIT_CHARS:
+            if len(u.content) > CONTENT_MAX_UNIT_CHARS and message_role_of(u).casefold() != "tool":
                 for copy in chunk_unit(u):
                     candidates.extend(self._llm_extract_once([copy], context=context))
         return candidates
@@ -1199,9 +1237,11 @@ class ExtractorImpl(Extractor):
         )
         if has_role and self.ROLE_ATTRIBUTION_SUFFIX:
             system_prompt = self.ROLE_ATTRIBUTION_SUFFIX + "\n\n" + system_prompt
+        action_prompt = ""
         if dialogue:
             references = {id_to_prompt[unit.id]: unit for unit in units}
-            system_prompt += dialogue.prompt(references, self._prompts)
+            action_prompt = dialogue.prompt(references, self._prompts)
+            system_prompt += action_prompt
         messages = [
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
@@ -1213,46 +1253,58 @@ class ExtractorImpl(Extractor):
             redact_for_log(user_text),
         )
 
-        # 调用 LLM（含重试）
-        response = self._call_llm_with_retry(messages)
-        logger.info(
-            "[trace/extract] llm_raw_response | units=%d | resp_len=%d | resp_preview=%r",
-            len(units),
-            len(response) if response else 0,
-            redact_for_log((response or "")[:400]),
-        )
+        def build(items: list, forgotten: Collection[str] = ()) -> list[ExtractionCandidate]:
+            resolved = _resolve_batch_source_ids(items, prompt_to_id)
+            if forgotten:
+                return self._build_batch_candidates(resolved, units, context, forgotten=forgotten)
+            return self._build_batch_candidates(resolved, units, context)
 
-        # 解析 JSON。
-        items = self.parse_llm_response(response)
-        logger.info(
-            "[trace/extract] parsed_items | units=%d | items=%d | item_types=%s",
-            len(units),
-            len(items),
-            [type(it).__name__ for it in items],
-        )
-        trace_event(type(self).__name__, "extraction_items", lambda: {"items": items},
-                    level=TraceLevel.DEBUG)
-        if dialogue:
-            items = dialogue.separate(items, references)
-        items = _resolve_batch_source_ids(items, prompt_to_id)
-        candidates = self._build_batch_candidates(items, units, context)
-        trace_event(
-            type(self).__name__,
-            "extract",
-            {
-                "inputs": len(units),
-                "response_chars": len(response) if response else 0,
-                "items": len(items),
-                "candidates": len(candidates),
-            },
-        )
-        return candidates
+        def parse(response: str) -> list[ExtractionCandidate]:
+            logger.info(
+                "[trace/extract] llm_raw_response | units=%d | resp_len=%d | resp_preview=%r",
+                len(units),
+                len(response) if response else 0,
+                redact_for_log((response or "")[:400]),
+            )
+
+            # 解析 JSON。
+            items = self.parse_llm_response(response, require_complete_root=bool(dialogue))
+            logger.info(
+                "[trace/extract] parsed_items | units=%d | items=%d | item_types=%s",
+                len(units),
+                len(items),
+                [type(it).__name__ for it in items],
+            )
+            trace_event(type(self).__name__, "extraction_items", lambda: {"items": items},
+                        level=TraceLevel.DEBUG)
+            candidates = (
+                dialogue.separate(items, references, build=build) if dialogue else build(items)
+            )
+            trace_event(
+                type(self).__name__,
+                "extract",
+                {
+                    "inputs": len(units),
+                    "response_chars": len(response) if response else 0,
+                    "items": len(items),
+                    "candidates": len(candidates),
+                },
+            )
+            return candidates
+
+        # Agent 和文档抽取沿用各自的证据协议，不追加个人对话纠错指令。
+        if not supports_dialogue:
+            return parse(self._call_llm_with_retry(messages))
+        return self.call_llm_with_retry(messages, parse_items=parse, dialogue=bool(action_prompt))
 
     def extraction_system_prompt(self, _units: list[MemoryUnit]) -> str:
         """Build request-local instructions without mutating a shared extractor."""
         return self.EXTRACT_SYSTEM_PROMPT
 
-    def _call_llm_with_retry(self, messages: list, max_tokens: int = 8192) -> str:
+    def _call_llm_with_retry(
+        self, messages: list, max_tokens: int = 8192, *, parse_items: Callable | None = None,
+        correction: str = "",
+    ) -> str | list:
         """调用 LLM.chat()——统一走构建层重试入口（超时确定性失败不重试）。"""
         return call_llm_with_retry(
             self._llm.chat,
@@ -1261,6 +1313,8 @@ class ExtractorImpl(Extractor):
             backoff_ms=self._retry_backoff_ms,
             logger=logger,
             label="Extractor",
+            parse_items=parse_items,
+            correction=correction,
             temperature=0,
             max_tokens=max_tokens,
         )

@@ -1754,8 +1754,8 @@ def _fact_response(messages):
     }])
 
 
-@pytest.fixture
-def document_writer(monkeypatch, tmp_path):
+@pytest.fixture(name="document_writer")
+def _document_writer(monkeypatch, tmp_path):
     from jiuwen_memory.control.types import BatchWriteItem
 
     model = Mock(side_effect=_fact_response)
@@ -1772,19 +1772,27 @@ def document_writer(monkeypatch, tmp_path):
         orchestrator = client._api._commands._orchestrator
         write_scope = client._to_api_scope(provider.bound_scope())
 
-        async def write(*, continue_on_error=True):
+        async def write_batch(count=1, *, continue_on_error=True):
+            items = [
+                BatchWriteItem(content=f"第{index}轮，{_DOCUMENT_FACT}", scope=write_scope)
+                for index in range(1, count + 1)
+            ]
             result = await client._api.batch_add_async(
-                [BatchWriteItem(content=f"第一轮，{_DOCUMENT_FACT}", scope=write_scope)],
+                items,
                 security=security_provider(),
                 system_metadata={"infer": "true", "pipeline": "document_fact"},
                 continue_on_error=continue_on_error,
             )
-            outcome, = result.outcomes
+            return result.outcomes
+
+        async def write(*, continue_on_error=True):
+            outcome, = await write_batch(1, continue_on_error=continue_on_error)
             return outcome
 
         try:
             yield SimpleNamespace(
-                run=runner.run, write=write, sync_turn=provider.sync_turn, model=model,
+                run=runner.run, write=write, write_batch=write_batch,
+                sync_turn=provider.sync_turn, model=model,
                 orchestrator=orchestrator, path=tmp_path / "USER.md",
                 guard=partial(orchestrator._lock.guard, scope, "infer_write"),
             )
@@ -1829,11 +1837,16 @@ def test_document_fact_slow_extract_allows_same_user_commit(document_writer, mod
     doc.model.side_effect = extract
 
     async def run():
-        async with gate.writing(doc.write(continue_on_error=mode != "fail_fast")) as first:
+        count = 2 if mode == "fallback" else 1
+        async with gate.writing(
+            doc.write_batch(count, continue_on_error=mode != "fail_fast")
+        ) as first:
             turn = doc.sync_turn(f"第二轮，{_DOCUMENT_FACT}", "记下了。")
             await asyncio.wait_for(turn, timeout=3)
             assert doc.path.read_text(encoding="utf-8").count(_DOCUMENT_FACT) == 1
-        assert not first.result().error and first.result().units == []
+        outcomes = first.result()
+        assert len(outcomes) == count
+        assert all(not item.error and item.units == [] for item in outcomes)
         assert doc.path.read_text(encoding="utf-8").count(_DOCUMENT_FACT) == 1
         assert doc.orchestrator.degrade_counters().get("merge_fallback", 0) == (mode == "fallback")
 
