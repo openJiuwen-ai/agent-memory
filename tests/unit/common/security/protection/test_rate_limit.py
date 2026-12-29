@@ -65,6 +65,19 @@ def test_empty_peer_is_never_limited() -> None:
 # -- 补充 -------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("field", ["capacity", "refill_per_sec"])
+def test_reconfigure_rejects_overflow_without_changing_bucket(field, monkeypatch):
+    monkeypatch.setattr(_MONOTONIC, lambda: 1000.0)
+    limiter = _limiter(capacity=1, refill_per_sec=2.0)
+    assert limiter.allow("peer")
+    settings = {"capacity": 3, "refill_per_sec": 4.0}
+    settings[field] = 10**400
+    with pytest.raises(ValueError):
+        limiter.reconfigure(**settings)
+    assert (limiter.capacity, limiter.refill_per_sec) == (1, 2.0)
+    assert not limiter.allow("peer")
+
+
 def test_tokens_refill_over_time(monkeypatch) -> None:
     """桶空之后等够时间要能再放行——不然限流等于永久拉黑。"""
     now = [1000.0]
@@ -162,6 +175,7 @@ def test_build_honours_params() -> None:
     limiter = RateLimitProducer.build(
         "token_bucket", {"capacity": 2, "refill_per_sec": 7.5}, AssemblyContext()
     )
+    assert limiter.capacity == 2 and limiter.refill_per_sec == 7.5
     assert limiter.allow("10.0.0.1") and limiter.allow("10.0.0.1")
     assert limiter.allow("10.0.0.1") is False
 
@@ -173,6 +187,8 @@ def test_build_honours_params() -> None:
         {"capacity": -1},
         {"refill_per_sec": 0},
         {"refill_per_sec": -1.0},
+        {"refill_per_sec": float("inf")},
+        {"refill_per_sec": float("nan")},
         {"max_tracked": 0},
     ],
 )

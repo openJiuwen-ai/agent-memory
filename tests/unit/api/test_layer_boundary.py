@@ -17,7 +17,7 @@ _API_IMPL = Path(__file__).resolve().parents[3] / "jiuwen_memory" / "api" / "mem
 
 # 装配代码不在此约束内：import 各层 Producer 完成组装正是它的职责，
 # S02 的边界管的是 MemoryAPI 实现的运行时行为。
-_ASSEMBLY_FILES = {"assembly.py", "__init__.py"}
+_ASSEMBLY_FILES = {"assembly.py", "managed_assembly.py", "__init__.py"}
 
 # 构建层导出的类型与无状态纯函数，按 S02「不调用 LLM / 构建 / 检索」的判据不属算子：
 # 无 Producer 注册、实现不可替换、不访问模型或存储。

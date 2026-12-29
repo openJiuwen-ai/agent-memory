@@ -46,8 +46,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install package with dev extras
-        run: python -m pip install -e ".[dev]"
+      - name: Install test dependencies and the SQLite vector extension
+        run: python -m pip install -e ".[dev,local]"
 
       # -m unit 前的收集阶段会导入全部测试文件：依赖未声明导致的 collection error
       # 在这里必然失败，保证「干净环境可收集」成为 CI 必过检查。
@@ -56,6 +56,9 @@ jobs:
 
       - name: Run cross-process ingest coordination tests
         run: pytest tests/integration/control/test_ingest_replicas.py
+
+      - name: Run EE host configuration tests
+        run: pytest tests/integration/jiuwen_memory_entry/test_ee_config.py
 
 
   security-examples:

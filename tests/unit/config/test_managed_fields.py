@@ -14,10 +14,14 @@ pytestmark = pytest.mark.unit
 
 
 def test_fields_restrict_target_and_url_and_hide_credentials():
-    context = AssemblyContext.from_dict({"llm": {"main": "openai", "custom": "external"}})
-    fields = ManagedFields(context, ["main", "custom"])
+    context = AssemblyContext.from_dict({"llm": {
+        "main": "openai", "custom": "external", "native": "anthropic",
+    }})
+    fields = ManagedFields(context, ["main", "custom", "native"])
     assert "llm.main.params.llm_api_key" in fields.keys
     assert "llm.custom.target" not in fields.keys
+    assert "llm.native.target" not in fields.keys
+    assert "anthropic" not in fields.supported_targets("main")
     assert "prompts.extract.fact" not in fields.keys
     fields.validate({"llm.main.params.llm_base_url": "https://example.com"})
     with pytest.raises(ValidationError):

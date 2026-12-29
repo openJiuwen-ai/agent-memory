@@ -32,6 +32,6 @@ ENV HOME=/home/app \
 USER 1000:1000
 # Check optional backends with the interpreter and user that start the service.
 RUN /usr/local/bin/python3 -B -c "from anthropic import AsyncAnthropic; from pymysql import connect"
-EXPOSE 8137
-STOPSIGNAL SIGINT
+EXPOSE 8137 8138
+STOPSIGNAL SIGTERM
 CMD ["/app/agent-memory/docker/jiuwenswarm-ee/start.sh"]

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jiuwen_memory.common._support import parse_model_url
 from jiuwen_memory.config.active import resolve_bound_value
 from jiuwen_memory.config.keys import (
     FIELD_API_KEY,
@@ -28,6 +29,11 @@ from jiuwen_memory.config.keys import (
 
 if TYPE_CHECKING:
     from jiuwen_memory.config.config_source import ConfigSource
+
+
+def valid_model_url(value: str) -> bool:
+    """Managed model connections accept an HTTP(S) base URL without credentials or query."""
+    return parse_model_url(value) is not None
 
 
 @dataclass(frozen=True)

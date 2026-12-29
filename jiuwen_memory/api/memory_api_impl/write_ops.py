@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
+from jiuwen_memory.api.collective import validate_collective_input
 from jiuwen_memory.api.memory_api_impl.continuity_ops import _Skipped
 from jiuwen_memory.common.errors import (
     AgentMemoryError,
@@ -340,11 +341,7 @@ class WriteOpsMixin:
             sources = metadata.pop("sources")
             _reject_invalid_event_time(event_time)
             _reject_non_scalar_metadata(user_metadata, field_name="user_metadata")
-            has_input = bool(content or assets)
-            if has_input or source is not Modality.TEXT or continuity is not None:
-                raise ValidationError(
-                    "collective sources cannot be combined with raw content, assets or continuity"
-                )
+            validate_collective_input(content, source, assets, continuity)
             return await self._add_collective(
                 sources,
                 scope,

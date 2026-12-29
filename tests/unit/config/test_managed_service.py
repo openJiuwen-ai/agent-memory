@@ -10,6 +10,7 @@ from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.config.context import AssemblyContext
 from jiuwen_memory.config.managed_fields import ManagedFields
 from jiuwen_memory.config.managed_service import ManagedConfigService
+from jiuwen_memory.config.model_runtime import ModelRuntimeSource
 from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
 
 pytestmark = pytest.mark.unit
@@ -23,6 +24,30 @@ def create(path, *, locked=frozenset()):
         authorize=lambda security, operation: True,
         locked_keys=locked,
     )
+
+
+@pytest.mark.parametrize(("target", "address"), [
+    ("anthropic", "http://example.invalid"),
+    ("agent_core", "http://example.invalid"),
+    ("dashscope", "https://example.invalid"),
+])
+def test_publish_validates_lazy_model_before_persistence(target, address):
+    base = AssemblyContext.from_dict({
+        "globals": {"llm_temperature": 2.0}, "llm": {"default": "echo"},
+    })
+    fields = ManagedFields(base, ["default"], host_managed=True)
+    source = ModelRuntimeSource(None, base, 0, host_managed=True)
+    service = ManagedConfigService(base, fields, None, source)
+    persist = Mock()
+    connection = dict(enabled=True, target=target, base_url=address, api_key="test", model="model")
+    with pytest.raises(ValidationError, match="HTTPS|numeric value"):
+        service.publish_host(connection, {}, persist)
+    persist.assert_not_called()
+    assert not source.models and source.context is base and source.version == 0
+    connection.update(target="openai", base_url="https://example.invalid")
+    service.publish_host(connection, {}, persist)
+    persist.assert_called_once_with()
+    assert source.version == 1
 
 
 def test_host_lock_overrides_previous_saved_value(tmp_path):

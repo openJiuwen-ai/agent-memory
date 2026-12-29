@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from jiuwen_memory.common.errors import PermissionDeniedError, ValidationError
 from jiuwen_memory.common.security.request_context import new_request_context
 from jiuwen_memory.common.security.types import RequestSecurityContext, Surface
-from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.common.type_def import Modality, Scope
 from jiuwen_memory.storage.collective_members import Dimension, Member
 
 _ATTR = "collective.context"
@@ -19,6 +19,15 @@ COLLECTIVE_MANAGEMENT_OPERATIONS = frozenset({
     "list_collective_members",
 })
 DIMENSION_KEYS = ("project", "team", "group")
+
+
+def validate_collective_input(content, source=Modality.TEXT, assets=None, continuity=None):
+    """Keep structured collective sources separate from ordinary write inputs."""
+    has_input = bool(content or assets)
+    if has_input or source is not Modality.TEXT or continuity is not None:
+        raise ValidationError(
+            "collective sources cannot be combined with raw content, assets or continuity"
+        )
 
 
 def normalize_collective_coordinates(raw: Mapping[str, str]) -> dict[str, str]:

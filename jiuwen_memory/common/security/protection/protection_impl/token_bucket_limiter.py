@@ -22,11 +22,13 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
+from jiuwen_memory.common._support import fits_finite_float
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.security.protection.rate_limit import RateLimiter, RateLimitProducer
 
@@ -50,6 +52,7 @@ class TokenBucketLimiter(RateLimiter):
     """按 peer 分桶的令牌桶；LRU 有界，并发安全。"""
 
     def __init__(self, capacity: int, refill_per_sec: float, max_tracked: int) -> None:
+        self._bucket_defaults = {"capacity": capacity, "refill_per_sec": refill_per_sec}
         self._capacity = float(capacity)
         self._refill = refill_per_sec
         self._max_tracked = max_tracked
@@ -58,14 +61,42 @@ class TokenBucketLimiter(RateLimiter):
         # Argon2 verify 是 50~200ms——锁竞争在这个量级下不值得优化。
         self._lock = threading.Lock()
 
+    @property
+    def capacity(self) -> int:
+        return int(self._capacity)
+
+    @property
+    def refill_per_sec(self) -> float:
+        return self._refill
+
+    @property
+    def max_tracked(self) -> int:
+        return self._max_tracked
+
+    def reconfigure(self, capacity: int, refill_per_sec: float) -> None:
+        if not isinstance(capacity, int) or not fits_finite_float(capacity) or capacity < 1:
+            raise ValueError("invalid bucket capacity")
+        if not fits_finite_float(refill_per_sec) or refill_per_sec <= 0:
+            raise ValueError("invalid refill rate")
+        with self._lock:
+            if (self._capacity, self._refill) == (capacity, refill_per_sec):
+                return
+            now = time.monotonic()
+            for bucket in self._buckets.values():
+                bucket.tokens = min(
+                    capacity, self._capacity, bucket.tokens + (now - bucket.last) * self._refill
+                )
+                bucket.last = now
+            self._capacity, self._refill = capacity, refill_per_sec
+
     def allow(self, peer: str) -> bool:
         if not peer:
             # 无网络对端（进程内直连 / MCP stdio）。没有远端就没有可收敛的
             # 攻击面，限流只会把本地 CLI 卡住。
             return True
 
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             bucket = self._buckets.get(peer)
             if bucket is None:
                 bucket = _Bucket(tokens=self._capacity, last=now)
@@ -107,9 +138,9 @@ def _build(config):
             f"rate_limiter 'token_bucket' 的 capacity 须 >= 1，得到 {capacity}。"
             "要关闭限流请配 target: unlimited。"
         )
-    if refill_per_sec <= 0:
+    if not math.isfinite(refill_per_sec) or refill_per_sec <= 0:
         raise ValidationError(
-            f"rate_limiter 'token_bucket' 的 refill_per_sec 须 > 0，得到 {refill_per_sec}。"
+            f"rate_limiter 'token_bucket' 的 refill_per_sec 须为有限正数，得到 {refill_per_sec}。"
             "为 0 时桶一旦耗尽就永不恢复，等于把调用方永久拉黑。"
         )
     if max_tracked < 1:

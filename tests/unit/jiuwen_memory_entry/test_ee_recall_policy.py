@@ -21,8 +21,8 @@ _HEADER = "X-Jiuwen-Memory-Recall-Policy"
 _V1 = "jiuwenswarm.work.prefetch.default.v1"
 
 
-@pytest.fixture(scope="module")
-def ee_server():
+@pytest.fixture(scope="module", name="ee_server")
+def fixture_ee_server():
     script = Path(__file__).resolve().parents[3] / "docker/jiuwenswarm-ee/serve.py"
     return runpy.run_path(str(script))["EnterpriseHttpServer"]
 
@@ -60,6 +60,20 @@ def test_invalid_policy_rejected_before_runtime_assembly(ee_server, limit):
         with pytest.raises(ValidationError, match=r"http\.jiuwenswarm\.work\.prefetch_top_k"):
             ee_server.build(config)
         build.assert_not_called()
+
+
+def test_build_personal_validates_and_attaches_work_prefetch(ee_server):
+    kwargs = {"store": object(), "llm_instances": ("default",), "authorize": lambda *_: False}
+    invalid = load_config([{"http": _http_settings(51)}])
+    valid = load_config([{"http": _http_settings("20")}])
+    with patch.object(HttpServer, "build_personal", return_value=SimpleNamespace()) as build:
+        with pytest.raises(ValidationError, match=r"http\.jiuwenswarm\.work\.prefetch_top_k"):
+            ee_server.build_personal(invalid, **kwargs)
+        build.assert_not_called()
+        server = ee_server.build_personal(valid, **kwargs)
+        build.assert_called_once_with(valid, **kwargs)
+        assert server is build.return_value
+        assert server.work_prefetch == WorkPrefetchPolicy(20, "yaml")
 
 
 @pytest.mark.parametrize("swarm", [None, [], {"wrk": {}}, {"work": 1}, {"work": {"top_k": 2}}])
