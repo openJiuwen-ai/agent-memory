@@ -2,7 +2,9 @@
 """Preserve the embedding space of a managed document index across model changes."""
 
 import json
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -56,7 +58,7 @@ def restore_sdk_embedding(config, instance_id, owner):
 def _embedding_defaults(memory):
     spec = memory["embedder"]["default"]
     provider = spec if isinstance(spec, str) else spec["target"]
-    settings = dict(memory["globals"])
+    settings = dict(memory.get("globals", {}))
     if isinstance(spec, dict):
         settings.update(spec.get("params", {}))
     remote = provider == "openai"
@@ -67,7 +69,7 @@ def _embedding_defaults(memory):
         "provider": provider, "model": Path(path).name if provider == "bge_m3" else model,
         "base_url": settings.get("embedder_base_url", "") if remote else "",
         "local_path": path if provider == "bge_m3" else "",
-        "dimension": settings["embedder_dim"], "key_configured": key, "no_auth": not key,
+        "dimension": settings.get("embedder_dim", 64), "key_configured": key, "no_auth": not key,
     }
 
 
@@ -76,6 +78,63 @@ def _space(embedding):
         embedding["provider"], embedding["dimension"], embedding["model"],
         embedding["base_url"].rstrip("/"), embedding["local_path"],
     ])
+
+
+def sdk_embedding_space(config):
+    """Attach the effective encoder identity to the selected SDK document index."""
+    if not isinstance(config, dict) or _document_index_probe(config) is None:
+        return config
+    shadow = config.get("shadow_index", {}).get("default")
+    if (not isinstance(shadow, dict) or shadow.get("target") != "sqlite"
+            or shadow.get("params", {}).get("embedder") != "default"
+            or not config.get("embedder", {}).get("default")):
+        return config
+    candidate = deepcopy(config)
+    params = candidate["shadow_index"]["default"]["params"]
+    params["embedding_space"] = _space(_embedding_defaults(config))
+    return candidate
+
+
+def _legacy_index_space(index):
+    spaces = set()
+    for pin in index.parent.glob(".portal-media-*/embedding-space.db"):
+        try:
+            if pin.resolve() != pin:
+                continue
+            with closing(sqlite3.connect(pin.as_uri() + "?mode=ro", uri=True)) as legacy:
+                row = legacy.execute(
+                    "SELECT json_extract(payload, '$.space') FROM config_overlay "
+                    "WHERE instance_id=?", (_identity(str(index)),),
+                ).fetchone()
+        except (OSError, sqlite3.Error):
+            # Old vectors cannot safely be attributed when a historical pin is unreadable.
+            return "unverified legacy embedding space"
+        if row and row[0]:
+            spaces.add(row[0])
+    if len(spaces) > 1:
+        return "conflicting legacy embedding spaces"
+    return next(iter(spaces), "unverified legacy embedding space")
+
+
+def migrate_sdk_embedding_space(config):
+    """Seed an older vector index from its instance pins before creating any new pins."""
+    probe = _document_index_probe(config)
+    if probe is None or not Path(probe[0]).is_file():
+        return
+    index = Path(probe[0])
+    query = "SELECT name FROM sqlite_master WHERE name IN ('memory_vec', 'memory_vec_space')"
+    with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute(query).fetchall() != [("memory_vec",)]:
+            return
+    with closing(sqlite3.connect(index.as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(query).fetchall() != [("memory_vec",)]:
+            return
+        space = _legacy_index_space(index)
+        db.execute(
+            "CREATE TABLE memory_vec_space(id INTEGER PRIMARY KEY CHECK(id=1), space TEXT NOT NULL)"
+        )
+        db.execute("INSERT INTO memory_vec_space VALUES (1, ?)", (space,))
 
 
 @dataclass(repr=False)

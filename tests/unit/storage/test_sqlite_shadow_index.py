@@ -104,6 +104,31 @@ def _unit(uid: str, content: str, metadata: dict | None = None) -> MemoryUnit:
     )
 
 
+def test_live_clients_check_embedding_space_on_each_write(tmp_path):
+    pytest.importorskip("sqlite_vec")
+    tokenizer = WhitespaceTokenizer()
+    embedder = HashingEmbedder(tokenizer, dim=8)
+    query = VectorQuery(vector=embedder.embed(["first"])[0], top_k=1)
+
+    def client(space):
+        return closing(SqliteDocumentShadowIndex(
+            str(tmp_path / "shadow.db"), tokenizer=tokenizer, embedder=embedder,
+            embedding_space=space,
+        ))
+
+    with client("first") as first, client("second") as second:
+        assert second.search_vector(SCOPE, query) == []
+        first.insert_units(SCOPE, [_unit("a", "first")])
+        assert second.search_vector(SCOPE, query) == []
+        with pytest.raises(ValidationError, match="embedding space"):
+            second.update_units(SCOPE, [_unit("a", "replacement")])
+        assert [hit.id for hit in first.search_vector(SCOPE, query)] == ["a"]
+        first.delete_units(SCOPE, ["a"])
+        second.insert_units(SCOPE, [_unit("b", "second")])
+        with pytest.raises(ValidationError, match="embedding space"):
+            first.insert_units(SCOPE, [_unit("c", "first again")])
+
+
 def _unit_scope(uid: str, content: str, scope: Scope, metadata: dict | None = None) -> MemoryUnit:
     """指定 scope 的 unit（scope 原生隔离用例用，与固定 SCOPE 的 ``_unit`` 区分）。"""
     return MemoryUnit(

@@ -2798,6 +2798,50 @@ def test_sdk_preserves_embedding_when_video_overlay_is_damaged(tmp_path, monkeyp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_sdk_instances_cannot_mix_embedding_spaces(tmp_path, monkeypatch, legacy):
+    import sqlite3
+
+    from jiuwen_memory.common.embedder.embedder_impl.openai_embedder import OpenAIEmbedder
+
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    security = internal_context(build_dev_authenticator())
+    remote = document_config(tmp_path)
+    remote["embedder"]["default"] = {"target": "openai", "params": {
+        "embedder_dim": 64, "embedder_base_url": "https://example.invalid/v1",
+        "embedder_model": "vectors",
+    }}
+    monkeypatch.setattr(OpenAIEmbedder, "embed", lambda self, texts: [[0.5] * 64 for _ in texts])
+
+    async def write(config, instance, content):
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config, security_provider=lambda: security,
+            portal={"instance_id": instance},
+        )
+        await provider.initialize()
+        try:
+            return await provider.runtime.api.add_async(
+                content, security.auth.actor, security=security,
+            )
+        finally:
+            await provider.shutdown()
+
+    async def run():
+        assert await write(remote, "first", "remote vectors")
+        with closing(sqlite3.connect(tmp_path / "shadow.db")) as db:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            if legacy:
+                db.execute("DROP TABLE memory_vec_space")
+            with pytest.raises(ValidationError, match="embedding space"):
+                await write(document_config(tmp_path), "second", "incompatible hashing vectors")
+            assert db.execute("SELECT count(*) FROM memory_vec").fetchone() == (1,)
+            assert await write(remote, "third", "compatible remote vectors")
+            assert db.execute("SELECT count(*) FROM memory_vec").fetchone() == (2,)
+
+    asyncio.run(run())
+
+
 def _summary_reply(payload):
     return " ".join(payload["memories"]).strip() or "NO_MEMORY"
 
@@ -2833,7 +2877,12 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
             security_provider=lambda: internal_context(auth),
         )
         owner = internal_context(auth).auth.actor
-        provider.get_tool_schemas()  # Work registers tools before binding the chat session.
+        registered = {schema["name"] for schema in provider.get_tool_schemas()}
+
+        async def invoke(name, args):
+            assert name in registered
+            return json.loads(await provider.handle_tool_call(name, args))
+
         await provider.initialize(
             scope_id=owner.org, user_id=owner.user, agent_id="main_agent", session_id="chat",
         )
@@ -2854,6 +2903,10 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                     with await asyncio.to_thread(browser.opener.open, url, timeout=5) as response:
                         assert response.status == 200 and response.read()
                 assert not provider.runtime.api.supports_video_ingest()
+                denied = await invoke(
+                    "agent_memory_video_submit", {"uri": (tmp_path / "chat.mp4").as_uri()},
+                )
+                assert "ASR is disabled" in denied["error"], denied
                 for name in ("vision", "asr"):
                     item = {
                         "base_url": "https://example.invalid/v1", "model": name,
@@ -2878,15 +2931,13 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                 video = scope_directory(directory, owner, scope) / "chat.mp4"
                 video.parent.mkdir(parents=True, mode=0o700)
                 video.write_bytes(_video_sample(tmp_path))
-                job = json.loads(await provider.handle_tool_call(
-                    "agent_memory_video_submit", {"uri": video.as_uri()},
-                ))
+                job = await invoke("agent_memory_video_submit", {"uri": video.as_uri()})
                 assert job.get("job_id"), job
                 async with asyncio.timeout(30):
                     while True:
-                        status = json.loads(await provider.handle_tool_call(
+                        status = await invoke(
                             "agent_memory_video_status", {"job_id": job["job_id"]},
-                        ))
+                        )
                         if status.get("status") not in ("running", "pending"):
                             break
                         await asyncio.sleep(0.05)

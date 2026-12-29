@@ -3678,8 +3678,16 @@ def _prepare_document_portal(
 def _assemble_sdk_runtime(
     config, store, owner, current_security=None, *, consolidation_ready=None, document=None,
 ):
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import (
+        migrate_sdk_embedding_space,
+        sdk_embedding_space,
+    )
+
+    migrate_sdk_embedding_space(config)
     if store is None:
-        return assemble_runtime(config=config, consolidation_ready=consolidation_ready)
+        return assemble_runtime(
+            config=sdk_embedding_space(config), consolidation_ready=consolidation_ready,
+        )
 
     def authorize(security, operation):
         if security.auth.actor != owner:
@@ -3693,7 +3701,8 @@ def _assemble_sdk_runtime(
 
     def build(candidate):
         return assemble_managed_runtime(
-            config=candidate, store=store, llm_instances=document_llm_instances(candidate),
+            config=sdk_embedding_space(candidate), store=store,
+            llm_instances=document_llm_instances(candidate),
             authorize=authorize, consolidation_ready=consolidation_ready,
         )
 
@@ -4079,7 +4088,11 @@ class _InProcessClient(_AgentMemoryClient):
         return self._security_provider()
 
     def supports_video_ingest(self) -> bool:
-        return self._api.supports_video_ingest()
+        if self._api.supports_video_ingest():
+            return True
+        models = getattr(getattr(self._api, "video_resources", None), "models", None)
+        updates = getattr(models, "model_updates", None)
+        return updates is not None and updates.available
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._submit_video, uri, self._to_api_scope(scope), project)

@@ -617,6 +617,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         db_path: str | None = None,
         *,
         embedder: Embedder | None = None,
+        embedding_space: str | None = None,
         tokenizer: Tokenizer,
         config_source=None,
         config_namespace: str = "shadow_index",
@@ -624,6 +625,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
     ) -> None:
         self._fallback_db_path = db_path
         self._embedder = embedder
+        self._embedding_space = embedding_space
         self._tokenizer = tokenizer
         self._config_source = config_source
         self._config_namespace = config_namespace
@@ -752,6 +754,25 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             if self._vec_ext_loaded:
                 self._drain_pending_vectors(conn)
         self._vec_enabled = vec_dim is not None
+        if self._vec_enabled and self._embedding_space:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_vec_space("
+                "id INTEGER PRIMARY KEY CHECK(id=1), space TEXT NOT NULL)"
+            )
+
+    def _check_embedding_space(self, conn: sqlite3.Connection) -> None:
+        """Check and claim the encoder in the same transaction as its vector write."""
+        if not self._embedding_space:
+            return
+        row = conn.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
+        if row and row[0] == self._embedding_space:
+            return
+        if row and conn.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone():
+            raise ValidationError("Document embedding space differs from the existing index. "
+                                  "Restore the previous model or rebuild the index.")
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_vec_space VALUES (1, ?)", (self._embedding_space,),
+        )
 
     @staticmethod
     def _drain_pending_vectors(conn: sqlite3.Connection) -> None:
@@ -1035,6 +1056,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # ③ memory_vec：embedder 向量化 content，vec0 rowid 与 memory_unit 对齐。
         # 降级模式（embedder 为 None 或 vec 未加载）跳过向量写入，只留倒排+全量。
         if self.vec_enabled:
+            self._check_embedding_space(conn)
             vec = self._embedder.embed([content])[0]
             conn.execute(
                 "INSERT INTO memory_vec (rowid, embedding) VALUES (?,?)",
@@ -1265,6 +1287,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             (rowid, fts_content),
         )
 
+        if self.vec_enabled:
+            self._check_embedding_space(conn)
         self._invalidate_vectors(conn, [rowid])
         if self.vec_enabled:
             vec = self._embedder.embed([content])[0]
@@ -2081,6 +2105,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 ).fetchone() is not None
             where_sql = f"{sys_where}{scope_where}"
             where_params = (*sys_params, *scope_params)
+            if self._embedding_space:
+                where_sql += " AND NOT EXISTS (SELECT 1 FROM memory_vec_space WHERE space != ?)"
+                where_params = (*where_params, self._embedding_space)
             if prefilter:
                 # Score exact distances after filtering memory_unit. CROSS JOIN keeps
                 # memory_unit as the outer scan and does not require SQLite 3.35's CTE hint.
@@ -2234,6 +2261,7 @@ def _build(config):
     return SqliteDocumentShadowIndex(
         db_path,
         embedder=embedder,
+        embedding_space=config.params.get("embedding_space"),
         tokenizer=TokenizerProducer.dep(config, default="jieba"),
         config_source=config_source,
         markdown_root=markdown_root,
