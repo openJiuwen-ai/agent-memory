@@ -360,6 +360,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
   同一文件只枚举一次，优先使用记忆条目中的原始路径。磁盘路径保留实际拼写。
   Windows 补登只在项目名等价时沿用原条目或同 Scope 最新记录的项目拼写。
   POSIX 上记忆条目按 `md_filename` 精确查询。
+- `swarm_migration.py` 只在专属升级的离线副本中处理历史文档、索引和团队成员。复用 Markdown 解析和影子索引写入，禁止推理重写。已有团队成员资格及离开状态优先。
 - SQLite shadow 分批删除记忆和对应的全文、向量投影，所有批次由调用方统一提交或回滚。
   关闭向量召回时仍须清理失效向量。扩展不可用时，同事务登记待删行号，恢复后在开放连接前清理。
 - LocalWatchdog 装配时要求 shadow 声明 `supports_unowned_blocks=True`，并校验默认 Markdown

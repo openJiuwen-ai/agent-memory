@@ -419,3 +419,13 @@ __all__ += [
 
 __all__ += ["VideoResourceService", "VideoResourceError", "VIDEO_RESOURCE_PREFIX",
             "create_video_resources"]
+
+
+def merge_swarm_documents(source, shadow, documents, owner, target):
+    """Offline document import for a dedicated Swarm upgrade workspace."""
+    from jiuwen_memory.storage.swarm_migration import merge_documents
+
+    return merge_documents(source, shadow, documents, owner, target)
+
+
+__all__ += ["merge_swarm_documents"]

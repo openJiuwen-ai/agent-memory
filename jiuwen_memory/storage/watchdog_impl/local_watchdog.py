@@ -931,6 +931,13 @@ class LocalWatchdog(Watchdog):
         """
         if project is None:
             project = self._project_for_sync(md_filename, scope)
+        return self.build_document_unit(md_filename, content, scope, project=project)
+
+    @staticmethod
+    def build_document_unit(
+        md_filename: str, content: str, scope: Scope, *, project: str,
+    ) -> MemoryUnit:
+        """Build a unit for an attributed Markdown block without starting a watcher."""
         memory_class = _class_from_md_path(md_filename)
         collective = collective_document_target(md_filename)
         collective_metadata = {}

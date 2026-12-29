@@ -2005,6 +2005,7 @@ class LocalService:
         self.home = home
         self._stop = threading.Event()
         self._swarm_generation = ""
+        self._swarm_migration = None
         self._sync_tasks = SyncTaskManager(
             SyncTaskStore(home.data_dir / "local_sync_tasks.db"),
             stopping=lambda: bool(self._swarm_generation) and self._stop.is_set(),
@@ -2512,6 +2513,12 @@ class LocalService:
         from jiuwen_memory_entry.local.swarm_model import load_service_settings
 
         settings = load_service_settings(self.home)
+        if settings.get("local", {}).get("legacy_storage") is not None:
+            raise ValidationError("Swarm HTTP storage must be migrated by its dedicated Worker")
+        if self._swarm_generation and discovery.is_dedicated_swarm_home(self.home):
+            from jiuwen_memory_entry.local._swarm import _validate_storage
+
+            _validate_storage(self.home, settings)
         self._settings = settings
         memory = settings.get("memory_api", {})
         pipeline = (memory.get("pipeline") or {}).get("default")
@@ -2971,7 +2978,11 @@ class LocalService:
                 with self._monitor_service_lifetime():
                     # A crash can leave temporary credentials even on the next manual start.
                     _suspend_clients(self.home, before_start=True)
-                    code = self._serve()
+                    from jiuwen_memory_entry.local.swarm_legacy_storage import storage_session
+
+                    with storage_session(self.home, generation) as migration:
+                        self._swarm_migration = migration
+                        code = self._serve()
                 return code
             finally:
                 if generation:
@@ -3004,8 +3015,13 @@ class LocalService:
                     break
                 try:
                     server.startup_stop_requested = self._stop.is_set
-                    self._publish()
+                    migrating = self._swarm_migration is not None and not self._swarm_migration.done
+                    if not migrating:
+                        self._publish()
                     server.start()
+                    if migrating and self._can_serve():
+                        self._swarm_migration.commit(self)
+                        self._publish()
                 except BaseException:
                     self._close_cycle(httpd, server)
                     raise

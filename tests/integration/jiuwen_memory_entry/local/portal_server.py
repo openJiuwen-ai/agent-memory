@@ -6,10 +6,12 @@ import os
 import runpy
 import subprocess
 import sys
+import time
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from threading import Lock, Timer
+from threading import Lock, Thread, Timer
 from unittest.mock import patch
 
 _AGENTS = "jiuwen_memory_entry.local.portal_agents"
@@ -82,7 +84,7 @@ def _worker() -> int:
 
 
 @contextmanager
-def agent_runner():
+def agent_runner(*, warm_http=False):
     """Separate the service and operator environments for the lifetime of one test server."""
     lock = Lock()
     workers = {}
@@ -100,6 +102,18 @@ def agent_runner():
         finally:
             process.stdout.close()
 
+    def worker(executable, env, flags):
+        identity = (executable, frozenset(env.items()))
+        process = workers.get(identity)
+        if process is None or process.poll() is not None:
+            process = subprocess.Popen(
+                [executable, "-m", __spec__.name, "worker"], env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=flags,
+            )
+            cleanup.callback(close, process)
+            workers[identity] = process
+        return process
+
     def run(command, *, env, stdout, timeout, **options):
         if command[1:3] != ["-m", _AGENTS]:
             raise ValueError("Unexpected Portal operator command")
@@ -107,16 +121,7 @@ def agent_runner():
         if not lock.acquire(blocking=False):
             return subprocess.run(command, env=env, stdout=stdout, timeout=timeout, **options)
         try:
-            identity = frozenset(env.items())
-            process = workers.get(identity)
-            if process is None or process.poll() is not None:
-                process = subprocess.Popen(
-                    [command[0], "-m", __spec__.name, "worker"], env=env,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    creationflags=options.get("creationflags", 0),
-                )
-                cleanup.callback(close, process)
-                workers[identity] = process
+            process = worker(command[0], env, options.get("creationflags", 0))
             deadline = Timer(timeout, process.kill)
             deadline.start()
             try:
@@ -134,7 +139,57 @@ def agent_runner():
             lock.release()
 
     with ExitStack() as cleanup:
+        # HTTP operators inherit the server environment. Import their CLI while the
+        # server starts. No action runs until a request with that exact environment.
+        if warm_http:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            worker(sys.executable, os.environ.copy(), flags)
         yield run
+
+
+@contextmanager
+def local_server(home, run):
+    from jiuwen_memory_entry.local.service import LocalService
+
+    with patch.object(LocalService, "_run_agent_operation", staticmethod(run)):
+        yield LocalService(home)
+
+
+@contextmanager
+def embedded_workflow(home):
+    """Run one isolated Local listener, keeping CLI operations in their own process."""
+    from jiuwen_memory_entry.local.discovery import live_discovery
+
+    with agent_runner() as run, local_server(home, run) as service:
+        result = Future()
+
+        def serve():
+            try:
+                result.set_result(service.serve())
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        thread = Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 60
+            while not result.done():
+                discovery = live_discovery(home)
+                if discovery is not None:
+                    yield discovery
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Local Portal startup timed out")
+                time.sleep(0.025)
+            raise RuntimeError(f"Local Portal exited during startup: {result.result()}")
+        finally:
+            service.request_stop()
+            thread.join(15)
+            if thread.is_alive():
+                raise TimeoutError("Local Portal did not shut down within 15 seconds")
+            exit_code = result.result()
+            if exit_code != 0:
+                raise RuntimeError(f"Local Portal exited with code {exit_code}")
 
 
 def main() -> int:
@@ -143,14 +198,13 @@ def main() -> int:
     if mode == "worker":
         with isolated_launchers():
             return _worker()
-    with agent_runner() as run:
+    with agent_runner(warm_http=mode == "http") as run:
         if mode == "local":
             from jiuwen_memory_entry.local.home import MemoryHome
-            from jiuwen_memory_entry.local.service import LocalService
 
             home = MemoryHome(Path(args[0])).enter_background_directory()
-            with patch.object(LocalService, "_run_agent_operation", staticmethod(run)):
-                return LocalService(home).serve()
+            with local_server(home, run) as service:
+                return service.serve()
 
         if mode != "http":
             raise ValueError("Unknown Portal test server mode")
