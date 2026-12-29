@@ -334,6 +334,9 @@ def _month_or_year_start(year: str, month: str | None) -> datetime:
 
 
 def _parse_partial_date(value: str) -> tuple[datetime | None, EventTimePrecision]:
+    # strptime 也接受不补零的月、日，先限定 ISO 端点的字段宽度。
+    if not re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", value):
+        return None, EventTimePrecision.UNKNOWN
     try:
         if len(value) == 7:
             parsed = datetime.strptime(value, "%Y-%m").replace(tzinfo=UTC)

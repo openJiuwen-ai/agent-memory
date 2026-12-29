@@ -23,9 +23,12 @@ YEAR_MONTH_RANGE = re.compile(
     r"\s*(?:至|到|—|-|~|～)\s*"
     r"(?P<ey>\d{4})\s*年(?:\s*(?P<em>\d{1,2})\s*月)?"
 )
+# 先保留两端完整的数字和连字符，再由时序提取器校验格式和日历日期。
+# 即使端点有误，主解析器也不能退回到另一端的单日过滤。
+_ISO_RANGE_ENDPOINT = r"\d{4,}-[\d-]+"
 ISO_DATE_RANGE = re.compile(
-    r"(?P<start>\d{4}-\d{2}(?:-\d{2})?)\s*(?:至|到|—|~|～)\s*"
-    r"(?P<end>\d{4}-\d{2}(?:-\d{2})?)"
+    rf"(?<!\d)(?P<start>{_ISO_RANGE_ENDPOINT})\s*(?:至|到|—|~|～)\s*"
+    rf"(?P<end>{_ISO_RANGE_ENDPOINT})"
 )
 _DATE_SEPARATOR = r"[的，,\s]*"
 _ABSOLUTE_DATE_PATTERNS = (

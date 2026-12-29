@@ -446,9 +446,21 @@ def test_auto_iso_range_preserves_both_endpoints(text, start, end, precision) ->
     assert plan.query.event_precision is precision
 
 
-@pytest.mark.parametrize("text", ["2025-09-03至2025-08-31", "2025-02-01至2025-02-29"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2025-09-03至2025-08-31",
+        "2025-02-01至2025-02-29",
+        "2025-08-31至2025-09-030",
+        "2025-08-31至2025-09-3",
+        "2025-08-3至2025-09-03",
+        "12025-08-31至2025-09-03",
+        "2025-08至2025-090",
+    ],
+)
 def test_invalid_iso_range_does_not_apply_a_partial_window(text: str) -> None:
     time_from, time_to = parse_time(text)
+    assert (time_from, time_to) == (None, None)
     parsed = ParsedQuery(raw=text, time_from=time_from, time_to=time_to)
     assert not resolve_temporal_query(None, parsed, auto_enabled=True).enabled
 
