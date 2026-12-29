@@ -143,6 +143,27 @@ def test_mcp_config_rollback_removes_only_our_section(tmp_path, monkeypatch):
     assert not writer.verify(INSTALL)
 
 
+def test_mcp_rollback_keeps_entry_with_explicit_default_field(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path / "codex"))
+    entry = CodexWriter.merge_mcp(INSTALL)
+    config = entry.path
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace(
+            "[mcp_servers.jiuwen-memory]",
+            "[mcp_servers.jiuwen-memory]\nenabled = true",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    before = config.read_bytes()
+
+    kept = CodexWriter.rollback_mcp(INSTALL, [entry])
+
+    assert kept == [entry]
+    assert config.read_bytes() == before
+
+
 def test_removed_mcp_file_is_already_clean(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_CODEX_HOME", str(tmp_path))
     entry = CodexWriter.merge_mcp(INSTALL)

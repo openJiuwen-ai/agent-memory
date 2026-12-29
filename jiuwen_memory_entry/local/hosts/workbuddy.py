@@ -342,7 +342,7 @@ class WorkBuddyMcpWriter:
                 same_entry = servers.get(name)
                 same_unowned = (
                     name in servers
-                    and not install.owned_mcp_server(same_entry)
+                    and not install.owned_mcp_server(same_entry, ignore_defaults=True)
                     and name not in stale
                 )
                 current_replacements = tuple(
@@ -452,7 +452,13 @@ class WorkBuddyMcpWriter:
                     if (
                         record.get("name", name) != name
                         or not isinstance(servers, dict)
-                        or not install.owned_mcp_server(servers.get(name), record.get("entry"))
+                    ):
+                        kept.append(entry)
+                        continue
+                    if name not in servers:
+                        continue
+                    if not install.owned_mcp_server(
+                        servers[name], record.get("entry"), ignore_defaults=True
                     ):
                         kept.append(entry)
                         continue

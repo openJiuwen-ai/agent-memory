@@ -34,6 +34,22 @@ _SCOPED_HOST_HOMES: ContextVar[Mapping[str, str]] = ContextVar(
 )
 
 
+def _without_mcp_defaults(entry: object) -> object:
+    """Drop only host-written fields equal to their implicit stdio defaults."""
+    if not isinstance(entry, dict):
+        return entry
+    kept = {}
+    for key, value in entry.items():
+        if key == "disabled" and value is False:
+            continue
+        if key == "enabled" and value is True:
+            continue
+        if key == "transport" and value == "stdio":
+            continue
+        kept[key] = value
+    return kept
+
+
 @contextmanager
 def _restore_host_home(name: str, root: str):
     """Scope a missing home fallback to this restore, including probes and writers."""
@@ -120,14 +136,23 @@ class HostInstall:
             and entry.get("disabled") is not True
         )
 
-    def owned_mcp_server(self, entry: object, snapshot: dict | None = None) -> bool:
-        """Match an exact entry for this installation, including its legacy shape.
+    def owned_mcp_server(
+        self, entry: object, snapshot: dict | None = None, *, ignore_defaults: bool = False
+    ) -> bool:
+        """Match an entry for this installation, including its legacy shape.
 
+        With ``ignore_defaults`` (WorkBuddy), host-written defaults equivalent to an
+        omitted field do not change ownership; every other difference is preserved as
+        a user modification. Other callers keep exact comparison, including rollback.
         Without a snapshot, both shapes must carry this installation's ID. Accepting
         its home-less legacy entry does not establish ownership of a different ID.
         """
         if snapshot is not None:
+            if ignore_defaults:
+                return _without_mcp_defaults(entry) == _without_mcp_defaults(snapshot)
             return entry == snapshot
+        if ignore_defaults:
+            entry = _without_mcp_defaults(entry)
         launch = self.mcp_server()
         if entry == launch:
             return True
@@ -181,8 +206,10 @@ class HostInstall:
         home-less entries instead receive migration guidance through
         legacy_mcp_without_home; users must verify ownership before updating them.
 
-        This check only permits merge recovery. Rollback ownership remains exact.
+        This check only permits merge recovery. Rollback ownership remains
+        snapshot-based; only WorkBuddy ignores equivalent host defaults there.
         """
+        entry = _without_mcp_defaults(entry)
         if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return ""
         if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
@@ -216,9 +243,10 @@ class HostInstall:
 
     def legacy_mcp_without_home(self, entry: object) -> bool:
         """Recognize an ambiguous old bridge for guidance, never for takeover."""
-        if self.http_url or not isinstance(entry, dict):
+        if self.http_url:
             return False
-        if set(entry) != {"command", "args", "env"}:
+        entry = _without_mcp_defaults(entry)
+        if not isinstance(entry, dict) or set(entry) != {"command", "args", "env"}:
             return False
         if entry.get("args") != ["-m", "jiuwen_memory_adapter.continuity.mcp"]:
             return False
