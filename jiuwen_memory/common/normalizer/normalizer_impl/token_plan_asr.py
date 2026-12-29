@@ -33,6 +33,45 @@ def endpoint_url(base):
     raise BackendError("Token Plan ASR URL must end with /api/v1 or the full generation path")
 
 
+def _word_spans(sentence: Mapping, text: str, offset: float) -> list[tuple[float, float, int]]:
+    """Locate timed tokens in the original sentence, preserving its whitespace and punctuation."""
+    words = sentence.get("words")
+    if not isinstance(words, list):
+        return []
+    spans = []
+    pos = 0
+    previous = float(sentence["begin_time"]) / 1000
+    limit = float(sentence["end_time"]) / 1000
+    for word in words:
+        if not isinstance(word, Mapping) or not isinstance(word.get("text"), str):
+            return []
+        punctuation = word.get("punctuation") or ""
+        if not isinstance(punctuation, str):
+            return []
+        token = word["text"] + punctuation
+        if not token.strip():
+            continue
+        try:
+            start = float(word["begin_time"]) / 1000
+            end = float(word["end_time"]) / 1000
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return []
+        if not previous <= start <= end <= limit:
+            return []
+        previous = end
+        for char in token:
+            if char.isspace():
+                continue
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if pos >= len(text) or char != text[pos]:
+                return []
+            pos += 1
+        spans.append((start + offset, end + offset, pos))
+    # Partial alignments could silently drop words. Keep sentence evidence intact instead.
+    return spans if pos == len(text) and spans and spans[0][0] < spans[-1][1] else []
+
+
 def parse_segments(payload, offset):
     output = payload.get("output")
     if not isinstance(output, Mapping):
@@ -59,7 +98,11 @@ def parse_segments(payload, offset):
                 raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
             raise BackendError("Token Plan ASR returned invalid sentence timestamps") from exc
-        result.append({"start": start + offset, "end": end + offset, "text": text})
+        segment = {"start": start + offset, "end": end + offset, "text": text}
+        spans = _word_spans(sentence, text, offset)
+        if spans:
+            segment["word_spans"] = spans
+        result.append(segment)
     if not result and output.get("text", "").strip():
         raise BackendError("Token Plan ASR returned text without sentence timestamps")
     return result
@@ -131,13 +174,14 @@ class TokenPlanVideoAsr(OpenAITranscriptionVideoAsr):
                 if not isinstance(payload, Mapping) or payload.get("code"):
                     raise BackendError("Token Plan ASR returned an error response")
                 segments.extend(parse_segments(payload, offset))
+        segments.sort(key=lambda s: s["start"])
         return [
             {
+                **s,
                 "start": _seconds_to_hhmmss(s["start"]),
                 "end": _seconds_to_hhmmss(s["end"]),
-                "text": s["text"],
             }
-            for s in _fix_monotonic_timestamps(sorted(segments, key=lambda s: s["start"]))
+            for s in _fix_monotonic_timestamps(segments)
         ]
 
 

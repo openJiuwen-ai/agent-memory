@@ -7,6 +7,11 @@ import pytest
 
 from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.normalizer.normalizer_impl import token_plan_asr as module
+from jiuwen_memory.common.normalizer.normalizer_impl.video_pipeline import (
+    _asr_for_range,
+    _collect_asr_boundaries,
+    _valid_cached_words,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -144,3 +149,65 @@ def test_token_plan_skips_only_explicit_no_words_chunks(tmp_path, monkeypatch, s
     assert asr.transcribe(audio, language=None, chunk_seconds=15) == [
         {"start": "00:00:15", "end": "00:00:16", "text": "speech"},
     ]
+
+
+def test_words_keep_source_text_offset_and_one_owner_across_split_and_cache():
+    sentence = {
+        "begin_time": 120, "end_time": 5000, "text": "你好，Greenland! 19 dogs.",
+        "words": [
+            {"text": "你", "begin_time": 120, "end_time": 400},
+            {"text": "好", "punctuation": "，", "begin_time": 400, "end_time": 720},
+            {"text": "Greenland", "punctuation": "!", "begin_time": 720, "end_time": 1280},
+            {"text": " ", "begin_time": 1280, "end_time": 1300},
+            {"text": "19", "begin_time": 1300, "end_time": 1800},
+            {"text": "dogs", "punctuation": ".", "begin_time": 3200, "end_time": 5000},
+        ],
+    }
+    parsed, = module.parse_segments({"output": {"sentences": [sentence]}}, 150)
+    assert parsed["word_spans"][0] == (150.12, 150.4, 1)
+    segment = {**parsed, "start": "00:02:30", "end": "00:02:35"}
+    cached = json.loads(json.dumps([segment]))
+    assert _valid_cached_words(cached[0])
+    assert _collect_asr_boundaries(cached) == [150, 155]
+    assert _asr_for_range(cached, 150, 151) == ["[00:02:30-00:02:30]:你好，"]
+    assert _asr_for_range(cached, 151, 152) == ["[00:02:31-00:02:31]:Greenland! 19"]
+    assert _asr_for_range(cached, 152, 153) == []
+    assert _asr_for_range(cached, 153, 155) == ["[00:02:33-00:02:35]:dogs."]
+    assert _asr_for_range(cached, 150, 155) == ["[00:02:30-00:02:35]:" + sentence["text"]]
+    assert _asr_for_range(cached, 152, 153, use_words=False) == [
+        "[00:02:30-00:02:35]:" + sentence["text"]
+    ], "silence merging must still use the original sentence boundaries"
+
+
+@pytest.mark.parametrize("word", [
+    None, {}, {"text": 1}, {"text": "two", "punctuation": 7},
+    {"text": "partial", "begin_time": 1300, "end_time": 1800},
+    {"text": "two", "begin_time": 900, "end_time": 1800},
+    {"text": "two", "begin_time": 1300, "end_time": float("nan")},
+    {"text": "two", "begin_time": 1300, "end_time": 1200},
+    {"text": "two", "begin_time": 1300, "end_time": 3000},
+])
+def test_optional_word_failure_preserves_whole_sentence(word):
+    sentence = {
+        "begin_time": 0, "end_time": 2000, "text": "one two",
+        "words": [{"text": "one", "begin_time": 0, "end_time": 1000}, word],
+    }
+    assert module.parse_segments({"output": {"sentence": sentence}}, 10) == [
+        {"start": 10, "end": 12, "text": "one two"}
+    ]
+
+
+def test_legacy_sentence_without_words_keeps_half_open_intersection():
+    legacy = [{"start": "00:00:01", "end": "00:00:31", "text": "all speech"}]
+    assert _asr_for_range(legacy, 0, 1) == _asr_for_range(legacy, 31, 40) == []
+    assert _asr_for_range(legacy, 1, 30) == ["[00:00:01-00:00:31]:all speech"]
+
+
+@pytest.mark.parametrize("spans", [
+    [], "bad", [[0, 2]], [[0, 1, 3]], [[0, 1, 3], [0.5, 2, 7]],
+    [[0, 1, 3], [1, 2, 2]], [[0, 1, 3], [1, 2, 7.0]], [[0, "invalid", 7]],
+])
+def test_incomplete_cached_word_offsets_are_not_used_for_slicing(spans):
+    assert not _valid_cached_words({
+        "start": "00:00:00", "end": "00:00:02", "text": "one two", "word_spans": spans,
+    })

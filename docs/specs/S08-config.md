@@ -6,8 +6,9 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-28 |
+| 最近一次修订日期 | 2026-12-29 |
 | Pod 级配置下发 | [受管宿主 / Pod 级配置下发](../features/config/F03-pod-level-config-delivery.md) |
+| 关联特性文档（临时视频切片） | [多模态记忆接入设计](../features/construction/F05-construction-spec-multimodal-design.md) |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
 
@@ -160,6 +161,10 @@ Token Plan 的 base_url 必须以 /api/v1 或 /api/v1/services/aigc/multimodal-g
 结尾，须 API Key，不允许 no_auth；应用配置时装配相应原生 ASR 插件。OpenAI 继续默认按 600 秒
 分音轨；Token Plan 自动将分段上限收紧到 290 秒，输入为 16kHz 单声道 WAV、每段最多 10 MiB，
 以适应服务单次 5 分钟限制。用户不需要手工切分视频。
+
+`asr_chunk_seconds` 控制音频请求分块，独立于视频片段时长。Token Plan 返回完整、有效的
+词级时间戳时自动按片段选取转写，基础切片和动态细分均适用，不依赖压缩或事件并发开关。
+缺少有效词级时间戳时仍按相交的带时戳句子取转写。无需新增配置，已有记忆不会自动重算。
 
 HTTP 宿主可注入独立持久化配置，开放 `/v1/portal-videos/settings`。只允许宿主授权
 主体读写。GET 返回 available、version、requires_restart，以及 vision/asr 各自的
@@ -822,6 +827,12 @@ Composer 的 `params.hierarchy_profiles` 配置；显式 Composer 不自动合�
 
 ## 视频本地媒体目录配置
 
+多模态示例和 JiuwenSwarm 内置视频配置使用
+`evolver.video.params.related_memories_top_k: 0`，仅跳过视频抽取前对完整 JSON 的相关记忆
+召回。原生视频抽取器不依赖召回上下文。该项不控制抽取后的候选去重，不影响默认文本实例。
+已有自定义配置需在视频专属演进器上设置并重建 Runtime。使用依赖上下文的自定义抽取器时，
+按其需要保留召回。
+
 视频 normalizer 的 `params.chunk_seconds` 为基础切片目标秒数，缺省 30；
 `params.vlm_concurrency` 为单次视频规约的 VLM 工作线程上限，缺省 2，接受 1～8 的整数
 （不接受布尔值、字符串或小数）。基础切片和动态细分共用此上限；此配置不是跨视频或跨进程
@@ -829,11 +840,24 @@ Composer 的 `params.hierarchy_profiles` 配置；显式 Composer 不自动合�
 视觉事实，视觉提示词的事件表为 null，事件更新与边界决策仍按时间顺序执行。因此并发模式
 不保证与串行输出完全一致。改变配置须重建 Runtime，不属于 Portal 模型热更新字段。
 取消会停止后续调度及应用层重试，但已发送的同步模型请求须返回或超时后才能回收工作线程。
-视觉任务完成即在窗口内独立补位，不等待事件消费。未消费基础片段（含在途）最多为并发数的
+视觉任务完成即在窗口内独立补位，不等待事件消费。未消费基础片段（含在途）的窗口初始为并发数的
 两倍；当前细分对优先调度并共用活动请求上限，两个子片段可同时理解，但按前后顺序更新事件。
 单任务缓存近期视觉结果，只复用完全相同起止时间的结果；新的子区间仍重新理解，不从父描述
 推断子描述，零长度区间不调用模型。结果不提前写入记忆；异常退出取消排队任务并等待在途线程，再释放
 模型快照与临时媒体。无源重跑或服务重启后的任务恢复语义不因并发配置改变。
+
+正常视频摄入使用优化的事件处理路径。候选边界确认后逐片更新事件表，已确认事件的总结可与后续片段处理并行。多个视觉工作线程的预取窗口从并发数的两倍起步，按需增长到三倍，细分请求仍共用并发上限。流恢复沿用同步总结路径。
+
+基础片段和动态细分固定使用 480p、最高 15 fps、H.264 CRF 26、veryfast，只缩小、不补帧。
+在视频 normalizer 的实例参数（内联路由为 `routes.video.params`）中设置
+`video_adaptive_sampling_enabled`，仅接受布尔值。默认 `false` 使用固定抽帧，`true` 启用自适应筛选。修改后重建 Runtime 生效。
+
+自适应筛选从片段首帧起，每 0.2 秒保留首个候选帧，并额外保留 FFmpeg 场景变化
+评分 `scene > 0.15` 的候选帧。空区间不补帧，保留帧的时间戳不重排。5 fps 是基础
+采样频率，实际帧率随素材变化。关闭自适应开关即可恢复最高 15 fps 的固定抽帧。
+策略不改变源文件、媒体准入、ASR 输入、分段时间、事件边界规则与回放定位。
+每段仍受 `vlm_max_inline_video_bytes`（缺省 52,428,800 字节）限制，以 Base64 前的实际
+MP4 字节数为准。压缩不保证满足上限，超限拒绝请求，编码失败不降级为发送原片。
 
 `normalizer.<name>.params.local_media_roots` 是服务端配置的列表，每项仅包含 `scope`
 和 `root`。`scope` 可声明 org/space/user/agent/session，org 必须为非空字符串，其他

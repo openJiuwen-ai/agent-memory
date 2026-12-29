@@ -26,6 +26,22 @@ def test_chapter_model_failure_is_distinct_from_asr():
 
 
 @pytest.mark.unit
+def test_chapter_model_can_recover_on_last_attempt():
+    success = json.dumps({
+        "segmentation_confidence": "high",
+        "chapters": [{"start_time": "00:00:00", "title": "Arrival", "summary": "Arrival."}],
+    })
+    replies = [LLMServiceError(429)] * (pipeline.JSON_API_MAX_ATTEMPTS - 1) + [success]
+    chat = MagicMock(side_effect=replies)
+    result = pipeline._segment_chapters(
+        [{"text": "example"}], 2, llm_port=SimpleNamespace(chat=chat),
+    )
+    assert result["segmentation_confidence"] == "high"
+    assert result["chapters"][0]["title"] == "Arrival"
+    assert chat.call_count == pipeline.JSON_API_MAX_ATTEMPTS
+
+
+@pytest.mark.unit
 def test_vlm_increases_budget_for_incomplete_outputs(monkeypatch):
     monkeypatch.setattr(pipeline, "_video_data_url", lambda *args: "data:synthetic")
     expected = {
@@ -104,3 +120,119 @@ def test_completion_diagnostics_report_truncation_without_content(caplog):
     assert "reasoning_tokens=" not in caplog.text
     assert "PRIVATE" not in caplog.text and "private-key" not in caplog.text
     llm.close()
+
+
+def _boundary_request(candidate=390.0):
+    def clip(start, summary):
+        return SimpleNamespace(
+            id=str(start), time_range=(start, start + 30), visual_summary=summary,
+            detailed_caption=f"private caption {start}", asr=f"speech at {start}",
+        )
+
+    return pipeline.EventLinkRequest(
+        pre_event={"event_identity": "history", "event_summary": "museum"},
+        anchor=clip(390, "street"), pending=clip(420, ""),
+        segmentation_confidence="high", chapters=[{"title": "private chapter"}],
+        candidate_source="ET", candidate_time_s=candidate,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failure", ["length", "empty_length", "empty", "service", "json", "schema"],
+)
+def test_boundary_retries_preserve_evidence_by_failure_type(failure, caplog):
+    from jiuwen_memory.common.llm.base import ChatUsage, chat_usage
+
+    attempts = []
+    outer = ChatUsage(finish_reason="stop")
+    split = {"t": "00:06:30", "reason": "scene_break"}
+
+    def chat(messages, **options):
+        attempts.append((messages[0].content, options["max_tokens"]))
+        usage = chat_usage.get()
+        assert usage is not outer and usage.finish_reason is None
+        if len(attempts) == 1:
+            if failure in ("length", "empty_length"):
+                usage.finish_reason = "length"
+            if failure in ("empty", "empty_length"):
+                raise LLMServiceError(empty_response=True, empty_content=True)
+            if failure == "service":
+                raise TimeoutError("private transport details")
+            if failure == "schema":
+                return '{"is_same_event":"false"}'
+            return '{"private response":'
+        return json.dumps({"is_same_event": False, "split_point": [split]})
+
+    token = chat_usage.set(outer)
+    try:
+        result = pipeline._judge_event_with_et(
+            _boundary_request(), llm_port=SimpleNamespace(chat=chat),
+        )
+        assert chat_usage.get() is outer and outer.finish_reason == "stop"
+    finally:
+        chat_usage.reset(token)
+    assert result == (False, [split])
+    assert [budget for _, budget in attempts] == [4096, 8192]
+    first, second = [prompt for prompt, _ in attempts]
+    assert "private caption 390" in first and "private chapter" in first
+    for prompt in [first, second]:
+        assert '"candidate_t":"00:06:30"' in prompt and "[390,420]" in prompt
+        assert "speech at 390" in prompt and "speech at 420" in prompt
+        assert "street" in prompt and "private caption 420" in prompt
+        assert "museum" in prompt
+    if failure in ("length", "empty_length"):
+        assert "private caption 390" not in second and "private chapter" not in second
+        assert len(second) < len(first)
+    elif failure in ("json", "schema"):
+        assert second.startswith(first) and "Return valid JSON" in second
+    else:
+        assert first == second
+    assert "private" not in caplog.text
+    cause = "length" if failure == "empty_length" else failure
+    assert f"cause={cause}" in caplog.text
+
+
+@pytest.mark.unit
+def test_boundary_default_prompt_and_valid_reply_with_length_finish():
+    from jiuwen_memory.common.llm.base import chat_usage
+
+    request = _boundary_request(None)
+    chat = MagicMock(return_value='{"is_same_event":true,"split_point":[]}')
+    assert pipeline._judge_event_with_et(request, llm_port=SimpleNamespace(chat=chat)) == (True, [])
+    assert chat.call_args.args[0][0].content == pipeline._build_event_link_prompt(request)
+
+    def valid(messages, **options):
+        chat_usage.get().finish_reason = "length"
+        return '{"is_same_event":true,"split_point":[]}'
+
+    valid_chat = MagicMock(side_effect=valid)
+    assert pipeline._judge_event_with_et(
+        _boundary_request(), llm_port=SimpleNamespace(chat=valid_chat),
+    ) == (True, [])
+    assert valid_chat.call_count == 1
+
+
+@pytest.mark.unit
+def test_boundary_exhaustion_and_cancellation_restore_usage():
+    from jiuwen_memory.common.ingest_cancellation import IngestCancelled
+    from jiuwen_memory.common.llm.base import chat_usage
+
+    outer = chat_usage.get()
+    budgets = []
+
+    def truncated(messages, **options):
+        budgets.append(options["max_tokens"])
+        chat_usage.get().finish_reason = "length"
+        return ""
+
+    assert pipeline._judge_event_with_et(
+        _boundary_request(), llm_port=SimpleNamespace(chat=truncated),
+    ) == (False, [])
+    assert budgets == [4096, 8192, 16384]
+    assert chat_usage.get() is outer
+    cancelled = MagicMock(side_effect=IngestCancelled("aborted"))
+    with pytest.raises(IngestCancelled):
+        pipeline._judge_event_with_et(_boundary_request(), llm_port=SimpleNamespace(chat=cancelled))
+    assert cancelled.call_count == 1
+    assert chat_usage.get() is outer

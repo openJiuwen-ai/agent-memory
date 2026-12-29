@@ -13,6 +13,8 @@ memory_api:
             params:
               chunk_seconds: 30
               vlm_concurrency: 2
+              # 480p、最高 15 fps。启用后在基础采样之外保留明显场景变化。
+              video_adaptive_sampling_enabled: false
               asr_port: video
               asr_chunk_seconds: 600
               llm_port: video_text
@@ -70,6 +72,8 @@ memory_api:
       target: orchestrating
       params:
         extractor: video
+        # video_memory 直接解析片段和事件，无需用整段 JSON 召回抽取上下文。保留候选记忆去重。
+        related_memories_top_k: 0
         abstractor: default
         associator: default
         index_builder: default

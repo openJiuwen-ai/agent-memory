@@ -8,23 +8,30 @@ import gc
 import json
 import mimetypes
 import re
-from dataclasses import dataclass
+from bisect import bisect_left
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
 
+from jiuwen_memory.common.errors import LLMServiceError
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
-from jiuwen_memory.common.llm.base import LLM
+from jiuwen_memory.common.llm.base import LLM, ChatUsage, chat_usage
 from jiuwen_memory.common.log import get_logger, redact_for_log
 from jiuwen_memory.common.media.video_errors import VideoFailure, model_failure
 from jiuwen_memory.common.type_def import ChatMessage
 
 from .video_asr import VideoAsrConfig, VideoAsrService, run_video_asr
+from .video_compression import DEFAULT_COMPRESSION, VideoCompressionPolicy
 from .video_models import MediumTermMemory, ShortTermMemory
-from .video_perception import VideoPerceptionPool
+from .video_perception import VideoPerceptionPool, validate_schedule
 from .video_prompts import (
     CAPTION_PROMPT,
+    EVENT_LINK_COMPACT_PROMPT,
     EVENT_LINK_WITH_ET_PROMPT_AIO,
     SESSION_SUMMARY_PROMPT_TEMPLATE,
     UPDATE_EVENT_TABLE_PROMPT,
@@ -62,6 +69,7 @@ class EventLinkRequest:
     segmentation_confidence: str
     chapters: list[dict[str, Any]]
     candidate_source: str
+    candidate_time_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -85,10 +93,16 @@ class VideoPipelineConfig:
     resume_from_stream: bool = True
     cleanup: bool = True
     vlm_concurrency: int = 2
+    compression: VideoCompressionPolicy = field(default_factory=VideoCompressionPolicy)
+    vlm_prefetch_limit: int = 0
+    video_event_optimization_enabled: bool = False
 
     def __post_init__(self) -> None:
-        if type(self.vlm_concurrency) is not int or not 1 <= self.vlm_concurrency <= 8:
-            raise ValueError("vlm_concurrency must be an integer between 1 and 8")
+        if not isinstance(self.compression, VideoCompressionPolicy):
+            raise ValueError("compression must be a VideoCompressionPolicy")
+        validate_schedule(
+            self.vlm_concurrency, self.vlm_prefetch_limit, self.video_event_optimization_enabled,
+        )
 
 UPDATE_EVENT_TABLE_PROMPT_FORCE_CONTINUE = (
     UPDATE_EVENT_TABLE_PROMPT
@@ -141,14 +155,16 @@ def _call_openai_json_with_retry(
     call_name: str = "json_call",
     grow_token_budget: bool = False,
     required: bool = False,
+    truncated_prompt: str | None = None,
 ) -> tuple[dict[str, Any] | None, str, str]:
     last_error = ""
     last_raw = ""
+    failure = ""
 
     for attempt in range(1, JSON_API_MAX_ATTEMPTS + 1):
         check_ingest_cancelled()
         retry_prompt = prompt
-        if attempt > 1:
+        if attempt > 1 and (truncated_prompt is None or failure in {"json", "schema"}):
             retry_prompt = (
                 f"{prompt}\n\n"
                 "Your previous response could not be consumed by the pipeline. "
@@ -161,6 +177,10 @@ def _call_openai_json_with_retry(
         if temperature is not None:
             options["temperature"] = temperature
 
+        usage = ChatUsage() if truncated_prompt is not None else None
+        token = chat_usage.set(usage) if usage is not None else None
+        started = perf_counter()
+        failure = "service"
         try:
             raw = llm_port.chat(
                 [ChatMessage(role="user", content=retry_prompt)],
@@ -168,26 +188,35 @@ def _call_openai_json_with_retry(
             ).strip()
             check_ingest_cancelled()
             last_raw = raw
+            failure = "json" if raw else "empty"
             data = _parse_json_safe(raw)
             if validator is not None:
+                failure = "schema"
                 validator(data)
             return data, raw, ""
         except IngestCancelled:
             raise
         except Exception as e:
             last_error = str(e)
+            if usage is not None and usage.finish_reason == "length":
+                failure = "length"
+                if truncated_prompt is not None:
+                    prompt = truncated_prompt
+            elif isinstance(e, LLMServiceError) and e.empty_response:
+                failure = "empty"
             logger.warning(
-                "VideoPipeline: %s failed (attempt %d/%d max_tokens=%d): %s; raw=%s",
-                call_name,
-                attempt,
-                JSON_API_MAX_ATTEMPTS,
-                budget,
-                redact_for_log(last_error),
-                redact_for_log(last_raw or e),
+                "VideoPipeline: %s failed attempt=%d max_tokens=%d cause=%s error_type=%s",
+                call_name, attempt, budget, failure, type(e).__name__,
             )
-
             if required and attempt == JSON_API_MAX_ATTEMPTS:
                 raise model_failure("main", e) from e
+        finally:
+            if token is not None:
+                chat_usage.reset(token)
+            logger.info(
+                "VideoPipeline: text stage=%s attempt=%d input_chars=%d elapsed_ms=%.1f",
+                call_name, attempt, len(retry_prompt), (perf_counter() - started) * 1000,
+            )
 
     return None, last_raw, last_error
 
@@ -484,6 +513,32 @@ def _summarize_session(
     }
 
 
+def _compact_event_link_prompt(request: EventLinkRequest, *, summaries_only: bool) -> str:
+    def clip(stm: ShortTermMemory) -> dict[str, Any]:
+        evidence = {
+            "time_range_s": list(stm.time_range),
+            "visual": stm.visual_summary,
+            "asr": stm.asr,
+        }
+        if not summaries_only or not stm.visual_summary.strip():
+            evidence["caption"] = stm.detailed_caption
+        return evidence
+
+    if request.candidate_time_s is None:
+        raise ValueError("compact boundary prompt requires a candidate time")
+    evidence = {
+        "candidate_t": _seconds_to_hhmmss(request.candidate_time_s),
+        "source": request.candidate_source,
+        "asr_confidence": request.segmentation_confidence,
+        "previous_event": _event_link_pre_et_payload(request.pre_event),
+        "anchor": clip(request.anchor),
+        "following": clip(request.pending),
+    }
+    if not summaries_only:
+        evidence["chapters"] = request.chapters
+    return EVENT_LINK_COMPACT_PROMPT + json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
+
+
 def _build_event_link_prompt(request: EventLinkRequest) -> str:
     pre_et_payload = _event_link_pre_et_payload(request.pre_event)
     pre_et_text = (
@@ -641,13 +696,19 @@ def _judge_event_with_et(
         request.anchor,
         request.pending,
     )
-    prompt = _build_event_link_prompt(request)
+    if request.candidate_time_s is None:
+        prompt = _build_event_link_prompt(request)
+        truncated_prompt = None
+    else:
+        prompt = _compact_event_link_prompt(request, summaries_only=False)
+        truncated_prompt = _compact_event_link_prompt(request, summaries_only=True)
     data, content, err = _call_openai_json_with_retry(
         llm_port=llm_port,
         prompt=prompt,
         max_tokens=4096,
         validator=_validate_event_link_payload,
         call_name="judge_event_with_et",
+        truncated_prompt=truncated_prompt,
         grow_token_budget=True,
     )
     if data is None:
@@ -665,8 +726,7 @@ def _judge_event_with_et(
                 },
             )
         logger.warning(
-            "VideoPipeline: event-link inference exhausted retries; raw=%s",
-            redact_for_log(content),
+            "VideoPipeline: event-link inference exhausted retries, using candidate boundary",
         )
         return False, []
     try:
@@ -699,9 +759,8 @@ def _judge_event_with_et(
                 },
             )
         logger.warning(
-            "VideoPipeline: event-link response parsing failed: error_type=%s; raw=%s",
+            "VideoPipeline: event-link response parsing failed: error_type=%s",
             type(e).__name__,
-            redact_for_log(content),
         )
         return False, []
 
@@ -715,6 +774,10 @@ def _stm_to_event_payload(stm: ShortTermMemory) -> dict[str, Any]:
         "ASR": stm.asr,
         "environment": stm.environment,
     }
+
+
+class _FallbackTable(dict):
+    """A degraded result must never seed a reusable candidate chain."""
 
 
 def _fallback_event_table(
@@ -745,17 +808,17 @@ def _coerce_event_table(
     data: Any, pre_et: dict[str, Any] | None, stm: ShortTermMemory
 ) -> dict[str, Any]:
     if not isinstance(data, dict):
-        return _fallback_event_table(pre_et, stm)
+        return _FallbackTable(_fallback_event_table(pre_et, stm))
     required = {"event_summary", "entities", "open_questions", "delta"}
     if not required.issubset(set(data.keys())):
-        return _fallback_event_table(pre_et, stm)
+        return _FallbackTable(_fallback_event_table(pre_et, stm))
     identity = str(data.get("event_identity") or data.get("event_intent") or "").strip()
     if not identity:
-        return _fallback_event_table(pre_et, stm)
+        return _FallbackTable(_fallback_event_table(pre_et, stm))
     if not isinstance(data.get("entities"), list) or not isinstance(
         data.get("open_questions"), list
     ):
-        return _fallback_event_table(pre_et, stm)
+        return _FallbackTable(_fallback_event_table(pre_et, stm))
     return {
         "event_identity": identity,
         "event_summary": str(data.get("event_summary", "")).strip(),
@@ -796,7 +859,7 @@ def _update_event_table(
             redact_for_log(err),
             redact_for_log(content),
         )
-        return _fallback_event_table(pre_et, stm)
+        return _FallbackTable(_fallback_event_table(pre_et, stm))
     return _coerce_event_table(data, pre_et, stm)
 
 
@@ -804,7 +867,7 @@ def _update_event_table(
 
 
 def _segment_chapters(
-    cleaned_asr_segments: list[dict[str, str]],
+    cleaned_asr_segments: list[dict[str, Any]],
     video_duration_s: float,
     *,
     llm_port: LLM | None,
@@ -867,8 +930,8 @@ def _segment_chapters(
 
 
 def _should_fallback_to_legacy(
-    asr_segments: list[dict[str, str]],
-    cleaned_asr_segments: list[dict[str, str]],
+    asr_segments: list[dict[str, Any]],
+    cleaned_asr_segments: list[dict[str, Any]],
     chapters: list[dict[str, Any]],
     video_duration_s: float,
     segmentation_confidence: str | None = None,
@@ -924,7 +987,7 @@ def _should_fallback_to_legacy(
     return False, "ok"
 
 
-def _collect_asr_boundaries(cleaned_asr_segments: list[dict[str, str]]) -> list[float]:
+def _collect_asr_boundaries(cleaned_asr_segments: list[dict[str, Any]]) -> list[float]:
     boundaries: list[float] = []
     for seg in cleaned_asr_segments:
         st = _hhmmss_to_seconds(seg.get("start", "00:00:00"))
@@ -1026,6 +1089,8 @@ def _extract_video_subclip(
     start_s: float,
     end_s: float,
     timeout_s: int = 180,
+    *,
+    compression: VideoCompressionPolicy = DEFAULT_COMPRESSION,
 ) -> Path:
     import shutil
     import subprocess
@@ -1049,12 +1114,7 @@ def _extract_video_subclip(
         f"{end_s:.3f}",
         "-i",
         str(video_path),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "23",
+        *compression.encoding_args(),
         "-c:a",
         "aac",
         "-b:a",
@@ -1070,16 +1130,57 @@ def _extract_video_subclip(
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
-            f"ffmpeg subclip timeout after {timeout_s}s: [{start_s:.3f}, {end_s:.3f}] {video_path}"
+            f"ffmpeg subclip timeout after {timeout_s}s: [{start_s:.3f}, {end_s:.3f}]"
         ) from e
     return out_path
 
 
+def _word_midpoint(span: tuple[float, float, int]) -> float:
+    return (span[0] + span[1]) / 2
+
+
+def _valid_cached_words(segment: dict[str, Any]) -> bool:
+    """A partial or unsorted optional index cannot safely drive binary search."""
+    spans = segment.get("word_spans")
+    if not isinstance(spans, list) or not spans:
+        return False
+    previous = _hhmmss_to_seconds(segment["start"]) - 0.5
+    limit = _hhmmss_to_seconds(segment["end"]) + 0.5
+    pos = 0
+    for span in spans:
+        if not isinstance(span, list) or len(span) != 3:
+            return False
+        start, end, stop = span
+        if not isinstance(start, (float, int)) or not isinstance(end, (float, int)):
+            return False
+        if not previous <= start <= end <= limit:
+            return False
+        if not isinstance(stop, int) or isinstance(stop, bool) or stop <= pos:
+            return False
+        previous, pos = end, stop
+    return pos == len(segment["text"])
+
+
 def _asr_for_range(
-    asr_segments: list[dict[str, str]], start_s: float, end_s: float
+    asr_segments: list[dict[str, Any]], start_s: float, end_s: float, *, use_words: bool = True
 ) -> list[str]:
     lines: list[str] = []
     for seg in asr_segments:
+        spans = seg.get("word_spans")
+        if use_words and spans:
+            # Select each token exactly once across adjacent clips, including dynamic splits.
+            # Sentence timestamps are rounded to seconds, so use the precise word clock first.
+            if spans[-1][1] < start_s or spans[0][0] >= end_s:
+                continue
+            left = bisect_left(spans, start_s, key=_word_midpoint)
+            right = bisect_left(spans, end_s, lo=left, key=_word_midpoint)
+            if left < right:
+                begin = spans[left - 1][2] if left else 0
+                text = seg["text"][begin:spans[right - 1][2]].strip()
+                st = _seconds_to_hhmmss(max(start_s, spans[left][0]))
+                ed = _seconds_to_hhmmss(min(end_s, spans[right - 1][1]))
+                lines.append(f"[{st}-{ed}]:{text}")
+            continue
         seg_start = _hhmmss_to_seconds(seg.get("start", "00:00:00"))
         seg_end = _hhmmss_to_seconds(seg.get("end", "00:00:00"))
         # Use half-open interval [start_s, end_s) to avoid boundary duplication
@@ -1133,6 +1234,11 @@ def _video_data_url(clip_path: Path, max_inline_bytes: int) -> str:
     if media_type is None or not media_type.startswith("video/"):
         raise ValueError(f"unsupported video format: {resolved_path.suffix or '<none>'}")
 
+    size = resolved_path.stat().st_size
+    if size > max_inline_bytes:
+        raise _ClipTooLarge(
+            f"video clip exceeds the inline request limit: {size} > {max_inline_bytes} bytes"
+        )
     video_bytes = resolved_path.read_bytes()
     if len(video_bytes) > max_inline_bytes:
         raise _ClipTooLarge(
@@ -1149,11 +1255,11 @@ def _offline_vu(
     llm_port: LLM,
     *,
     max_inline_video_bytes: int = DEFAULT_MAX_INLINE_VIDEO_BYTES,
+    segment: str = "",
 ) -> dict[str, Any]:
     """Run vision-language inference through the configured LLM plugin."""
     video_url = _video_data_url(clip_path, max_inline_video_bytes)
     budgets = (4096, 8192, 16384)
-    generated_text = ""
     for attempt, budget in enumerate(budgets):
         check_ingest_cancelled()
         try:
@@ -1164,24 +1270,23 @@ def _offline_vu(
                     f"{prompt}\n\nPlease strictly output valid JSON only. Do not include any extra text."
                 )
             )
-            generated_text = llm_port.chat(
-                [
-                    ChatMessage(
-                        role="user",
-                        content=[
-                            {
-                                "type": "video_url",
-                                "video_url": {"url": video_url},
-                            },
-                            {"type": "text", "text": retry_prompt},
-                        ],
-                    )
+            message = ChatMessage(
+                role="user",
+                content=[
+                    {"type": "video_url", "video_url": {"url": video_url}},
+                    {"type": "text", "text": retry_prompt},
                 ],
-                max_tokens=budget,
-                temperature=0.4,
-            ).strip()
+            )
+            started = perf_counter()
+            try:
+                generated_text = llm_port.chat([message], max_tokens=budget, temperature=0.4)
+            finally:
+                logger.info(
+                    "VideoPipeline: VLM segment=%s attempt=%d elapsed_ms=%.3f",
+                    segment, attempt + 1, (perf_counter() - started) * 1000,
+                )
             check_ingest_cancelled()
-            data = _parse_json_safe(generated_text)
+            data = _parse_json_safe(generated_text.strip())
             if not isinstance(data, dict) or any(
                 not isinstance(data.get(key), str) or not data[key].strip()
                 for key in ("visual_summary", "detailed_caption", "environment")
@@ -1191,13 +1296,14 @@ def _offline_vu(
         except IngestCancelled:
             raise
         except Exception as e:
-            snippet = (generated_text or str(e)).replace("\n", " ")
             logger.warning(
-                "VideoPipeline: VLM inference failed (attempt %d/%d max_tokens=%d): %s",
+                "VideoPipeline: VLM inference failed segment=%s attempt=%d/%d "
+                "max_tokens=%d error_type=%s",
+                segment,
                 attempt + 1,
                 len(budgets),
                 budget,
-                redact_for_log(_raw_snippet(snippet)),
+                type(e).__name__,
             )
             if attempt < len(budgets) - 1:
                 continue
@@ -1230,11 +1336,12 @@ def run_video_memory_pipeline_off(
     if vlm_port is None:
         raise ValueError("configure vlm_port in the video normalizer")
     logger.info(
-        "VideoPipeline: starting video=%s work_root=%s chunk_seconds=%d vlm_concurrency=%d",
-        redact_for_log(video_path),
-        redact_for_log(work_root),
+        "VideoPipeline: starting chunk_seconds=%d vlm_concurrency=%d compression=%s "
+        "adaptive_sampling=%s",
         chunk_seconds,
         config.vlm_concurrency,
+        config.compression.enabled,
+        config.compression.adaptive_sampling_active,
     )
     work_root = Path(work_root)
     segments_dir = work_root / "segments"
@@ -1268,13 +1375,16 @@ def run_video_memory_pipeline_off(
     # ASR once via UASR, write only asr_segments.json
     asr_save_path = outputs_dir / "asr_segments.json"
     asr_tmp_work_dir = work_root / "asr_tmp"
-    asr_segments: list[dict[str, str]] = []
+    asr_segments: list[dict[str, Any]] = []
     reused_asr = False
     if asr_save_path.exists() and asr_save_path.is_file():
         try:
             with open(asr_save_path, encoding="utf-8") as f:
                 cached = json.load(f)
             if isinstance(cached, list) and cached:
+                for segment in cached:
+                    if "word_spans" in segment and not _valid_cached_words(segment):
+                        segment.pop("word_spans")
                 asr_segments = cached
                 reused_asr = True
                 logger.info(
@@ -1321,6 +1431,10 @@ def run_video_memory_pipeline_off(
             len(asr_segments),
         )
 
+    logger.info(
+        "VideoPipeline: ASR sentences=%d word_aligned=%d",
+        len(asr_segments), sum(bool(s.get("word_spans")) for s in asr_segments),
+    )
     video_duration_s = _get_video_duration(video_path)
 
     chapter_out_path = outputs_dir / "chapter_segmentation.json"
@@ -1449,7 +1563,9 @@ def run_video_memory_pipeline_off(
         pre_et: dict[str, Any] | None,
         stm: ShortTermMemory,
         force_continue: bool = False,
+        reason: str = "normal",
     ) -> dict[str, Any]:
+        logger.info("VideoPipeline: update reason=%s forced=%s", reason, force_continue)
         return _update_event_table(
             pre_et,
             stm,
@@ -1473,6 +1589,7 @@ def run_video_memory_pipeline_off(
     pending_anchor_info: dict[str, Any] | None = None
     pending_stms: list[ShortTermMemory] = []
     pending_event_table: dict[str, Any] | None = None
+    optimize_events = config.video_event_optimization_enabled and not config.resume_from_stream
 
     def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -1569,38 +1686,61 @@ def run_video_memory_pipeline_off(
 
     def _mtm_detail_from_stm(stm: ShortTermMemory) -> str:
         visual = str(stm.detailed_caption or "").strip()
+        window = f"[CLIP {stm.time_range[0]:.3f}-{stm.time_range[1]:.3f}s]"
         asr_text = str(stm.asr or "").strip()
         environment = str(stm.environment or "").strip()
         env_line = f"\n[ENV] {environment}" if environment else ""
         if asr_text and asr_text != "无可用音频或转录失败":
-            return f"[VISUAL] {visual}{env_line}\n[ASR] {asr_text}".strip()
-        return f"[VISUAL] {visual}{env_line}".strip()
+            return f"{window} [VISUAL] {visual}{env_line}\n[ASR] {asr_text}".strip()
+        return f"{window} [VISUAL] {visual}{env_line}".strip()
 
-    def _finalize_session() -> None:
-        if not session_clip_ids:
-            return
-        first_stm = stms_by_id[session_clip_ids[0]]
-        last_stm = stms_by_id[session_clip_ids[-1]]
-        topic = first_stm.visual_summary or "事件"
-        time_span = (first_stm.time_range[0], last_stm.time_range[1])
-        summary = _summarize_session(
-            session_details,
-            llm_port=llm_port,
-        )
-        topic = summary.get("topic_label") or topic
-        narrative = summary.get("full_narrative") or "\n".join(session_details)
-        semantic_inference = summary.get("semantic_inference", "")
+    summary_pool: ThreadPoolExecutor | None = None
+    pending_summary: tuple[Future, list[UUID], list[str]] | None = None
+
+    def _publish_summary(ids: list[UUID], details: list[str], summary: dict[str, str]) -> None:
+        check_ingest_cancelled()
+        first_stm = stms_by_id[ids[0]]
+        last_stm = stms_by_id[ids[-1]]
         mtm = MediumTermMemory(
             task_id=uuid4(),
-            topic=topic,
-            time_span=time_span,
-            narrative_summary=narrative,
-            semantic_inference=semantic_inference,
-            child_clip_ids=session_clip_ids,
+            topic=summary.get("topic_label") or first_stm.visual_summary or "事件",
+            time_span=(first_stm.time_range[0], last_stm.time_range[1]),
+            narrative_summary=summary.get("full_narrative") or "\n".join(details),
+            semantic_inference=summary.get("semantic_inference", ""),
+            child_clip_ids=ids,
             embedding=[],
         )
         medium_terms.append(mtm)
         _append_jsonl(mt_stream_path, mtm.to_dict())
+
+    def _drain_summary() -> None:
+        nonlocal pending_summary
+        if pending_summary is None:
+            return
+        future, ids, details = pending_summary
+        started = perf_counter()
+        summary = future.result()
+        logger.info("VideoPipeline: summary wait_ms=%.1f", (perf_counter() - started) * 1000)
+        _publish_summary(ids, details, summary)
+        pending_summary = None
+
+    def _finalize_session() -> None:
+        nonlocal pending_summary, summary_pool
+        if not session_clip_ids:
+            return
+        _drain_summary()
+        check_ingest_cancelled()
+        ids, details = list(session_clip_ids), list(session_details)
+        if not optimize_events:
+            _publish_summary(ids, details, _summarize_session(details, llm_port=llm_port))
+            return
+        # One outstanding snapshot bounds both memory use and concurrent text calls.
+        if summary_pool is None:
+            summary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-summary")
+        future = summary_pool.submit(
+            copy_context().run, _summarize_session, details, llm_port=llm_port
+        )
+        pending_summary = (future, ids, details)
 
     def _chapters_for_segment(start_s: float, end_s: float) -> list[dict[str, Any]]:
         if not chapters:
@@ -1691,7 +1831,8 @@ def run_video_memory_pipeline_off(
         for seg in segs:
             st = float(seg.get("start_s", 0.0))
             ed = float(seg.get("end_s", st))
-            asr_lines = _asr_for_range(asr_segments, st, ed)
+            # Keep the existing sentence-based silence merging independent of word alignment.
+            asr_lines = _asr_for_range(asr_segments, st, ed, use_words=False)
             if not asr_lines and merged:
                 merged[-1]["end_s"] = max(merged[-1]["end_s"], ed)
             else:
@@ -1955,7 +2096,7 @@ def run_video_memory_pipeline_off(
             session_clip_ids.append(pre_stm.id)
             session_details.append(_mtm_detail_from_stm(pre_stm))
             prev_stm = pre_stm
-            pre_proposed = _update_event_table_for_run(current_event_table, pre_stm)
+            pre_proposed = _update_event_table_for_run(current_event_table, pre_stm, reason="split_pre")
             current_event_table = pre_proposed
             _append_event_table_record(
                 event_id=str(current_event_id) if current_event_id else "",
@@ -1989,7 +2130,7 @@ def run_video_memory_pipeline_off(
             session_details = [_mtm_detail_from_stm(post_stm)]
             prev_stm = post_stm
             current_event_id = uuid4()
-            post_proposed = _update_event_table_for_run(None, post_stm)
+            post_proposed = _update_event_table_for_run(None, post_stm, reason="split_post")
             current_event_table = post_proposed
             _append_event_table_record(
                 event_id=str(current_event_id),
@@ -2043,39 +2184,41 @@ def run_video_memory_pipeline_off(
             start_t,
             end_t,
         )
+        started = perf_counter()
         try:
-            _extract_video_subclip(video_path, out_clip, start_t, end_t)
-        except (IngestCancelled, VideoFailure):
-            raise
-        except Exception as e:
-            logger.exception(
-                "VideoPipeline: failed to extract segment=%s start=%.3f end=%.3f",
-                seg_tag,
-                start_t,
-                end_t,
+            try:
+                _extract_video_subclip(
+                    video_path, out_clip, start_t, end_t, compression=config.compression,
+                )
+                check_ingest_cancelled()
+                size = out_clip.stat().st_size
+            except (IngestCancelled, VideoFailure):
+                raise
+            except Exception as exc:
+                logger.error(
+                    "VideoPipeline: extraction failed segment=%s error_type=%s",
+                    seg_tag, type(exc).__name__,
+                )
+                raise VideoFailure("video_media_failed") from exc
+            logger.info(
+                "VideoPipeline: extracted segment=%s elapsed_ms=%.1f bytes=%d",
+                seg_tag, (perf_counter() - started) * 1000, size,
             )
-            raise VideoFailure("video_media_failed") from e
-        logger.debug(
-            "VideoPipeline: segment=%s ready path=%s",
-            seg_tag,
-            redact_for_log(out_clip),
-        )
-
-        asr_lines = _asr_for_range(asr_segments, start_t, end_t)
-        asr_text = "\n".join(asr_lines) if asr_lines else "无可用音频或转录失败"
-        pre_et_text = (
-            "null"
-            if config.vlm_concurrency > 1 or not current_event_table
-            else json.dumps(current_event_table, ensure_ascii=False, indent=2)
-        )
-        prompt = CAPTION_PROMPT.replace("{event_table}", pre_et_text)
-        logger.info("VideoPipeline: running VLM inference segment=%s", seg_tag)
-        try:
+            asr_lines = _asr_for_range(asr_segments, start_t, end_t)
+            asr_text = "\n".join(asr_lines) if asr_lines else "无可用音频或转录失败"
+            pre_et_text = (
+                "null"
+                if config.vlm_concurrency > 1 or not current_event_table
+                else json.dumps(current_event_table, ensure_ascii=False, indent=2)
+            )
+            prompt = CAPTION_PROMPT.replace("{event_table}", pre_et_text)
+            logger.info("VideoPipeline: running VLM inference segment=%s", seg_tag)
             cap = _offline_vu(
                 out_clip,
                 prompt,
                 llm_port=vlm_port,
                 max_inline_video_bytes=config.vlm_max_inline_video_bytes,
+                segment=seg_tag,
             )
         except _VisionRetriesExhausted as exc:
             raise model_failure("vision", exc.__cause__ or exc) from exc
@@ -2090,7 +2233,10 @@ def run_video_memory_pipeline_off(
                         "VideoPipeline: temporary segment cleanup failed segment=%s error_type=%s",
                         seg_tag, type(cleanup_error).__name__,
                     )
-        logger.info("VideoPipeline: VLM inference completed segment=%s", seg_tag)
+        logger.info(
+            "VideoPipeline: VLM inference completed segment=%s total_ms=%.1f",
+            seg_tag, (perf_counter() - started) * 1000,
+        )
 
         visual_summary = str(cap.get("visual_summary", "")).strip()
         detailed_caption = str(cap.get("detailed_caption", "")).strip()
@@ -2109,6 +2255,17 @@ def run_video_memory_pipeline_off(
         )
         return stm, [], asr_text
 
+    def _build_candidate_chain(items: list[ShortTermMemory]) -> list[dict[str, Any]]:
+        """Build only after confirmation, when every pending clip starts the new event."""
+        tables = []
+        for item in items:
+            check_ingest_cancelled()
+            tables.append(_update_event_table_for_run(
+                tables[-1] if tables else None, item,
+                reason="pending_update" if tables else "pending_init",
+            ))
+        return tables
+
     def _rebuild_event_table_from_old(
         old_et: dict[str, Any] | None,
         pending_items: list[ShortTermMemory],
@@ -2118,7 +2275,7 @@ def run_video_memory_pipeline_off(
             rebuilt = _update_event_table_for_run(
                 rebuilt,
                 item,
-                force_continue=True,
+                force_continue=True, reason="pending_flush",
             )
         if isinstance(rebuilt, dict):
             return rebuilt
@@ -2126,12 +2283,12 @@ def run_video_memory_pipeline_off(
             return _update_event_table_for_run(
                 old_et,
                 pending_items[-1],
-                force_continue=True,
+                force_continue=True, reason="pending_flush",
             )
         return old_et or {}
 
     perception = (
-        VideoPerceptionPool(config.vlm_concurrency, _perceive_segment)
+        VideoPerceptionPool(config.vlm_concurrency, _perceive_segment, config.vlm_prefetch_limit)
         if config.vlm_concurrency > 1 else None
     )
 
@@ -2217,7 +2374,7 @@ def run_video_memory_pipeline_off(
                 session_details = [_mtm_detail_from_stm(stm_full)]
                 prev_stm = stm_full
                 current_event_id = uuid4()
-                init_proposed = _update_event_table_for_run(None, stm_full)
+                init_proposed = _update_event_table_for_run(None, stm_full, reason="init")
                 current_event_table = init_proposed
                 _append_event_table_record(
                     event_id=str(current_event_id),
@@ -2231,10 +2388,11 @@ def run_video_memory_pipeline_off(
 
             if pending_active and pending_anchor_info is not None:
                 pending_stms.append(stm_full)
-                pending_event_table = _update_event_table_for_run(
-                    pending_event_table,
-                    stm_full,
-                )
+                # The judge reads the left table and both clips, never the tentative table.
+                if not optimize_events:
+                    pending_event_table = _update_event_table_for_run(
+                        pending_event_table, stm_full, reason="pending_update",
+                    )
 
                 left_event_table = pending_anchor_info.get("left_event_table")
                 left_event_id = pending_anchor_info.get("left_event_id")
@@ -2316,6 +2474,7 @@ def run_video_memory_pipeline_off(
                         segmentation_confidence=seg_conf,
                         chapters=pending_chapters,
                         candidate_source=pending_candidate_source_text,
+                        candidate_time_s=pending_boundary_time if optimize_events else None,
                     ),
                     llm_port=llm_port,
                     log_path=event_link_log_path,
@@ -2404,7 +2563,7 @@ def run_video_memory_pipeline_off(
                             session_details.append(_mtm_detail_from_stm(pstm))
                             prev_stm = pstm
                             current_event_table = _update_event_table_for_run(
-                                current_event_table, pstm, force_continue=True
+                                current_event_table, pstm, force_continue=True, reason="split_before"
                             )
                             _append_event_table_record(
                                 event_id=str(current_event_id)
@@ -2439,7 +2598,7 @@ def run_video_memory_pipeline_off(
                             session_details.append(_mtm_detail_from_stm(pstm))
                             prev_stm = pstm
                             proposed_after = _update_event_table_for_run(
-                                current_event_table, pstm, force_continue=True
+                                current_event_table, pstm, force_continue=True, reason="split_after"
                             )
                             current_event_table = proposed_after
                             _append_event_table_record(
@@ -2467,7 +2626,7 @@ def run_video_memory_pipeline_off(
                             session_details.append(_mtm_detail_from_stm(pstm))
                             prev_stm = pstm
                             current_event_table = _update_event_table_for_run(
-                                current_event_table, pstm, force_continue=True
+                                current_event_table, pstm, force_continue=True, reason="boundary_before"
                             )
                             _append_event_table_record(
                                 event_id=str(current_event_id)
@@ -2497,14 +2656,26 @@ def run_video_memory_pipeline_off(
                         session_details = []
                         prev_stm = None
 
-                        for pstm in pending_stms[split_boundary_idx:]:
+                        # The previous summary can overlap building the confirmed chain.
+                        candidate_tables = []
+                        if optimize_events and split_boundary_idx == 0:
+                            candidate_tables = _build_candidate_chain(pending_stms)
+                        reuse = bool(candidate_tables) and not any(
+                            isinstance(et, _FallbackTable) for et in candidate_tables
+                        )
+                        if reuse:
+                            logger.info("VideoPipeline: reused_tables=%d", len(candidate_tables))
+                        for index, pstm in enumerate(pending_stms[split_boundary_idx:]):
                             _record_stm(pstm)
                             session_clip_ids.append(pstm.id)
                             session_details.append(_mtm_detail_from_stm(pstm))
                             prev_stm = pstm
-                            proposed_after = _update_event_table_for_run(
-                                current_event_table, pstm
-                            )
+                            if reuse:
+                                proposed_after = candidate_tables[index]
+                            else:
+                                proposed_after = _update_event_table_for_run(
+                                    current_event_table, pstm, reason="boundary_rebuild"
+                                )
                             current_event_table = proposed_after
                             _append_event_table_record(
                                 event_id=str(current_event_id),
@@ -2527,10 +2698,12 @@ def run_video_memory_pipeline_off(
                             _finalize_session()
 
                         current_event_id = uuid4()
+                        if optimize_events:
+                            pending_event_table = _build_candidate_chain(pending_stms)[-1]
                         current_event_table = (
                             pending_event_table
                             if isinstance(pending_event_table, dict)
-                            else _update_event_table_for_run(None, pending_stms[0])
+                            else _update_event_table_for_run(None, pending_stms[0], reason="pending_accept")
                         )
                         session_clip_ids = []
                         session_details = []
@@ -2565,7 +2738,7 @@ def run_video_memory_pipeline_off(
                     for idx, pstm in enumerate(pending_stms, start=1):
                         _record_stm(pstm)
                         running_old_et = _update_event_table_for_run(
-                            running_old_et, pstm, force_continue=True
+                            running_old_et, pstm, force_continue=True, reason="pending_reject"
                         )
                         _append_event_table_record(
                             event_id=str(left_event_id) if left_event_id else "",
@@ -2629,7 +2802,7 @@ def run_video_memory_pipeline_off(
                 session_details.append(_mtm_detail_from_stm(stm_full))
                 prev_stm = stm_full
                 current_event_table = _update_event_table_for_run(
-                    current_event_table, stm_full, force_continue=True
+                    current_event_table, stm_full, force_continue=True, reason="cooldown"
                 )
                 _append_event_table_record(
                     event_id=str(current_event_id) if current_event_id else "",
@@ -2708,7 +2881,10 @@ def run_video_memory_pipeline_off(
                     "boundary_time": boundary_time,
                 }
                 pending_stms = [stm_full]
-                pending_event_table = _update_event_table_for_run(None, stm_full)
+                if not optimize_events:
+                    pending_event_table = _update_event_table_for_run(
+                        None, stm_full, reason="pending_init"
+                    )
                 _append_jsonl(
                     event_link_log_path,
                     {
@@ -2740,7 +2916,7 @@ def run_video_memory_pipeline_off(
                 prev_stm = stm_full
                 if _is_initialization_shift(delta):
                     current_event_table = _update_event_table_for_run(
-                        current_event_table, stm_full, force_continue=True
+                        current_event_table, stm_full, force_continue=True, reason="init_shift"
                     )
                     decision_mode = "no_judge_force_continue_init_shift"
                 else:
@@ -2801,9 +2977,14 @@ def run_video_memory_pipeline_off(
 
         if session_clip_ids:
             _finalize_session()
+        _drain_summary()
     finally:
-        if perception is not None:
-            perception.close()
+        try:
+            if perception is not None:
+                perception.close()
+        finally:
+            if summary_pool is not None:
+                summary_pool.shutdown(wait=True, cancel_futures=True)
         gc.collect()
 
     logger.info(

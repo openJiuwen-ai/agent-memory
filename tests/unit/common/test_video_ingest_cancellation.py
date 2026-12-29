@@ -3,6 +3,8 @@
 # White-box checks exercise internal retry and cancellation propagation boundaries.
 # pylint: disable=protected-access
 
+import shutil
+import subprocess
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -16,12 +18,67 @@ from jiuwen_memory.common.ingest_cancellation import (
     ingest_cancel_signal,
     wait_ingest_cancelled,
 )
+from jiuwen_memory.common.media.video_errors import VideoFailure
 from jiuwen_memory.common.normalizer.normalizer_impl import video_asr, video_pipeline
+from jiuwen_memory.common.normalizer.normalizer_impl.video_compression import VideoCompressionPolicy
 from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "cancel", "oversize"])
+@pytest.mark.parametrize("cleanup", [True, False])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_segment_failure_preserves_source_and_stops_before_vlm(
+    tmp_path, monkeypatch, failure, cleanup, adaptive,
+):
+    video = tmp_path / "original.mp4"
+    video.write_bytes(b"source")
+    signal = Event()
+    attempts = []
+
+    def extract(cmd, **kwargs):
+        attempts.append(cmd)
+        Path(cmd[-1]).write_bytes(b"partial")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if failure == "exit":
+            raise subprocess.CalledProcessError(1, cmd)
+        if failure == "cancel":
+            signal.set()
+
+    monkeypatch.setattr(video_pipeline, "run_video_asr", lambda *args: [])
+    monkeypatch.setattr(video_pipeline, "_get_video_duration", lambda path: 30)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", extract)
+    config = video_pipeline.VideoPipelineConfig(
+        asr_port=object(), llm_port=object(), cleanup=cleanup,
+        vlm_port=SimpleNamespace(chat=lambda *a, **kw: pytest.fail("unexpected VLM request")),
+        vlm_max_inline_video_bytes=4,
+        compression=VideoCompressionPolicy(enabled=True, adaptive_sampling_enabled=adaptive),
+    )
+    expected = IngestCancelled if failure == "cancel" else VideoFailure
+    token = ingest_cancel_signal.set(signal)
+    try:
+        with pytest.raises(expected) as error:
+            video_pipeline.run_video_memory_pipeline_off(video, tmp_path / "work", config)
+    finally:
+        ingest_cancel_signal.reset(token)
+    if failure != "cancel":
+        code = "video_clip_too_large" if failure == "oversize" else "video_media_failed"
+        assert str(error.value) == code
+    if failure == "oversize":
+        assert isinstance(error.value.__cause__, ValueError)
+    if failure == "timeout":
+        assert "timeout after 180s" in str(error.value.__cause__)
+    if failure == "exit":
+        assert isinstance(error.value.__cause__, subprocess.CalledProcessError)
+    assert len(attempts) == 1
+    assert ("gt(scene," in attempts[0][attempts[0].index("-vf") + 1]) is adaptive
+    assert Path(attempts[0][-1]).exists() is not cleanup
+    assert video.read_bytes() == b"source"
 
 
 def test_real_ingest_cancel_stops_before_second_asr_chunk(tmp_path, monkeypatch) -> None:
