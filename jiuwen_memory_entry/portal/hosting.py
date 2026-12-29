@@ -10,7 +10,7 @@ import socket
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore, Lock, RLock, Thread
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from weakref import ref
 
 from openai import RateLimitError
@@ -173,6 +173,13 @@ class _PortalServer:
                         self.respond(401, {"error": "AuthenticationError"})
                         return True
                     body = None
+                    settings = self.path == "/v1/portal-videos/settings"
+                    target = {}
+                    if settings and shared:
+                        instance = self.headers.get("X-Memory-Portal-Instance", "")
+                        if not instance or len(instance) > 1024:
+                            raise ValidationError("select a configuration instance")
+                        target["instance_id"] = unquote(instance)
                     if writing:
                         if (
                             self.headers.get("Transfer-Encoding")
@@ -180,12 +187,14 @@ class _PortalServer:
                         ):
                             raise ValidationError("JSON required")
                         length = self.headers.get("Content-Length", "")
-                        if not length.isdecimal() or not 0 < int(length) <= 1024:
+                        limit = 16384 if settings else 1024
+                        if not length.isdecimal() or not 0 < int(length) <= limit:
                             raise ValidationError("invalid video request length")
                         body = json.loads(self.rfile.read(int(length)))
                     status, result = dispatch(
                         "video_resources",
                         {
+                            **target,
                             "path": self.path,
                             "method": self.command,
                             "body": body,

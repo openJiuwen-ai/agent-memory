@@ -10,9 +10,19 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from jiuwen_memory.common.errors import LLMServiceError
 from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
+from jiuwen_memory.common.media.video_errors import VideoFailure
 from jiuwen_memory.common.normalizer.normalizer_impl import video_pipeline as pipeline
 from jiuwen_memory.common.type_def import ChatMessage
+
+
+@pytest.mark.unit
+def test_chapter_model_failure_is_distinct_from_asr():
+    chat = MagicMock(side_effect=LLMServiceError(429))
+    with pytest.raises(VideoFailure, match="^video_main_limit$"):
+        pipeline._segment_chapters([{"text": "example"}], 2, llm_port=SimpleNamespace(chat=chat))
+    assert chat.call_count == pipeline.JSON_API_MAX_ATTEMPTS, "retain the existing retry budget"
 
 
 @pytest.mark.unit

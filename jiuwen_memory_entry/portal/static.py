@@ -13,6 +13,7 @@ def serve_portal_file(handler: BaseHTTPRequestHandler, path: str) -> bool:
         content_type = "text/html; charset=utf-8"
     elif path in {
         "/portal/video.js", "/portal/video.css", "/portal/video-preview.js",
+        "/portal/video-select.js",
         "/portal/task_memory.js", "/portal/task_memory.css",
     }:
         name = path.rsplit("/", 1)[1]
@@ -20,7 +21,8 @@ def serve_portal_file(handler: BaseHTTPRequestHandler, path: str) -> bool:
         content_type = "text/css" if name.endswith(".css") else "text/javascript"
     else:
         match = re.fullmatch(
-            r"/portal/assets/(agent-[a-z0-9_-]{1,128}\.png|overview-emblem\.png|memory-empty\.svg)",
+            r"/portal/assets/(provider-(?:openai|qwen|baidu|doubao|zhipu|openrouter)\.svg|"
+            r"agent-[a-z0-9_-]{1,128}\.png|overview-emblem\.png|memory-empty\.svg)",
             path.partition("?")[0],
         )
         if not match:

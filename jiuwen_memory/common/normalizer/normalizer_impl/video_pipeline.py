@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
 from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.log import get_logger, redact_for_log
+from jiuwen_memory.common.media.video_errors import VideoFailure, model_failure
 from jiuwen_memory.common.type_def import ChatMessage
 
 from .video_asr import VideoAsrConfig, VideoAsrService, run_video_asr
@@ -139,6 +140,7 @@ def _call_openai_json_with_retry(
     validator: Any | None = None,
     call_name: str = "json_call",
     grow_token_budget: bool = False,
+    required: bool = False,
 ) -> tuple[dict[str, Any] | None, str, str]:
     last_error = ""
     last_raw = ""
@@ -183,6 +185,9 @@ def _call_openai_json_with_retry(
                 redact_for_log(last_error),
                 redact_for_log(last_raw or e),
             )
+
+            if required and attempt == JSON_API_MAX_ATTEMPTS:
+                raise model_failure("main", e) from e
 
     return None, last_raw, last_error
 
@@ -391,7 +396,7 @@ def _get_clip_duration(clip_path: Path) -> float:
     import subprocess
 
     if shutil.which("ffprobe") is None:
-        raise FileNotFoundError("ffprobe not found in PATH. Please install ffmpeg.")
+        raise VideoFailure("video_media_tools")
     cmd = [
         "ffprobe",
         "-v",
@@ -844,6 +849,7 @@ def _segment_chapters(
         temperature=0,
         validator=_validate_chapter_payload,
         call_name="segment_chapters",
+        required=True,
     )
     if data is not None:
         seg_conf = (
@@ -1027,7 +1033,7 @@ def _extract_video_subclip(
     check_ingest_cancelled()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("ffmpeg") is None:
-        raise FileNotFoundError("ffmpeg not found in PATH. Please install ffmpeg.")
+        raise VideoFailure("video_media_tools")
     start_s = max(0.0, float(start_s))
     end_s = max(start_s, float(end_s))
     cmd = [
@@ -1113,6 +1119,14 @@ def _merge_short_segments(
 # -------------------- Offline Qwen-VL inference --------------------
 
 
+class _ClipTooLarge(ValueError):
+    """The encoded clip cannot be sent in one model request."""
+
+
+class _VisionRetriesExhausted(RuntimeError):
+    """The built-in vision client exhausted all inference attempts."""
+
+
 def _video_data_url(clip_path: Path, max_inline_bytes: int) -> str:
     resolved_path = clip_path.resolve(strict=True)
     media_type, _ = mimetypes.guess_type(resolved_path.name)
@@ -1121,7 +1135,7 @@ def _video_data_url(clip_path: Path, max_inline_bytes: int) -> str:
 
     video_bytes = resolved_path.read_bytes()
     if len(video_bytes) > max_inline_bytes:
-        raise ValueError(
+        raise _ClipTooLarge(
             "video clip exceeds the inline request limit: "
             f"{len(video_bytes)} > {max_inline_bytes} bytes"
         )
@@ -1187,7 +1201,7 @@ def _offline_vu(
             )
             if attempt < len(budgets) - 1:
                 continue
-            raise RuntimeError("VLM inference failed after retries") from e
+            raise _VisionRetriesExhausted("VLM inference failed after retries") from e
 
 
 # -------------------- Main pipeline --------------------
@@ -2031,7 +2045,7 @@ def run_video_memory_pipeline_off(
         )
         try:
             _extract_video_subclip(video_path, out_clip, start_t, end_t)
-        except IngestCancelled:
+        except (IngestCancelled, VideoFailure):
             raise
         except Exception as e:
             logger.exception(
@@ -2040,7 +2054,7 @@ def run_video_memory_pipeline_off(
                 start_t,
                 end_t,
             )
-            raise RuntimeError(f"failed to extract video segment {seg_tag}") from e
+            raise VideoFailure("video_media_failed") from e
         logger.debug(
             "VideoPipeline: segment=%s ready path=%s",
             seg_tag,
@@ -2063,6 +2077,10 @@ def run_video_memory_pipeline_off(
                 llm_port=vlm_port,
                 max_inline_video_bytes=config.vlm_max_inline_video_bytes,
             )
+        except _VisionRetriesExhausted as exc:
+            raise model_failure("vision", exc.__cause__ or exc) from exc
+        except _ClipTooLarge as exc:
+            raise VideoFailure("video_clip_too_large") from exc
         finally:
             if cleanup:
                 try:

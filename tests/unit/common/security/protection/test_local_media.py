@@ -44,6 +44,21 @@ def test_local_media_keeps_authorized_bytes_and_original_file(tmp_path, as_uri):
     )
 
 
+def test_sdk_import_directories_isolate_sessions(tmp_path):
+    from jiuwen_memory.common.security.protection.local_media import scope_directory
+
+    owner = Scope(org=SCOPE.org, user=SCOPE.user)
+    imports = LocalMediaImports([{"scope": vars(owner), "root": str(tmp_path), "per_scope": True}])
+    directory = scope_directory(tmp_path, owner, SCOPE)
+    directory.mkdir(parents=True)
+    source = directory / "fixture.mp4"
+    source.write_bytes(b"video fixture")
+    assert imports.preflight_video(source.as_uri(), SCOPE) == source.as_uri()
+    for scope in (replace(SCOPE, session="s2"), replace(SCOPE, user="bob")):
+        with pytest.raises(PermissionDeniedError):
+            imports.preflight_video(source.as_uri(), scope)
+
+
 def test_local_media_denies_unconfigured_scope(tmp_path):
     _, source, work = _paths(tmp_path)
     with pytest.raises(PermissionDeniedError):

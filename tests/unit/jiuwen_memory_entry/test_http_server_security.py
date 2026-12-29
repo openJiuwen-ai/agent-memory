@@ -2723,6 +2723,8 @@ def test_portal_video_scripts_and_styles_use_static_allowlist(dev_http_endpoint)
     for name, mime in (
         ("video.js", "text/javascript"),
         ("video-preview.js", "text/javascript"),
+        ("video-select.js", "text/javascript"),
+        ("assets/provider-qwen.svg", "image/svg+xml"),
         ("video.css", "text/css"),
     ):
         with _NO_PROXY_OPENER.open(f"{base_url}/portal/{name}", timeout=3) as response:
