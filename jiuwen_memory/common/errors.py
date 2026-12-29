@@ -152,6 +152,8 @@ def _provider_error_fields(payload: object) -> dict[str, object]:
 
 
 # 诊断类别只输出固定枚举；供应商自由文本只参与分类，不复制到日志。
+# shortcut: 原因分类仅覆盖常见英文错误码与固定短语，未命中时回落状态码或 unknown，
+# 出现已确认的新供应商错误文案时补充映射并同步契约与测试。
 _OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "model_not_found",
