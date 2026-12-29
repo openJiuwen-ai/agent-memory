@@ -65,7 +65,7 @@ recover_forget_context 和抽取前读取历史时，均按写入方真源核对
 | `router_impl/` | `LLMRouter` 判定空间归属，个人文档的原文分类不经过空间路由 |
 | `index_builder_impl/` | IndexBuilder 实现目录（forward / fulltext / hybrid / unified / vector / entity + 共享 `_index_ops.py`）。**IndexBuilder 是记忆写入的唯一入口**：`hybrid`（默认 target）纯编排，组合 forward / fulltext / vector / entity 四个子 builder；`unified` 全部写委托 DomainStore 领域接口（`add`/`update`/`delete`，`mode` 原样透传，不触碰任何底层端口），构建侧完成两件事——(a) `vector_enabled` 时按 VectorIndexBuilder 同管线（Chunker 切片 → 共享 Embedder 逐 chunk embed，经 `_index_ops.vectorize_unit` 与 vector builder 共用实现）回填 `MemoryUnit.vectors`（`list[ChunkVector]`）随本体下传（一体化数据面实现消费该字段自建 chunk 级向量索引，CompositeDomainStore 仅随本体落盘）；(b) 把 `index_metadata` 的过滤投影字段（`content_layer`/`t_valid`/`t_event`/`t_invalid` 哨兵与 epoch 毫秒）直接补进 `unit.system_metadata`，一体化后端从 `system_metadata`/`user_metadata` 直接读取建索引、无需 `index_metadata` 投影下传；`forward` 只交付记忆本体（正排 KV），`fulltext`/`vector`/`entity` 只建各自的检索索引，**不交付记忆本体**，作为独立 target 使用时写路径无人写本体。`_index_ops.py` 承载 fulltext / vector 共享的投影与流水线（metadata 投影、scope 分组、端口解析、全文文档构造、向量切片-embed-写库、L0/L1 分层建删），unified 复用其 scope 分组与 `vectorize_unit` 切片-embed 单元管线。另提供分片装配守卫 `require_forward_index_when_sharded`（分片部署的归属由 KV insert 创建，只写派生索引的构建器 fulltext / vector 在装配期直接拒绝并提示改用 forward / hybrid / unified）。写接口用 `IndexWriteMode`（`ALL`/`FORWARD_ONLY`/`RETRIEVAL_ONLY`）表达写入范围，`remove` 用 `IndexRemoveMode`（`SOFT`/`HARD`）表达删除语义：`SOFT` 只移出检索索引、本体保留且 get/list 可读；`HARD` 物理删除。vector/fulltext 各扩展 L0/L1 分层索引（独立 store 分表，store None 跳过），详见 F01-memory-layer |
 | `layer_annotator_impl/` | LayerAnnotator 实现目录（keyword / llm）；evolver 抽取后调用，对超阈 content 标注 L0/L1 |
-| `dedup_impl/` | Dedup 实现目录（vector / keyword / shadow / project_team + 批量上下文与 KV 批量读取辅助 `batch_context.py`）。shadow 显式选配，读取文档机器真源。project_team 对非群体日记按 personal_daily 标记分开去重，个人日程要求项目精确匹配。 |
+| `dedup_impl/` | Dedup 实现目录（vector / keyword / shadow / project_team + 批量上下文与 KV 批量读取辅助 `batch_context.py`）。shadow 显式选配，读取文档机器真源。project_team 对非群体日记按 personal_daily 标记分开去重，个人日程要求项目精确匹配。IndexedCollectiveDedup 复用落点过滤条件，按 KV 去重索引回读并核对每个存储分片。 |
 | `index_builder_impl/document_index_builder.py` | document target：通过 DomainStore 写入 Markdown/shadow；不依赖某个 SQLite/Markdown 实现类 |
 | `evolver_impl/` | Evolver 实现目录（orchestrating=legacy / dynamic=动态 prompt 四步（可配 `dedup_decisions` 按抽取策略限定允许的去重结论）/ schema_orchestrating=Source-first Schema 属性抽取 + `batch_persist.py` 轻量纯 ADD 批内缓冲与 peer 复核池）；前两者共享 Appraiser/Curator 可选装配。`orchestrating_evolver.py` 定义每次调用独立的 `ExtractState` 及上下文、抽取、候选准备、整理、归纳、产物准备与持久化阶段；主方法显式编排路由、分层和判定 |
 | `profile_merge.py` / `profile_merge_impl/` | 画像合并算子契约及默认 LLM 实现；接收已授权的文本和可用的项目、团队来源标记，区分本人偏好与群体约定，不访问文档和游标 |
@@ -484,6 +484,8 @@ AgentLlmExtractor 与 DocumentFactExtractor 对项目事实统一检查来源项
 文档场景按配置装配 DocumentFactExtractor 和 TeamLlmExtractor。Team 的日记抽取覆盖已确认安排和当日实际进展，单段 user/agent/assistant 来源即可，不要求已完成交付或长期价值，计划不得改写为已完成；显式 record_kind=daily 的日记由 API 确定性构造，不调用抽取器。Team 使用共同的 Extractor
 契约，从已授权的来源单元及落点上下文提炼候选；`TeamLlmExtractor` 区分长期写作/协作规则（`user_fact` 严格原文字面）与确认共识/角色分工（`experience`），兼容 `kind`/`label` 归一化及 `[ID: ...]` 剥壳；展示与解析共用本批短号映射，来源必须能还原为本批输入，证据必须是连续原文。模型响应无法解析或顶层不是数组时，按请求标识记录错误类别并报告抽取失败；合法空数组表示零候选。正常解析后记录请求标识、候选总数、接受数和丢弃原因计数（含超过上限的候选），无需记录正文和标题。通用 AgentLlmExtractor 与 ShadowDedup
 继续使用各自策略，Team 落点默认值由文档落点规则统一提供，详见 S05 和 [群体记忆 F12](../../docs/features/control/F12-collective-memory.md)。
+
+索引模式同样使用 TeamLlmExtractor。先前用户原话复用 recent_originals，仅补足当前指代。索引构建按 memory_field_value 投影群体可见性字段，保持预过滤与真源判定一致。
 
 经验整理按实际经验输入分组，有新增有效经验或新增有害归因时运行；待处理作者清除也可触发。不以 curated_spaces 作白名单；新增空间的 repro_unit 在运行时解析。skill 默认关闭，旧逐空间配置仅兼容策略覆盖。
 

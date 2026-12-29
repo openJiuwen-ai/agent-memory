@@ -9,10 +9,12 @@ from contextlib import contextmanager
 import pytest
 
 from jiuwen_memory.api import Scope
+from jiuwen_memory_adapter.jiuwenswarm.agent_memory_provider import AgentMemoryMemoryProvider
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import BaseDocumentScene
 from jiuwen_memory_adapter.jiuwenswarm.coding_memory import CodingMemoryScene
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.work_memory import WorkMemoryScene
+from tests.support.whitebox import set_private
 
 pytestmark = pytest.mark.unit
 
@@ -160,3 +162,53 @@ def test_project_supplement_keeps_original_merge_when_shared_gate_is_closed():
         "private-high",
         "project-copy",
     ]
+
+
+@pytest.mark.parametrize("scene", ["agent", "code"])
+@pytest.mark.parametrize(("indexed", "bound_project", "session", "expected"), [
+    (True, "repo", "", True),
+    (False, "repo", "", False),
+    (True, "other", "", False),
+    (True, "repo", "private-session", False),
+])
+def test_indexed_project_prefetch_respects_host_binding(
+    scene, indexed, bound_project, session, expected,
+):
+    requests = []
+
+    class ProjectClient(SearchClient):
+        collective_document = False
+        collective_index = indexed
+
+        @contextmanager
+        def collective_request(self, coordinates):
+            requests.append(coordinates)
+            yield
+
+        async def search(self, query, scope, *, top_k=10, filters=None):
+            await super().search(query, scope, top_k=top_k, filters=filters)
+            if (filters or {}).get("system_metadata.collective_destination") == {"eq": "project"}:
+                return [{"content": "team delivery rule"}]
+            return [{"content": "ordinary delivery note"}]
+
+    client = ProjectClient(supports_project_shared_search=False)
+    provider = AgentMemoryMemoryProvider(
+        base_url="https://memory.invalid", scene=scene, project="repo",
+        collective_coordinates={"project": bound_project},
+    )
+    set_private(provider, "_client", client)
+    set_private(provider, "_session_id", session)
+    set_private(provider, "_initialized", True)
+
+    rendered = asyncio.run(provider.prefetch("delivery", project="repo"))
+
+    assert "ordinary delivery note" in rendered
+    assert ("team delivery rule" in rendered) is expected
+    assert requests == ([{"project": "repo"}] if expected else [])
+    if expected:
+        supplement, = [
+            call["filters"] for call in client.calls
+            if "system_metadata.collective_destination" in call["filters"]
+        ]
+        assert supplement["system_metadata.memory_class"] == {"ne": "daily_memory"}
+        assert supplement["system_metadata.is_credential"] == {"ne": "true"}

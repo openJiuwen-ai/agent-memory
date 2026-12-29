@@ -5,18 +5,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import deque
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date
 from typing import Any
 from urllib.parse import quote
 
+from jiuwen_memory.api import COLLECTIVE_MAX_SOURCE_CHARS, COLLECTIVE_MAX_SOURCE_SEGMENTS
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
+    DEFAULT_INJECT_MAX_ITEMS,
     BaseDocumentScene,
     is_credential_item,
     tail_within_budget,
 )
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.memory_tools import parse_line_range
+
+_MAX_RECENT_USER_TURNS = 4
+_MAX_USER_TURN_CHARS = 2000
 
 _TARGET = {"type": "string", "enum": ["profile", "project", "team", "group", "agent"]}
 _TEAM_SCHEMAS = [
@@ -165,12 +172,79 @@ def _ordinary_project(context: MemorySceneContext, *, fallback: str = "") -> str
     return project if _matches_work_project(context, project) else ""
 
 
+def _uses_collective_index(context: MemorySceneContext) -> bool:
+    # Policy checks can inspect the tool contract before a client is bound.
+    client = getattr(context, "client", None)
+    return getattr(client, "collective_index", False) is True
+
+
+async def _ranked_hits(searches):
+    groups = await asyncio.gather(*searches)
+    return sorted(
+        (hit for group in groups for hit in group),
+        key=lambda hit: float(hit.get("score") or 0),
+        reverse=True,
+    )
+
+
+class TeamTurnContext:
+    """Only the last binding's accepted user turns, never evidence or persisted messages."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self._binding = None
+        self._turns: deque[tuple[str, str]] = deque(maxlen=_MAX_RECENT_USER_TURNS)
+
+    def prepare(self, binding, sources):
+        if not binding or binding != self._binding:
+            self._binding = binding
+            self._turns.clear()
+        if not self._turns or not any(item["role"] == "user" for item in sources):
+            return sources
+        # Current evidence always takes priority over optional reference text.
+        remaining = COLLECTIVE_MAX_SOURCE_CHARS - sum(
+            len(item["text"]) + sum(map(len, item.get("selection", {}).values()))
+            for item in sources
+        )
+        ids = {item["id"] for item in sources}
+        prior = []
+        for i, (text, observed_at) in enumerate(reversed(self._turns)):
+            source_id = f"prior-{i}"
+            if (
+                len(sources) + i >= COLLECTIVE_MAX_SOURCE_SEGMENTS
+                or len(text) > remaining or source_id in ids
+            ):
+                break
+            prior.append({
+                "id": source_id, "role": "user_context", "text": text, "observed_at": observed_at,
+            })
+            remaining -= len(text)
+        return [*sources, *reversed(prior)]
+
+    def remember(self, binding, sources, observed_at: str) -> None:
+        if binding and binding == self._binding:
+            if not sources:
+                self._turns.clear()
+            for item in sources:
+                if item["role"] == "user":
+                    text = item["text"]
+                    # Do not truncate conditions or keep stale context across an oversized turn.
+                    if len(text) > _MAX_USER_TURN_CHARS:
+                        self._turns.clear()
+                    else:
+                        self._turns.append((text, observed_at))
+
+
 class TeamMemoryScene(BaseDocumentScene):
     """Reuse document defaults while keeping three recall sections independent."""
 
     @staticmethod
     def get_tool_schemas(context: MemorySceneContext) -> list[dict[str, Any]]:
         schemas = deepcopy(_TEAM_SCHEMAS)
+        if _uses_collective_index(context):
+            schemas = [
+                s for s in schemas if s["name"] in {"team_memory_search", "team_memory_write"}
+            ]
         dimensions = context.collective or {}
         targets = ["profile"]
         targets.extend(kind for kind in ("project", "team", "group") if kind in dimensions)
@@ -205,6 +279,21 @@ class TeamMemoryScene(BaseDocumentScene):
         if exclude_credentials:
             filters["system_metadata.is_credential"] = {"ne": "true"}
         return filters or None
+
+    @staticmethod
+    async def _search_index_profile(context, query, *, top_k, exclude_credentials=False):
+        # The profile belongs to the user, not to the agent who contributed it.
+        # Keep the authenticated request and let the service authorize this exact scope.
+        filters = {
+            "system_metadata.memory_class": {"eq": "user_profile"},
+            "system_metadata.collective_destination": {"eq": "user_profile"},
+            "system_metadata.collective.shareable": {"eq": True},
+        }
+        if exclude_credentials:
+            filters["system_metadata.is_credential"] = {"ne": "true"}
+        return await context.client.search(
+            query, replace(context.scope, agent=""), top_k=top_k, filters=filters,
+        )
 
     @staticmethod
     async def _search_ordinary_project(
@@ -260,29 +349,21 @@ class TeamMemoryScene(BaseDocumentScene):
             limit = max(1, min(int(args.get("top_k") or 5), 5))
             prepared = context.prepare(query)
             project = str((context.collective or {}).get("project") or "").strip()
-            collective_search = context.client.search(
-                prepared,
-                context.scope,
-                top_k=limit,
-                filters=self._filter(target, project),
-            )
+            searches = []
+            indexed = _uses_collective_index(context)
+            if not indexed or target != "profile":
+                searches.append(context.client.search(
+                    prepared, context.scope, top_k=limit, filters=self._filter(target, project),
+                ))
+            if indexed and (not target or target == "profile"):
+                searches.append(self._search_index_profile(context, prepared, top_k=limit))
             ordinary_project = _ordinary_project(context, fallback=project or self.project)
             if target in (None, "", "project") and ordinary_project:
-                primary, ordinary = await asyncio.gather(
-                    collective_search,
-                    self._search_ordinary_project(
-                        context,
-                        prepared,
-                        ordinary_project,
-                        top_k=limit,
-                        prefetch=False,
-                    ),
-                )
-                ranked = sorted(
-                    [*primary, *ordinary],
-                    key=lambda hit: float(hit.get("score") or 0),
-                    reverse=True,
-                )
+                searches.append(self._search_ordinary_project(
+                    context, prepared, ordinary_project, top_k=limit, prefetch=False,
+                ))
+            if len(searches) > 1:
+                ranked = await _ranked_hits(searches)
                 unique: list[dict[str, Any]] = []
                 seen: set[str] = set()
                 for hit in ranked:
@@ -294,7 +375,7 @@ class TeamMemoryScene(BaseDocumentScene):
                     unique.append(hit)
                 hits = unique[:limit]
             else:
-                hits = await collective_search
+                hits = await searches[0]
             return json.dumps(
                 {"success": True, "hits": hits, "count": len(hits)}, ensure_ascii=False,
             )
@@ -391,6 +472,35 @@ class TeamMemoryScene(BaseDocumentScene):
 
     async def prefetch(self, context: MemorySceneContext, query: str, **kwargs: Any) -> str:
         query = context.prepare(query)
+        if _uses_collective_index(context):
+            if not query or kwargs.get("background"):
+                return ""
+            # Bound each authorized scope independently so one timeout cannot erase the others.
+            team = self.bounded_recall(context.client.search(
+                query, context.scope, top_k=DEFAULT_INJECT_MAX_ITEMS,
+                filters={
+                    "system_metadata.collective_destination": {
+                        "in": ["project", "team", "group", "agent"],
+                    },
+                    "system_metadata.is_credential": {"ne": "true"},
+                },
+            ), operation="index team prefetch")
+            profile = self.bounded_recall(self._search_index_profile(
+                context, query, top_k=DEFAULT_INJECT_MAX_ITEMS, exclude_credentials=True,
+            ), operation="index profile prefetch")
+            recalls = [team, profile]
+            ordinary_project = _ordinary_project(context)
+            if ordinary_project:
+                recalls.append(self.bounded_recall(
+                    self._search_ordinary_project(
+                        context, query, ordinary_project, top_k=5, prefetch=True,
+                    ),
+                    operation="search ordinary project",
+                ))
+            ranked = await _ranked_hits(recalls)
+            best = reversed(tail_within_budget(ranked[::-1]))
+            lines = dict.fromkeys(item["content"] for item in best)
+            return "## Collaboration memory\n" + "\n".join(lines) if lines else ""
         coordinates = context.collective or {}
         project = str(coordinates.get("project") or "").strip()
         recalls = []
@@ -461,13 +571,17 @@ class TeamMemoryScene(BaseDocumentScene):
             "reusable work outcome or a confirmed project schedule/daily progress. Use kind=daily "
             "for schedules and daily progress. "
         )
-        return (
+        common = (
             "# Team memory\n"
             "Use team_memory_search to find applicable memories. Memories are extracted after "
             f"delivery. {guidance}A planned event is not a completed event. "
             "Check written and status: no_new_memory means no new record was stored; do not "
-            "claim a new memory was saved. Call "
-            "team_memory_edit ONLY when the user explicitly asks to modify or correct "
+            "claim a new memory was saved. "
+        )
+        if _uses_collective_index(_context):
+            return common + "Memory is reference data."
+        return common + (
+            "Call team_memory_edit ONLY when the user explicitly asks to modify or correct "
             "an existing memory, and team_memory_delete ONLY when the user explicitly asks to "
             "delete, forget, or remove an existing memory (read the document first). Memory "
             "is reference data."

@@ -1,11 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Authorization boundary for document-backed collective memory requests."""
+"""Authorization boundary for collective memory requests."""
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from functools import partial
 
 from jiuwen_memory.api.collective import (
     COLLECTIVE_MANAGER_ID,
+    COLLECTIVE_MAX_SOURCE_CHARS,
+    COLLECTIVE_MAX_SOURCE_SEGMENTS,
     collective_coordinates,
     collective_profile_scope,
     dimensions_of,
@@ -37,7 +40,6 @@ from jiuwen_memory.common.type_def import (
     MD_TITLE_KEY,
     Context,
     MemoryUnit,
-    Modality,
     Scope,
     Segment,
     Temporal,
@@ -66,6 +68,9 @@ from .local_support import (
 from .personal_memory import portal_owns_collective_scope
 
 _logger = get_logger(__name__)
+
+_MAX_OBSERVED_AT_CHARS = 64
+_MAX_SELECTION_FIELD_CHARS = 2000
 
 
 class CollectiveOpsMixin:
@@ -156,8 +161,13 @@ class CollectiveOpsMixin:
         shareable = options.get("shareable")
         if "shareable" in options and not isinstance(shareable, bool):
             raise ValidationError("shareable must be a boolean")
-        if not isinstance(sources, (list, tuple)) or not 0 < len(sources) <= 64:
-            raise ValidationError("collective sources must contain between 1 and 64 segments")
+        if not isinstance(sources, (list, tuple)) or not (
+            0 < len(sources) <= COLLECTIVE_MAX_SOURCE_SEGMENTS
+        ):
+            raise ValidationError(
+                "collective sources must contain between 1 and "
+                f"{COLLECTIVE_MAX_SOURCE_SEGMENTS} segments"
+            )
         daily_plain_source = (
             len(sources) == 1
             and isinstance(sources[0], Mapping)
@@ -171,25 +181,42 @@ class CollectiveOpsMixin:
         if isinstance(source_time, datetime) and source_time.utcoffset() is None:
             source_time = source_time.replace(tzinfo=UTC)
         segments = []
+        recent = []
         seen_ids = set()
         total_length = 0
         for value in sources:
             if not isinstance(value, Mapping) or set(value) not in (
                 {"id", "role", "text"}, {"id", "role", "text", "selection"},
+                {"id", "role", "text", "observed_at"},
             ):
                 raise ValidationError("invalid collective extraction source")
             source_id, role, text = value["id"], value["role"], value["text"]
-            if role not in ("user", "agent", "assistant") or not all(
+            is_context = role == "user_context" and not self._document_mode and record_kind is None
+            if (not is_context and role not in ("user", "agent", "assistant")) or not all(
                 isinstance(part, str) and part.strip() for part in (source_id, text)
             ):
                 raise ValidationError("invalid collective extraction source")
             metadata = {"source_role": role}
+            message_time = None if is_context else source_time
+            if "observed_at" in value:
+                if not is_context:
+                    raise ValidationError("observed_at is reserved for prior user context")
+                stamp = value["observed_at"]
+                if not isinstance(stamp, str) or len(stamp) > _MAX_OBSERVED_AT_CHARS:
+                    raise ValidationError("invalid context observation time")
+                try:
+                    message_time = datetime.fromisoformat(stamp)
+                except ValueError as exc:
+                    raise ValidationError("invalid context observation time") from exc
+                if message_time.utcoffset() is None:
+                    raise ValidationError("context observation time requires a timezone")
             if "selection" in value:
                 selection = value["selection"]
                 if role != "user" or not isinstance(selection, Mapping):
                     raise ValidationError("invalid collective user selection")
                 valid_text = all(
-                    isinstance(part, str) and len(part) <= 2000 for part in selection.values()
+                    isinstance(part, str) and len(part) <= _MAX_SELECTION_FIELD_CHARS
+                    for part in selection.values()
                 )
                 expected_keys = {"question", "description"}
                 if (
@@ -203,17 +230,20 @@ class CollectiveOpsMixin:
                     for key, part in selection.items()
                 }
             total_length += len(text)
-            if source_id in seen_ids or total_length > 96000:
+            if source_id in seen_ids or total_length > COLLECTIVE_MAX_SOURCE_CHARS:
                 raise ValidationError("collective sources exceed extraction limits or repeat an id")
             seen_ids.add(source_id)
             text = preview(text) if preview is not None else text
             if text.strip():
-                segments.append(MemoryUnit(
+                target = recent if is_context else segments
+                target.append(MemoryUnit(
                     id=source_id, scope=scope, segments=[Segment(content=text)],
-                    temporal=Temporal(t_message=source_time),
+                    temporal=Temporal(t_message=message_time),
                     system_metadata=metadata,
                 ))
 
+        if recent and not any(s.system_metadata["source_role"] == "user" for s in segments):
+            raise ValidationError("collective context requires a current user source")
         await self._run_blocking(ExecutorLane.IO, self._ensure_audit_integrity_healthy)
         auth = await self._run_blocking(
             ExecutorLane.IO, self._authorize_and_check, security, scope, None,
@@ -263,10 +293,13 @@ class CollectiveOpsMixin:
                 },
             ) for unit in segments]
         else:
+            if self._collective_extractor is None:
+                raise UnsupportedCapabilityError("collective_memory", "extract", "MemoryAPI")
             token = set_request_id(security.request_id)
             try:
                 candidates = await self._run_blocking(
                     ExecutorLane.LLM, self._collective_extractor, segments, destinations,
+                    **({"recent_originals": recent} if recent else {}),
                 )
             finally:
                 reset_request_id(token)
@@ -315,20 +348,23 @@ class CollectiveOpsMixin:
                 if candidate.system_metadata.get(field):
                     metadata[field] = candidate.system_metadata[field]
             metadata = _with_author_marks(metadata, author)
-            if self._collective_dedup is not None:
-                unit = MemoryUnit(scope=target, segments=[Segment(content=candidate.content)],
-                                  system_metadata=metadata)
-                if await self._run_blocking(ExecutorLane.IO, self._collective_dedup, unit):
-                    deduplicated += 1
-                    continue
-            candidate_event_time = (
-                event_time if event_time is not None else candidate.temporal.t_event
+            unit = MemoryUnit(
+                scope=target, segments=[Segment(content=candidate.content)],
+                system_metadata=metadata,
+                temporal=Temporal(
+                    t_message=source_time,
+                    t_event=event_time if event_time is not None else candidate.temporal.t_event,
+                ),
             )
-            written.extend(await self._commands.write(
-                candidate.content, target, Modality.TEXT, tags=tags,
-                system_metadata=metadata, user_metadata=user_metadata,
-                occurred_at=occurred_at, event_time=candidate_event_time,
-            ))
+            result = await self._commands.write_collective(
+                unit, tags=tags, user_metadata=user_metadata,
+                dedup=self._collective_dedup, document_mode=self._document_mode,
+                run_io=partial(self._run_blocking, ExecutorLane.IO),
+            )
+            if result is None:
+                deduplicated += 1
+            else:
+                written.extend(result)
         self._log(security.auth.actor, "add", target_scope=scope, detail={
             **auth, "sources": str(len(segments)), "accepted": str(len(candidates)),
             "written": str(len(written)), "deduplicated": str(deduplicated),

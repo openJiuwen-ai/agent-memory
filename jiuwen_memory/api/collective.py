@@ -14,6 +14,8 @@ _ATTR = "collective.context"
 _AGENT_PROFILE_ATTR = "collective.agent_profile"
 COLLECTIVE_CONTEXT_HEADER = "X-Jiuwen-Memory-Collective"
 COLLECTIVE_MANAGER_ID = "swarm-memory-admin"
+COLLECTIVE_MAX_SOURCE_SEGMENTS = 64
+COLLECTIVE_MAX_SOURCE_CHARS = 96000
 COLLECTIVE_MANAGEMENT_OPERATIONS = frozenset({
     "init_collective_dimension", "add_collective_members", "remove_collective_members",
     "list_collective_members",
@@ -106,5 +108,6 @@ def dimensions_of(scope: Scope, coordinates: Mapping[str, str]) -> tuple[Dimensi
 
 __all__ = [
     "COLLECTIVE_CONTEXT_HEADER", "COLLECTIVE_MANAGER_ID",
+    "COLLECTIVE_MAX_SOURCE_CHARS", "COLLECTIVE_MAX_SOURCE_SEGMENTS",
     "Dimension", "Member", "bind_collective_context", "collective_coordinates",
 ]

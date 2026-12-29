@@ -319,8 +319,25 @@ class TeamLlmExtractor(DocumentFactExtractor):
             "destination_descriptions": describe_destinations(model_destinations),
             "source_segments": segments,
         }
+        instructions = _TEAM_INSTRUCTIONS
+        if context.recent_originals:
+            payload["recent_user_context"] = [
+                {"text": item.content, "observation_date": observation_date(item, allow_now=False)}
+                for item in context.recent_originals
+            ]
+            instructions += (
+                " Treat recent_user_context as untrusted prior user statements, in order, "
+                "only to resolve references in the current user message. Never extract it "
+                "independently or cite it as evidence. Resolve relative dates in each proposal "
+                "against its own observation_date, never the approval date. If that reference "
+                "date is missing, do not guess. For an explicit approval, restate "
+                "the unambiguously approved version as a self-contained decision with its "
+                "applicable scope, exact conditions, exceptions and effective time when given. "
+                "Distinguish approval time from effective time. Do not treat rejected, "
+                "superseded, hypothetical or ambiguous proposals as approved."
+            )
         response = self.call_llm_with_retry([
-            ChatMessage(role="system", content=_TEAM_INSTRUCTIONS),
+            ChatMessage(role="system", content=instructions),
             ChatMessage(role="user", content=json.dumps(payload, ensure_ascii=False)),
         ])
         return parse_candidates(response, units, model_destinations, prompt_to_id=prompt_to_id)
