@@ -14,10 +14,15 @@ async function cancelWhilePreparing(stage) {
   class Element {
     constructor(tag) {
       this.tag = tag; this.children = []; this.events = {}; this.value = '';
-      if (tag === 'select') this.options = [];
       this.classList = {add(){}, remove(){}}; elements.push(this);
     }
-    append(...items) {for(const item of items){item.remove?.();item.parentElement=this;this.children.push(item);if(this.tag==='select'&&item.tag==='option')this.options.push(item);}}
+    append(...items) {
+      for (const item of items) {
+        item.remove?.();
+        item.parentElement = this;
+        this.children.push(item);
+      }
+    }
     prepend(item){this.insertBefore(item,this.children[0]||null);}
     remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(item=>item!==this);this.parentElement=null;}}
     replaceWith(item){const parent=this.parentElement;if(parent){parent.insertBefore(item,this);this.remove();}}
@@ -34,7 +39,9 @@ async function cancelWhilePreparing(stage) {
     click() {this.onclick();}
     style = {};
     addEventListener(name, fn) { this.events[name] = fn; }
-    get options() { return this.children; }
+    get options() {
+      if (this.tag === 'select') return this.children.filter(child => child.tag === 'option');
+    }
     insertAdjacentElement() {}
     showModal() { this.open = true; }
     close() { this.open = false; }
@@ -258,6 +265,7 @@ async function cancelWhilePreparing(stage) {
     assert.equal(field('asr-provider').value, 'dashscope');
     assert.equal(field('asr-protocol').value, 'dashscope');
     assert.equal(field('asr-protocol').parentElement.hidden, false);
+    assert.deepEqual(field('asr-protocol').options.map(option => option.value), ['openai', 'dashscope']);
     assert.ok(!field('asr-provider').options.some(x=>x.value.startsWith('coding_plan:')));
     assert.equal(field('vision-provider').value, 'custom');
     field('asr-api_key').value = 'old-secret';
