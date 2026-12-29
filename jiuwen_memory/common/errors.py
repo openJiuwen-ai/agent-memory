@@ -217,7 +217,8 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
     """压缩出站模型异常为可安全写入日志的受控诊断。
 
     输出异常类型、HTTP 状态码与固定枚举的诊断类别；响应中的 code/type/message/detail
-    只用于选择诊断类别，绝不复制到输出。code/type 仅通过格式与回显校验时附带输出。
+    只用于选择诊断类别，绝不复制到输出。message/detail 参与分类前先过滤请求正文回显；
+    code/type 仅通过格式与回显校验时附带输出。
     """
     type_name = type(exc).__name__
     response = getattr(exc, "response", None)
@@ -233,14 +234,18 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
         except Exception:
             payload = None
     fields = _provider_error_fields(payload)
+    request_texts = tuple(request_texts)
     normalized_fields: dict[str, str] = {}
     for name in ("code", "type", "message", "detail"):
         value = fields.get(name)
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             normalized_fields[name] = ""
             continue
+        text = str(value)[:512]
+        if name in ("message", "detail"):
+            text = _filter_echoed_reason(text, request_texts)
         normalized_fields[name] = " ".join(
-            re.sub(r"[^a-z0-9]+", " ", str(value)[:512].casefold()).split()
+            re.sub(r"[^a-z0-9]+", " ", text.casefold()).split()
         )
     identifiers = f" {normalized_fields['code']} {normalized_fields['type']} "
     explanations = f" {normalized_fields['message']} {normalized_fields['detail']} "
@@ -263,7 +268,6 @@ def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()
             diagnosis = "upstream_error"
         else:
             diagnosis = _OUTBOUND_STATUS_DIAGNOSIS.get(status_code, "unknown")
-    request_texts = tuple(request_texts)
     parts = [type_name, f"HTTP {status_code}", f"diagnosis={diagnosis}"]
     code = _provider_error_identifier(fields.get("code"), request_texts)
     error_type = _provider_error_identifier(fields.get("type"), request_texts)
