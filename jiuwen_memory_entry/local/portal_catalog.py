@@ -458,8 +458,9 @@ def client_cards(
                 from jiuwen_memory_entry.local.cli import disconnect_command
 
                 item["cleanup_command"] = disconnect_command(local_home, status.install_id)
-        if not item.get("conflict"):
-            item["import_target"] = import_target(ref)
+        source = import_target(ref)
+        if not item.get("conflict") or importable_keys[source] == 1:
+            item["import_target"] = source
         dsh_cards.setdefault(variant, []).append(item)
     clients = []
     for (host, variant), rows in groups.items():
