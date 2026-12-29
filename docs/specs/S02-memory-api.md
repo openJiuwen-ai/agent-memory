@@ -435,12 +435,22 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 该终态值为准，旧记录缺少此字段或值为 `null` 时沿用 `job.unconfirmed`。重新打开弹窗时使用
 最新的 `options.unconfirmed_count`。
 
-`preview(reimport_unconfirmed=true)` 与 `types`、`root_ids`、`retry_job_id`、`reextract` 互斥。
-默认复用已保存的授权，范围或读者变化返回 409。从普通预览进入时可附带该次普通预览的
-`plan_id`，仅沿用其来源与授权范围，重新生成独立重导计划，确认前不保存授权。响应中
-`reimport_unconfirmed=true`，`added` 和 `updated` 仅统计可读的未知项，`unconfirmed_kinds`
-列出这些条目的类型，`unconfirmed_changed` 为其中正文已变化的数量。
-`unconfirmed_unavailable` 统计不能纳入计划的未知项，无可导条目时 `plan_id` 为 null。
+普通 `preview` 在用户选择的 `types`、`root_ids` 授权范围内，除新增、更新和明确可重试的
+条目外，还把当前仍可读取的 `writing`/`unconfirmed` 来源与常规条目合并进同一冻结计划。
+实际进入计划的未知项数由 `replayed_unconfirmed` 返回；`unconfirmed_changed` 只统计其中
+正文已变化的数量，`unconfirmed_kinds` 只列出实际进入计划的未知项类型，
+`unconfirmed_unavailable` 统计候选存在但无法纳入本次计划的未知项。只有
+`replayed_unconfirmed>0` 才表示本次会重写旧结果并可能产生重复记忆；该字段不表示本次
+计划是定向未知项重试。
+
+`preview(reimport_unconfirmed=true)` 与 `types`、`root_ids`、`retry_job_id`、`reextract`
+互斥，只生成未知项定向计划。默认复用已保存授权；也可由刚完成的普通预览进入并附带其
+`plan_id`，此时只沿用该次普通预览已经授权的来源、类型、目标、读者快照和去向，服务须
+重新扫描并生成独立定向计划，确认前不保存新授权。普通预览无论是否已包含未知项，都允许
+作为这一范围来源；已经带 `reimport_only` 的定向预览和失败重试、会话重抽计划不能被再次
+复用。响应设置 `reimport_unconfirmed=true`，`replayed_unconfirmed` 为实际纳入的未知项数，
+`added` 和 `updated` 仅统计这些未知项，其余 changed、kinds 和 unavailable 字段口径与普通
+预览相同。范围或读者变化仍返回 409；无可执行未知项时 `plan_id` 为 null。
 
 未知项必须显式确认后才能 `apply`。执行时核对原操作、源摘要及整个待写范围。完整回执
 确认了同一版本时跳过重写，任务以 `recovered` 单列已核实条目，计入 `processed`，

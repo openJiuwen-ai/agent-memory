@@ -109,6 +109,7 @@ class _Preview:
     truncated_sources: frozenset[str]
     retry_writes: dict[str, str] | None = None
     reimport_targets: dict[str, tuple[str, str]] | None = None
+    reimport_only: bool = True
     reextract: str | None = None
     prior_grant: SyncGrant | None = None
 
@@ -560,7 +561,9 @@ class PortalAgentImports:
         )
         if not valid_selection or not roots:
             raise ValidationError("select supported Agent memory types")
-        return self._preview(sources, roots, frozenset(requested), security)
+        return self._preview(
+            sources, roots, frozenset(requested), security, include_unconfirmed=True,
+        )
 
     def job_snapshot(self, source_keys, *, limit=20) -> tuple[dict, list[dict]]:
         ids = tuple(set(source_keys))
@@ -717,7 +720,7 @@ class PortalAgentImports:
                 self._check_pending(sources.install_id, selection)
             if (
                 selection.reextract or selection.retry_writes is not None
-                or selection.reimport_targets is not None
+                or selection.reimport_only
             ):
                 raise ConflictError(message=_AUTHORIZATION_CHANGED)
             grant = selection.grant
@@ -778,7 +781,8 @@ class PortalAgentImports:
 
     def _preview(
         self, install, roots, types, security, *, retry: _Retry | None = None, reextract=None,
-        reimport=False, authorization: tuple[SyncGrant | None, SyncGrant] | None = None,
+        reimport=False, include_unconfirmed=False,
+        authorization: tuple[SyncGrant | None, SyncGrant] | None = None,
     ):
         with self._lock:
             if self._closed:
@@ -808,18 +812,21 @@ class PortalAgentImports:
             grant = change_grant(current, **changes) if changes else current
         retry_writes = retry.writes if retry is not None else None
         targets = None
-        if reimport:
+        if reimport or include_unconfirmed:
             candidates = self._unconfirmed_sources(install.install_id, grant)
             targets = {
                 key: (row.op_id, row.digest) for key, row in candidates.items()
             }
+        active_targets = targets if targets else None
+        reimport_only = reimport and not include_unconfirmed
         report, _ = self._run(
             install, grant, security, expected_grant=current,
-            retry_writes=retry_writes, reextract=reextract, reimport_targets=targets,
+            retry_writes=retry_writes, reextract=reextract,
+            reimport_targets=active_targets, reimport_only=reimport_only,
         )
         summary = _summary(report)
         egress = self._egress(security)
-        recheck_authorization = retry is not None or reimport
+        recheck_authorization = retry is not None or reimport or include_unconfirmed
         if recheck_authorization and (
             any(code == "SyncAuthorizationChanged" for _, code in report.failed)
             or not self._grant_matches(
@@ -829,24 +836,29 @@ class PortalAgentImports:
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
         if report.failed:
             return {"plan_id": None, **summary}
-        if targets is not None:
+        if targets is not None and (reimport or targets):
             # An unavailable source cannot be authorized merely by reappearing in the FIFO.
-            targets = {key: targets[key] for key in report.pending}
+            targets = {key: targets[key] for key in report.pending if key in targets}
             summary.update(
-                reimport_unconfirmed=True,
+                replayed_unconfirmed=len(targets),
                 unconfirmed_changed=sum(
-                    digest != targets[key][1] for key, digest in report.pending.items()
+                    digest != targets[key][1]
+                    for key, digest in report.pending.items()
+                    if key in targets
                 ),
                 unconfirmed_kinds=sorted({
                     candidates[key].item_id.partition("|")[0] for key in targets
                 }),
                 unconfirmed_unavailable=len(candidates) - len(targets),
             )
+            if reimport:
+                summary["reimport_unconfirmed"] = True
+            active_targets = targets or None
         response = {
             "egress": egress, "target": self._target_info(),
             **summary,
         }
-        if targets is not None and not targets:
+        if reimport and not targets:
             return {"plan_id": None, **response}
         ledger_grant = self._ledger_grant(install.install_id, grant)
         plan = SyncPlan(
@@ -867,7 +879,9 @@ class PortalAgentImports:
             self._plans[plan.plan_id] = _Preview(
                 plan, grant, frozenset(report.replacements), summary, egress,
                 frozenset(report.truncated_sources),
-                retry_writes=retry_writes, reextract=reextract, reimport_targets=targets,
+                retry_writes=retry_writes, reextract=reextract,
+                reimport_targets=active_targets,
+                reimport_only=reimport_only,
                 prior_grant=current,
             )
         response["plan_id"] = plan.plan_id
@@ -987,7 +1001,7 @@ class PortalAgentImports:
 
     def _run(
         self, install: ImportSource, grant, security, *, expected_grant=None, plan=None,
-        retry_writes=None, reextract=None, reimport_targets=None,
+        retry_writes=None, reextract=None, reimport_targets=None, reimport_only=True,
     ):
         reading = plan is None
         stopped_by_close = False
@@ -1031,7 +1045,7 @@ class PortalAgentImports:
                 write_scope=self._import_scope,
                 check_target_outputs=True, isolate_unconfirmed=True,
                 retry_writes=retry_writes, reextract=reextract,
-                reimport_targets=reimport_targets,
+                reimport_targets=reimport_targets, reimport_only=reimport_only,
                 lock_path=(None if reading else self._db.parent / f"{install.install_id}.lock"),
                 grant_check=grant_check,
             )
@@ -1111,6 +1125,7 @@ class PortalAgentImports:
                 expected_grant=preview.grant, plan=preview.plan,
                 retry_writes=preview.retry_writes, reextract=preview.reextract,
                 reimport_targets=preview.reimport_targets,
+                reimport_only=preview.reimport_only,
             )
             if stopped_by_close:
                 self._finish_stopped_job(job_id, report)
@@ -1166,8 +1181,9 @@ class PortalAgentImports:
         manifest = {}
         for key, digest in preview.plan.writes.items():
             entry = [digest, key in preview.replacements]
-            if preview.reimport_targets is not None:
-                entry.append(preview.reimport_targets[key][0])
+            target = (preview.reimport_targets or {}).get(key)
+            if target is not None:
+                entry.append(target[0])
             manifest[key] = entry
         summary = {
             **preview.summary, "added": 0, "updated": 0, "unprocessed": len(manifest),
