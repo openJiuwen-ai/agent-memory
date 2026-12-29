@@ -87,7 +87,7 @@ def test_render_recall_neutralizes_marker_literals_in_body():
 
 def test_output_shape():
     assert hooks.output("UserPromptSubmit", "x") == {
-        "hookSpecificOutput": {"additionalContext": "x"}
+        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "x"}
     }
     assert hooks.output("Stop", "x") == {}
 
