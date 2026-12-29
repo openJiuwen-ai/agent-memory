@@ -28,8 +28,13 @@ from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.portal_agents import operator_url
 from jiuwen_memory_entry.local.portal_catalog import save_snapshot
 from jiuwen_memory_entry.local.scan import HOST_HOME_VARIABLES
+from jiuwen_memory_entry.local.service import LocalService
 from jiuwen_memory_entry.local.sync.tasks import SyncTaskStore
-from tests.integration.jiuwen_memory_entry.local.fixtures import MODEL, offline_local_config
+from tests.integration.jiuwen_memory_entry.local.fixtures import (
+    MODEL,
+    offline_local_config,
+    running_local_service,
+)
 from tests.integration.jiuwen_memory_entry.local.portal_server import check_launch
 from tests.integration.jiuwen_memory_entry.local.test_portal_connections import Browser
 
@@ -471,7 +476,8 @@ def _open_bridge(home, key, *, frozen=False):
 
 def test_running_bridge_recovers_after_install_token_rotation(home, codex_config, monkeypatch):
     monkeypatch.setattr(install, "check_bridge", check_launch)
-    with _independent_service(home) as service:
+    service = LocalService(home)
+    with running_local_service(service) as live:
         connected = install.connect(home, "codex", hooks=False, confirm=lambda _: True)
         assert connected.state == "complete"
         key = connected.install_id
@@ -479,8 +485,8 @@ def test_running_bridge_recovers_after_install_token_rotation(home, codex_config
         old_token = (home.installs_dir / key / "token").read_text(encoding="utf-8").strip()
         with _open_bridge(home, key) as bridge:
             new_token = install.step_token(home, record, replace_token=True)
-            assert not ServiceClient(service, old_token).authenticates_installation(key)
-            assert ServiceClient(service, new_token).authenticates_installation(key)
+            assert not ServiceClient(live, old_token).authenticates_installation(key)
+            assert ServiceClient(live, new_token).authenticates_installation(key)
 
             def call(request_id, name, arguments):
                 request = {
@@ -509,19 +515,15 @@ def test_running_bridge_recovers_after_install_token_rotation(home, codex_config
                 assert call(5, "agent_memory_search", {"query": marker})["error"] == "http_401"
                 return False
 
+            generation = service.reload_generation
             aborted = install.connect(home, "codex", hooks=False, confirm=decline)
             assert aborted.state == "aborted" and aborted.install_id == key
-            # Aborting triggers an asynchronous reload. Check revocation once it finishes.
+            # Wait for the actual reload instead of racing the HTTP port rebind with searches.
             deadline = time.monotonic() + 10
-            request_id = 6
-            while True:
-                result = call(request_id, "agent_memory_search", {"query": marker})
-                if result.get("error") not in {"http_503", "transport_unavailable"}:
-                    break
-                assert time.monotonic() < deadline, result
+            while service.reload_generation <= generation or service.reloading:
+                assert time.monotonic() < deadline, "service did not reload after cancellation"
                 time.sleep(0.05)
-                request_id += 1
-            assert result["error"] == "http_401"
+            assert call(6, "agent_memory_search", {"query": marker})["error"] == "http_401"
         assert bridge.returncode == 0
 
 
