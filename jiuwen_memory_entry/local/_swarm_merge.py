@@ -82,7 +82,9 @@ def _merge_kv(old, new, owner, target, *, scheduler=False):
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (*identity, value, expiry),
             )
-        elif not scheduler and found != (value, expiry):
+        elif found != (value, expiry):
+            if scheduler:
+                raise ServiceUnavailable("Conflicting Swarm Dreaming task")
             raise ServiceUnavailable("Conflicting Swarm KV value")
 
 
@@ -125,6 +127,43 @@ def merge_auxiliary(source, stage, owner, target):
                 _merge_kv(old, new, owner, target, scheduler=relative == DREAMING)
 
 
+def _restored_task(before, after):
+    # DreamingCoordinator rebinds active timers during server.start(), before
+    # migration commit. The registration and its authorization must stay intact.
+    try:
+        old, new = json.loads(before), json.loads(after)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if old.keys() != new.keys() or old.get("state") != "ACTIVE":
+        return False
+    if not isinstance(new.get("job_id"), str) or not new["job_id"]:
+        return False
+    previous, current = old.get("generation"), new.get("generation")
+    if type(previous) is not int or type(current) is not int or current <= previous:
+        return False
+    # A restored timer keeps its due time unless first initialized or triggered.
+    if old.get("last_triggered") == new.get("last_triggered") and old.get("next_due_at"):
+        if old["next_due_at"] != new["next_due_at"]:
+            return False
+    for field in ("job_id", "generation", "last_triggered", "next_due_at"):
+        old.pop(field, None)
+        new.pop(field, None)
+    return json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True)
+
+
+def _verify_dreaming(db):
+    for before, after, expiry_changed in db.execute(
+        """SELECT e.value, a.value, e.expires_at IS NOT a.expires_at
+           FROM expected.kv e LEFT JOIN main.kv a
+           USING (org, space, "user", agent, session, key)
+           WHERE e.value IS NOT a.value OR e.expires_at IS NOT a.expires_at"""
+    ):
+        if expiry_changed or after is None or not _restored_task(before, after):
+            raise ServiceUnavailable("Swarm migration did not preserve a Dreaming task")
+
+
 def verify_rows(stage: Path, home: Path):
     # Compare exact serialized units after the real watchdog's first reconciliation.
     # Local startup may append audit events or provision additional space keys.
@@ -135,6 +174,7 @@ def verify_rows(stage: Path, home: Path):
             'unit_id,org,space,"user",agent,session,md_filename,project,category,lifecycle,content_hash,unit_json',
         ),
         ("documents/memory/.shadow/members.db", "kv", "*"),
+        (DATABASES[DREAMING], "kv", "*"),
         ("data/kv.db", "kv", "*"),
         ("data/audit.db", "audit_events", "*"),
     ):
@@ -142,6 +182,9 @@ def verify_rows(stage: Path, home: Path):
             continue
         with read_db(home / name) as db:
             db.execute("ATTACH DATABASE ? AS expected", ((stage / name).as_uri() + "?mode=ro",))
+            if name == DATABASES[DREAMING]:
+                _verify_dreaming(db)
+                continue
             where = ""
             if name == "data/kv.db":
                 where = """ WHERE NOT (key IN ('/space/info','/space/members')

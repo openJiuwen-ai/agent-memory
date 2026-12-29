@@ -17,6 +17,7 @@ from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Segment
 from jiuwen_memory.common.type_def.audit import AuditEvent
 from jiuwen_memory.common.type_def.memory_codec import loads
 from jiuwen_memory.config.overlay_store import SQLiteOverlayStore
+from jiuwen_memory.control.engine_impl.dreaming_registry import DreamingEntry, DreamingRegistry
 from jiuwen_memory.storage.collective_members import Dimension, KVBackedMemberStore, Member
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from jiuwen_memory.storage.markdown_impl import experience_blocks
@@ -395,6 +396,69 @@ def test_merge_preserves_local_membership_and_historical_departures(workspace):
             "current": ("member", "active"),
             "former": ("manager", "departed"),
         }
+
+
+def _dreaming_task():
+    return DreamingEntry(
+        scope=Scope(org="local", user="developer"),
+        mode="forget",
+        interval=3600,
+        candidate=None,
+        job_id="scheduled",
+        channel="background",
+    )
+
+
+def test_conflicting_dreaming_intervals_preserve_both_libraries(workspace):
+    home, root = workspace
+    task = _dreaming_task()
+    libraries = (
+        (root / DREAMING, task),
+        (home.root / "documents" / DREAMING, replace(task, interval=7200)),
+    )
+    for path, entry in libraries:
+        with closing(SQLiteKVStore(str(path))) as kv:
+            DreamingRegistry(kv).save(entry)
+    with pytest.raises(ServiceUnavailable, match="Conflicting Swarm Dreaming"):
+        with migration.storage_session(home, "first"):
+            pytest.fail("conflicting tasks must prevent publication")
+    for path, entry in libraries:
+        with closing(SQLiteKVStore(str(path))) as kv:
+            assert DreamingRegistry(kv).load_all() == [entry]
+    assert not (home.root / "swarm-migration.json").exists()
+
+
+def test_dreaming_verified_before_retiring_source(workspace):
+    home, root = workspace
+    dest = home.root / "documents" / DREAMING
+    task = _dreaming_task()
+    for path in (root / DREAMING, dest):
+        with closing(SQLiteKVStore(str(path))) as kv:
+            DreamingRegistry(kv).save(task)
+    with migration.storage_session(home, "first") as session:
+        dest.unlink()
+        with pytest.raises(ServiceUnavailable, match="Cannot inspect"):
+            session.commit(_service())
+        assert not (home.root / "swarm-migration.json").exists()
+        restored = replace(task, job_id="new-timer", generation=task.generation + 1)
+        with closing(SQLiteKVStore(str(dest))) as kv:
+            kv.health()
+        with pytest.raises(ServiceUnavailable, match="Dreaming task"):
+            session.commit(_service())
+        with closing(SQLiteKVStore(str(dest))) as kv:
+            DreamingRegistry(kv).save(replace(restored, interval=7200))
+        with pytest.raises(ServiceUnavailable, match="Dreaming task"):
+            session.commit(_service())
+    assert not (home.root / "swarm-migration.json").exists()
+    with closing(SQLiteKVStore(str(root / DREAMING))) as kv:
+        assert DreamingRegistry(kv).load_all() == [task]
+    with closing(SQLiteKVStore(str(dest))) as kv:
+        DreamingRegistry(kv).save(restored)
+    with migration.storage_session(home, "retry") as session:
+        session.commit(_service())
+    assert not root.exists()
+    with closing(SQLiteKVStore(str(dest))) as kv:
+        assert DreamingRegistry(kv).load_all() == [restored]
 
 
 def test_keep_snapshot_with_unique_dreaming_data(workspace):

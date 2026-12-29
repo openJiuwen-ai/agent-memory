@@ -17,7 +17,7 @@ from jiuwen_memory.common.errors import BackendError
 from jiuwen_memory.common.ingest_cancellation import ingest_cancel_signal
 from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.ingest_job import IngestJob, begin_ingest_write
-from jiuwen_memory.control.job_impl import ingest_job, ingest_store
+from jiuwen_memory.control.job_impl import ingest_job, ingest_leases, ingest_store
 from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
 from jiuwen_memory.control.job_impl.ingest_leases import IngestLeases, JobLease
 from jiuwen_memory.storage.kv import LeaseRenewal
@@ -253,18 +253,39 @@ def test_publish_timeout_races_enqueue(monkeypatch):
 
 @pytest.mark.parametrize("busy", [1, 2])
 def test_saturated_renewals_keep_healthy_job(monkeypatch, busy):
-    monkeypatch.setattr(ingest_store, "LEASE_SECONDS", 1.2)
+    # Keep registration and the first batch independent of host scheduling delays.
+    # Only the controller and KV clocks advance. Thread waits retain real timeouts.
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(ingest_job, "time", clock)
+    monkeypatch.setattr(ingest_leases, "time", clock)
+    monkeypatch.setattr("jiuwen_memory.storage.kv.time", clock)
+    monkeypatch.setattr("jiuwen_memory.storage.kv_impl.in_memory_kv_store.time", clock)
     kv = InMemoryKVStore()
-    owner = _LeaseController(kv=kv, max_pending_jobs=10)
     calls = []
-    release, expired = Event(), Event()
+    started, release, expired = Event(), Event(), Event()
+
+    class TimedController(_LeaseController):
+        def advance_to(self, instant):
+            nonlocal now
+            with self._admission:
+                now = instant
+                self._admission.notify_all()
+                assert self._admission.wait_for(
+                    lambda: self._leases.next_round > now and self._leases.inflight_until is None,
+                    timeout=2,
+                ), "renewal round did not complete"
+
+    owner = TimedController(kv=kv, max_pending_jobs=10)
 
     def mixed(keys, **options):
         calls.append(keys)
-        healthy = InMemoryKVStore.renew_leases(kv, keys[busy:], **options)
-        return [LeaseRenewal.RETRY] * busy + healthy
+        healthy = [key for key in keys if key not in blocked]
+        renewed = iter(InMemoryKVStore.renew_leases(kv, healthy, **options))
+        return [LeaseRenewal.RETRY if key in blocked else next(renewed) for key in keys]
 
     def running():
+        started.set()
         assert ingest_cancel_signal.get().wait(4)
         expired.set()
         assert release.wait(4)
@@ -279,10 +300,18 @@ def test_saturated_renewals_keep_healthy_job(monkeypatch, busy):
         try:
             jobs = [_submit(owner, "0", running).job]
             jobs.extend(_submit(owner, str(i)).job for i in range(1, 11))
+            assert started.wait(2)
+            keys = [(SCOPE, f"/ingest/leases/{j.id}") for j in jobs]
+            blocked = keys[:busy]
+            ttl = owner.store.lease_seconds
+            owner.advance_to(ttl / 3)
+            owner.advance_to(ttl / 3 + 1)  # Retry within one second of the first batch.
+            assert calls == [keys, keys]
+            owner.advance_to(2 * ttl / 3)
+            assert not expired.is_set()
+            owner.advance_to(ttl)
             assert expired.wait(3)
-            assert len(calls) >= 2
-            assert calls[0] == [(SCOPE, f"/ingest/leases/{j.id}") for j in jobs]
-            assert kv.remaining_ttl(SCOPE, f"/ingest/leases/{jobs[-1].id}") > 0.5
+            assert kv.remaining_ttl(*keys[-1]) > ttl / 2
             assert _submit(observer, "10").job.id == jobs[-1].id
             observer.cancel(jobs[-1].id, scope=SCOPE)
             assert observer.status(jobs[-1].id, scope=SCOPE).status == "cancelled"
