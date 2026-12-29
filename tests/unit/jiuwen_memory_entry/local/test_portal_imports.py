@@ -3098,7 +3098,10 @@ def test_ordinary_import_clears_unknown_count_on_receipt_recovery(uncertain_impo
     assert case.options()["unconfirmed_count"] == 1
     case.items["new"] = "new"
     plan = case.preview()
-    assert (plan["added"], plan["unconfirmed"]) == (1, 1)
+    assert (plan["added"], plan["unconfirmed"], plan["replayed_unconfirmed"]) == (
+        2, 0, 1,
+    )
+    assert "reimport_unconfirmed" not in plan
     case.receipts[case.writes[0][1]] = SimpleNamespace(
         outputs=[{"unit_id": "saved", "created": True}],
     )
@@ -3108,15 +3111,63 @@ def test_ordinary_import_clears_unknown_count_on_receipt_recovery(uncertain_impo
     assert job["unconfirmed_count"] == 0
 
 
-def test_reimport_unconfirmed_survives_later_job_and_only_replays_confirmed_scope(
+def test_ordinary_import_replays_unconfirmed_with_new_items_in_one_plan(uncertain_import):
+    case = uncertain_import
+    case.outcomes.update(original=RuntimeError(), second=RuntimeError())
+    case.execute(case.preview())
+    case.outcomes.clear()
+    case.items["new"] = "new"
+
+    plan = case.preview()
+
+    assert plan["replayed_unconfirmed"] == 2
+    assert "reimport_unconfirmed" not in plan
+    assert (plan["added"], plan["unconfirmed"]) == (3, 0)
+    job = case.execute(plan)
+    assert (job["state"], job["added"], job["unconfirmed_count"]) == ("complete", 3, 0)
+    assert [text for text, _ in case.writes] == [
+        "original", "second", "original", "second", "new",
+    ]
+
+
+def test_ordinary_import_does_not_warn_when_no_unconfirmed_entry_is_planned(
+    uncertain_import,
+):
+    case = uncertain_import
+    case.outcomes["original"] = RuntimeError("unknown")
+    case.execute(case.preview())
+    del case.items["one"]
+    case.items["new"] = "new"
+
+    plan = case.preview()
+
+    assert (plan["added"], plan["replayed_unconfirmed"]) == (1, 0)
+    assert plan["unconfirmed_unavailable"] == 1
+    assert "reimport_unconfirmed" not in plan
+
+
+def test_unconfirmed_retry_reuses_mixed_ordinary_preview_scope(uncertain_import):
+    case = uncertain_import
+    case.outcomes.update(original=RuntimeError(), second=RuntimeError())
+    case.execute(case.preview())
+
+    ordinary = case.preview()
+    scoped = case.preview(
+        reimport_unconfirmed=True, plan_id=ordinary["plan_id"],
+    )
+
+    assert ordinary["replayed_unconfirmed"] == 2
+    assert "reimport_unconfirmed" not in ordinary
+    assert (scoped["reimport_unconfirmed"], scoped["replayed_unconfirmed"]) == (True, 2)
+
+
+def test_explicit_unconfirmed_retry_stays_scoped_while_ordinary_import_is_mixed(
     scenario, uncertain_import,
 ):
     case = uncertain_import
     case.outcomes["original"] = RuntimeError("unknown")
     assert case.execute(case.preview())["unconfirmed"] == 1
     original_op = case.writes[0][1]
-    case.items["later"] = "later"
-    assert case.execute(case.preview())["added"] == 1
     case.items.update(one="edited", fresh="fresh")
     with closing(SyncLedger(case.path)) as cli:
         cli.put_source(SourceRow(
@@ -3126,14 +3177,20 @@ def test_reimport_unconfirmed_survives_later_job_and_only_replays_confirmed_scop
     assert case.options()["unconfirmed_count"] == 1
     before = case.path.read_bytes()
     plan = case.preview(reimport_unconfirmed=True)
+    assert (plan["reimport_unconfirmed"], plan["replayed_unconfirmed"]) == (True, 1)
     assert plan["unconfirmed_kinds"] == ["session_turn"]
     assert (plan["added"], plan["updated"], plan["unconfirmed_changed"]) == (1, 0, 1)
     assert "retry_requires_confirmation" not in plan
-    assert case.preview()["unconfirmed"] == 1
+    ordinary = case.preview()
+    assert (
+        ordinary["added"], ordinary["updated"], ordinary["unconfirmed"],
+        ordinary["replayed_unconfirmed"],
+    ) == (2, 0, 0, 1)
+    assert "reimport_unconfirmed" not in ordinary
     assert case.path.read_bytes() == before
     result = case.execute(plan)
     assert (result["state"], result["added"], result["created_memories"]) == ("complete", 1, 1)
-    assert [text for text, _ in case.writes] == ["original", "second", "later", "edited"]
+    assert [text for text, _ in case.writes] == ["original", "second", "edited"]
     assert case.writes[-1][1] != original_op
     assert case.options()["unconfirmed_count"] == 0
     with closing(SyncLedger(case.path)) as cli:
@@ -3215,10 +3272,11 @@ def test_reimport_unconfirmed_missing_source_and_renewed_grant(uncertain_import)
     with pytest.raises(ConflictError):
         case.preview(reimport_unconfirmed=True)
     ordinary = case.preview()
-    plan = case.preview(reimport_unconfirmed=True, plan_id=ordinary["plan_id"])
-    assert plan["added"] == plan["unconfirmed_unavailable"] == 1
+    assert ordinary["replayed_unconfirmed"] == 1
+    assert "reimport_unconfirmed" not in ordinary
+    assert ordinary["added"] == ordinary["unconfirmed_unavailable"] == 1
     case.outcomes.clear()
-    assert case.execute(plan)["added"] == 1
+    assert case.execute(ordinary)["added"] == 1
     assert case.options()["unconfirmed_count"] == 1
     missing = case.preview(reimport_unconfirmed=True)
     assert missing["unconfirmed_unavailable"] == 1 and missing["plan_id"] is None
