@@ -36,7 +36,7 @@ from jiuwen_memory_entry.local.hosts import (
     windows_desktop,
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
 
 PROFILES = ("desktop", "web")
 PACKAGE = "@jiuwen/dsh-memory"
@@ -782,7 +782,15 @@ def _memory_plugin(item: object) -> bool:
     )
 
 
-_memory_mcp_plugin = _memory_plugin
+def _checked_memory_plugin(item: object, install: HostInstall) -> bool:
+    """Catch renamed launches without imposing uniqueness on a replacement plan."""
+    if _memory_plugin(item):
+        return True
+    if install.install_id and isinstance(item, dict):
+        plugin_id = _plugin_id(install.install_id)
+        if item.get("id") == plugin_id or install.references_installation(item.get("config")):
+            raise HostConfigConflict(f"the DSH entry {plugin_id} already exists or was edited")
+    return False
 
 
 def _without_plugin(
@@ -792,7 +800,7 @@ def _without_plugin(
     plugin_id = f"jiuwen-memory-{install.install_id[:8]}"
 
     def matches(item):
-        if merging and replace_mcp and _memory_mcp_plugin(item):
+        if merging and replace_mcp and _checked_memory_plugin(item, install):
             return True
         if not isinstance(item, dict) or item.get("id") != plugin_id:
             return False
@@ -838,7 +846,6 @@ def _owned_plugin(item: object, install: HostInstall) -> bool:
 
 def _find_plugin(patches: list, install: HostInstall) -> tuple[dict | None, dict | None]:
     """Find a unique flat or plain insert entry. Never accept a targeted insertion."""
-    plugin_id = _plugin_id(install.install_id)
     found = []
     for patch in patches:
         if not isinstance(patch, dict):
@@ -846,11 +853,7 @@ def _find_plugin(patches: list, install: HostInstall) -> tuple[dict | None, dict
         inserted = patch.get("insert")
         items = [patch, *inserted] if isinstance(inserted, list) else [patch]
         for item in items:
-            if not _memory_plugin(item):
-                if isinstance(item, dict) and item.get("id") == plugin_id:
-                    raise HostConfigConflict(
-                        f"the DSH entry {plugin_id} already exists or was edited"
-                    )
+            if not _checked_memory_plugin(item, install):
                 continue
             if item is not patch and set(patch) != {"insert"}:
                 raise HostConfigConflict("the DSH entry belongs to a targeted patch")
@@ -886,11 +889,13 @@ class DshMcpWriter:
             return
         for _profile, path in files:
             try:
-                data = yaml.safe_load(path.read_bytes()) or []
+                data = yaml.safe_load(path.read_bytes())
             except FileNotFoundError:
                 continue
             except yaml.YAMLError as exc:
                 raise ValueError(f"{path}: invalid YAML: {exc}") from exc
+            if data is None:
+                continue
             if not isinstance(data, list):
                 raise ValueError(f"{path}: DSH patch must be a list of plugin entries")
             items = []
@@ -902,7 +907,7 @@ class DshMcpWriter:
                 if isinstance(inserted, list):
                     items.extend(item for item in inserted if isinstance(item, dict))
             for item in items:
-                if _memory_mcp_plugin(item):
+                if _checked_memory_plugin(item, install):
                     yield path, item
 
     @staticmethod
@@ -1076,6 +1081,7 @@ class DshMcpWriter:
         return True
 
     @staticmethod
+    @_retry_busy_file
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         if not entries:
             return []
@@ -1087,7 +1093,9 @@ class DshMcpWriter:
         try:
             with _dsh_lock(entries[0].path.parents[2] / "jiuwen-memory-mcp"):
                 return DshMcpWriter._rollback_entries(install, entries)
-        except (ConflictError, OSError):
+        except (ConflictError, OSError) as exc:
+            if _retryable_contention(exc):
+                raise
             return [replace(entry, cleanup_status="incomplete") for entry in entries]
 
     @staticmethod
@@ -1110,7 +1118,9 @@ class DshMcpWriter:
                     kept.append(modified)
                     continue
                 patch, item = _find_plugin(data, install)
-                if item is None or patch is item or item.get("id") != plugin_id:
+                if item is None:
+                    continue
+                if patch is item or item.get("id") != plugin_id:
                     kept.append(modified)
                     continue
                 saved = entry.value if isinstance(entry.value, dict) else {}
@@ -1130,7 +1140,9 @@ class DshMcpWriter:
                     _write_patches(path, data)
             except FileNotFoundError:
                 DshMcpWriter._remove_created_profile(entry)
-            except OSError:
+            except OSError as exc:
+                if _retryable_contention(exc):
+                    raise
                 kept.append(replace(entry, cleanup_status="incomplete"))
             except (yaml.YAMLError, HostConfigConflict):
                 kept.append(modified)

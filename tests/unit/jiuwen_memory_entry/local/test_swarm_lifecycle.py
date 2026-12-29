@@ -883,6 +883,267 @@ def test_shutdown_rechecks_codex_ownership_after_sharing_violation(home, monkeyp
         assert config.read_text(encoding="utf-8").strip() == 'model = "keep"'
 
 
+def _swarm_client(home, monkeypatch, host, variant, *, hooks=False):
+    profile = variant if host in {"hermes", "dsh"} else ""
+    edition = variant if host == "workbuddy" else ""
+    directory = "codebuddy" if edition == "enterprise" else host
+    root = home.root.parent / directory
+    root.mkdir(exist_ok=True)
+    monkeypatch.setenv(f"JIUWEN_{directory.upper()}_HOME", str(root))
+    if profile:
+        (root / "profiles" / profile).mkdir(parents=True)
+    ref = install.InstanceRef(
+        host, str(root), profile=profile, edition=edition, scope="user" if edition else "",
+    )
+    record = install.step_install_id(
+        home, host, capture=None, project="default", org="local", instance=ref,
+        worker_scoped=True, hooks=hooks, profile=profile, edition=edition, scope=ref.scope,
+    )
+    token = install.step_token(home, record)
+    return _update_record(home, record, state=install.STATE_CONNECTED), token
+
+
+def test_restore_checks_retired_hooks_before_rotating_token(home, monkeypatch):
+    record, token = _swarm_client(home, monkeypatch, "codex", "")
+    client = _prepare_restore(home, record, monkeypatch)
+    old = replace(_host_install(home, record), install_id="codex-0000000000000000")
+    install.HOSTS["codex"].mcp_writer().merge(old)
+    hooks = Path(record.instance.config_root) / "hooks.json"
+    hooks.write_text('{"hooks": null}', encoding="utf-8")
+
+    assert not _restore_clients(home, threading.Event())
+    client.assert_not_called()
+    secret = home.installs_dir / record.install_id / "token"
+    assert secret.read_text(encoding="utf-8").strip() == token
+    hooks.unlink()
+    assert record.install_id in _restore_clients(home, threading.Event())
+
+
+@pytest.mark.parametrize(("host", "variant"), [
+    ("codex", ""), ("hermes", "default"), ("hermes", "work"), ("dsh", "web"), ("dsh", "desktop"),
+    ("workbuddy", "community"), ("workbuddy", "enterprise"),
+])
+@pytest.mark.parametrize("change", ["unchanged", "edited", "removed", "renamed"])
+def test_swarm_rechecks_mcp_after_sharing_violation(home, monkeypatch, host, variant, change):
+    record, _ = _swarm_client(home, monkeypatch, host, variant)
+    entries = install.HOSTS[host].mcp_writer().merge(_host_install(home, record))
+    _update_record(home, record, entries=[_entry_record(e) for e in entries])
+    path = entries[0].path
+    field = b"jiuwen-memory" if change == "renamed" else b"jiuwen_memory_adapter.continuity.mcp"
+    edited = path.read_bytes().replace(field, b"custom_mcp")
+    assert b"custom_mcp" in edited
+    unrelated = {"codex": b"other = true", "dsh": b"- name: other\n"}.get(host, b'{"other": true}')
+    method = "read_text" if host == "hermes" else "read_bytes"
+    read = getattr(Path, method)
+    waits = []
+
+    def busy_once(file, *args, **kwargs):
+        if file == path and not waits:
+            error = PermissionError("sharing violation")
+            error.winerror = 32
+            raise error
+        return read(file, *args, **kwargs)
+
+    def release(interval):
+        waits.append(interval)
+        if change in {"edited", "renamed"}:
+            path.write_bytes(edited)
+        elif change == "removed":
+            path.write_bytes(unrelated)
+
+    monkeypatch.setattr(Path, method, busy_once)
+    monkeypatch.setattr(locks, "time", SimpleNamespace(monotonic=time.monotonic, sleep=release))
+    with _cleanup_window(time.monotonic() + 2):
+        pending = _suspend_clients(home)
+    assert len(waits) == 1
+    current = _load_install(home, record.install_id)
+    if change in {"edited", "renamed"}:
+        assert pending == [record.install_id] and current.swarm_pending == "cleanup"
+        assert path.read_bytes() == edited
+        path.write_bytes(unrelated)
+        assert not _suspend_clients(home, retry_only=True)
+        current = _load_install(home, record.install_id)
+    else:
+        assert not pending
+    assert current.swarm_pending == "paused" and not current.entries
+    if change != "unchanged":
+        assert path.read_bytes() == unrelated
+
+
+def _prepare_restore(home, record, monkeypatch):
+    install.step_connector(home, record)
+    _set_restore(home, record.install_id, True)
+    assert not _suspend_clients(home)
+    host = record.host
+    found = scan.ProbeResult(host, asdict(record.instance), (), (), (), "found")
+    spec = install.HOSTS[host]
+    monkeypatch.setitem(install.HOSTS, host, replace(spec, probe=lambda view: [found]))
+    monkeypatch.setattr(_swarm_connections, "live_discovery", lambda _: object())
+    client = Mock()
+    client.return_value.post.return_value = (200, {})
+    monkeypatch.setattr(_swarm_connections, "ServiceClient", client)
+    monkeypatch.setattr(install, "check_bridge", lambda *_: None)
+    return client
+
+
+def test_manual_disconnect_continues_past_busy_skill_manifest(home, monkeypatch):
+    record = _codex_before_stop(home)
+    root = home.root.parent / "codex"
+    marker = root / "skills/jiuwen-memory/.jiuwen-memory.json"
+    original = marker.read_bytes()
+    read_text = Path.read_text
+
+    def busy_manifest(path, *args, **kwargs):
+        if path == marker:
+            error = PermissionError("manifest in use")
+            error.winerror = 32
+            raise error
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", busy_manifest)
+        kept = install.disconnect(home, record.install_id)
+    assert kept and all(entry.layer == "skill" for entry in kept)
+    assert "jiuwen-memory" not in (root / "config.toml").read_text(encoding="utf-8")
+    assert not (root / "hooks.json").exists()
+    assert marker.read_bytes() == original
+    assert _load_install(home, record.install_id).state == install.STATE_DISCONNECTED
+    assert not install.disconnect(home, record.install_id)
+
+
+@pytest.mark.parametrize("scenario", ["released", "busy", "denied", "invalid"])
+def test_restore_retries_busy_shared_skill_manifest(home, monkeypatch, scenario):
+    record, token = _swarm_client(home, monkeypatch, "dsh", "desktop")
+    peer, _ = _swarm_client(home, monkeypatch, "dsh", "web")
+    host_install = _host_install(home, peer)
+    entries = [
+        *install.HOSTS["dsh"].mcp_writer().merge(host_install),
+        *skill_module.MemorySkillWriter.merge(host_install),
+    ]
+    _update_record(home, peer, worker_scoped=False, entries=[_entry_record(e) for e in entries])
+    client = _prepare_restore(home, record, monkeypatch)
+    root = Path(record.instance.config_root)
+    marker = root / "skills/jiuwen-memory/.jiuwen-memory.json"
+    original = marker.read_bytes()
+    skill = marker.with_name("SKILL.md")
+    content = skill.read_bytes()
+    peer_config = root / "profiles/web/cordis.patch.yml"
+    peer_content = peer_config.read_bytes()
+    desktop_config = root / "profiles/desktop/cordis.patch.yml"
+    if scenario == "invalid":
+        marker.write_bytes(b"invalid json")
+    read_text = Path.read_text
+    attempts = []
+
+    def read_manifest(path, *args, **kwargs):
+        if path == marker:
+            attempts.append(path)
+            if scenario != "invalid" and (scenario != "released" or len(attempts) == 1):
+                error = PermissionError("manifest in use")
+                error.winerror = 5 if scenario == "denied" else 32
+                raise error
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_manifest)
+    stopping = Mock(spec=threading.Event)
+    stopping.is_set.return_value = False
+    stopping.wait.return_value = False
+    restored = _restore_clients(home, stopping)
+    if scenario == "released":
+        assert record.install_id in restored
+        assert stopping.wait.call_count == 1
+        client.assert_called_once()
+        assert set(json.loads(marker.read_bytes())["install_ids"]) == {
+            peer.install_id, record.install_id,
+        }
+        assert _load_install(home, record.install_id).state == install.STATE_CONNECTED
+    else:
+        assert not restored
+        client.assert_not_called()
+        assert len(attempts) == (3 if scenario == "busy" else 1)
+        assert stopping.wait.call_count == (2 if scenario == "busy" else 0)
+        assert _load_install(home, record.install_id).swarm_pending == "restore_failed"
+        assert not desktop_config.exists()
+        secret = home.installs_dir / record.install_id / "token"
+        assert secret.read_text(encoding="utf-8").strip() == token
+        assert marker.read_bytes() == (b"invalid json" if scenario == "invalid" else original)
+    assert skill.read_bytes() == content
+    assert peer_config.read_bytes() == peer_content
+    assert _load_install(home, peer.install_id).state == install.STATE_CONNECTED
+
+
+@pytest.mark.parametrize(("host", "variant", "filename", "content"), [
+    ("codex", "", "config.toml", "[[["),
+    ("codex", "", "config.toml", '[mcp_servers.jiuwen-memory]\ncommand = "custom"'),
+    ("codex", "", "hooks.json", '{"hooks": null}'),
+    ("hermes", "default", "config.yaml", "mcp_servers: null"),
+    ("hermes", "default", "config.yaml", "mcp_servers: {}\nmcpServers: {jiuwen-memory: {}}"),
+    ("dsh", "web", "profiles/web/cordis.patch.yml", "{}"),
+    ("workbuddy", "community", "mcp.json", '{"mcpServers":null}'),
+    ("workbuddy", "enterprise", "mcp.json", '{"mcpServers":{},"mcpServers":{}}'),
+    ("codex", "", "config.toml", None),
+    ("hermes", "work", "profiles/work/config.yaml", None),
+    ("dsh", "desktop", "profiles/desktop/cordis.patch.yml", None),
+    ("workbuddy", "community", "mcp.json", None),
+])
+def test_restore_checks_config_before_rotating_revoked_token(
+    home, monkeypatch, host, variant, filename, content,
+):
+    record, token = _swarm_client(home, monkeypatch, host, variant, hooks=filename == "hooks.json")
+    path = Path(record.instance.config_root) / filename
+    if content is None:
+        # A client can flush a renamed copy from its cache after shutdown.
+        entries = install.HOSTS[host].mcp_writer().merge(_host_install(home, record))
+        _update_record(home, record, entries=[_entry_record(e) for e in entries])
+        content = path.read_text(encoding="utf-8").replace("jiuwen-memory", "custom")
+        assert "custom" in content
+    client = _prepare_restore(home, record, monkeypatch)
+    path.write_text(content, encoding="utf-8")
+    assert not _restore_clients(home, threading.Event())
+    client.assert_not_called()
+    assert _load_install(home, record.install_id).swarm_pending == "restore_failed"
+    assert path.read_text(encoding="utf-8") == content
+    secret = home.installs_dir / record.install_id / "token"
+    assert secret.read_text(encoding="utf-8").strip() == token
+    path.unlink()
+    assert record.install_id in _restore_clients(home, threading.Event())
+    assert secret.read_text(encoding="utf-8").strip() != token
+
+
+@pytest.mark.parametrize(("scenario", "attempts", "waits"), [
+    ("released", 2, 1), ("busy", 3, 2), ("stopping", 1, 1),
+    ("denied", 1, 0), ("permission", 1, 0), ("invalid", 1, 0), ("conflict", 1, 0),
+])
+def test_restore_retries_only_busy_preflight(home, monkeypatch, scenario, attempts, waits):
+    record, token = _install(home)
+    client = _prepare_restore(home, record, monkeypatch)
+    error = PermissionError("access denied")
+    if scenario in {"released", "busy", "stopping"}:
+        error.winerror = 32
+    elif scenario == "denied":
+        error.winerror = 5
+    elif scenario == "invalid":
+        error = ValueError("invalid configuration")
+    elif scenario == "conflict":
+        error = ConflictError(message="configuration changed")
+    check = Mock(side_effect=[error] * (3 if scenario == "busy" else 1) + [None])
+    monkeypatch.setattr(_swarm_connections, "replacement_check", check)
+    stopping = Mock(spec=threading.Event)
+    stopping.is_set.return_value = False
+    stopping.wait.return_value = scenario == "stopping"
+    restored = _restore_clients(home, stopping)
+    assert check.call_count == attempts
+    assert stopping.wait.call_count == waits
+    if scenario == "released":
+        assert record.install_id in restored
+        client.assert_called_once()
+    else:
+        assert not restored
+        client.assert_not_called()
+        secret = home.installs_dir / record.install_id / "token"
+        assert secret.read_text(encoding="utf-8").strip() == token
+
+
 def _share_codex_skill(home, record):
     peer = replace(_host_install(home, record), install_id="codex-2222222222222222")
     return peer, skill_module.MemorySkillWriter.merge(peer)

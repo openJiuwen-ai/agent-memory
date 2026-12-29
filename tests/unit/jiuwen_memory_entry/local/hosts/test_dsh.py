@@ -286,6 +286,39 @@ def test_dsh_recovery_preserves_conflicting_patch(tmp_path, monkeypatch, case):
     assert path.read_bytes() == before
 
 
+def test_dsh_replaces_duplicates_only_after_exact_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
+    path = tmp_path / "profiles/desktop/cordis.patch.yml"
+    path.parent.mkdir(parents=True)
+    writer = DshMcpWriter()
+    install = HostInstall("dsh-1111111111111111", "dsh", "c", "p", profile="desktop")
+    user = {"name": "unrelated"}
+    plugins = [
+        {"id": key, "name": MCP_PLUGIN, "config": {"serverName": "jiuwen-memory"}}
+        for key in ("first", "second")
+    ]
+    original = yaml.safe_dump([{"insert": [user, *plugins]}]).encode()
+    path.write_bytes(original)
+    plan = writer.replacement_conflicts(replace(install, install_id=""))
+    assert len(plan) == 2
+    with pytest.raises(HostConfigConflict):
+        writer.merge(install)
+    assert path.read_bytes() == original
+
+    approved = replace(install, replacements=plan)
+    changed = original.replace(b"second", b"changed")
+    path.write_bytes(changed)
+    with pytest.raises(HostConfigConflict, match="configuration changed"):
+        writer.merge(approved)
+    assert path.read_bytes() == changed
+
+    path.write_bytes(original)
+    entries = writer.merge(approved)
+    assert writer.verify(approved)
+    assert not writer.rollback(approved, entries)
+    assert yaml.safe_load(path.read_bytes()) == [{"insert": [user]}]
+
+
 def test_same_installation_merge_remains_idempotent(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWEN_DSH_HOME", str(tmp_path))
     profile = tmp_path / "profiles" / "web"

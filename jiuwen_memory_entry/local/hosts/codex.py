@@ -253,6 +253,7 @@ class CodexWriter:
             servers = doc["mcp_servers"]
             if not isinstance(servers, dict):
                 raise HostConfigConflict("Codex mcp_servers is not a table")
+            install.check_server_name(servers, "jiuwen-memory")
             launch = install.mcp_server()
             current = servers.get("jiuwen-memory")
             current_value = current.unwrap() if hasattr(current, "unwrap") else current
@@ -345,13 +346,19 @@ class CodexWriter:
         ):
             try:
                 doc = _config_document(path)
+                servers = doc.get("mcp_servers", {})
+                if not isinstance(servers, dict):
+                    return ours
             except (ValueError, OSError) as exc:
                 if _retryable_contention(exc):
                     raise
                 return ours
-            servers = doc.get("mcp_servers")
-            if not isinstance(servers, dict) or "jiuwen-memory" not in servers:
-                return []
+            copies_remain = any(
+                install.references_installation(server)
+                for name, server in servers.items() if name != "jiuwen-memory"
+            )
+            if "jiuwen-memory" not in servers:
+                return ours if copies_remain else []
             value = ours[0].value or {}
             if not install.owned_mcp_server(servers["jiuwen-memory"], value.get("entry")):
                 return ours
@@ -362,7 +369,8 @@ class CodexWriter:
                 path.unlink(missing_ok=True)
             else:
                 _save_config(path, doc)
-        return []
+        # Keep recovery ownership for the user's copies after removing our exact entry.
+        return ours if copies_remain else []
 
 
 class CodexMcpWriter:
@@ -381,6 +389,7 @@ class CodexMcpWriter:
             return False, None
         if not isinstance(servers, dict):
             raise HostConfigConflict("Codex mcp_servers is not a table")
+        install.check_server_name(servers, "jiuwen-memory")
         if "jiuwen-memory" not in servers:
             return False, None
         value = servers["jiuwen-memory"]
@@ -457,9 +466,7 @@ class CodexHookWriter:
     def _replacement_items_in_data(
         install: HostInstall, data: dict, *, reject_mixed: bool = False
     ) -> tuple[ReplacementItem, ...]:
-        hooks = data.get("hooks")
-        if hooks is None:
-            return ()
+        hooks = data.get("hooks", {})
         if not isinstance(hooks, dict):
             raise ValueError("Codex hooks is not an object")
         items: list[ReplacementItem] = []

@@ -26,7 +26,7 @@ from jiuwen_memory_entry.local.hosts import (
     replacement_allowed,
 )
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, read_text
-from jiuwen_memory_entry.local.locks import file_lock
+from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_contention, file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,28 @@ def _confirmed_hooks(
     return replace_hooks
 
 
+def _mcp_config(install: HostInstall, path: Path, content: str | None) -> tuple[dict, str, dict]:
+    try:
+        data = yaml.safe_load(content) if content is not None else None
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: invalid YAML: {exc}") from exc
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: configuration must be an object")
+    key = "mcpServers" if "mcpServers" in data and "mcp_servers" not in data else "mcp_servers"
+    servers = data.get(key, {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"{path}: '{key}' is not an object")
+    if "mcp_servers" in data and "mcpServers" in data:
+        alternate = data["mcpServers"]
+        if not isinstance(alternate, dict) or SERVER in alternate:
+            raise HostConfigConflict(f"{path}: ambiguous Hermes MCP configuration")
+        install.check_server_name(alternate, SERVER)
+    install.check_server_name(servers, SERVER)
+    return data, key, servers
+
+
 class HermesMcpWriter:
     """Required MCP layer under ``mcp_servers`` (per profile when requested)."""
 
@@ -89,20 +111,7 @@ class HermesMcpWriter:
     @staticmethod
     def _current_entry(install: HostInstall) -> tuple[bool, object]:
         path = _config_path(install)
-        try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except FileNotFoundError:
-            return False, None
-        except yaml.YAMLError as exc:
-            raise ValueError(f"{path}: invalid YAML: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError(f"{path}: configuration must be an object")
-        key = "mcpServers" if "mcpServers" in data and "mcp_servers" not in data else "mcp_servers"
-        servers = data.get(key)
-        if servers is None:
-            return False, None
-        if not isinstance(servers, dict):
-            raise ValueError(f"{path}: '{key}' is not an object")
+        _, _, servers = _mcp_config(install, path, read_text(path))
         if SERVER not in servers:
             return False, None
         return True, servers[SERVER]
@@ -130,23 +139,9 @@ class HermesMcpWriter:
             conflict_message="another process is modifying the Hermes config",
         ):
             before = read_text(path)
-            created = not path.exists()
-            try:
-                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            except FileNotFoundError:
-                data = {}
-            except yaml.YAMLError as exc:
-                raise ValueError(f"{path}: invalid YAML: {exc}") from exc
-            if not isinstance(data, dict):
-                raise ValueError(f"{path}: configuration must be an object")
-            key = (
-                "mcpServers"
-                if "mcpServers" in data and "mcp_servers" not in data
-                else "mcp_servers"
-            )
-            servers = data.setdefault(key, {})
-            if not isinstance(servers, dict):
-                raise ValueError(f"{path}: '{key}' is not an object")
+            created = before is None
+            data, key, servers = _mcp_config(install, path, before)
+            data[key] = servers
             launch = install.mcp_server()
             current_replacements = (
                 (ReplacementItem("mcp", str(path), SERVER, servers[SERVER]),)
@@ -198,6 +193,7 @@ class HermesMcpWriter:
         return isinstance(servers, dict) and install.matches_mcp_server(servers.get(SERVER))
 
     @staticmethod
+    @_retry_busy_file
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         if not entries:
             return []
@@ -210,18 +206,17 @@ class HermesMcpWriter:
             conflict_message="another process is modifying the Hermes config",
         ):
             try:
-                data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            except (OSError, yaml.YAMLError):
+                data, _, servers = _mcp_config(install, path, path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return []
+            except (OSError, ValueError) as exc:
+                if _retryable_contention(exc):
+                    raise
                 return list(entries)
-            key = (
-                "mcpServers"
-                if isinstance(data, dict) and "mcpServers" in data and "mcp_servers" not in data
-                else "mcp_servers"
-            )
-            servers = data.get(key) if isinstance(data, dict) else None
-            entry = servers.get(SERVER) if isinstance(servers, dict) else None
+            if SERVER not in servers:
+                return []
             if not install.owned_mcp_server(
-                entry, (entries[0].value or {}).get("entry")
+                servers.get(SERVER), (entries[0].value or {}).get("entry")
             ):
                 return list(entries)
             servers.pop(SERVER, None)
