@@ -284,8 +284,11 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
     只按固定 key `prompts.abstract.default` 查：`AbstractorProducer` 的 `llm` 实现装配期
     注入 `PromptRegistry`，非空即整段替换内置三路文本，空白回退。
     个人对话按固定键 `prompts.forget` 下的 `actions`、`advice`、`targets`、`retry` 取值，
-    缺失或空白回退 `prompts.yaml` 对应项。识别动作复用抽取或分类请求，仅在有明确遗忘
-    请求且有完整候选时调用模型选择目标。来源、角色、原文和候选引用校验由代码执行。
+    缺失或空白回退 `prompts.yaml` 对应项。普通 LLM 抽取仅在当前子批含 `assistant` 来源时
+    独立成段追加一次 `advice`，不依赖 `DialogueActions`。角色归因段明确 `tool` 消息仅供
+    参考，不重复定义助手筛选策略。保真核对只面向筛选后符合条件的内容。
+    识别动作复用抽取或分类请求，仅在有明确遗忘请求且有完整候选时调用模型选择目标。
+    来源、角色、原文和候选引用校验由代码执行。
 
 14. **过滤索引投影与真源语义对齐**
     Vector/Fulltext IndexBuilder 原样复制业务 metadata，再由真源系统字段覆盖保留 key；

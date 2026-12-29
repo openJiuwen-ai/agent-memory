@@ -3,7 +3,6 @@
 使用 MockLLM 隔离外部 LLM API 依赖。
 """
 
-import hashlib
 import io
 import json
 import logging
@@ -17,13 +16,16 @@ from jiuwen_memory.common.type_def import (
     LifecycleState,
     MemoryTier,
 )
+from jiuwen_memory.config.config_source_impl.dict_config_source import DictConfigSource
 from jiuwen_memory.construction.base import ExtractContext
 from jiuwen_memory.construction.extractor_impl.llm_extractor import (
+    _EXTRACT_SYSTEM_PROMPT,
     ExtractorImpl,
     InvalidExtractionCandidateError,
     InvalidExtractionJSONError,
 )
 from jiuwen_memory.construction.message_role import DialogueActions
+from jiuwen_memory.construction.prompt_registry import PromptRegistry
 from tests.support.whitebox import private
 from tests.unit.construction.fixtures import (
     MockLLM,
@@ -33,9 +35,6 @@ from tests.unit.construction.fixtures import (
 # ---------------------------------------------------------------------------
 # Helper: 创建 ExtractorImpl with MockLLM
 # ---------------------------------------------------------------------------
-
-
-_EXTRACT_PROMPT_15419DC_SHA256 = "c91e9505a7de80eb373554bdf1be1349e12cf125d653d057707b371ab92b9069"
 
 
 def _make_extractor(
@@ -687,16 +686,22 @@ def test_extractor_operator_type_and_health():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.unit
 def test_extract_prompt_includes_merge_rule():
     """T-E-13a: prompt 约束粒度双向——一 matter 不拆成碎片、二 matter 不在合并中消失。"""
-    from jiuwen_memory.construction.extractor_impl.llm_extractor import _EXTRACT_SYSTEM_PROMPT
-
     # 粒度双向约束：既不拆一件事成并列碎片，也不让第二件事消失进第一件
     assert "one matter per item" in _EXTRACT_SYSTEM_PROMPT
     assert "Do not split one matter into parallel fragments" in _EXTRACT_SYSTEM_PROMPT
     assert "do not let a second matter vanish into" in _EXTRACT_SYSTEM_PROMPT
     # 跨 source 不合并的约束
     assert "combine across source lines" in _EXTRACT_SYSTEM_PROMPT
+    assert "Scope and precedence" in _EXTRACT_SYSTEM_PROMPT
+    assert "eligible matter" in _EXTRACT_SYSTEM_PROMPT
+    assert "every matter the line raises becomes an item" not in _EXTRACT_SYSTEM_PROMPT
+    assert "skip generic" not in _EXTRACT_SYSTEM_PROMPT.casefold()
+    assert "the speaker's own first-person draft" in _EXTRACT_SYSTEM_PROMPT
+    assert "the user" not in _EXTRACT_SYSTEM_PROMPT.casefold()
+    assert "Keep each feeling, preference or reflection in the same item" in _EXTRACT_SYSTEM_PROMPT
 
 
 def test_extract_merged_topic_produces_one_unit():
@@ -1214,8 +1219,7 @@ def test_extract_category_prompt_off_matches_baseline_and_ignores_category():
     result = ExtractorImpl(llm=llm, max_attempts=1, retry_backoff_ms=0).extract(
         [create_test_unit("u1", "我叫张三")]
     )
-    digest = hashlib.sha256(calls[0][0].content.encode("utf-8")).hexdigest()
-    assert digest == _EXTRACT_PROMPT_15419DC_SHA256, "同 15419dc"
+    assert calls[0][0].content == _EXTRACT_SYSTEM_PROMPT
     derived = [u for u in result if u.system_metadata.get("origin") == "inferred"]
     assert derived and all(u.system_metadata["importance"] == "0.50" for u in derived)
 
@@ -1302,6 +1306,141 @@ def test_extraction_trace_level_exposes_counts_and_gates_content(level):
         assert "extraction_items" not in nodes and "extract_input" not in nodes
     if level == "simple":
         assert set(nodes) == {"extract_result"}, "simple 不包含抽取正文或内部阶段"
+
+
+@pytest.mark.unit
+def test_mixed_batch_advice_prompt_assembly_and_user_fact_passthrough():
+    """Verify prompt assembly and pipeline passthrough for mixed user/assistant batches."""
+    user = create_test_unit("u", "I prefer quiet places.")
+    reply = create_test_unit("a", "Here are some general tips.")
+    user.system_metadata["message_role"] = "user"
+    reply.system_metadata["message_role"] = "assistant"
+    reply.system_metadata["extraction_fidelity_mode"] = "true"
+    dialogue = DialogueActions({user.id: user, reply.id: reply})
+    llm = _RecordingLLM([json.dumps([
+        {"source_id": 1, "content": "The user prefers quiet places.", "confidence": 0.95},
+    ])])
+    extracted = ExtractorImpl(llm).extract([user, reply], context=ExtractContext(dialogue=dialogue))
+    (system, message), = llm.captured_messages
+    assert [u.content for u in extracted] == ["The user prefers quiet places."]
+    assert extracted[0].source_ref == user.id
+    assert "Recent conversation context are reference-only" in system.content
+    assert "current-batch [ROLE: assistant] sources" in system.content
+    assert "choice contributed by eligible content in each current source line" in system.content
+    assert "Scope and precedence" in system.content
+    assert "skip generic" not in system.content.casefold()
+    assert message.content.count("Skip generic tips") == 1
+    assert "one object per tip" not in message.content
+    assert "named recommendations" in message.content
+    assert "same source_id" in message.content
+    assert "Return [] only if the entire batch" in message.content
+
+
+@pytest.mark.unit
+def test_advice_is_separate_from_reference_context_and_scoped_to_assistant_batch():
+    reply = create_test_unit("a", "Try a quiet park.")
+    reply.system_metadata["message_role"] = "assistant"
+    user = create_test_unit("u", "I prefer the library.")
+    user.system_metadata["message_role"] = "user"
+    context = ExtractContext(
+        recent_originals=[create_test_unit("recent", "Where should I study?")],
+        related_memories=[create_test_unit("related", "The user likes quiet places.")],
+    )
+    advice = "Keep only personalized advice."
+    prompts = PromptRegistry({"forget": {"advice": advice}})
+    llm = _RecordingLLM(["[]", "[]"])
+    extractor = ExtractorImpl(llm, extract_batch_size=1, prompt_registry=prompts)
+
+    extractor.extract([reply, user], context=context)
+
+    (_, assistant_batch), (_, user_batch) = llm.captured_messages
+    assert assistant_batch.content.endswith(f"- The user likes quiet places.\n\n{advice}")
+    assert assistant_batch.content.count(advice) == 1
+    assert advice not in user_batch.content
+
+
+@pytest.mark.unit
+def test_assistant_only_advice_prompt_assembly_allows_empty_response():
+    """Verify assistant-only batches assemble advice rules and accept an empty LLM response."""
+    reply = create_test_unit("a", "Drink water and take regular breaks.")
+    reply.system_metadata["message_role"] = "assistant"
+    dialogue = DialogueActions({reply.id: reply})
+    llm = _RecordingLLM(["[]"])
+    extracted = ExtractorImpl(llm).extract([reply], context=ExtractContext(dialogue=dialogue))
+    (system, message), = llm.captured_messages
+    assert extracted == []
+    assert "Scope and precedence" in system.content
+    assert "no eligible content or control item remains" in " ".join(system.content.split())
+    assert "Skip generic tips" in message.content
+
+
+@pytest.mark.unit
+def test_assistant_advice_prompt_assembly_and_multi_item_passthrough():
+    """Verify advice prompt assembly and multi-item passthrough under one assistant source_id."""
+    reply = create_test_unit(
+        "a",
+        "Since you use a fountain pen, try Clairefontaine pads. For reading, pick Deep Work.",
+    )
+    reply.system_metadata["message_role"] = "assistant"
+    dialogue = DialogueActions({reply.id: reply})
+    llm = _RecordingLLM([json.dumps([
+        {
+            "source_id": 1,
+            "content": "Recommended Clairefontaine pads for the user's fountain pen.",
+            "confidence": 0.9,
+        },
+        {
+            "source_id": 1,
+            "content": "Recommended the book Deep Work.",
+            "confidence": 0.9,
+        },
+    ])])
+    extracted = ExtractorImpl(llm).extract([reply], context=ExtractContext(dialogue=dialogue))
+    (system, message), = llm.captured_messages
+    assert [u.content for u in extracted] == [
+        "Recommended Clairefontaine pads for the user's fountain pen.",
+        "Recommended the book Deep Work.",
+    ]
+    assert {u.source_ref for u in extracted} == {reply.id}
+    assert "Scope and precedence" in system.content
+    assert "depends on a specific user" in message.content
+    assert "named recommendations" in message.content
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_dialogue", [True, False])
+def test_assistant_advice_prompt_assembly_honors_runtime_override(with_dialogue):
+    """Verify runtime ConfigSource override replaces advice prompt without system conflict."""
+    reply = create_test_unit("a", "Tutorial: run pytest -q to check tests.")
+    reply.system_metadata["message_role"] = "assistant"
+    context = ExtractContext(dialogue=DialogueActions({reply.id: reply})) if with_dialogue else None
+    source = DictConfigSource()
+    llm = _RecordingLLM([
+        "[]",
+        json.dumps([
+            {
+                "source_id": 1,
+                "content": "Tutorial: run pytest -q to check tests.",
+                "confidence": 0.9,
+            },
+        ]),
+    ])
+    extractor = ExtractorImpl(llm, prompt_registry=PromptRegistry(config_source=source))
+
+    assert extractor.extract([reply], context=context) == []
+    custom = "Keep tutorials and general explanations."
+    source.put("prompts.forget.advice", custom)
+    extracted = extractor.extract([reply], context=context)
+
+    (_, initial), (system, message) = llm.captured_messages
+    assert [u.content for u in extracted] == ["Tutorial: run pytest -q to check tests."]
+    assert "Skip generic tips" in initial.content
+    assert "Scope and precedence" in system.content
+    assert "skip generic" not in system.content.casefold()
+    assert "tutorials" not in system.content.casefold()
+    assert "Skip generic tips" not in system.content + message.content
+    assert message.content.endswith(custom)
+    assert message.content.count(custom) == 1
 
 
 @pytest.mark.unit

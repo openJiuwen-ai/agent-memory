@@ -132,7 +132,7 @@ AutoSwarm 的具体选模、首次继承和授权规则统一维护在
 | `prompts.reflect.<name>` | 长文本 | 已透传 | 默认反思步不查询，子类可按 key 取值 |
 | `prompts.abstract.default` | 长文本 | 已接线 | LLM 升华归纳 |
 | `prompts.appraise.{feedback,outcome,attribute}` | 长文本 | 已接线 | 经验评价 |
-| `prompts.forget.{actions,advice,targets,retry}` | 长文本 | 已接线 | 个人对话的动作识别、建议拆分、目标匹配及格式重试 |
+| `prompts.forget.{actions,advice,targets,retry}` | 长文本 | 已接线 | 个人对话的动作识别、助手内容筛选与拆分（在线及后台抽取共用）、目标匹配及格式重试 |
 
 键名采用 `prompts.<phase>.<name>`。动态策略的 `name` 由配置命名，其他用途使用表中固定键。
 各键可独立覆盖，不需要 `active`。`prompts.forget` 任一项未配置或留空时使用随包默认值，输出契约见 S05。
