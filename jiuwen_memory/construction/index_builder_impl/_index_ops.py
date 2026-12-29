@@ -27,6 +27,7 @@ from jiuwen_memory.common.type_def import (
 )
 from jiuwen_memory.common.type_def.memory_filter import (
     IS_CREDENTIAL_FILTER_FIELD,
+    memory_field_value,
     normalize_is_credential_value,
 )
 from jiuwen_memory.construction.common import project_vector_text
@@ -139,6 +140,18 @@ def index_metadata(
         for key, value in unit.system_metadata.items()
         if key not in TRANSIENT_SYSTEM_METADATA_KEYS and key not in HIERARCHY_INDEX_KEYS
     }
+    # Match the authorization predicates before top-k, including the empty group
+    # of an ungrouped diary. A team's bound project and its landing scope differ.
+    for field in (
+        "system_metadata.collective_destination",
+        "system_metadata.collective.project",
+        "system_metadata.collective.team",
+        "system_metadata.collective.group",
+        "system_metadata.collective.shareable",
+    ):
+        metadata[field] = memory_field_value(unit, field)
+    if metadata["system_metadata.collective_destination"]:
+        metadata["system_metadata.project"] = memory_field_value(unit, "system_metadata.project")
     if IS_CREDENTIAL_FILTER_FIELD in metadata:
         normalized_cred = normalize_is_credential_value(metadata.pop(IS_CREDENTIAL_FILTER_FIELD))
         if normalized_cred is not None:

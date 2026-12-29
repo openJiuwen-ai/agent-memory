@@ -74,6 +74,7 @@
 - Local Work/Code 的显式搜索和普通正文预取可以向本机服务声明同安装项目共享层查询。服务只在默认文档 / SQLite 装配中验证已连接安装和安装项目后，分别调用原有单 Scope 检索，再按各路名次轮流合并并去重；私有路保留文档 `project` 条件，共享路匹配空 `project`，其他过滤不变。业务项目仍通过 `scene.project` 进入文档坐标；画像溢出、Team 和通用客户端不启用共享双查，自动预取共用原有时限，跨 Scope 分数不直接比较。其他连接方式保持单 Scope。
 - Swarm 的本机 Team 成员管理通过 Provider 的公开 `local_collective_membership()` 取得安装归属和成员操作。Provider 持有并关闭底层连接，宿主在 Provider 的使用周期内调用成员操作。
 - Code/Team 分别继承 BaseDocumentScene，仅复用项目绑定、文档配置与超时保护；工具、Pipeline 和召回策略各自定义，Team 不继承 Code。
+- 受管 HTTP 的 Team 在注册工具前探测存储能力，未知时释放连接并允许重新初始化。索引模式通过搜索接口分别查询成员和同用户共享画像，保留 Work 本人项目的补查条件，禁用 Markdown 工具。宿主会话 ID 仅隔离短期指代上下文，不写入共享 Scope。当前轮 `occurred_at` 与后续引用的 `observed_at` 共用排队前记录的时间。排队期间重新绑定 Agent 不改变原请求的客户端、Scope、群体坐标和历史绑定。Work 和 Code 的同项目补查接受 `collective_document` 或 `collective_index`，仍要求无 Team 绑定且 session 为空。
 - 普通 Coding/Team 在配置来源解析后覆盖 write_document=true；SDK 接续保留独立配置基准，不应用场景覆盖，HTTP 不应用本地 SDK 配置。
 - 内置文档 SDK 配置显式声明 `markdown_store.default.params.root: "."`，供文档存储和看门狗共用。配置片段可以覆盖该目录。
 - 内置 SDK 写入装配显式设置 `write.default.params.lock_wait_ms=130000`，允许宿主配置覆盖；不修改通用锁默认等待、租约或宿主调用总超时。

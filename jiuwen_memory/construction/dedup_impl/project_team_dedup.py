@@ -2,8 +2,12 @@
 """Project facts and team conclusions occupy separate comparison ranges."""
 from __future__ import annotations
 
+import json
 from datetime import date
 
+from jiuwen_memory.common.errors import NotFoundError
+from jiuwen_memory.common.security.principal import AUTHOR_AGENT, AUTHOR_PRINCIPAL
+from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import (
     MD_FILENAME_KEY,
     FilterClause,
@@ -11,8 +15,9 @@ from jiuwen_memory.common.type_def import (
     LifecycleState,
     MemoryUnit,
 )
-from jiuwen_memory.common.type_def.filter import and_merge
+from jiuwen_memory.common.type_def.filter import and_merge, to_dict
 from jiuwen_memory.common.type_def.memory_filter import matches_memory_unit
+from jiuwen_memory.common.type_def.retrieval_filter import passes_lifecycle
 from jiuwen_memory.construction.dedup import (
     DedupProducer,
     credential_filter_clause,
@@ -25,6 +30,8 @@ from jiuwen_memory.construction.dedup_impl.shadow_dedup import (
     build_shadow_dedup,
     candidate_project,
 )
+from jiuwen_memory.construction.extractor_impl.observation_time import observation_date
+from jiuwen_memory.storage.kv import KVStore, load_units
 from jiuwen_memory.storage.markdown_impl._md_blocks import content_hash, document_line
 from jiuwen_memory.storage.markdown_impl._md_path import collective_document_path
 from jiuwen_memory.storage.types import FilterExpr
@@ -129,6 +136,59 @@ class ProjectTeamDedup(ShadowDedup):
             if project:
                 clauses.append(FilterClause("system_metadata.project", FilterOp.IN, ["", project]))
         return and_merge(None, clauses)
+
+
+class IndexedCollectiveDedup:
+    """Point lookup for collective direct writes. Only live source units prove a hit."""
+
+    def __init__(self, kv: KVStore) -> None:
+        self._kv = kv
+
+    @staticmethod
+    def _owner(unit: MemoryUnit) -> tuple:
+        metadata = unit.system_metadata
+        return (
+            metadata.get(AUTHOR_PRINCIPAL), metadata.get(AUTHOR_AGENT),
+            metadata.get("collective_parent_project"), metadata.get("collective_parent_team"),
+        )
+
+    @classmethod
+    def key(cls, candidate: MemoryUnit) -> str:
+        # The KV namespace already includes the full target Scope. Use the same
+        # destination-specific dimensions and sharing rules as document dedup.
+        daily = candidate.system_metadata.get("memory_class") == "daily_memory"
+        event = candidate.temporal.t_event
+        identity = [
+            cls._owner(candidate), to_dict(ProjectTeamDedup.recall_filter(candidate)),
+            observation_date(candidate) if daily else "",
+            as_utc(event).isoformat() if event else "", candidate.content,
+        ]
+        return "collective:exact:" + content_hash(json.dumps(identity, sort_keys=True))
+
+    def lookup(self, candidate: MemoryUnit, key: str) -> tuple[bool, bytes | None]:
+        try:
+            previous = self._kv.get(candidate.scope, key)
+        except NotFoundError:
+            return False, None
+        # Long inputs may be split. Deletion or editing of any one part invalidates
+        # the whole receipt; never treat a matching prefix as a duplicate.
+        parts = json.loads(previous)
+        units = load_units(self._kv, candidate.scope, [uid for uid, _ in parts])
+        filters = ProjectTeamDedup.recall_filter(candidate)
+        owner = self._owner(candidate)
+        duplicate = bool(parts) and len(units) == len(parts) and all(
+            old.id == uid and old.scope == candidate.scope and self._owner(old) == owner
+            and passes_lifecycle(old, None) and matches_memory_unit(old, filters)
+            and content_hash(old.content) == digest
+            for old, (uid, digest) in zip(units, parts, strict=True)
+        )
+        return duplicate, previous
+
+    def remember(
+        self, candidate: MemoryUnit, key: str, previous: bytes | None, units: list[MemoryUnit],
+    ) -> bool:
+        parts = [(unit.id, content_hash(unit.content)) for unit in units]
+        return self._kv.compare_and_swap(candidate.scope, key, previous, json.dumps(parts).encode())
 
 
 @DedupProducer.register("project_team")

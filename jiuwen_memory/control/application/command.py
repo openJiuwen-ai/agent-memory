@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 
 from jiuwen_memory.common.errors import AgentMemoryError
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.security.types import Action
 from jiuwen_memory.common.type_def import (
     CandidateSource,
@@ -18,6 +20,7 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.construction import EvolveMode
 from jiuwen_memory.construction.source_update import SourceUpdatePlan
 from jiuwen_memory.control.engine import MemoryEngine
+from jiuwen_memory.control.executor import finish_on_cancel
 from jiuwen_memory.control.ingest_job import DialogueForgetSelector
 from jiuwen_memory.control.policy import PolicyManager
 from jiuwen_memory.control.types import (
@@ -33,6 +36,8 @@ from jiuwen_memory.control.types import (
     MemoryPatch,
     PermissionContext,
 )
+
+_logger = get_logger(__name__)
 
 
 class MemoryCommandService:
@@ -105,6 +110,43 @@ class MemoryCommandService:
             **({"event_time": event_time} if event_time is not None else {}),
             **({"source_ref": source_ref} if source_ref else {}),
         )
+
+    async def write_collective(
+        self, unit: MemoryUnit, *, tags, user_metadata, dedup, document_mode: bool, run_io,
+    ) -> list[MemoryUnit] | None:
+        """Write one authorized landing. None distinguishes a duplicate from an empty write."""
+        async def write():
+            return await self.write(
+                unit.content, unit.scope, tags=tags, system_metadata=unit.system_metadata,
+                user_metadata=user_metadata, occurred_at=unit.temporal.t_message,
+                event_time=unit.temporal.t_event,
+            )
+
+        if dedup is None:
+            return await write()
+        if document_mode:
+            return None if await run_io(dedup, unit) else await write()
+
+        key = dedup.key(unit)
+
+        async def commit(previous):
+            written = await write()
+            if written:
+                # A failed auxiliary index update must not invite retries of a committed write.
+                try:
+                    if not await run_io(dedup.remember, unit, key, previous, written):
+                        _logger.warning("Collective dedup entry changed during write")
+                except Exception as exc:
+                    _logger.warning("Collective dedup update failed: %s", type(exc).__name__)
+            return written
+
+        guard = (
+            self._orchestrator.guard_direct_write(unit.scope)
+            if self._orchestrator else nullcontext()
+        )
+        async with guard:
+            duplicate, previous = await run_io(dedup.lookup, unit, key)
+            return None if duplicate else await finish_on_cancel(commit(previous))
 
     async def batch_write(
         self,

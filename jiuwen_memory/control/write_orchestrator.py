@@ -17,9 +17,11 @@ Engine 的批量写入原语。**只有编排，不鉴权、不审计、不调�
 from __future__ import annotations
 
 from abc import abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from jiuwen_memory.common.factory.factory import Factory
+from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.types import BatchWriteItem, BatchWriteOutcome, BatchWriteResult
 
 from .base import ControlOperator
@@ -46,6 +48,10 @@ class WriteTask:
 
 class WriteOrchestrator(ControlOperator):
     """批量写入的编排契约。"""
+
+    def guard_direct_write(self, scope: Scope):
+        """Optional protection for a read-before-write operation on the direct path."""
+        return nullcontext()
 
     @abstractmethod
     async def write(self, engine, task: WriteTask) -> BatchWriteResult:
