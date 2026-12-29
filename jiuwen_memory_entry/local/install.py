@@ -2049,7 +2049,8 @@ def _recoverable_install_ids(writer, install: HostInstall) -> tuple[str, ...]:
 
 
 def replacement_check(
-    home: MemoryHome, host: str, instance: InstanceRef, *, http_url: str = ""
+    home: MemoryHome, host: str, instance: InstanceRef, *, http_url: str = "",
+    restoring: Installation | None = None,
 ) -> ReplacementCheck | None:
     """Read every replaceable access layer before asking for one confirmation."""
     ref = canonical_instance(host, asdict(instance))
@@ -2088,7 +2089,7 @@ def replacement_check(
             sorted((*retained_skill_ids, previous[0].install_id))
         )
     preview = HostInstall(
-        "", host, "", "", interpreter=interpreter,
+        restoring.install_id if restoring else "", host, "", "", interpreter=interpreter,
         memory_home=str(home.root.resolve()), http_url=http_url,
         profile=ref.profile, edition=ref.edition, scope=ref.scope,
         project_root=ref.project_root,
@@ -2101,12 +2102,18 @@ def replacement_check(
     writers = [spec.mcp_writer()]
     if spec.skill_writer is not None:
         writers.append(spec.skill_writer())
-    if spec.hook_writer is not None:
-        writers.append(spec.hook_writer())
     preview = replace(
         preview,
         recoverable_install_ids=_recoverable_install_ids(writers[0], preview),
     )
+    # step_hosts also removes retired hooks when the new installation disables them.
+    cleanup_hooks = (
+        preview.recoverable_install_ids and spec.retired_cleaner is None
+        and not spec.native_hooks
+    )
+    check_hooks = restoring is None or restoring.hooks or cleanup_hooks
+    if spec.hook_writer is not None and check_hooks:
+        writers.append(spec.hook_writer())
     items: list[ReplacementItem] = []
     for writer in writers:
         conflicts = getattr(writer, "replacement_conflicts", None)

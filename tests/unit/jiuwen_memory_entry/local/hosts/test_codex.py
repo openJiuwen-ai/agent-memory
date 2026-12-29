@@ -14,7 +14,7 @@ from tomllib import loads as load_toml
 import pytest
 
 from jiuwen_memory_entry.local.hosts import HostConfigConflict, HostInstall
-from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexWriter
+from jiuwen_memory_entry.local.hosts.codex import CodexHookWriter, CodexMcpWriter, CodexWriter
 
 pytestmark = pytest.mark.unit
 
@@ -24,6 +24,29 @@ INSTALL = HostInstall(
     connector_id="codex-1234567890ab",
     project="default",
 )
+
+
+@pytest.mark.parametrize("writer_type", [CodexWriter, CodexMcpWriter])
+def test_rollback_removes_owned_server_while_preserving_copy(tmp_path, monkeypatch, writer_type):
+    root = tmp_path / "codex"
+    monkeypatch.setenv("JIUWEN_CODEX_HOME", str(root))
+    writer = writer_type()
+    entries = writer.merge(INSTALL)
+    path = root / "config.toml"
+    original = path.read_text(encoding="utf-8")
+    copied = original.replace("mcp_servers.jiuwen-memory", "mcp_servers.custom")
+    path.write_text(original + copied, encoding="utf-8")
+    copy = load_toml(copied)["mcp_servers"]["custom"]
+
+    kept = writer.rollback(INSTALL, entries)
+    assert kept and all(entry.layer == "mcp" for entry in kept)
+    assert load_toml(path.read_text(encoding="utf-8"))["mcp_servers"] == {"custom": copy}
+    assert writer.rollback(INSTALL, kept) == kept
+    assert load_toml(path.read_text(encoding="utf-8"))["mcp_servers"] == {"custom": copy}
+
+    path.write_text('model = "keep"\n', encoding="utf-8")
+    assert not writer.rollback(INSTALL, kept)
+    assert path.read_text(encoding="utf-8") == 'model = "keep"\n'
 
 
 def test_existing_hooks_preserved(tmp_path, monkeypatch):

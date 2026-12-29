@@ -129,6 +129,19 @@ class HostInstall:
             "env": env,
         }
 
+    def references_installation(self, entry: object) -> bool:
+        """A renamed launch can still use this installation's credential."""
+        env = entry.get("env") if isinstance(entry, dict) else None
+        return isinstance(env, dict) and env.get("JIUWEN_MEMORY_INSTALL") == self.install_id
+
+    def check_server_name(self, servers: dict, expected: str) -> None:
+        """Refuse to add a second launch for an installation under a different name."""
+        if self.install_id and any(
+            self.references_installation(value)
+            for name, value in servers.items() if name != expected
+        ):
+            raise HostConfigConflict("the Jiuwen Memory server was renamed or copied")
+
     def matches_mcp_server(self, entry: object) -> bool:
         return (
             isinstance(entry, dict)

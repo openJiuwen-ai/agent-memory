@@ -44,12 +44,16 @@ def _cleanup_wait() -> float:
     return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
 
 
+def _busy_file(error: OSError) -> bool:
+    winerror = getattr(error, "winerror", None)
+    return error.errno in {errno.EBUSY, errno.EAGAIN} or winerror in {32, 33}
+
+
 def _retryable_contention(error: Exception) -> bool:
     if not isinstance(error, OSError) or not _cleanup_wait():
         return False
-    return error.errno in {errno.EBUSY, errno.EAGAIN} or getattr(error, "winerror", None) in {
-        5, 32, 33,
-    }
+    # Windows can report access denied for a blocked replace or unlink during cleanup.
+    return _busy_file(error) or getattr(error, "winerror", None) == 5
 
 
 def _retry_busy_file(operation):
