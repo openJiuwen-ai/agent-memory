@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 _ERROR_CREDENTIAL_RE = re.compile(r"//[^:/@\s]*:[^@\s]+@")
 _ERROR_AUTH_HEADER_RE = re.compile(
@@ -22,18 +23,258 @@ _ERROR_AUTH_VALUE_RE = re.compile(
     r"(?i)(\bauthorization\b['\"]?\s*[:=]\s*['\"]?)(?!(?:bearer|basic)\s+)[^'\",\s;&]+"
 )
 _ERROR_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|token|api[_-]?key|secret)\b\s*[:=]\s*[^,;&]+"
+    r"(?i)\b(password|passwd|pwd|token|api[\s_-]?key|secret)\b(?:\\?['\"])?"
+    r"(?:\s+\w+){0,3}\s*[:=]\s*[^,;&]+"
+)
+_ERROR_CREDENTIAL_VALUE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"sk-[A-Za-z0-9_-]{8,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|gsk_[A-Za-z0-9]{16,}"
+    r"|hf_[A-Za-z0-9]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
 )
 
 
-def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
-    """规范化并脱敏可进入日志或结构化错误的异常文本。"""
-    text = " ".join(str(exc).split())
+def _sanitize_error_text(text: str, *, limit: int) -> str:
+    text = " ".join(text.split())
     text = _ERROR_CREDENTIAL_RE.sub("//<redacted>:<redacted>@", text)
     text = _ERROR_AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)}<redacted>", text)
     text = _ERROR_AUTH_VALUE_RE.sub(lambda match: f"{match.group(1)}<redacted>", text)
     text = _ERROR_SECRET_RE.sub(lambda match: f"{match.group(1)}=<redacted>", text)
+    text = _ERROR_CREDENTIAL_VALUE_RE.sub("<redacted>", text)
     return text[:limit]
+
+
+def safe_error_message(exc: Exception, *, limit: int = 200) -> str:
+    """规范化并脱敏可进入日志或结构化错误的异常文本。"""
+    return _sanitize_error_text(str(exc), limit=limit)
+
+
+_PROVIDER_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}")
+_PROVIDER_ECHO_WINDOW = 8
+_PROVIDER_ECHO_TOKEN_RE = re.compile(r"[a-z0-9_]{4,}", re.IGNORECASE)
+_PROVIDER_ECHO_CJK_RUN_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+"
+)
+_PROVIDER_ECHO_CJK_WINDOW = 4
+_PROVIDER_ECHO_SEPARATOR_RE = re.compile(r"[\s._-]+")
+
+
+def _normalized_error_fragment(value: str) -> str:
+    return " ".join(value.split()).casefold()
+
+
+def _cjk_windows(normalized_text: str) -> set[str]:
+    windows: set[str] = set()
+    for run in _PROVIDER_ECHO_CJK_RUN_RE.findall(normalized_text):
+        windows.update(
+            run[index:index + _PROVIDER_ECHO_CJK_WINDOW]
+            for index in range(len(run) - _PROVIDER_ECHO_CJK_WINDOW + 1)
+        )
+    return windows
+
+
+def _mask_echoed_tokens(reason: str, request_tokens: set[str]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return "<redacted>" if token.casefold() in request_tokens else token
+
+    return _PROVIDER_ECHO_TOKEN_RE.sub(replace, reason)
+
+
+def _filter_echoed_reason(reason: str, request_texts: Iterable[str]) -> str:
+    """整段/连续片段复述请求正文时整段丢弃；仅词元重合时遮蔽命中词元并保留其余诊断。"""
+    normalized_reason = _normalized_error_fragment(reason)
+    if not normalized_reason:
+        return ""
+    normalized_texts = [
+        _normalized_error_fragment(text) for text in request_texts
+    ]
+    normalized_texts = [text for text in normalized_texts if text]
+    if any(normalized_reason in text for text in normalized_texts):
+        return ""
+    compact_reason = _PROVIDER_ECHO_SEPARATOR_RE.sub("", normalized_reason)
+    if compact_reason and any(
+        compact_reason in _PROVIDER_ECHO_SEPARATOR_RE.sub("", text)
+        for text in normalized_texts
+    ):
+        return ""
+    if any(
+        len(text) < _PROVIDER_ECHO_WINDOW and text in normalized_reason
+        for text in normalized_texts
+    ):
+        return ""
+    windows = {
+        normalized_reason[index:index + _PROVIDER_ECHO_WINDOW]
+        for index in range(len(normalized_reason) - _PROVIDER_ECHO_WINDOW + 1)
+    }
+    windows = {window for window in windows if window.strip()}
+    if any(window in text for text in normalized_texts for window in windows):
+        return ""
+    reason_cjk = _cjk_windows(normalized_reason)
+    if reason_cjk and any(
+        reason_cjk & _cjk_windows(text) for text in normalized_texts
+    ):
+        return ""
+    request_tokens: set[str] = set()
+    for text in normalized_texts:
+        request_tokens.update(_PROVIDER_ECHO_TOKEN_RE.findall(text))
+    return _mask_echoed_tokens(reason, request_tokens)
+
+
+def _provider_error_identifier(
+    value: object, request_texts: Iterable[str]
+) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    text = str(value)
+    if _PROVIDER_CODE_RE.fullmatch(text) is None:
+        return None
+    if _ERROR_CREDENTIAL_VALUE_RE.search(text) is not None:
+        return None
+    return text if _filter_echoed_reason(text, request_texts) == text else None
+
+
+def _provider_error_fields(payload: object) -> dict[str, object]:
+    if not isinstance(payload, dict):
+        return {}
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return error
+    if isinstance(error, str) and "code" not in payload:
+        return {**payload, "code": error}
+    return payload
+
+
+# 诊断类别只输出固定枚举；供应商自由文本只参与分类，不复制到日志。
+# shortcut: 原因分类仅覆盖常见英文错误码与固定短语，未命中时回落状态码或 unknown，
+# 出现已确认的新供应商错误文案时补充映射并同步契约与测试。
+_OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "model_not_found",
+        (
+            "model not found",
+            "model does not exist",
+            "model not exist",
+            "no such model",
+            "unknown model",
+            "invalid model",
+        ),
+    ),
+    (
+        "quota_exceeded",
+        (
+            "quota exceeded",
+            "exceeded your current quota",
+            "insufficient quota",
+            "insufficient balance",
+            "balance insufficient",
+        ),
+    ),
+    (
+        "rate_limited",
+        (
+            "rate limit",
+            "rate limited",
+            "too many requests",
+        ),
+    ),
+    (
+        "auth_failed",
+        (
+            "invalid api key",
+            "incorrect api key",
+            "api key invalid",
+            "authentication failed",
+            "authentication error",
+            "invalid authentication",
+            "unauthorized",
+        ),
+    ),
+)
+_OUTBOUND_INVALID_REQUEST_PHRASES = (
+    "invalid request",
+    "invalid input",
+    "invalid parameter",
+    "invalid argument",
+    "bad request",
+)
+_OUTBOUND_STATUS_DIAGNOSIS = {
+    400: "invalid_request",
+    401: "auth_failed",
+    403: "auth_failed",
+    422: "invalid_request",
+    429: "rate_limited",
+}
+
+
+def safe_outbound_error(exc: BaseException, *, request_texts: Iterable[str] = ()) -> str:
+    """压缩出站模型异常为可安全写入日志的受控诊断。
+
+    输出异常类型、HTTP 状态码与固定枚举的诊断类别；响应中的 code/type/message/detail
+    只用于选择诊断类别，绝不复制到输出。message/detail 参与分类前先过滤请求正文回显；
+    code/type 仅通过格式与回显校验时附带输出。
+    """
+    type_name = type(exc).__name__
+    response = getattr(exc, "response", None)
+    status_code = getattr(exc, "status_code", None)
+    if type(status_code) is not int:
+        status_code = getattr(response, "status_code", None)
+    if type(status_code) is not int or not 100 <= status_code <= 599:
+        return type_name
+    payload = getattr(exc, "body", None)
+    if not isinstance(payload, dict) and response is not None:
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+    fields = _provider_error_fields(payload)
+    request_texts = tuple(request_texts)
+    normalized_fields: dict[str, str] = {}
+    for name in ("code", "type", "message", "detail"):
+        value = fields.get(name)
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            normalized_fields[name] = ""
+            continue
+        text = str(value)[:512]
+        if name in ("message", "detail"):
+            text = _filter_echoed_reason(text, request_texts)
+        normalized_fields[name] = " ".join(
+            re.sub(r"[^a-z0-9]+", " ", text.casefold()).split()
+        )
+    identifiers = f" {normalized_fields['code']} {normalized_fields['type']} "
+    explanations = f" {normalized_fields['message']} {normalized_fields['detail']} "
+    diagnosis = ""
+    for source in (identifiers, explanations):
+        for label, phrases in _OUTBOUND_SPECIFIC_DIAGNOSIS_PHRASES:
+            if any(f" {phrase} " in source for phrase in phrases):
+                diagnosis = label
+                break
+        if diagnosis:
+            break
+    if not diagnosis and any(
+        f" {phrase} " in identifiers or f" {phrase} " in explanations
+        for phrase in _OUTBOUND_INVALID_REQUEST_PHRASES
+    ):
+        diagnosis = "invalid_request"
+    if not diagnosis:
+        if status_code >= 500:
+            diagnosis = "upstream_error"
+        else:
+            diagnosis = _OUTBOUND_STATUS_DIAGNOSIS.get(status_code, "unknown")
+    parts = [type_name, f"HTTP {status_code}", f"diagnosis={diagnosis}"]
+    code = _provider_error_identifier(fields.get("code"), request_texts)
+    error_type = _provider_error_identifier(fields.get("type"), request_texts)
+    if code is not None:
+        parts.append(f"code={code}")
+    if error_type is not None:
+        parts.append(f"type={error_type}")
+    return " ".join(parts)
 
 
 class AgentMemoryError(Exception):
