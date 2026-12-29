@@ -541,6 +541,7 @@ class HttpServer(Server):
 
             def handle_one_request(self):
                 self._request_started = time.perf_counter()
+                self.authentication_in_progress = False
                 self._auth_ms = None
                 self._access_request_id = "-"
                 super().handle_one_request()
@@ -760,6 +761,7 @@ class HttpServer(Server):
                 context_request_id = request_id
                 auth_started = time.perf_counter()
                 try:
+                    self.authentication_in_progress = True
                     with authenticated(
                         authenticator,
                         credentials,
@@ -768,6 +770,7 @@ class HttpServer(Server):
                         surface=Surface.HTTP,
                         request_id=request_id,
                     ) as security:
+                        self.authentication_in_progress = False
                         self.record_authentication_time(auth_started)
                         context_request_id = security.request_id
                         from jiuwen_memory.api import (

@@ -6,10 +6,18 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from http.client import HTTPException
+from time import monotonic
 
 from jiuwen_memory_entry.local.discovery import Discovery, ServiceUnavailable
 
 SYNC_REQUEST_TIMEOUT = 120.0
+_VALIDATION_BACKOFF = 5.0
+_REJECTED_TOKEN_BACKOFF = 60.0
+
+
+class LeaseUnauthorized(ServiceUnavailable):
+    """The service rejected the installation before granting a lease."""
 
 
 def is_connection_refused(error: BaseException) -> bool:
@@ -29,6 +37,9 @@ class ServiceClient:
         self._token = token
         self._timeout = timeout
         self._base = f"http://127.0.0.1:{discovery.port}"
+        self._failed_candidate = None
+        self._last_denied = False
+        self._retry_after = 0.0
 
     @property
     def discovery(self) -> Discovery:
@@ -39,20 +50,81 @@ class ServiceClient:
     ) -> tuple[int, dict]:
         return self._call("POST", path, payload, timeout=timeout)
 
+    def status_response(self) -> tuple[int, dict]:
+        """Return the HTTP status and body so callers can distinguish a rejected token."""
+        return self._call("GET", "/local/status")
+
     def status(self) -> dict:
-        status, body = self._call("GET", "/local/status")
+        status, body = self.status_response()
         if status != 200:
             raise ServiceUnavailable(f"status failed: HTTP {status}")
         return body
 
     def authenticates_installation(self, connector_id: str) -> bool:
         """Tell a rejected installation credential from a service failure."""
-        status, body = self._call("GET", "/local/status")
+        status, body = self.status_response()
         if status == 401:
             return False
         if status != 200 or body.get("instance_nonce") != self._discovery.instance_nonce:
             raise ServiceUnavailable(f"installation status check failed: HTTP {status}")
         return body.get("connector_id") == connector_id
+
+    def same_instance(self, live: Discovery) -> bool:
+        """A port change alone does not replace a Local service."""
+        original = self._discovery
+        return (
+            live.pid == original.pid and live.instance_nonce == original.instance_nonce
+            and live.home == original.home
+        )
+
+    def matches_installation(self, status: dict, install_id: str, identity: dict) -> bool:
+        """Verify that a candidate belongs to this service and the original connected install."""
+        return (
+            isinstance(status, dict)
+            and status.get("instance_nonce") == self._discovery.instance_nonce
+            and status.get("install_id") == install_id
+            and all(identity.get(key) and status.get(key) == identity[key]
+                    for key in ("actor", "connector_id", "project"))
+        )
+
+    def rotated_token(self, home, install_id: str, identity: dict) -> str | None:
+        """Accept a replacement only for the same live service and installation scope."""
+        try:
+            path = home.installs_dir / install_id / "token"
+            token = path.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return None
+        if not token or token == self._token or not all(identity.values()):
+            return None
+        # The adapter serializes rotations. Coalesce failures too, without delaying
+        # a different token written while the service is reloading.
+        if token == self._failed_candidate and monotonic() < self._retry_after:
+            return None
+        code, status = self._replacement_status(home, token)
+        if code == 200 and self.matches_installation(status, install_id, identity):
+            return token
+        # step_token publishes the file before the registry. Allow another check
+        # before the next lease tick, then slow down repeated denials of the same token.
+        repeated = code == 401 and self._last_denied and self._failed_candidate == token
+        self._failed_candidate = token
+        self._last_denied = code == 401
+        self._retry_after = monotonic() + (
+            _REJECTED_TOKEN_BACKOFF if repeated else _VALIDATION_BACKOFF
+        )
+        return None
+
+    def _replacement_status(self, home, token: str) -> tuple[int, dict]:
+        from jiuwen_memory_entry.local.discovery import live_discovery
+
+        try:
+            live = live_discovery(home)
+            if live is None or not self.same_instance(live) or live.port != self._discovery.port:
+                return 503, {}
+            candidate = ServiceClient(live, token, timeout=self._timeout)
+            return candidate.status_response()
+        except (OSError, ValueError, ServiceUnavailable, HTTPException):
+            # Keep the original authentication failure, including during a partial rotation.
+            return 503, {}
 
     def health(self) -> dict:
         status, body = self._call("GET", "/local/health", authenticated=False)
@@ -81,6 +153,8 @@ class ServiceClient:
 
     def lease(self, client_id: str) -> None:
         status, body = self._call("POST", "/local/lease", {"client_id": client_id})
+        if status == 401:
+            raise LeaseUnauthorized("lease failed: HTTP 401")
         if status != 200:
             raise ServiceUnavailable(f"lease failed: HTTP {status} {body.get('error', '')}")
 

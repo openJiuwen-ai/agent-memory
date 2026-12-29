@@ -436,6 +436,119 @@ def test_local_connection_requires_install_id():
         AgentMemoryMemoryProvider(connection="telnet")
 
 
+def test_local_rejected_credentials_do_not_block_recovery():
+    client = _client()
+    client._http = AsyncMock()
+    rejected = httpx.Response(401, json={"error": "AuthenticationError"})
+    recovered = httpx.Response(200, json={"items": []})
+    client._http.post.side_effect = [rejected] * 5 + [recovered]
+
+    async def run():
+        for _ in range(5):
+            assert await client._post_verb("list", {}) is None
+        assert not client.is_unavailable()
+        assert await client._post_verb("list", {}) == {"items": []}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first", ["http", "hook", "lease"])
+def test_local_rotation_recovers_all_transports(tmp_path, monkeypatch, first):
+    from jiuwen_memory_entry.local import discovery
+    from jiuwen_memory_entry.local.client import ServiceClient
+    from jiuwen_memory_entry.local.home import MemoryHome
+
+    home = MemoryHome(tmp_path)
+    live = discovery.Discovery(1, 4321, 1, "nonce", home.canonical, 0)
+    monkeypatch.setattr(discovery, "ensure_service", lambda _: live)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: live)
+    path = home.installs_dir / "swarm-1" / "token"
+    path.parent.mkdir(parents=True)
+    path.write_text("old")
+    calls = []
+
+    def service_request(self, method, endpoint, payload=None, *, timeout=None):
+        calls.append((endpoint, self._token))
+        if endpoint == "/local/status":
+            return 200, dict(actor={"org": "local"}, connector_id="swarm-1", install_id="swarm-1",
+                             project="proj", instance_nonce="nonce")
+        return (200, {}) if self._token == "new" else (401, {"before_dispatch": True})
+
+    async def send(self, request, **kwargs):
+        if request.url.path == "/healthz":
+            return httpx.Response(200, json={})
+        token = request.headers["authorization"].split()[1]
+        assert request.headers["x-test"] == "kept"
+        calls.append((request.url.path, token))
+        return httpx.Response(200 if token == "new" else 401, json={})
+
+    monkeypatch.setattr(ServiceClient, "_call", service_request)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+
+    async def run():
+        client = _LocalClient("swarm-1", home=str(tmp_path))
+        await client.initialize()
+        path.write_text("new")
+        calls.clear()
+        try:
+            for method in [first, "http", "hook", "lease"]:
+                if method == "http":
+                    reply = await client._post("/v1/search", json={}, headers={"x-test": "kept"})
+                    assert reply.status_code == 200
+                elif method == "hook":
+                    assert await client._local_post("/local/hook/recall", {}) == (200, {})
+                else:
+                    await asyncio.to_thread(client.lease)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert [token for _, token in calls].count("old") == 1
+    assert calls.count(("/local/status", "new")) == 1
+
+
+@pytest.mark.parametrize("failure", ["late", "reconnect", "second_401", "different_actor"])
+def test_local_hook_rotation_only_retries_same_identity_once(tmp_path, monkeypatch, failure):
+    from jiuwen_memory_entry.local import discovery
+    from jiuwen_memory_entry.local.client import ServiceClient
+    from jiuwen_memory_entry.local.home import MemoryHome
+
+    home = MemoryHome(tmp_path)
+    live = discovery.Discovery(1, 4321, 1, "nonce", home.canonical, 0)
+    monkeypatch.setattr(discovery, "live_discovery", lambda _: live)
+    path = home.installs_dir / "swarm-1" / "token"
+    path.parent.mkdir(parents=True)
+    path.write_text("new")
+    client = _LocalClient("swarm-1", home=str(tmp_path))
+    client._api_key = "old"
+    client._connected_home = home
+    client._service = ServiceClient(live, "old")
+    client._actor = {"org": "local"}
+    client._connector_id = "swarm-1"
+    client._project = "proj"
+    sent = []
+
+    def respond(self, method, endpoint, payload=None, *, timeout=None):
+        if endpoint == "/local/status":
+            actor = {"org": "other"} if failure == "different_actor" else client._actor
+            return 200, dict(actor=actor, connector_id="swarm-1", install_id="swarm-1",
+                             project="proj", instance_nonce="nonce")
+        sent.append(self._token)
+        if failure == "reconnect":
+            client._service = ServiceClient(live, "unrelated")
+        return 401, {"before_dispatch": failure != "late"}
+
+    monkeypatch.setattr(ServiceClient, "_call", respond)
+    status, _ = asyncio.run(client._local_post("/local/hook/capture", {}))
+    assert status == 401
+    assert sent == (["old", "new"] if failure == "second_401" else ["old"])
+    if failure == "different_actor":
+        monkeypatch.setattr(discovery, "ensure_service", lambda _: live)
+        with pytest.raises(discovery.ServiceUnavailable, match="original installation"):
+            asyncio.run(client._connect_local())
+        assert client._api_key == "old"
+
+
 def test_local_client_reconnects_before_retrying_connect_failure():
     client = _LocalClient("codex-1")
     client._is_initialized = True
