@@ -1,0 +1,214 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# JiuwenSwarm EE 独立 HTTP 服务 · LLM 记忆抽取，MariaDB 保存正文并提供倒排和向量检索
+# 使用 MariaDB 11.8 LTS 和包含 PyMySQL、MariaDB 全文及向量后端的记忆镜像。
+# 在同一实例中预建两个库（utf8mb4_nopad_bin）。按 scripts/mariadb_{kv,fulltext,vector}_schema.sql
+# 建表时去掉默认表名的 agent_memory_ 前缀，用反引号引用表名（尤其是 `fulltext`）。
+# MARIADB_DSN 指向 agent_memory，MARIADB_VECTOR_DSN 指向 agent_memory_vector。
+# 通过 Secret 注入两个 DSN、LLM_API_KEY 和 EMBEDDER_API_KEY。替换 <<...>> 后挂载到 /tmp/agent-memory-config.yml。
+memory_api:  # 配置独立记忆服务的身份认证、写入、存储和检索。
+  # 仅供内网 AgentServer 使用。serve.py 从 JIUWEN_MEMORY_API_KEY 绑定网关密钥。
+  security:  # 控制请求身份验证和记忆访问权限。
+    default:  # HTTP 入口使用的安全配置。
+      target: standard  # 使用内置认证和授权流程。
+      params:  # 指定认证方式，授权沿用内核默认配置。
+        authenticator:  # 从 AgentServer 转发的请求中识别用户。
+          target: trusted  # 校验网关密钥后，读取请求头中的组织和用户身份。
+          params:  # 指定认证时查询用户角色的方式。
+            key_store:  # 保存已注册的用户身份及角色。
+              target: memory  # 在进程内保存注册信息，服务重启后由入口按请求重新注册。
+
+  globals:  # 控制记忆的存储方式和检索能力。
+    write_document: false  # 使用索引存储模式，记忆正文写入 MariaDB 的 KV 表。
+    watch_document: false  # 不启动 Markdown 文件监听器。
+    vector_enabled: true  # 使用 embedder.default 生成查询向量，在 MariaDB 中检索相似记忆。
+    graph_enabled: false  # 关闭图召回，不沿实体关系扩展候选。
+    layers_index_enabled: true  # 正文、L0 摘要和 L1 要点分别建立全文及向量索引。
+    rerank_enabled: true  # 对倒排与向量检索融合后的候选记忆进行 LLM 精排。
+    embedder_dim: &embedding_dim 1024  # bge-m3 输出维度，需与向量表的 VECTOR(1024) 一致。
+
+  llm:  # 接入能按提示词返回结构化 JSON 的对话模型。
+    default:  # 原文分类、记忆抽取和精排共用此模型。
+      target: openai  # 使用 OpenAI 兼容的 Chat Completions 接口。
+      params: &llm_params  # 配置模型地址、凭据和生成参数。
+        llm_base_url: "https://<<LLM_HOST>>/v1"  # 客户端会追加 /chat/completions。
+        llm_model: "<<LLM_MODEL>>"  # 填写模型服务提供的模型名或部署标识。
+        llm_api_key: "${LLM_API_KEY}"  # 从环境变量读取对话模型密钥。
+        llm_ssl_verify: true  # 使用 HTTPS 并校验对话模型服务的证书。
+        llm_temperature: 0.0  # 降低分类和记忆抽取结果的随机性。
+        llm_max_tokens: 4096  # 单次响应默认最多生成的 token 数。
+        llm_timeout: 60  # 单次模型调用的超时秒数。
+    ranking:
+      target: openai
+      params:
+        <<: *llm_params
+        llm_timeout: 3  # 给 5 秒自动召回留出检索时间。精排超时后按融合顺序返回。
+
+  tokenizer:  # 为全文索引和查询提供相同的分词规则。
+    default: jieba  # 在应用侧进行中文分词。
+  embedder:  # 为记忆正文和查询文本生成向量。
+    default:  # 索引写入、向量召回和去重共用此模型。
+      target: openai  # 使用 OpenAI 兼容的 Embeddings 接口。
+      params:  # 配置向量模型和批量请求大小。
+        embedder_base_url: "https://<<EMBEDDER_HOST>>/v1"  # 客户端会追加 /embeddings。
+        embedder_model: bge-m3  # 更换模型时同步核对向量维度，并重新生成已存向量。
+        embedder_api_key: "${EMBEDDER_API_KEY}"  # 从环境变量读取向量模型密钥。
+        embedder_ssl_verify: true  # 使用 HTTPS 并校验向量模型服务的证书。
+        embedder_max_batch: 16  # 每批最多向模型发送 16 段文本。
+
+  # KV 和全文表位于 agent_memory，向量表位于 agent_memory_vector。
+  # DSN 格式为 mariadb://<<USER>>:<<PASSWORD>>@<<DB_HOST>>:3306/<<DATABASE>>
+  kv_store:  # 按作用域和键保存原始消息、记忆正文及元数据。
+    default:  # 召回命中后，按记忆 ID 从此处读取正文。
+      target: mariadb  # 使用 MariaDB 的 InnoDB 表持久化键值数据。
+      params: &mariadb  # 下方两个存储组件继承连接参数，并分别指定自己的表名。
+        dsn: "${MARIADB_DSN}"  # 从环境变量读取连接串，用户名和密码中的特殊字符需做 URL 编码。
+        table: kv  # 记忆对象与状态。
+        auto_create_schema: false  # 预建全部八张表，运行账号只需数据读写权限。
+        pool_min_size: 1  # 每个连接池的最小连接数。
+        pool_max_size: 8  # 每个存储实例的连接池上限。
+        pool_timeout: 30  # 连接池满时等待可用连接的最长秒数。
+        connect_timeout: 10  # 建立数据库连接的超时秒数。
+        ssl_verify: true  # 启用 TLS，校验 MariaDB 服务端证书和主机名。
+        ssl_ca_cert: /run/secrets/mariadb-ca.pem  # 将数据库 CA 证书只读挂载到此路径。
+
+  fulltext_store:  # 通过 MariaDB 全文倒排索引召回包含查询词的记忆。
+    default:  # 保存正文、分词结果和检索所需的元数据。
+      target: mariadb  # 使用 InnoDB 的 FULLTEXT 索引检索 tokens_text 列。
+      params: &fulltext  # 三张全文表共用分词规则和候选数。
+        <<: *mariadb  # 复用同一数据库的连接、TLS 和建表设置。
+        table: fulltext  # 关键词全文索引。
+        tokenizer: default  # 写入和查询时均使用 tokenizer.default 分词。
+        min_token_size: 3  # 短词用下划线补齐，取值不能低于服务端 innodb_ft_min_token_size。
+        candidate_limit: 1000  # 从数据库最多取 1000 条候选，再按命中词占比排序。
+    layers_l0:
+      target: mariadb
+      params:
+        <<: *fulltext
+        table: fulltext_l0  # 摘要全文索引。
+    layers_l1:
+      target: mariadb
+      params:
+        <<: *fulltext
+        table: fulltext_l1  # 要点全文索引。
+
+  vector_store:  # 在 MariaDB 中存储向量，按作用域和过滤条件缩小搜索范围。
+    default:  # 检索和向量去重共用此表。
+      target: mariadb  # 在原生 VECTOR 列上精确计算距离，无需额外的向量数据库。
+      params: &vector  # 四张向量表共用向量库、维度和距离计算方式。
+        <<: *mariadb
+        dsn: "${MARIADB_VECTOR_DSN}"
+        table: vectors  # 主记忆向量。
+        dim: *embedding_dim  # 复用 globals.embedder_dim，须与表中 embedding 列的维度一致。
+        metric_type: COSINE  # 按余弦距离从小到大召回相似向量。
+
+    layers_l0:
+      target: mariadb
+      params:
+        <<: *vector
+        table: vectors_l0  # 摘要向量。
+    layers_l1:
+      target: mariadb
+      params:
+        <<: *vector
+        table: vectors_l1  # 要点向量。
+    schema_entities:
+      target: mariadb
+      params:
+        <<: *vector
+        table: schema_vectors  # 预留实体向量表，启用业务 Schema 抽取后才有数据。
+
+  # 内置 store_manager 按端口名装配正文、L0 和 L1 的全文及向量召回。
+  layer_annotator:
+    default:
+      target: llm
+      params:
+        llm: default
+        layer_annotator_threshold: 512  # 仅为超过 512 个字符的记忆生成 L0 摘要与 L1 要点。
+
+  # add / batch_add 通过 system_metadata.infer="true" 触发抽取，显式直写走分类器。
+  classifier:  # 直接写入时保留原文并补充分类信息。
+    default:  # 处理未开启记忆抽取的写入请求。
+      target: llm  # 由对话模型判断记忆层级并生成主题标签。
+      params:  # 指定执行分类的模型。
+        llm: default  # 复用 llm.default 对原文分类。
+  extractor:  # 从对话中提取值得保留的记忆。
+    default:  # Agent 普通记忆抽取。
+      target: agent_llm  # 从对话中提取日记、长期记忆和用户画像。
+      params:  # 指定抽取模型与提示词语言。
+        llm: default  # 复用 llm.default。
+        extractor_language: cn  # 使用中文抽取提示词。
+    collective_turn:  # Cluster 集体记忆抽取。
+      target: team_llm  # 根据本轮来源和成员权限选择记忆落点。
+      params:
+        llm: default  # 与普通记忆抽取共用模型。
+  constructor:  # 将记忆正文和两类检索数据分别写入 MariaDB。
+    default:  # 供 engine.default 的 index_builder 引用。
+      target: hybrid  # 同时维护 KV 数据、倒排索引和向量数据。
+      params:  # 指定写入目标、切分方式和向量生成器。
+        kv_store: default  # 将正文写入 agent_memory.kv。
+        fulltext_store: default  # 正文全文索引写入 agent_memory.fulltext。
+        vector_store: default  # 主记忆向量写入 agent_memory_vector.vectors。
+        chunker: default  # 使用默认切分器处理长文本。
+        embedder: default  # 使用 embedder.default 生成待存储的向量。
+  dedup:  # 查找与新抽取记忆相似的已有记忆。
+    default:  # 为记忆合并和去重提供候选。
+      target: vector  # 使用 MariaDB 向量检索查找近似内容。
+      params:  # 复用写入时的向量模型和切分规则。
+        embedder: default  # 使用 embedder.default 生成待去重记忆的向量。
+        chunker: default  # 与 constructor.default 使用相同的文本切分方式。
+        dedup_tier_filter: true  # 只在同一记忆层级内判断重复，避免事实和事件相互覆盖。
+
+  query_parser:  # 将用户输入转换为检索所需的关键词、向量和过滤条件。
+    default:  # 供 retriever.default 在召回前解析查询。
+      target: simple  # 清洗查询文本、分词并按规则识别时间范围。
+      params:  # 指定查询处理组件及文本清洗规则。
+        tokenizer: default  # 使用 tokenizer.default 对查询文本分词。
+        embedder: default  # 使用 embedder.default 生成查询向量，与建索引时使用的向量生成器一致。
+        feature_extractor: default  # 从查询中提取关键词和实体，补充分词结果。
+        llm: default  # 开启查询改写后，调用 llm.default 改写查询。
+        rewrite_enabled: false  # 跳过 LLM 查询改写，直接使用清洗后的查询。
+        sanitize_enabled: true  # 清理查询中的控制字符、冗余空白和特定消息元数据。
+        sanitize_strip_code: false  # 保留查询中的 Markdown 代码块及其换行和缩进。
+  fuser:  # 将各路召回的候选合并为一份排序结果。
+    default: rrf  # 使用倒数排名融合，按候选在各路结果中的名次累加得分。
+  reranker:
+    default:
+      target: llm  # 根据记忆与当前问题的相关性重新打分。
+      params:
+        llm: ranking  # 复用默认模型和输出预算，仅缩短精排超时。
+  retriever:  # 控制从解析查询到返回记忆的完整检索流程。
+    default:  # 供记忆引擎处理搜索请求。
+      target: pipeline  # 依次执行查询解析、召回、融合排序、精排和结果整理。
+      params:  # 指定检索组件和每路召回的候选数量。
+        query_parser: default  # 由 query_parser.default 解析查询。
+        fuser: default  # 由 fuser.default 合并候选并排序。
+        reranker: default  # 由 reranker.default 对融合后的候选精排。
+        discloser: default  # 为命中的记忆整理摘要、片段和全文，供调用方按需读取。
+        over_fetch_factor: 4  # 每路先按 top_k 的 4 倍计算候选数，再应用下限和上限。
+        over_fetch_floor: 60  # 每路至少请求 60 条候选，例如 top_k 为 10 时请求 60 条。
+        recall_max: 100  # 每路最多请求 100 条候选，例如 top_k 为 30 时请求 100 条。
+
+  # 复用内核默认的摄入、演进和调度组件。显式引用具名实例，避免新建匿名依赖。
+  write:  # 控制写入请求的分组、并发和加锁。
+    default:  # 单条和批量写入共用此策略。
+      target: grouped  # 按作用域和 stream_id 分组，组内保序，组间可并发。
+      params:  # 指定写锁、执行器和等待时限。
+        lock: default  # 使用进程内写锁，按组织、空间和用户隔离并发写入。
+        executor: default  # 通过共享执行器识别 LLM 工作线程，避免在这些线程上申请写锁。
+        lock_wait_ms: 130000  # 最多等待写锁 130000 毫秒（130 秒），超时则报错。
+  engine:  # 组织记忆写入、检索和生命周期管理。
+    default:  # 独立 HTTP 服务使用的记忆引擎。
+      target: agent  # 处理智能体的对话记忆写入、查询和演进请求。
+      params:  # 指定引擎各阶段使用的组件。
+        ingestor: default  # 规范化输入，将消息转换为记忆单元。
+        index_builder: default  # 调用 constructor.default 写入 MariaDB 并更新检索数据。
+        retriever: default  # 调用 retriever.default 检索并返回匹配的记忆。
+        scheduler: default  # 在当前进程内执行提交的任务。
+        evolver: default  # 协调记忆抽取、去重和新旧记忆的合并。
+        lifecycle: default  # 管理记忆被取代、归档或遗忘等状态变化。
+        job_factory: default  # 按任务类型和作用域创建记忆演进、清理等任务。
+
+http:
+  jiuwenswarm:
+    work:
+      prefetch_top_k: 50  # 企业版 Work 自动召回最多返回 50 条记忆。

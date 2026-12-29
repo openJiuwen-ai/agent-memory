@@ -49,7 +49,7 @@ Agent、文档项目、生命周期、认知层级、记忆分类及正文／标
 | `types.py` | 控制层数据类型（Channel/JobInfo/MemoryPatch/DeleteSelector/BatchWrite*/WriteTargets 等）+ 安全域 Action/Grant 兼容再导出，被本层所有文件及上游 `api/` 依赖 |
 | `engine.py` | `MemoryEngine` 抽象接口——跨层编排中枢，异步协程；`supports_grouped_write` / `write_group` 为非抽象原语（默认逐条回退），内置三引擎覆盖 |
 | `executor.py` | `BlockingExecutor` 契约 + `ExecutorLane`（`llm`/`io`）+ `ExecutorProducer`；把阻塞 SDK 调用搬离事件循环，泳道分离防止 LLM 慢调用占满 IO 线程 |
-| `write_orchestrator.py` | `WriteOrchestrator` 编排契约 + `WriteTask` + `WriteOrchestratorProducer`（配置段 `write`）：位于命令服务与引擎之间，只做分组/切批/并发/加锁，不鉴权、不审计、不调模型 |
+| `write_orchestrator.py` | `WriteOrchestrator` 编排契约 + `WriteTask` + `WriteOrchestratorProducer`（配置段 `write`）：位于命令服务与引擎之间，负责分组、切批、并发与加锁。内置编排器通过 guard_direct_write 复用用户锁，保护群体记忆的精确去重与直写。不鉴权、不审计、不调用模型。 |
 | `engine_impl/retrieval_pipelines.py` | 具名完整 Retriever 与固定类型范围的装配、纯查询约束与选择；跨流程共享同一 QueryParser |
 | `pipeline.py` | `MemoryPipeline` 抽象接口——按记忆类型选择构建/查询 profile |
 | `executor_impl/` | 按泳道执行阻塞调用的线程池实现 |

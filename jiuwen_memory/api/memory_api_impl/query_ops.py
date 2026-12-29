@@ -361,8 +361,15 @@ class QueryOpsMixin:
             if view_requested:
                 raise ValidationError("collective recall cannot be combined with continuity views")
             return self._search_collective(context, rq, security=security)
-        if self._document_mode and not portal_owns_collective_scope(context.scope, security):
-            rq.filters = and_merge(rq.filters, [ORDINARY_VISIBILITY])
+        if self._collective_members is not None and not portal_owns_collective_scope(
+            context.scope, security,
+        ):
+            # Older personal indexes have no collective projection. The source reader
+            # resolves the field to a bool and rechecks visibility for every hit.
+            visibility = ORDINARY_VISIBILITY if self._document_mode else FilterClause(
+                ORDINARY_VISIBILITY.field, FilterOp.NE, False,
+            )
+            rq.filters = and_merge(rq.filters, [visibility])
         if view_requested:
             if spaces is not None:
                 raise ValidationError(
@@ -953,24 +960,19 @@ class QueryOpsMixin:
             self._routing_fields_for("list"),
             memory_types,
         )
-        effective_filters = and_merge(normalized_filters, routing_clauses)
+        list_clauses: list[FilterExpr] = [*routing_clauses]
         # 类型隔离（mem2.0 §2.3）：显式点名 memory_types 的请求由该参数在存储层
         # 过滤，点名的类型即调用方所要，与 _list_routing_clauses 对 memory_type
         # 字段的跳过同构；未点名时与 search 同一条谓词——默认列举不混入经验与
         # 技能，按路由值点名的只取该类。list 不经 pipeline 选 profile，路由值仍
         # 按同一口径从 extensions 与 filters 解析。
         if not any(str(value).strip() for value in memory_types or ()):
-            effective_filters = and_merge(
-                effective_filters,
-                [
-                    _type_isolation_clause(
-                        route_value_of(
-                            normalized_extensions, normalized_filters, self._route_key()
-                        )
-                    )
-                ],
-            )
-        if self._document_mode and not portal_owns_collective_scope(scope, security):
+            list_clauses.append(_type_isolation_clause(
+                route_value_of(normalized_extensions, normalized_filters, self._route_key())
+            ))
+        if self._collective_members is not None and not portal_owns_collective_scope(
+            scope, security,
+        ):
             coordinates = collective_coordinates(security)
             visibility = ORDINARY_VISIBILITY
             if coordinates is not None:
@@ -982,8 +984,9 @@ class QueryOpsMixin:
                 active = set(self._member_store().active_dimensions(scope))
                 allowed = active.intersection(dimensions_of(scope, selected))
                 visibility = own_visibility(allowed)
-                effective_filters = and_merge(effective_filters, [diary_visibility(bound, allowed)])
-            effective_filters = and_merge(effective_filters, [visibility])
+                list_clauses.append(diary_visibility(bound, allowed))
+            list_clauses.append(visibility)
+        effective_filters = and_merge(normalized_filters, list_clauses)
         # list 必须注入第一族，否则个体空间的隔离只在 search 上成立：它是同样按空间返回
         # 条目的批量入口，不注入的后果与 search 同因同向。第二段逐条鉴权不能替代谓词——
         # 逐条鉴权的失败形态是抛异常而非过滤，整次调用失败而不是少返回几条。

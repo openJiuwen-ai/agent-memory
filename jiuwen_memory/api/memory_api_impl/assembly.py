@@ -1102,10 +1102,12 @@ def _bind_collective_extractor(ctx: AssemblyContext):
         def producer():
             return ExtractorProducer.build("team_llm", {"llm": "default"}, ctx)
 
-    def extract(segments, destinations):
+    def extract(segments, destinations, *, recent_originals=None):
         if needs_binding and source.fetch("host.extractor.active") != "llm":
             raise ValidationError("collective extraction requires an LLM binding")
-        context = ExtractContext(collective_destinations=destinations)
+        context = ExtractContext(
+            collective_destinations=destinations, recent_originals=recent_originals or [],
+        )
         return producer().extract(segments, context=context)
 
     return extract
@@ -1289,7 +1291,6 @@ def _assemble_kernel(
             raise ValidationError("continuity_connectors must be a trusted connection mapping")
     collective_members = None
     collective_dedup = None
-    collective_extractor = None
     if document_mode:
         from jiuwen_memory.construction.dedup_impl.project_team_dedup import ProjectTeamDedup
         from jiuwen_memory.storage.collective_members import KVBackedMemberStore
@@ -1297,7 +1298,6 @@ def _assemble_kernel(
 
         member_path = Path(storage.markdown().root) / "memory" / ".shadow" / "members.db"
         collective_members = KVBackedMemberStore(SQLiteKVStore(str(member_path)))
-        collective_extractor = _bind_collective_extractor(ctx)
         if storage.has_shadow_index():
             shadow_for_collective = storage.shadow_index()
             collective_dedup = partial(ProjectTeamDedup.contains_exact, shadow_for_collective)
@@ -1331,7 +1331,16 @@ def _assemble_kernel(
             from jiuwen_memory.storage.collective_members import KVBackedMemberStore
 
             if engine.kv.supports_compare_and_swap():
+                from jiuwen_memory.construction.dedup_impl.project_team_dedup import (
+                    IndexedCollectiveDedup,
+                )
+
                 collective_members = KVBackedMemberStore(engine.kv)
+                collective_dedup = IndexedCollectiveDedup(engine.kv)
+    # Collective turns use the same lazy extractor wherever membership is available.
+    collective_extractor = (
+        _bind_collective_extractor(ctx) if collective_members is not None else None
+    )
     memory_consolidation = long_term_summary = None
     if consolidation_store is not None:
         DomainStoreProducer.put("_dreaming", consolidation_store, ctx=ctx)

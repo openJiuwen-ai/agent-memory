@@ -637,12 +637,13 @@ class HttpServer(Server):
                     if updates is not None and updates.available:
                         body["video_model_updates"] = True
                     authenticator = srv.authenticator
-                    if (
-                        authenticator is not None
-                        and authenticator.mode() == "trusted"
-                        and getattr(srv.api, "_document_mode", False)
-                    ):
-                        body["collective_document"] = True
+                    if authenticator is not None and authenticator.mode() == "trusted":
+                        if getattr(srv.api, "_document_mode", False):
+                            body["collective_document"] = True
+                        elif getattr(srv.api, "_collective_members", None) is not None and callable(
+                            getattr(srv.api, "_collective_extractor", None)
+                        ):
+                            body["collective_index"] = True
                     self.send(200, body, request_id=request_id)
                 else:
                     self.send_api_error("NotFound", self.path, request_id=request_id)
