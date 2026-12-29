@@ -85,8 +85,9 @@ def sdk_embedding_space(config):
     if not isinstance(config, dict) or _document_index_probe(config) is None:
         return config
     shadow = config.get("shadow_index", {}).get("default")
-    if (not isinstance(shadow, dict) or shadow.get("target") != "sqlite"
-            or shadow.get("params", {}).get("embedder") != "default"
+    if not isinstance(shadow, dict) or shadow.get("target") != "sqlite":
+        return config
+    if (shadow.get("params", {}).get("embedder") != "default"
             or not config.get("embedder", {}).get("default")):
         return config
     candidate = deepcopy(config)
