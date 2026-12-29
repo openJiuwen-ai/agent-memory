@@ -232,9 +232,10 @@ class HermesHookWriter:
     """Optional MemoryProvider plugin; enabling replaces any existing provider."""
 
     requires_plugin = True
+    unavailable_code = ""
 
     @staticmethod
-    def available() -> bool:
+    def available(install: HostInstall | None = None) -> bool:
         return True
 
     @staticmethod

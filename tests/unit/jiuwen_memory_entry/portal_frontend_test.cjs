@@ -16,6 +16,10 @@ assert.doesNotMatch(html, /id="semantic-search"/);
 assert.match(html, /id="mode-semantic"/);
 assert.match(html, /id="tab-overview" class="active"[^>]*aria-selected="true"/);
 assert.match(html, /id="agent-import-tasks"[^>]*role="status"[^>]*aria-live="polite"/);
+assert.match(html, /id="agent-launcher-dialog"/);
+assert.match(source, /action === 'set_launcher'/);
+assert.match(source, /client\.launcher_supported/);
+assert.doesNotMatch(source, /\['codex', 'dsh', 'hermes'\]\.includes\(client\.host\)/);
 assert.match(html, /Windows 本地导入目录、SQLite 数据库及其附属文件的权限/);
 assert.match(html, /确认这些路径是普通目录或文件且不是链接/);
 assert.match(html, /若仍提示存储异常，请重启 Local 服务后再试。/);
@@ -2690,6 +2694,40 @@ async function conflictingDshCardShowsNoActions() {
   await page.run("loadAgents()");
 }
 
+async function launcherActionFollowsBackendCapability() {
+  for (const status of ['not_ready', 'unverified', 'failed']) {
+    for (const supported of [true, false]) {
+      const client = {
+        host:'dsh', variant:'desktop', status, found:false,
+        instance_target:'dsh-instance', launcher_supported:supported,
+        issue:'installation_unverified',
+      };
+      const state = {
+        availability:'ready', clients:[client], auto_connect:false, scanned:true,
+        busy:false, issues:[],
+      };
+      const page = setup(() => response(state));
+      await page.run("switchTab('agents')");
+      const card = page.get('agent-cards').children[0];
+      const hasLauncher = card.querySelectorAll('button')
+        .some(button => button.textContent === '指定程序路径');
+      assert.equal(hasLauncher, supported);
+    }
+  }
+  const completed = {
+    host:'dsh', variant:'desktop', status:'connected', found:true,
+    instance_target:'dsh-instance', launcher_supported:true,
+  };
+  const page = setup(() => response({
+    availability:'ready', clients:[completed], auto_connect:false, scanned:true,
+    busy:false, issues:[],
+  }));
+  await page.run("switchTab('agents')");
+  const card = page.get('agent-cards').children[0];
+  assert.equal(card.querySelectorAll('button')
+    .some(button => button.textContent === '指定程序路径'), false);
+}
+
 async function disconnectedDshWebImportsSharedHistory() {
   const client = {host:'dsh', variant:'web', status:'disconnected', found:true, target:'web',
     import_target:'dsh-history', history_importable:true};
@@ -4324,6 +4362,7 @@ async function agentImportKeepsShowingDshProgressAfterClosingDialog(partial) {
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(false);
   await dshConnectOnlyShowsFailureAfterWorkerFinishes(true);
   await conflictingDshCardShowsNoActions();
+  await launcherActionFollowsBackendCapability();
   await disconnectedDshWebImportsSharedHistory();
   await unavailableHistoryDoesNotShowImportButton();
   await agentVerificationShowsTheResultInTheSelectedRow();

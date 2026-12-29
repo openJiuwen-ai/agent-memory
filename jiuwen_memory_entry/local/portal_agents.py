@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -33,6 +34,7 @@ from jiuwen_memory_entry.local.home import (
     default_document_root,
     init_home,
 )
+from jiuwen_memory_entry.local.hosts.discovery import validated_launcher
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
@@ -56,12 +58,16 @@ from jiuwen_memory_entry.local.portal_catalog import (
     scan_snapshot,
 )
 from jiuwen_memory_entry.local.scan import (
+    GRANT_FILE,
     HOST_HOME_VARIABLES,
+    INSTANCE_FIELDS,
     NATIVE_HOST_HOMES,
     SCAN_CHECK_EVERY,
     SCAN_FIRST_DELAY,
     SCAN_STATE_FAILED,
     ProbeResult,
+    ScanGrant,
+    ScanGrantReauthorizationRequired,
     ScanReport,
     _installs,
     _same_instance,
@@ -70,6 +76,7 @@ from jiuwen_memory_entry.local.scan import (
     capture_host_homes,
     change_scan_grant,
     connect_results,
+    instance_key,
     last_scan_start,
     load_scan_grant,
     probe_all,
@@ -83,7 +90,10 @@ from jiuwen_memory_entry.local.scan import (
 
 logger = logging.getLogger(__name__)
 _WORKER_ACTIONS = {"scan", "sources", "enable", "connect", "verify", "disconnect"}
-_ACTIONS = (_WORKER_ACTIONS - {"sources"}) | {"status", "disable", "retry_swarm", "set_restore"}
+_ACTIONS = (
+    (_WORKER_ACTIONS - {"sources"})
+    | {"status", "disable", "retry_swarm", "set_restore", "set_launcher"}
+)
 _OWNER = "portal-operator"
 _INSTALL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 # A single connection can include a service reload and MCP handshake.
@@ -126,8 +136,13 @@ def portal_action(payload: dict) -> tuple[str, str, bool, str]:
     action = payload.get("action", "status")
     if not isinstance(action, str) or action not in _ACTIONS:
         raise ValidationError("unknown Agent connections action")
-    targeted = {"connect", "verify", "disconnect", "set_restore"}
+    targeted = {"connect", "verify", "disconnect", "set_restore", "set_launcher"}
     keys = {"action", "target"} if action in targeted else {"action"}
+    if action == "set_launcher":
+        keys.add("path")
+        path = payload.get("path")
+        if not isinstance(path, str) or not 0 < len(path) <= 4096:
+            raise ValidationError("an absolute local launcher path is required")
     if action == "set_restore" or (action == "connect" and "swarm_restore" in payload):
         keys.add("swarm_restore")
         if not isinstance(payload.get("swarm_restore"), bool):
@@ -304,7 +319,15 @@ def _set_auto_connect(home, enabled, env):
             homes = capture_host_homes(env)
             changes.update(allowed=True, host_homes={**grant.host_homes, **homes})
             record_scan_start(home)
-        save_scan_grant(home, change_scan_grant(grant, **changes))
+        try:
+            save_scan_grant(
+                home,
+                change_scan_grant(grant, **changes),
+                replace_incompatible=enabled,
+            )
+        except ScanGrantReauthorizationRequired:
+            if enabled:
+                raise
 
 
 def _manage_install(home, action, target, http=None):
@@ -375,6 +398,7 @@ def _pending_replacement_state(home, snapshot, grant, http=None):
                 (),
                 str(matcher.get("state", "found")),
                 blocker=str(matcher.get("blocker") or ""),
+                auto_connect_eligible=matcher.get("auto_connect_eligible") is True,
             )
         )
     report = ScanReport(results, [], [])
@@ -382,7 +406,9 @@ def _pending_replacement_state(home, snapshot, grant, http=None):
 
     issues = []
     with scoped_host_homes(grant.host_homes):
-        for result in candidates(home, report, grant, persist=False):
+        for result in candidates(
+            home, report, grant, persist=False, background=True,
+        ):
             try:
                 checked = replacement_check(
                     home,
@@ -461,7 +487,7 @@ def run_action(
         return {"snapshot": snapshot, "issues": []}
     if action == "enable":
         save_snapshot(home, snapshot)
-        chosen = candidates(home, report, grant)
+        chosen = candidates(home, report, grant, background=True)
     else:
         chosen = [r for r in report.results if probe_target(r.host, r.instance) == target]
         if len(chosen) != 1:
@@ -702,6 +728,14 @@ class PortalAgentConnections:
             raise PermissionDeniedError(message="local operator access required")
         if action == "status":
             return self._status()
+        if action == "set_launcher":
+            self._start(
+                "scan",
+                "",
+                False,
+                before_start=lambda: self._set_launcher(target, payload["path"]),
+            )
+            return self._status()
         if action == "retry_swarm" or "swarm_restore" in payload:
             generation = self._generation()
             if not generation:
@@ -732,6 +766,57 @@ class PortalAgentConnections:
                     swarm_restore=payload.get("swarm_restore", False),
                 )
         return self._status()
+
+    def _set_launcher(self, target: str, path: str) -> Callable[[], None]:
+        snapshot = self._snapshot
+        matches = []
+        for item in snapshot.get("instances", []):
+            if not isinstance(item, dict) or item.get("host") not in HOSTS:
+                continue
+            instance = item.get("instance")
+            if not isinstance(instance, dict):
+                continue
+            normalized = {name: instance.get(name, "") for name in INSTANCE_FIELDS}
+            if not all(isinstance(value, str) for value in normalized.values()):
+                continue
+            if probe_target(item["host"], normalized) == target:
+                matches.append((item["host"], normalized))
+        if len(matches) != 1:
+            raise ValidationError("client selection changed; refresh the list")
+        host, instance = matches[0]
+        launcher = validated_launcher(host, path)
+        if launcher is None:
+            raise ValidationError(
+                f"launcher is not a valid absolute {host} executable"
+            )
+        key = instance_key(host, instance)
+        grant_path = self.home.root / GRANT_FILE
+
+        def restore(previous: str | None, expected: ScanGrant | None = None) -> None:
+            with scan_grant_lock(self.home):
+                if expected is not None and load_scan_grant(self.home) != expected:
+                    return
+                if previous is None:
+                    grant_path.unlink(missing_ok=True)
+                else:
+                    _write_private(grant_path, previous)
+
+        with scan_grant_lock(self.home):
+            current = load_scan_grant(self.home)
+            previous = grant_path.read_text(encoding="utf-8") if grant_path.is_file() else None
+            updated = change_scan_grant(
+                current,
+                launcher_overrides={
+                    **current.launcher_overrides,
+                    key: str(launcher),
+                },
+            )
+            try:
+                save_scan_grant(self.home, updated)
+            except Exception:  # noqa: BLE001 - restore across every failed atomic write
+                restore(previous)
+                raise
+        return lambda: restore(previous, updated)
 
     def _generation(self) -> str:
         """Read this service's binding. Only mutations need the live Worker fence."""
@@ -792,12 +877,14 @@ class PortalAgentConnections:
         replace_confirmed=False,
         replacement_token="",
         swarm_restore=False,
+        before_start: Callable[[], Callable[[], None]] | None = None,
     ):
         with self._lock:
             if self._busy or (self._stopping is not None and self._stopping.is_set()):
                 raise ConflictError(message="another Agent connection operation is running")
             self._busy = True
         started = False
+        rollback = None
         try:
             current = self._status()
             if target:
@@ -832,6 +919,8 @@ class PortalAgentConnections:
                 if self.http is not None:
                     self.http.prepare_home(self.home)
                 _set_auto_connect(self.home, True, env)
+            if before_start is not None:
+                rollback = before_start()
             with self._lock:
                 self._issues = []
                 self._confirmation = None
@@ -861,8 +950,12 @@ class PortalAgentConnections:
                 self._issues = ["operator_homes_unavailable"]
         finally:
             if not started:
-                with self._lock:
-                    self._busy = False
+                try:
+                    if rollback is not None:
+                        rollback()
+                finally:
+                    with self._lock:
+                        self._busy = False
 
     def _status(self):
         with self._lock:
@@ -871,6 +964,7 @@ class PortalAgentConnections:
             confirmation = self._confirmation
             restored = dict(self._restored)
             scanned_this_process = bool(snapshot)
+            current_snapshot = snapshot
         if self.http is None and not self.home.service_config.is_file():
             return {
                 **public_status("uninitialized"),
@@ -878,7 +972,12 @@ class PortalAgentConnections:
                 "document_root": str(default_document_root().resolve()),
                 "scanned": bool(snapshot),
                 "busy": busy,
-                "clients": client_cards(snapshot, [], scan_current=scanned_this_process),
+                "clients": client_cards(
+                    snapshot,
+                    [],
+                    scan_current=scanned_this_process,
+                    current_snapshot=current_snapshot,
+                ),
                 "issues": issues,
                 "confirmation": confirmation,
             }
@@ -929,6 +1028,7 @@ class PortalAgentConnections:
                 restored=restored,
                 local_home=self.home if self.http is None else None,
                 mcp_matches=None if busy else mcp_matches,
+                current_snapshot=current_snapshot,
             ),
             issues=issues,
             confirmation=confirmation,

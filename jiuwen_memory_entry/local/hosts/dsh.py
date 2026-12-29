@@ -12,8 +12,10 @@ import json
 import os
 import subprocess
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path
 
 import yaml
@@ -23,6 +25,7 @@ from jiuwen_memory_entry.local.hosts import (
     EntryRef,
     HostConfigConflict,
     HostInstall,
+    LauncherUnavailableError,
     LegacyHostConfigConflict,
     PartialHostWriteError,
     ReplacementItem,
@@ -38,6 +41,7 @@ from jiuwen_memory_entry.local.locks import _retry_busy_file, _retryable_content
 PROFILES = ("desktop", "web")
 PACKAGE = "@jiuwen/dsh-memory"
 MCP_PLUGIN = "@deepseek-ai/dsh-mcp-client"
+_LAUNCHER_OVERRIDE: ContextVar[str] = ContextVar("dsh_launcher_override", default="")
 
 
 def dsh_home() -> Path:
@@ -78,10 +82,42 @@ def _path() -> Path:
     return dsh_home() / "jiuwen-memory.json"
 
 
+@contextmanager
+def _scoped_launcher(path: str):
+    token = _LAUNCHER_OVERRIDE.set(path)
+    try:
+        yield
+    finally:
+        _LAUNCHER_OVERRIDE.reset(token)
+
+
+def _with_install_launcher(function):
+    """Run a writer operation against the launcher bound to this install."""
+    @wraps(function)
+    def wrapped(install: HostInstall, *args, **kwargs):
+        with _scoped_launcher(install.launcher_override):
+            return function(install, *args, **kwargs)
+
+    return wrapped
+
+
 def _run(args: list[str], root: Path, *, timeout: int = 30) -> subprocess.CompletedProcess | None:
+    from jiuwen_memory_entry.local.hosts.discovery import validated_launcher
     from jiuwen_memory_entry.local.hosts.registry import agent_executable
 
-    executable = str(agent_executable("dsh") or "dsh")
+    override = _LAUNCHER_OVERRIDE.get()
+    path = (
+        validated_launcher("dsh", override)
+        if override else agent_executable("dsh")
+    )
+    if path is None:
+        return None
+    if override:
+        try:
+            path = path.resolve(strict=True)
+        except OSError:
+            return None
+    executable = str(path)
     try:
         return subprocess.run(
             [executable, *args], capture_output=True, text=True, timeout=timeout, check=False,
@@ -286,6 +322,7 @@ def _with_additions(install_id: str, previous: dict | None, added: list[str]) ->
 
 class DshWriter:
     @staticmethod
+    @_with_install_launcher
     def cleanup_on_disconnect(
         install: HostInstall, entries: list[EntryRef], *, root: Path | None = None,
     ) -> list[EntryRef]:
@@ -295,6 +332,7 @@ class DshWriter:
         return DshWriter.cleanup_retired(install, root=root, raise_on_corrupt=False)
 
     @staticmethod
+    @_with_install_launcher
     def cleanup_retired(
         install: HostInstall,
         *,
@@ -377,6 +415,7 @@ class DshWriter:
         return tuple(items)
 
     @staticmethod
+    @_with_install_launcher
     def merge(install: HostInstall) -> list[EntryRef]:
         path = _path()
         profiles = _profile_dirs(install.profile)
@@ -587,6 +626,7 @@ class DshWriter:
         return tuple(found)
 
     @staticmethod
+    @_with_install_launcher
     def verify(install: HostInstall) -> bool:
         try:
             record = _plugin_records(_path()).get(install.install_id)
@@ -605,6 +645,7 @@ class DshWriter:
         )
 
     @staticmethod
+    @_with_install_launcher
     def rollback(install: HostInstall, entries: list[EntryRef]) -> list[EntryRef]:
         kept: list[EntryRef] = []
         for entry in entries:
@@ -711,10 +752,16 @@ class DshHookWriter(DshWriter):
     """Turns the Cordis plugin installation into the optional hook layer."""
 
     requires_plugin = True
+    unavailable_code = LauncherUnavailableError.code
 
     @staticmethod
-    def available() -> bool:
-        return True
+    def available(install: HostInstall | None = None) -> bool:
+        from jiuwen_memory_entry.local.hosts.discovery import validated_launcher
+        from jiuwen_memory_entry.local.hosts.registry import agent_executable
+
+        if install is not None and install.launcher_override:
+            return validated_launcher("dsh", install.launcher_override) is not None
+        return agent_executable("dsh") is not None
 
     @staticmethod
     def preflight(install: HostInstall) -> list[str]:
