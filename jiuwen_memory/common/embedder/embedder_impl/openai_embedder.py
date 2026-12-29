@@ -31,7 +31,7 @@ from jiuwen_memory.common._support import (
 from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.embedder.base import EmbedderProducer
-from jiuwen_memory.common.errors import HealthCheckError
+from jiuwen_memory.common.errors import HealthCheckError, safe_outbound_error
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.config.binding import resolve_endpoint
 from jiuwen_memory.config.keys import NS_EMBEDDER
@@ -198,10 +198,19 @@ class OpenAIEmbedder(Embedder):
             )
             raise
         except openai.APIConnectionError as exc:
-            logger.error("OpenAIEmbedder: connection error — %s", exc)
+            logger.error("OpenAIEmbedder: connection error — %s", safe_outbound_error(exc))
+            raise
+        except openai.APIStatusError as exc:
+            logger.error(
+                "OpenAIEmbedder: API error — %s",
+                safe_outbound_error(exc, request_texts=texts),
+            )
             raise
         except openai.APIError as exc:
-            logger.error("OpenAIEmbedder: API error — %s", exc)
+            logger.error(
+                "OpenAIEmbedder: API error — %s",
+                safe_outbound_error(exc, request_texts=texts),
+            )
             raise
 
         # 按索引排序保证顺序与输入一致
