@@ -25,6 +25,8 @@
 
 ## 行为铁律
 
+- 默认装配将全局 `llm_max_tokens` 标记为普通请求默认值，读取 `JIUWEN_MEMORY_MAX_TOKENS` 后仍允许宿主覆盖。Dreaming 单独计算额度，保留模型实例显式限制。
+
 - 仅 Work HTTP 前台主检索使用默认条数时发送[预取策略标记](../../docs/specs/S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)，请求体保留旧服务兼容值。显式条数、主动搜索、补召和 Local 共享检索保持原路。请求头按次合并，不修改共享客户端状态。
 - `_AgentMemoryClient.supports_work_prefetch_policy()` 默认关闭，仅普通 HTTP 开启。`BaseDocumentScene.search_memory_client` 优先处理项目共享，再按能力调用 `search_work_prefetch_default`。声明支持却缺少实现时抛出 `NotImplementedError`，失败沿用该路预取降级，不重发。
 
@@ -122,7 +124,7 @@ JiuwenSwarm 的 ContinuityRail、用户候选确认和 metadata.json 激活指�
 Team 的项目、团队和 Group 坐标由宿主绑定。工具使用同一绑定的读写客户端。项目日记及记忆文件的文档边界由 Memory 校验，项目或团队的预取兜底使用已授权文档。
 
 Work 给定项目时，自动召回与搜索工具使用 project 等值过滤；Work 自动预取以 `OR` 条件覆盖提炼层（`semantic`/`core`/`procedural`）与 `daily_memory`（含 `tier="episodic"` 的完整单轮日记），继续排除无类别 `episodic` 原始对话、`team_memory` 与凭据，并并行读取画像、检索结果和绑定项目的文档，在没有有效检索结果时选用同项目 `MEMORY.md` 预算尾部（未绑定项目时不做无项目 `MEMORY.md` 兜底）；画像独立读取 `USER.md`，并在超出预取条数/字数上限截断时补一次仅限 `user_profile` 且排除已注入条目、受独立字数预算约束的按需检索（不混入无项目 `MEMORY.md` / daily；单 agent 范围检索，跨 agent 共享 `USER.md` 补召回暂维持有界画像直读）。Work/Coding/Team 通用预取统一使用 `tail_within_budget(max_items=20, max_chars=2000)` 裁剪 `USER.md` 与 0 命中 `MEMORY.md` 兜底（过滤凭据、跳过超长单条而不截断句中）；`AgentMemoryMemoryProvider.prefetch` 按活动场景格式（Work `- ` 列表、Coding `## Project memory`）并入宿主项目补充召回；通用预取均过滤 `is_credential="true"` 凭据，显式搜索保持按需可查；手工修改含凭据的 `MEMORY.md` 块触发 `LocalWatchdog` 重建时，由于 Markdown 正文不内嵌元数据标记，重建条目将失去 `is_credential` 标记（已知边界；`TeamLlmExtractor` 凭据分流与静态加密归属后续演进/F04）。
-进程内和 HTTP Provider 经整文档 Markdown API 预读 Dreaming 画像和当前项目或可信团队的长期摘要，各段独立限时。Team 预取画像、项目和团队文档及语义召回并行且分别限时。项目和团队独立采用召回或有界文档兜底，单段异常保留其他结果。仅当 `scope.agent == "main_agent"`、`not scope.session` 且 `project` 非空时，`TeamMemoryScene` 经 `ordinary_request()` 双向补召单 Agent 普通项目记忆（预取排除凭据、不做跨模式 `MEMORY.md` 兜底；`team_memory_search` 在 `target` 为空或 `"project"` 时合并去重），固定专家身份与隔离会话保持严格隔离。
+进程内和 HTTP Provider 经整文档 Markdown API 预读 Dreaming 画像和当前项目或可信团队的长期摘要，各段独立限时。无项目的 Work 预读 Dreaming 画像和根目录的个人长期摘要，普通记忆照常召回。Team 预取画像、项目和团队文档及语义召回并行且分别限时。项目和团队独立采用召回或有界文档兜底，单段异常保留其他结果。仅当 `scope.agent == "main_agent"`、`not scope.session` 且 `project` 非空时，`TeamMemoryScene` 经 `ordinary_request()` 双向补召单 Agent 普通项目记忆（预取排除凭据、不做跨模式 `MEMORY.md` 兜底；`team_memory_search` 在 `target` 为空或 `"project"` 时合并去重），固定专家身份与隔离会话保持严格隔离。
 
 普通文档自动同步（`sync_turn` 对 `user` 剥壳并校验双方非空白后按 `message_role="user"`/`"assistant"` 走 `batch_add`）和显式写入工具统一调用场景 write_route；pipeline/infer 不暴露为工具参数。
 SDK 与 Swarm 托管的 Local 服务复用 configure_video_pipeline，调用方提供已解析的模型和目录。Local 不从 SDK 的环境变量补充凭据或目录。同名视频组件、路由、profile 或自定义规约器存在时保留宿主拓扑。

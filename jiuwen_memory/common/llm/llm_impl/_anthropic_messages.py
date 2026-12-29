@@ -13,6 +13,8 @@ from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError, Valida
 from jiuwen_memory.common.llm.base import chat_usage
 from jiuwen_memory.config.binding import BoundEndpoint
 
+from ._status_error import model_status_error
+
 
 def _api_root(url: str | None) -> str:
     # SDK 自动追加 /v1/messages。显式传官方默认地址，避免回落到宿主的环境变量。
@@ -61,11 +63,22 @@ def _text(reply: anthropic.types.Message) -> str:
 class _ResponseClient(anthropic.DefaultAsyncHttpxClient):
     """SDK 异常会保存响应正文。错误时只交给它状态码和重试字段。"""
 
+    output_error: LLMServiceError | None = None
+
     async def send(self, *args, **kwargs):
+        self.output_error = None
         response = await super().send(*args, **kwargs)
         if response.is_success:
             return response
         await response.aclose()
+        # The transport is scoped to one invocation. Never pass the provider body to the SDK.
+        if response.status_code in (400, 422) and response.is_stream_consumed:
+            try:
+                error = model_status_error(response.status_code, response.json())
+                if error.output_limit_exceeded:
+                    self.output_error = error
+            except (ValueError, RecursionError):
+                pass
         headers = {
             k: v
             for k, v in response.headers.items()
@@ -133,6 +146,8 @@ class Messages:
         except anthropic.APIConnectionError as exc:
             raise LLMServiceError() from exc
         except anthropic.APIStatusError as exc:
+            if transport.output_error is not None:
+                raise transport.output_error from exc
             raise LLMServiceError(exc.status_code) from exc
         except (anthropic.APIError, JSONDecodeError, UnicodeDecodeError) as exc:
             raise LLMServiceError(response_error=True) from exc

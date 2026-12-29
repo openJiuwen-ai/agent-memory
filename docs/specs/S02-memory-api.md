@@ -1624,7 +1624,9 @@ def read_md_file(
 
 普通读取只返回 ACTIVE / ARCHIVED 块，不因正文再次出现而回显历史失效版本。
 
-`whole_document=True` 可读取 Dreaming 派生文档。`memory_summary.md` 返回 `body` 和 `revision`，不接受行范围或编辑。普通项目使用本人 Scope 和 `extensions.coords.project`，留空表示个人摘要；共享项目和团队使用可信宿主坐标及 `extensions.collective_target=project|team`，按活动成员和来源条目权限读取。项目键沿用原有名称或 ID。缺失或来源已失效时返回空正文。
+`whole_document=True` 可读取 Dreaming 派生文档。`memory_summary.md` 返回 `body` 和 `revision`，不接受行范围或编辑。普通项目使用本人 Scope 和 `extensions.coords.project`，留空表示个人摘要；共享项目和团队使用可信宿主坐标及 `extensions.collective_target=project|team`，按活动成员和来源条目权限读取。`extensions.collective_target=agent` 复用专家正文的可信上下文与读取授权，只按当前 `scope.agent` 定位，空标识和 `main_agent` 不支持。项目键沿用原有名称或 ID。缺失或来源已失效时返回空正文。
+
+共享项目和团队摘要在生成、发布和读取时均校验当前成员资格和来源权限。仍在该维度的成员可以继续读取同账号已退出成员获准的历史贡献。退出成员失去该维度的摘要访问权。项目日记沿用原有来源坐标限制。
 
 `user_profile.md` 使用 `whole_document=True` 读取。Context 使用明确的本人
 `Scope(org, space, user)`，行范围和 Context 扩展须留空。返回 `{"body": ..., "revision": ...}`，
@@ -1661,8 +1663,9 @@ def edit_md_file(
 
 按 `md_filename` + `old_text` 在文件内做唯一替换，返回受影响的新 MemoryUnit 列表。语义对齐 agent-core `edit_memory`：`old_text` 在文件内必须唯一（`count > 1` 抛 `ValidationError`），不存在抛 `NotFoundError`，`replace(old, new, 1)` 精确替换一处后原子写回。`old_text` 任意文本（块内片段 / 跨多块均可），不强制对齐块边界。
 落盘前须确认受影响的全部记忆块在已授权范围内，包括标题修改与会合并相邻块的分隔符修改。
-未登记正文或存在未授权的有效/归档同正文副本时返回 `PermissionDeniedError`，Markdown
+未登记正文或仍有未授权的有效或普通归档同正文副本时返回 `PermissionDeniedError`，Markdown
 和影子索引保持不变。同 Scope 跨块编辑及 API 已授权的共享画像集合编辑继续支持。
+Dreaming 去重已移除的块仅保留历史记录，不再作为同正文副本参与文档读取、编辑和删除定位。
 
 
 传入 `revision` 时按版本替换本人的 Dreaming `user_profile.md` 全文，`old_text` 传空字符串。
@@ -2200,13 +2203,13 @@ detail 为 `{"reason":"max_nodes","dropped":"N"}`，N 为本次检索捕获区�
 - `Channel`：`HOT`（在线低时延）/ `BACKGROUND`（离线异步，默认）。
 - 独立常驻服务与 Swarm 共用文档摘要的周期配置和登记契约。固定个人身份在服务启动认证后登记，按请求认证的用户在首次成功使用后登记。相同组织、空间、用户和周期复用已有的摘要任务。
 - 画像生成复用 `evolve(MEMORY_CONSOLIDATE)`。默认后台周期登记传 `dreaming=True, reuse_existing=True`，复用同一用户、相同周期的已有任务。生成、读取与手动编辑均绑定认证用户，生成对来源范围逐一鉴权。缺少画像存储能力时，画像的读取和编辑抛 `UnsupportedCapabilityError`。巩固的执行和登记依靠各模式的数据面能力。支持画像但尚无文件时，读取返回空正文和空版本号。Portal 读取响应在不可用时返回 `available: false` 与原因。
-- `MEMORY_CONSOLIDATE` 整理已授权的普通长期记忆。用户任务可在授权范围内跨会话。支持画像的文档模式在短事实写回后更新该用户画像。默认索引复用同一模式入口，要求 KV 提供原子批量条件写入，任务回执只含条目结果。项目或团队任务依赖可信宿主绑定及活动成员关系，Agent 任务绑定当前 Agent。聚类按完整归属目录隔离，日记增加文档日期。默认选材生成的 Markdown 摘要按目标目录汇集可读证据，个人画像和个人摘要覆盖同一 `org/space/user` 的可读来源，可跨项目、团队、Agent 和会话。项目和团队摘要按目标坐标覆盖本级及下级，群体子目录证据需允许共享。项目、团队和 Agent 任务不产生个人画像。显式 `candidate` 指定本次种子，持久簇候选仍受相同维护范围约束；显式任务保留默认增量游标。默认任务在条目写回和画像发布成功后分别确认处理进度。候选对因有效起点不同或 Markdown 块定位不明确而暂缓时，任务可继续处理其他候选，并回显 deferred_ids。
+- `MEMORY_CONSOLIDATE` 整理已授权的普通长期记忆。用户任务可在授权范围内跨会话。支持画像的文档模式在短事实写回后更新该用户画像。默认索引复用同一模式入口，要求 KV 提供原子批量条件写入，任务回执只含条目结果。项目或团队任务依赖可信宿主绑定及活动成员关系，Agent 任务绑定当前 Agent。群体长期文档按落点及共享标记聚类，群体日记另按来源坐标和文档日期隔离。默认选材生成的 Markdown 摘要按目标目录汇集可读证据，个人画像覆盖同一 `org/space/user` 的可读来源，可跨项目、团队、Agent 和会话。群体项目、团队和 Agent 分别汇总本目录的可读记忆。本人在文档模式下发起默认整理时，也会按在籍成员关系为同账号项目和团队各发布一份长期摘要，取材限对应的 `MEMORY.md`。根摘要仅汇总根目录的长期记忆和日记。同一团队跨项目共用一份摘要，同一 Agent 跨团队共用一份摘要。项目、团队和 Agent 任务不产生个人画像。显式 `candidate` 指定本次种子，持久簇候选仍受相同维护范围约束；显式任务保留默认增量游标。默认任务在条目写回和画像发布成功后分别确认处理进度。候选对因有效起点不同或 Markdown 块定位不明确而暂缓时，任务可继续处理其他候选，并回显 deferred_ids。
 - 跨会话变更通过 `consolidation_changes` 回显保留条目与退役条目的完整 Scope 和 ID。
   `archived_ids`、`deferred_ids`、`summary_paths` 和 `consolidation_changes` 使用 JSON 数组。 `participating_count` 统计实际进入巩固的有效种子和参与比较的历史条目，按 Scope 与 ID 去重。 `profile_updated` 标识本轮是否实际写入画像。合作式取消返回
   `CANCELLED`，并保留已提交的条目变更、已发布的摘要路径及部分写入和重试对账标志。
 - 个人巩固按已认证本人、组织和空间复核本人的未共享团队和项目条目，并继续执行单条读写授权。群体日记仍要求可信群体上下文。旧游标跳过的条目由本人文档任务按批补扫。
 - 同一轮先完成所有目标的条目巩固与条件写回，再读取有效输入，并发生成相互独立的目录摘要及适用的个人画像。条目阶段成功后即确认条目进度。后续文档失败或取消不回退该进度，已发布的文档及其回执保留，下一轮按输入变化及画像游标各自补做。
-- 文档模式用默认选材执行时，可在对应个人、项目或团队的 `MEMORY.md` 旁发布 `memory_summary.md`，任务通过 `summary_paths` 返回已生成或有效复用的摘要路径。涉及共享目标时必须通过成员及条目权限检查。指定 `candidate` 的任务保留指定选材范围。关闭文档模式时不产出 Markdown 摘要。
+- 文档模式用默认选材执行时，可在对应个人、项目、团队或 Agent 的 `MEMORY.md` 旁发布 `memory_summary.md`，任务通过 `summary_paths` 返回已生成或有效复用的摘要路径。涉及共享目标时必须通过成员及条目权限检查。指定 `candidate` 的任务保留指定选材范围。关闭文档模式时不产出 Markdown 摘要。
 - Portal 跨轮的条目整理历史来自受保护的 `dreaming_history`，写入与该对记忆一起提交。浏览器的 `dreaming_activity` 和 `job_status` 只查看当前用户的整理任务，关系涉及的记录必须通过个人记录读取校验，权限不足的端点不会返回给变化面板。agent-memory 的 Portal 入口继续接受 `profile-summary`、`profile-summary-edit` 和 `dreaming-activity` 原路径，并沿用相同的会话校验。
 - `EvolveMode`：`EXTRACT`（抽取低抽象事实）/ `ASSOCIATE`（关联分析）/ `CONSOLIDATE`（升华画像）/ `EXPERIENCE_CONSOLIDATE`（有新增才整理经验）/ `CONFLICT_CONSOLIDATE`（属性冲突巩固）/ `FORGET`（遗忘/清理）。`HIERARCHY`（显式建树/区间替换，经 evolve(mode=HIERARCHY)）。
 - `JobInfo`（`job_status` 返回）：`id` / `channel` / `mode` / `scope` / `status`（`JobStatus`：PENDING/RUNNING/SUCCEEDED/FAILED/CANCELLED）/ `detail`。
@@ -2652,7 +2655,7 @@ AutoSwarm HTTP adapter 在画像召回和写入中复用 `search` 和 `add`。De
 
 可信宿主为群体调用绑定项目、团队和 Group。写入可在 `system_metadata["coords"]` 请求子集，检索可用 `Context.extensions["coords"]` 收窄。显式跨空间检索继续使用 `extensions.spaces`，该键与群体调用互斥。
 
-`read_md_file` 和 `edit_md_file` 可在可信群体请求中使用 `extensions.collective_target`。项目、团队和 Group 共享文档要求当前维度的有效成员权，`agent` 目标按当前智能体身份定位，画像按用户归属。项目可指定 `MEMORY.md` 或合法日历日期 `YYYY-MM-DD.md`，画像使用 `USER.md`，其余目标使用 `MEMORY.md`。Team 的项目日期读取分别应用各文件的行范围，返回普通和群体项目日记条目。修订须在两个文件的可见正文中唯一定位。编辑修订唯一可识别的正文块，保留原条目身份与权限相关元数据，审计记录实际编辑者。
+`read_md_file` 和 `edit_md_file` 可在可信群体请求中使用 `extensions.collective_target`。项目、团队和 Group 共享文档要求当前维度的有效成员权，`agent` 目标按当前智能体身份定位，画像按用户归属。项目可指定 `MEMORY.md` 或合法日历日期 `YYYY-MM-DD.md`，画像使用 `USER.md`，其余目标使用 `MEMORY.md`。Team 按日期读取群体项目日记时先按原文件取行范围，再按获准的来源坐标筛选。普通项目日记使用独立入口。编辑修订唯一可识别的正文块，保留原条目身份与权限相关元数据，审计记录实际编辑者。
 
 `init_collective_dimension`、`add_collective_members`、`remove_collective_members`、`list_collective_members` 提供成员治理。MCP 以 `memory_<方法名>` 注册这四个工具，沿用 MemoryAPI 的授权规则，不接受调用方自行提交的 `security`。Swarm 专用管理身份可初始化全员为普通成员的名册。初始化幂等，显式添加可恢复成员权。移除保留贡献历史，同时撤销该维度的成员权限。
 

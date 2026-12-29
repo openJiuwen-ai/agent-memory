@@ -47,6 +47,10 @@ def test_late_nonshared_models_use_entire_applied_snapshot(
         for handle in (first, second):
             assert handle.context_window == 8192
             assert handle.output_token_limit == 71
+            assert handle.max_output_tokens is None
+            with handle.lease() as model:
+                model.max_output_tokens = 4096
+            assert handle.max_output_tokens == 4096
             assert handle.chat([ChatMessage(role="user", content="hello")]) == "new"
             client = clients[0][-1]
             assert client.settings["api_key"] == "new-synthetic-key"

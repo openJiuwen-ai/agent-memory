@@ -68,6 +68,10 @@ class MemberStore(Protocol):
     def active_dimensions(self, scope: Scope) -> tuple[Dimension, ...]:
         ...
 
+    def owner_memberships(self, owner: Scope) -> dict[Dimension, tuple[Scope, ...]]:
+        """Group an owner's active subjects without requiring each to have written a fact."""
+        ...
+
     def contributors(self, caller: Scope) -> tuple[tuple[Dimension, Scope], ...]:
         ...
 
@@ -240,6 +244,20 @@ class KVBackedMemberStore:
 
     def active_dimensions(self, scope: Scope) -> tuple[Dimension, ...]:
         return tuple(dimension for dimension, _ in self._memberships(scope))
+
+    def owner_memberships(self, owner: Scope) -> dict[Dimension, tuple[Scope, ...]]:
+        _, snapshot = self._snapshot(Scope(org=owner.org, space=owner.space), strict=True)
+        result = {}
+        for kind, rosters in snapshot.get("rosters", {}).items():
+            for key, rows in rosters.items():
+                dimension = Dimension(owner.org, owner.space, kind, key)
+                active = tuple(
+                    member.scope for member in self._decode(dimension, rows)
+                    if member.scope.user == owner.user and member.status == "active"
+                )
+                if active:
+                    result[dimension] = active
+        return result
 
     def contributors(self, caller: Scope) -> tuple[tuple[Dimension, Scope], ...]:
         return tuple((dimension, member.scope) for dimension, roster in self._memberships(caller)

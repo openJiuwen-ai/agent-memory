@@ -17,7 +17,8 @@ memory_api:
     llm_api_key: ${MEMORY_LLM_API_KEY}
     llm_model: ${MEMORY_LLM_MODEL}
     llm_temperature: 0.0
-    llm_max_tokens: 4096
+    # 未设置时普通调用默认 4096，Dreaming 独立计算额度。显式设置也会限制 Dreaming。
+    # llm_max_tokens: 4096
     llm_timeout: 90
     llm_max_retries: 0
     embedder_base_url: ${MEMORY_EMBED_BASE_URL}

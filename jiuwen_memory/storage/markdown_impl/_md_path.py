@@ -174,16 +174,9 @@ def memory_document_directory(filename: str) -> str:
     return "/".join(parts[:-1])
 
 
-def collective_document_path(
-    kind: str, key: str, filename: str = "MEMORY.md", *, project: str = "", team: str = "",
-) -> str:
-    """Map trusted ownership coordinates to a document inside its owning directory."""
-    parts = [COLLECTIVE_DOCUMENT_ROOT]
-    if project and kind in {"team", "agent"}:
-        parts.extend(_collective_path_segment("project", project))
-    if team and kind == "agent":
-        parts.extend(_collective_path_segment("team", team))
-    parts.extend(_collective_path_segment(kind, key))
+def collective_document_path(kind: str, key: str, filename: str = "MEMORY.md") -> str:
+    """Only the destination dimension determines the document's storage directory."""
+    parts = [COLLECTIVE_DOCUMENT_ROOT, *_collective_path_segment(kind, key)]
     if filename != "MEMORY.md":
         if kind != "project" or not is_diary_filename(filename):
             raise ValidationError("Only Project supports collective diary files")
@@ -209,40 +202,24 @@ def _collective_path_segment(kind: str, key: str) -> tuple[str, str]:
     return _COLLECTIVE_DIRS[kind], segment
 
 
-def collective_document_lineage(md_filename: str) -> dict[str, str]:
-    """Decode and validate the full canonical ownership path, including legacy flat paths."""
+def collective_document_target(md_filename: str) -> tuple[str, str] | None:
+    """Decode one canonical collective document or dated project diary."""
     path = md_filename.replace("\\", "/")
     prefix = f"{COLLECTIVE_DOCUMENT_ROOT}/"
     if not path.startswith(prefix):
-        return {}
-    directory = memory_document_directory(path)
-    parts = directory[len(prefix):].split("/")
-    if len(parts) % 2 or not 2 <= len(parts) <= 6:
-        return {}
-    lineage = {}
-    for folder, segment in zip(parts[::2], parts[1::2], strict=True):
-        kind = _COLLECTIVE_KINDS.get(folder)
-        if kind is None or kind in lineage:
-            return {}
-        lineage[kind] = unquote(segment.replace("_", ":") if kind == "agent" else segment)
-    kind = next(reversed(lineage))
-    try:
-        canonical = collective_document_path(
-            kind, lineage[kind], path.rsplit("/", 1)[-1],
-            project=lineage.get("project", ""), team=lineage.get("team", ""),
-        )
-    except ValidationError:
-        return {}
-    return lineage if canonical == path else {}
-
-
-def collective_document_target(md_filename: str) -> tuple[str, str] | None:
-    """Return the last ownership coordinate of a canonical collective document."""
-    lineage = collective_document_lineage(md_filename)
-    if not lineage:
         return None
-    kind = next(reversed(lineage))
-    return kind, lineage[kind]
+    parts = path[len(prefix):].split("/")
+    if len(parts) not in (3, 4):
+        return None
+    kind = _COLLECTIVE_KINDS.get(parts[0])
+    if kind is None:
+        return None
+    key = unquote(parts[1].replace("_", ":") if kind == "agent" else parts[1])
+    try:
+        canonical = collective_document_path(kind, key, parts[-1])
+    except ValidationError:
+        return None
+    return (kind, key) if canonical == path else None
 
 
 def is_collective_diary_path(md_filename: str) -> bool:
@@ -250,8 +227,7 @@ def is_collective_diary_path(md_filename: str) -> bool:
     return (
         isinstance(md_filename, str)
         and is_diary_filename(md_filename.replace("\\", "/").rsplit("/", 1)[-1])
-        and "project" in collective_document_lineage(md_filename)
-        and len(collective_document_lineage(md_filename)) == 1
+        and collective_document_target(md_filename) is not None
     )
 
 

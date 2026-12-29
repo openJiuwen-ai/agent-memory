@@ -334,8 +334,6 @@ class CollectiveOpsMixin:
                 if dimension not in members.active_dimensions(scope):
                     skipped_member += 1
                     continue
-            parents = self._collective_document_parents(scope, coordinates, destination)
-            metadata.update({f"collective_parent_{kind}": key for kind, key in parents.items()})
             if destination == "project" and (
                 candidate.system_metadata.get("memory_class") == "daily_memory"
             ):
@@ -384,18 +382,6 @@ class CollectiveOpsMixin:
             skipped_member, skipped_destination,
         )
         return written
-
-    def _collective_document_parents(
-        self, scope: Scope, coordinates: Mapping[str, str], target: str,
-    ) -> dict[str, str]:
-        parents = {"team": {"project"}, "agent": {"project", "team"}}.get(target)
-        if not parents:
-            return {}
-        return {
-            dimension.kind: dimension.id
-            for dimension in self._member_store().active_dimensions(scope)
-            if dimension.kind in parents and coordinates.get(dimension.kind) == dimension.id
-        }
 
     def _require_collective_subject(
         self,

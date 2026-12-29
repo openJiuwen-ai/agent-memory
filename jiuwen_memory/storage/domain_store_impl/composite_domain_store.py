@@ -71,6 +71,7 @@ from jiuwen_memory.common.type_def import (
     memory_key,
 )
 from jiuwen_memory.common.type_def.filter import FilterClause, FilterOp, and_merge
+from jiuwen_memory.common.type_def.memory import MD_BLOCK_RETIRED_KEY
 from jiuwen_memory.common.type_def.memory_codec import dumps
 from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_value
 from jiuwen_memory.common.type_def.retrieval_filter import passes_lifecycle
@@ -87,6 +88,7 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
     content_hash,
     document_line,
     edited_block_hashes,
+    has_document_block,
     memory_block_title,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import (
@@ -309,13 +311,6 @@ class CompositeDomainStore(DomainStore):
             return shadow.scopes()
         return self._kv().scopes()
 
-    @staticmethod
-    def _published_diary_rows(shadow, scope, path):
-        return [
-            row for state in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
-            for row in shadow.list_units_by_md(scope, path, lifecycle=state.value)
-        ]
-
     def _require_diary_block(
         self, md, shadow, unit, *, text=None, new_content=None,
         allow_version_pair=False, allow_missing=False,
@@ -336,7 +331,7 @@ class CompositeDomainStore(DomainStore):
             if new_hash != body_hash and block_counts[new_hash]:
                 raise ValidationError("Diary edit cannot duplicate another block")
         owners = {
-            uid for uid, stored_hash in self._published_diary_rows(shadow, unit.scope, path)
+            uid for uid, stored_hash in shadow.list_published_blocks(unit.scope, path)
             if stored_hash == body_hash
         }
         if count == 1 and owners == {unit.id}:
@@ -774,6 +769,8 @@ class CompositeDomainStore(DomainStore):
                     return
                 document_units = []
                 for old in olds:
+                    if old.lifecycle is LifecycleState.ARCHIVED and not has_document_block(old):
+                        continue
                     if is_collective_diary_path(old.system_metadata.get(MD_FILENAME_KEY, "")):
                         if old.lifecycle not in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
                             continue
@@ -1203,6 +1200,11 @@ class CompositeDomainStore(DomainStore):
             return self._commit_kv_consolidation(before, after, access, on_commit)
         if not self.supports_document_consolidation:
             raise UnsupportedStorageCapabilityError("Document consolidation unavailable")
+        kept, retired = after
+        if retired.lifecycle is LifecycleState.ARCHIVED:
+            retired = replace(retired, system_metadata={
+                **retired.system_metadata, MD_BLOCK_RETIRED_KEY: True,
+            })
         shadow = self._raw_shadow_index()
         md = self._raw_markdown()
         with document_operation(md.root, shadow.write_lock_key, writing=True):
@@ -1220,11 +1222,10 @@ class CompositeDomainStore(DomainStore):
                         expected.system_metadata.get(MD_FILENAME_KEY)
                     ):
                         raise ValidationError("Consolidation must preserve the Markdown document")
-                protected.mutate(updated=list(after), retire_archived=True)
+                protected.mutate(updated=[kept, retired], retire_archived=True)
                 if on_commit is not None:
                     on_commit()
                 return True
-            kept, retired = after
             kept_before = originals[scoped_unit_key(kept.scope, kept.id)]
             for expected in before:
                 current = self.get(expected.scope, [expected.id], access=access)
@@ -1615,7 +1616,7 @@ class CompositeDomainStore(DomainStore):
         rel_path = collective_path or MarkdownStore.resolve_md_path(md_basename, project, team=team)
         if line_range is not None and is_collective_diary_path(rel_path):
             # A slice cannot attribute identical bodies to their separate owners.
-            rows = self._published_diary_rows(shadow, scope, rel_path)
+            rows = shadow.list_published_blocks(scope, rel_path)
             counts = Counter(ch for _, ch in rows)
             ambiguous_ids = {uid for uid, ch in rows if counts[ch] > 1}
             unit_ids = [uid for uid in unit_ids if uid not in ambiguous_ids]
@@ -1623,7 +1624,7 @@ class CompositeDomainStore(DomainStore):
         for unit in shadow.get_units(scope, unit_ids):
             if unit.system_metadata.get(MD_FILENAME_KEY) != rel_path:
                 continue
-            if unit.lifecycle in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
+            if has_document_block(unit):
                 visible_units.append(unit)
         return visible_units
 
@@ -1776,11 +1777,9 @@ class CompositeDomainStore(DomainStore):
         *, profile_scopes: list[Scope] | None,
     ) -> None:
         """Check affected owners inside the document write window, before changing Markdown."""
-        rows: list[tuple[str, str]] = []
-        for state in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED):
-            for uid, block_hash in shadow.list_units_by_md(scope, path, lifecycle=state.value):
-                if block_hash in affected:
-                    rows.append((uid, block_hash))
+        rows = [
+            row for row in shadow.list_published_blocks(scope, path) if row[1] in affected
+        ]
         identifiers = [uid for uid, _ in rows]
         allowed: set[str] = set()
         for owner in profile_scopes or [scope]:
@@ -2005,7 +2004,7 @@ class CompositeDomainStore(DomainStore):
         """
         # 1. 当前 scope 旧 unit（list_units_by_md 跨 scope 诊断口径，get_units 只返当前
         #    scope 命中——跨 scope 的 uid 因 scope WHERE 不匹配被省略，实现 scope 隔离）。
-        old_pairs = shadow.list_units_by_md(scope, rel_path)
+        old_pairs = shadow.list_published_blocks(scope, rel_path)
         old_units = shadow.get_units(scope, [uid for uid, _ in old_pairs])
         for related in profile_scopes or []:
             if related != scope:

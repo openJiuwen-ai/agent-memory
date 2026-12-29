@@ -34,6 +34,8 @@
 
 ## 行为铁律
 
+- 新建服务模板省略 `llm_max_tokens`。仅 Swarm 专属 Home 在加载时默认将全局值用于普通请求，不改写配置文件。独立服务保留全局限制，接入 Swarm 客户端不改变该行为。
+
 - Codex 优先识别 CLI，找不到时可用 Windows 已登记的 Codex 应用包或 macOS 标识匹配的 Codex.app 及其可执行文件证明安装。仅有配置目录不足以接入。两种入口共享配置根和实例。
 - Codex Hook 使用 MCP 的启动程序和当前 Local 目录，每个事件单独写入命令组。Windows 按 Codex 的默认顺序优先生成 PowerShell 命令，找不到 PowerShell 时回退到 cmd。只读替换预检跳过当前安装的命令和混合命令组，继续列出其他可替换项。合并时在文件锁内复核，拒绝整组替换混合命令或覆盖用户编辑。重连可升级同一安装的标准旧平铺命令。变更启动程序或 shell 时，只有文件路径、事件、安装 ID 和完整单命令组与安装记录匹配才原位更新，断开时按最新记录精确回滚。信任由用户在 Codex 中确认。
 
@@ -109,7 +111,7 @@
 - 令牌摘要为准、令牌文件为准：`installs/<id>/token` 是唯一凭据来源；安装记录只是进度缓存，任何一步可安全重跑。
 - `connect` 的 capture/project 与 connector 写入是确认后的候选策略：确认前只生成临时安装/令牌，不更新安装记录或 connector；已连接安装取消重连时保持原连接、原令牌与原策略不变。确认前任何异常也不得把已连接安装改成 `installing`，否则下次取消会误删原连接。
 - 安装令牌主体只带身份（org + user/agent），space/session 必须为空；项目是每次调用的 target 维度。唯一例外是 `migrate` 用 `allow_scope=True` 登记已核实的完整旧主体，否则 owner 指纹与原绑定无法匹配。
-- 普通 Swarm 会话 Hook 按请求级 project 校验安装空间，在召回预算内独立读取空间内用户画像和 scene.project 的业务项目摘要。Work 空项目读取根摘要，不用空间名兜底读取项目文档，任务空间补充召回独立保留。绑定任务后仅普通文档检索使用 scene.project，任务作用域不变，无场景宿主沿用空间名。场景解析负责项目键安全和 Team 坐标一致性，不得用业务项目覆盖授权空间。
+- 普通 Swarm 会话 Hook 按请求级 project 校验安装空间，在召回预算内独立读取空间内用户画像和 scene.project 的业务项目摘要。Work 空项目预读 Dreaming 画像和根目录的个人长期摘要，不用安装空间名代替业务项目。Team 按可信群体坐标分别预读项目和团队摘要。普通记忆和任务空间补充召回独立保留。绑定任务后仅普通文档检索使用 scene.project，任务作用域不变，无场景宿主沿用空间名。场景解析负责项目键安全和 Team 坐标一致性，不得用业务项目覆盖授权空间。
 - 普通 Swarm 会话 Hook 在非 team 场景下经独立有界 `RecallExecutor` 并发通过标准 API 入口显式补查 `Scope(org, space)`（授权空间保持安装空间，`coords.project` 取 `scene.project` 收窄，空业务项目不下推坐标且不回退空间名；保留内核对无项目共享记忆的可见性；排除凭据/`team_memory`/`user_profile`、受 `profile_timeout` 限宽且无权限或超时自动降级，Runtime 关闭前统一 drain）以合入同项目空间任务记忆；绑定任务的 Swarm 会话 Hook 通过 `HookScene.start_task_profile` 将非凭据 `USER.md`（team 场景经 `bind_collective` 走 `collective_target="profile"`）与 Dreaming `user_profile.md` 分别提交至独立有界执行器并与 `_search` **并发**执行（不经 `asyncio.run`、共用同一 2 秒召回截止时间、任一路超时保留另一路结果、主检索超时时以零额外等待收割已完成的画像并返回降级视图、启动异常就地降级为无画像而不冒泡破坏召回、不原地修改 `view["items"]`），去重追加进任务视图并纳入 `injected` 写回过滤（后台轮次跳过）。
 - Hook `_search` 在任务与普通路径统一排除 `is_credential="true"` 。有场景的绑定任务由 `HookScene.resolve_recall_project` 提供普通文档的项目坐标，空键不下推；无场景时沿用空间名，查询纯空间 `Scope(org, space)` 时额外排除 `team_memory` 与 `user_profile`（避免多成员空间跨用户泄露个人画像）；`_trim_view` 严格守住 16 KiB（`VIEW_BYTE_LIMIT`）字节上限——超限时按三段优先级裁剪：先裁诊断与结构辅助字段（`trajectory` → `view_meta` → `paths`），再从尾部裁剪 `items`（常规超预算时完整保留通道 `errors` 与业务 `gaps`），仅当 `items` 清空后仍超限时才依次裁剪 `errors` → 非 `budget_exhausted` `gaps` → 兜底最小视图。
 

@@ -247,6 +247,8 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
     def summarize(_model, messages, **_options):
         request = json.loads(messages[-1].content)
         if "未来仍值得查阅" in messages[0].content:
+            if "style" in request["memories"]:
+                return "personal style"
             return "project" if "project" in request["memories"] else "NO_MEMORY"
         prompts.append(request)
         current = request["current_profile"]
@@ -346,6 +348,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
                 assert "USER.md fact" in ordinary
                 assert "Project fact" in ordinary
                 assert "## Personal long-term memory" in ordinary
+                assert "personal style" in ordinary
                 assert dreamed == first_body.strip()
                 assert "credential" not in dreamed
 
@@ -361,6 +364,7 @@ def test_user_profile_dreaming_merges_scoped_history_and_manual_editor(tmp_path,
                 assert read_user.await_count == search.await_count == 2
             text = await provider.prefetch("What should I remember?", project="A")
             assert "## Project long-term memory" in text
+            assert "## Personal long-term memory" not in text
             assert "# 长期记忆摘要\n\nproject" in text
             text = await provider.prefetch("What should I remember?", project="B")
             assert "## Project long-term memory" not in text
@@ -2176,6 +2180,17 @@ class TestMergeConfigOverDefault:
         assert md_default["target"] == "local", "只改 root 不应丢 target"
         assert md_default["params"]["root"] == "/data/md", "params.root 覆盖"
         assert merged["engine"]["default"]["target"] == "agent", "未提及 namespace 保留"
+
+    def test_default_output_budget_does_not_mask_explicit_settings(self, monkeypatch):
+        import agent_memory_provider as _amp
+
+        monkeypatch.delenv("JIUWEN_MEMORY_MAX_TOKENS", raising=False)
+        assert "llm_max_tokens" not in _amp._agent_default_config()["globals"]
+        monkeypatch.setenv("JIUWEN_MEMORY_MAX_TOKENS", "4096")
+        assert _amp._agent_default_config()["globals"]["llm_max_tokens"] == 4096
+        merged = _amp._merge_config_over_default({"globals": {"llm_max_tokens": 3072}})
+        assert merged["globals"]["llm_max_tokens"] == 3072
+        assert merged["globals"]["llm_max_tokens_as_default"] is True
 
     def test_agent_default_dedup_isolates_by_tier(self):
         """agent 默认装配的去重只与同 tier 的记忆比较。

@@ -115,14 +115,11 @@ class MdOpsMixin:
         extensions = context.extensions
         if set(extensions) == {"collective_target"}:
             target = extensions["collective_target"]
-            if target not in ("project", "team"):
-                raise ValidationError("Long-term summary target must be project or team")
+            if target not in ("project", "team", "agent"):
+                raise ValidationError("Long-term summary target must be project, team or agent")
             paths, _, _ = self._collective_document_scope(
                 context, "MEMORY.md", security, Action.READ,
             )
-            if target == "team":
-                # Prefer the team-wide summary before its project-specific copy.
-                paths = paths[::-1]
         else:
             coords = extensions.get(COORDS_KEY, {})
             if not isinstance(coords, dict) or extensions.keys() - {COORDS_KEY}:
@@ -403,7 +400,6 @@ class MdOpsMixin:
         auth = self._authorize(security, scope, action, operation)
         target = context.extensions["collective_target"]
         visibility = None
-        legacy_path = ""
         has_stable_agent = scope.agent not in ("", "main_agent")
         if target == "profile" and filename == "USER.md":
             profile = collective_profile_scope(scope, security)
@@ -424,9 +420,7 @@ class MdOpsMixin:
             if filename != "MEMORY.md":
                 raise ValidationError("Invalid collective document target or filename")
             scopes = [scope]
-            parents = self._collective_document_parents(scope, coordinates, target)
-            path = collective_document_path(target, scope.agent, filename, **parents)
-            legacy_path = collective_document_path(target, scope.agent, filename) if parents else ""
+            path = collective_document_path(target, scope.agent, filename)
         elif target in ("project", "team", "group"):
             if filename != "MEMORY.md" and (target != "project" or not is_diary_filename(filename)):
                 raise ValidationError("Invalid collective document target or filename")
@@ -448,15 +442,11 @@ class MdOpsMixin:
                 member.scope for member in members.members(dimension)
                 if member.scope.user == scope.user
             ]
-            parents = self._collective_document_parents(scope, coordinates, target)
-            path = collective_document_path(target, dimension.id, filename, **parents)
-            if parents:
-                legacy_path = collective_document_path(target, dimension.id, filename)
+            path = collective_document_path(target, dimension.id, filename)
         else:
             raise ValidationError("Invalid collective document target or filename")
         self._log(security.auth.actor, operation, target_scope=scope, detail=auth)
-        paths = tuple(value for value in (path, legacy_path) if value)
-        return paths, _unique_scopes(scopes), visibility
+        return (path,), _unique_scopes(scopes), visibility
 
     def _collective_document_units(
         self, path, scopes, filename, line_range, *, body_contains=None,
