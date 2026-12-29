@@ -310,6 +310,163 @@ def test_local_mode_reads_install_token_and_port(tmp_path, monkeypatch):
     client.close()
 
 
+def _local_bridge_install(tmp_path, monkeypatch):
+    home = MemoryHome(tmp_path / "home")
+    home.root.mkdir(parents=True)
+    home.service_config.write_text("local:\n  org: local\n", encoding="utf-8")
+    install = home.installs_dir / "codex-x"
+    install.mkdir(parents=True)
+    (install / "token").write_text("token-x\n", encoding="utf-8")
+    _write_record(
+        home,
+        Installation(
+            install_id="codex-x",
+            host="codex",
+            connector_id="codex-x",
+            actor=Scope(org="local", agent="codex-x"),
+            project="project-x",
+        ),
+    )
+    monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home.root))
+    monkeypatch.setenv("JIUWEN_MEMORY_INSTALL", "codex-x")
+    monkeypatch.delenv("AGENT_MEMORY_URL", raising=False)
+    monkeypatch.delenv("JIUWEN_MEMORY_HTTP_URL", raising=False)
+    return home
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.mark.parametrize("failure", ["missing", "unavailable"])
+def test_connect_waits_for_restarting_service_then_succeeds(
+    tmp_path, monkeypatch, failure,
+):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    home = _local_bridge_install(tmp_path, monkeypatch)
+    discovery = discovery_module.Discovery(
+        pid=1, port=4321, protocol=1, instance_nonce="n",
+        home=home.canonical, started_at=0.0,
+    )
+    responses = iter([failure, failure, discovery])
+    calls = []
+
+    def live(_home):
+        calls.append(_home)
+        response = next(responses)
+        if response == "missing":
+            return None
+        if response == "unavailable":
+            raise ServiceUnavailable("service is still restarting")
+        return response
+
+    monkeypatch.setattr(discovery_module, "live_discovery", live)
+    import jiuwen_memory_adapter.continuity.mcp as mcp
+
+    clock = _Clock()
+    monkeypatch.setattr(mcp, "time", clock)
+    monkeypatch.setenv("JIUWEN_MEMORY_MCP_CONNECT_WAIT", "12")
+    monkeypatch.setattr(mcp, "_CONNECT_RETRY_SECONDS", 0.25)
+
+    client, mode, local = mcp._connect()
+    try:
+        assert mode == "local"
+        assert local.discovery == discovery
+        assert local.base_url == "http://127.0.0.1:4321"
+        assert local.token == "token-x"
+        assert local.default_scope == {"org": "local", "space": "project-x"}
+    finally:
+        client.close()
+    assert len(calls) == 3
+    assert clock.sleeps == [0.25, 0.25]
+
+
+def test_connect_gives_up_with_original_error_after_bounded_wait(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    _local_bridge_install(tmp_path, monkeypatch)
+    calls = []
+
+    def live(_home):
+        calls.append(_home)
+        return None
+
+    monkeypatch.setattr(discovery_module, "live_discovery", live)
+    import jiuwen_memory_adapter.continuity.mcp as mcp
+
+    clock = _Clock()
+    monkeypatch.setattr(mcp, "time", clock)
+    monkeypatch.setenv("JIUWEN_MEMORY_MCP_CONNECT_WAIT", "5")
+    monkeypatch.setattr(mcp, "_CONNECT_RETRY_SECONDS", 0.25)
+    start = clock.now
+
+    with pytest.raises(
+        ServiceUnavailable,
+        match="^start the memory service before connecting the MCP bridge$",
+    ):
+        mcp._connect()
+    assert len(calls) > 1
+    assert clock.now - start == pytest.approx(5.0)
+    assert clock.sleeps == [0.25] * 20
+
+
+def test_connect_keeps_discovery_failure_message_after_timeout(tmp_path, monkeypatch):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    _local_bridge_install(tmp_path, monkeypatch)
+
+    def live(_home):
+        raise ServiceUnavailable("service discovery is restarting")
+
+    monkeypatch.setattr(discovery_module, "live_discovery", live)
+    import jiuwen_memory_adapter.continuity.mcp as mcp
+
+    clock = _Clock()
+    monkeypatch.setattr(mcp, "time", clock)
+    monkeypatch.setenv("JIUWEN_MEMORY_MCP_CONNECT_WAIT", "1")
+    monkeypatch.setattr(mcp, "_CONNECT_RETRY_SECONDS", 0.25)
+
+    with pytest.raises(ServiceUnavailable, match="^service discovery is restarting$"):
+        mcp._connect()
+    assert clock.sleeps == [0.25] * 4
+
+
+def test_connect_does_not_wait_when_service_is_already_live(tmp_path, monkeypatch):
+    home = _local_bridge_install(tmp_path, monkeypatch)
+    discovery = discovery_module.Discovery(
+        pid=1, port=4321, protocol=1, instance_nonce="n",
+        home=home.canonical, started_at=0.0,
+    )
+    calls = []
+    monkeypatch.setattr(
+        discovery_module, "live_discovery", lambda _home: calls.append(_home) or discovery,
+    )
+    import jiuwen_memory_adapter.continuity.mcp as mcp
+
+    clock = _Clock()
+    monkeypatch.setattr(mcp, "time", clock)
+    monkeypatch.setenv("JIUWEN_MEMORY_MCP_CONNECT_WAIT", "12")
+
+    client, mode, local = mcp._connect()
+    try:
+        assert mode == "local"
+        assert local.discovery == discovery
+    finally:
+        client.close()
+    assert len(calls) == 1
+    assert clock.sleeps == []
+
+
 def test_local_mode_requires_install(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "home")
     monkeypatch.setenv("JIUWEN_MEMORY_HOME", str(home.root))

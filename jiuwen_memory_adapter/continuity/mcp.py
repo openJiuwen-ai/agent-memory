@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 _ADMIN_OPERATIONS = frozenset({"attach"})
 _LEASE_SECONDS = 20.0
 _REJECTED_LEASE_BACKOFF = 120.0
+_CONNECT_WAIT_SECONDS = 15.0
+_CONNECT_RETRY_SECONDS = 0.25
+_CONNECT_WAIT_ENV = "JIUWEN_MEMORY_MCP_CONNECT_WAIT"
 _SCOPE_TOOLS = frozenset({
     "agent_memory_add",
     "agent_memory_continuity_task",
@@ -321,6 +324,42 @@ class _LocalConnection:
             self._close_continuity(client)
 
 
+def _connect_wait_seconds() -> float:
+    raw = os.environ.get(_CONNECT_WAIT_ENV, "").strip()
+    if not raw:
+        return _CONNECT_WAIT_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning("ignoring invalid %s=%r", _CONNECT_WAIT_ENV, raw)
+        return _CONNECT_WAIT_SECONDS
+
+
+def _wait_for_discovery(home, live_discovery):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    deadline = time.monotonic() + _connect_wait_seconds()
+    last_error = None
+    while True:
+        try:
+            discovery = live_discovery(home)
+        except (OSError, ServiceUnavailable) as exc:
+            discovery = None
+            last_error = exc
+        else:
+            if discovery is not None:
+                return discovery
+            last_error = None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if isinstance(last_error, ServiceUnavailable):
+                raise last_error
+            raise ServiceUnavailable(
+                "start the memory service before connecting the MCP bridge"
+            ) from last_error
+        time.sleep(min(_CONNECT_RETRY_SECONDS, remaining))
+
+
 def _connect():
     http_url = os.environ.get("JIUWEN_MEMORY_HTTP_URL")
     if http_url:
@@ -355,9 +394,7 @@ def _connect():
             f"install record for {install!r} has no project; run `jiuwen-memory connect` "
             "again"
         )
-    discovery = live_discovery(home)
-    if discovery is None:
-        raise ServiceUnavailable("start the memory service before connecting the MCP bridge")
+    discovery = _wait_for_discovery(home, live_discovery)
     if _bridge_retired(home, _bridge_lock(discovery)):
         raise ServiceUnavailable("the packaged bridge has stopped with its Worker")
     token = token_path.read_text(encoding="utf-8").strip()
