@@ -417,7 +417,9 @@ def test_connected_local_provider_uses_hot_video_models(swarm_home, tmp_path, mo
             path = directory / "chat.mp4"
             path.write_bytes(data)
             args = {"uri": path.as_uri(), "project": "alpha"}
-            assert json.loads(await provider.handle_tool_call(tool, args))["success"] is False
+            denied = json.loads(await provider.handle_tool_call(tool, args))
+            assert denied["success"] is False
+            assert "Enable video and ASR" in denied["error"]
             _save_video(browser)
             job = json.loads(await provider.handle_tool_call(tool, args))
             assert job.get("job_id"), job
@@ -515,6 +517,9 @@ def test_swarm_lexical_index_uses_saved_embedding_for_semantic_search(swarm_home
         assert "embedder" not in runtime["shadow_index"]["default"]["params"]
         models = server.video_library.models
         assert models.read(security)["models"]["embedding"]["provider"] == "hashing"
+        client = ServiceClient(live_discovery(swarm_home), token)
+        code, units = client.post("/v1/add", {"scope": scope, "content": "historical cedar"})
+        assert code == 200 and units, units
         assert _save_embedding(models, security)["embedding_requires_restart"]
     with serving(swarm_home) as server:
         runtime = server.config.settings["memory_api"]
@@ -530,6 +535,10 @@ def test_swarm_lexical_index_uses_saved_embedding_for_semantic_search(swarm_home
         })
         assert code == 200 and "autumn foliage" in embedded, result
         assert result["items"], "semantic matches must not require literal keyword overlap"
+        code, history = client.post("/v1/search", {
+            "context": {"scope": scope}, "query": "historical cedar", "top_k": 5,
+        })
+        assert code == 200 and "historical cedar" in json.dumps(history["items"]), history
     assert swarm_home.service_config.read_text(encoding="utf-8") == original
 
 

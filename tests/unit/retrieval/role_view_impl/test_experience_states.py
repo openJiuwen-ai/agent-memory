@@ -129,7 +129,9 @@ def test_experience_explicit_negation_refutes(service):
     assert _view(svc, scope, read, exp)[0]["status"] == "refuted"
 
 
-def test_disputed_premise_downgrades_dependent_experience(service):
+def test_disputed_premise_downgrades_dependent_experience(service, monkeypatch):
+    # Exercise status propagation with a fixed clock so the view can expand both relations.
+    monkeypatch.setattr("jiuwen_memory.retrieval.role_view_impl.bounded.monotonic", lambda: 0.0)
     svc, scope, write, read = service
     premise = MemoryRef.of(write("premise", {"continuity_kind": "judgment"})[0])
     exp = MemoryRef.of(write("procedure", {"continuity_kind": "experience"})[0])
@@ -146,4 +148,6 @@ def test_disputed_premise_downgrades_dependent_experience(service):
     ]:
         svc.relation(scope, record, 0, read, write)
     view = svc.view(scope, RoleViewQuery(anchor=premise), read, lambda *_: [])
-    assert view["experiences"][0]["status"] == "needs_review"
+    assert [(item["text"], item["status"]) for item in view["experiences"]] == [
+        ("procedure", "needs_review"),
+    ], view["meta"]

@@ -14,6 +14,7 @@ from pathlib import Path
 from jiuwen_memory.api import (
     ValidationError,
     _document_index_probe,
+    _hashing_tokenizer_identity,
     get_logger,
     open_instance_overlay,
 )
@@ -79,6 +80,7 @@ def _embedding_defaults(memory):
 
 
 def _space(embedding):
+    """Stable connection pin, also used to recognize pre-tokenizer Hashing indexes."""
     return _identity([
         embedding["provider"], embedding["dimension"], embedding["model"],
         embedding["base_url"].rstrip("/"), embedding["local_path"],
@@ -97,14 +99,24 @@ def _sdk_index_embedding(config):
     return _embedding_defaults(config)
 
 
+def _set_index_space(config, embedding):
+    params = config["shadow_index"]["default"]["params"]
+    connection = _space(embedding)
+    params.pop("legacy_hashing_space", None)
+    if embedding["provider"] == "hashing":
+        params["legacy_hashing_space"] = connection
+        params["embedding_space"] = _identity([connection, _hashing_tokenizer_identity(config)])
+    else:
+        params["embedding_space"] = connection
+
+
 def sdk_embedding_space(config):
     """Attach the effective encoder identity to the selected SDK document index."""
     embedding = _sdk_index_embedding(config)
     if embedding is None:
         return config
     candidate = deepcopy(config)
-    params = candidate["shadow_index"]["default"]["params"]
-    params["embedding_space"] = _space(embedding)
+    _set_index_space(candidate, embedding)
     return candidate
 
 
@@ -236,7 +248,7 @@ def _activate_embedding(pin, previous, saved, store):
 
 
 def bind_embedding(data_dir, memory, defaults, store):
-    """Only admit a new space while the selected document index is empty."""
+    """Only admit a new space while the selected index has no stored vectors."""
     probe = _document_index_probe(memory)
     if probe is None:
         return None
@@ -283,6 +295,9 @@ def bind_embedding(data_dir, memory, defaults, store):
         defaults.pop("key_ref", None)
     elif previous.values.get("space") != _space(defaults):
         pin.commit(previous.version, {"space": _space(defaults)})
+    # Local also opens the physical index, without passing through the SDK adapter.
+    if candidate["provider"] == "hashing" and _sdk_index_embedding(memory) is not None:
+        _set_index_space(memory, candidate)
     guard.active = _space(candidate)
     return guard
 

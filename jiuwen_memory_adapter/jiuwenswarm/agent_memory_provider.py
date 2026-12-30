@@ -2939,8 +2939,22 @@ class _HttpClient(_AgentMemoryClient):
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
         if self._video_model_updates:
-            response = await self._http.get("/healthz")
-            if response.raise_for_status().json().get("video_ingest") is not True:
+            import httpx
+
+            try:
+                response = await self._http.get("/healthz")
+                health = response.raise_for_status().json()
+            except (httpx.HTTPError, ValueError):
+                health = None
+            # Older servers omit video_ingest when the configured pipeline is not ready.
+            if isinstance(health, dict) and health.get("status") == "ok":
+                health.setdefault("video_ingest", False)
+            if not isinstance(health, dict) or not isinstance(health.get("video_ingest"), bool):
+                return {
+                    "success": False,
+                    "error": "Cannot verify video availability. Please retry later.",
+                }
+            if not health["video_ingest"]:
                 return {"success": False, "error": "Enable video and ASR in Memory settings."}
         # The service replaces this wire identity after authorizing the server-local URI.
         payload_id = video_payload_id(project, uri)
