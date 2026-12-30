@@ -1760,9 +1760,12 @@ def test_http_portal_workbuddy_imports_only_memory_content(tmp_path, monkeypatch
             assert (job["state"], job["created_memories"]) == ("complete", expected), job
 
         # Existing clients send no IDs. Discovery alone cannot extend their grants.
-        confirm(request("preview", **selection), 6)
+        full_preview = request("preview", **selection)
+        assert full_preview["contains_profile"] is True, full_preview
+        confirm(full_preview, 6)
         project_only = request("preview", **selection, root_ids=[choices[str(project)]])
         assert (project_only["added"], project_only["already_imported"]) == (2, 0)
+        assert project_only["contains_profile"] is False, project_only
         selection["root_ids"] = [choices[str(root)], choices[str(project)]]
         preview = request("preview", **selection)
         assert preview["already_imported"] == 6
@@ -2943,6 +2946,162 @@ def test_operator_and_background_scan_use_native_homes(
         assert cards[key]["target"] in path.read_text(encoding="utf-8")
 
 
+def test_codex_oversized_recovery_preserves_imported_turns(service_home, tmp_path, monkeypatch):
+    class Model(BaseHTTPRequestHandler):
+        def handle_post(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompt = data["messages"][-1]["content"]
+            source = re.search(r"(?m)^\[ID: ([^\]\r\n]+)\]", prompt)
+            marker = re.search(r"codex-recovery-(first|second)", prompt)
+            candidates = []
+            if source and marker:
+                candidates.append({
+                    "source_id": source[1], "target": "fact", "tier": "semantic",
+                    "memory_class": "long_term_memory", "confidence": 0.95,
+                    "content": f"Verified codex-recovery-{marker[1]}.", "tags": ["test"],
+                })
+            raw = json.dumps({"choices": [{"message": {"content": json.dumps(candidates)}}]})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(raw.encode())
+
+    setattr(Model, "do_POST", Model.handle_post)
+    agent_launcher(tmp_path, "codex")
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    rollout = root / "sessions" / "rollout-recovery.jsonl"
+    rollout.parent.mkdir(parents=True)
+
+    def event(role, text):
+        return {"type": "response_item", "payload": {"type": "message", "role": role,
+                "content": [{"type": "input_text" if role == "user" else "output_text",
+                             "text": text}]}}
+
+    def write(oversized):
+        events = [event("user", "codex-recovery-first"), event("assistant", "answer one"),
+                  event("user", "x" * (16 * 1024 * 1024 + 1) if oversized
+                        else "codex-recovery-second"), event("assistant", "answer two")]
+        rollout.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+    write(True)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        settings = yaml.safe_load(service_home.service_config.read_text(encoding="utf-8"))
+        settings["memory_api"].update({
+            "llm": {"default": {"target": "openai", "params": {
+                "llm_base_url": f"http://127.0.0.1:{model.server_port}/v1",
+                "llm_model": "local-test", "llm_api_key": "local-test",
+            }}},
+            "extractor": {"default": {"target": "agent_llm", "params": {"llm": "default"}}},
+        })
+        service_home.service_config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+        thread = Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with _run_workflow(
+                service_home, tmp_path / "recovery.log", monkeypatch,
+            ) as (home, discovery):
+                give_test_clients_membership(home, discovery)
+                browser = Browser(f"http://127.0.0.1:{discovery.port}")
+                browser.bootstrap(operator_url(home))
+                source_key = browser.perform("scan")["codex", ""]["import_target"]
+
+                def request(action, **fields):
+                    code, result = browser.call("agent_import", {
+                        "action": action, "source_key": source_key, **fields,
+                    })
+                    assert code == 200, result
+                    return result
+
+                def finish(plan_id):
+                    job = request("apply", plan_id=plan_id)["job"]
+                    deadline = time.monotonic() + 20
+                    while job["state"] in {"queued", "running"}:
+                        assert time.monotonic() < deadline, job
+                        time.sleep(0.05)
+                        job = request("status", job_id=job["job_id"])["job"]
+                    return job
+
+                options = request("options")
+                first = request("preview", source_id=options["source_id"], types=["session_turn"])
+                assert (first["added"], first["truncated"]) == (1, 1), first
+                job = finish(first["plan_id"])
+                assert (job["state"], job["truncated"], job["created_memories"]) == (
+                    "complete", 1, 1,
+                ), job
+                status, before = browser.call("list", personal_list(source="codex"))
+                assert status == 200 and before["count"] == 1, before
+                old_id = before["items"][0]["id"]
+                repeated = request(
+                    "preview", source_id=options["source_id"], types=["session_turn"],
+                )
+                assert (repeated["added"], repeated["already_imported"], repeated["truncated"]) == (
+                    0, 1, 1,
+                ), repeated
+                write(False)
+                second = request("preview", source_id=options["source_id"], types=["session_turn"])
+                assert (second["added"], second["updated"], second["already_imported"],
+                        second["truncated"]) == (1, 0, 1, 0), second
+                job = finish(second["plan_id"])
+                assert (job["state"], job["created_memories"]) == ("complete", 1), job
+                status, after = browser.call("list", personal_list(source="codex"))
+                assert status == 200 and after["count"] == 2, after
+                assert old_id in [item["id"] for item in after["items"]]
+        finally:
+            model.shutdown()
+            thread.join(timeout=5)
+
+
+def test_operator_import_requires_an_initialized_default_space(workflow_service, tmp_path):
+    home, discovery = workflow_service
+    agent_launcher(tmp_path, "codex")
+    root = tmp_path / "JIUWEN_CODEX_HOME"
+    source = root / "memories" / "facts.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("# Facts\n\n- Requires an existing shared space.\n", encoding="utf-8")
+
+    browser = Browser(f"http://127.0.0.1:{discovery.port}")
+    browser.bootstrap(operator_url(home))
+    cards = browser.perform("scan")
+    source_key = cards["codex", ""]["import_target"]
+
+    def request(action, **fields):
+        return browser.call("agent_import", {
+            "action": action, "source_key": source_key, **fields,
+        })
+
+    code, options = request("options")
+    assert code == 200, options
+    code, preview = request(
+        "preview", source_id=options["source_id"], types=["fact"],
+    )
+    assert code == 200 and preview["plan_id"], preview
+    code, rejected = request("apply", plan_id=preview["plan_id"])
+    assert code == 400, rejected
+    assert rejected["error"] == "SpaceUnavailableError"
+    assert not (home.data_dir / "local_sync.db").exists()
+
+    token = issue_token()
+    with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+        store.register(
+            "space-absence-check",
+            token_digest(token),
+            Scope(org="local", user="space-absence-check"),
+            Role.ADMIN,
+        )
+    status, _ = ServiceClient(discovery, token).post(
+        "/v1/get_space", {"org": "local", "space": "default"},
+    )
+    assert status in {403, 404}
+    owner = Scope(org="local", user="space-absence-check")
+    status, created = ServiceClient(discovery, token).post(
+        "/v1/create_space", {"spec": {"org": "local", "space": "default", "owner": asdict(owner)}},
+    )
+    assert status == 200, created
+    code, accepted = request("apply", plan_id=preview["plan_id"])
+    assert code == 200, accepted
+    assert accepted["job"]["job_id"] == preview["plan_id"]
+
+
 @pytest.mark.parametrize("host, edition, existing_space", [
     ("codex", "", False), ("workbuddy", "community", True),
 ])
@@ -2971,10 +3130,41 @@ def test_operator_portal_imports_history_into_the_default_space(
         (root / "memories").mkdir(parents=True)
         (root / "config.toml").write_text('model = "keep"\n', encoding="utf-8")
         source = root / "memories" / "facts.md"
+        rollout = root / "sessions" / "rollout-large.jsonl"
+        rollout.parent.mkdir(parents=True)
+        answer = "x" * 9000
+        with rollout.open("w", encoding="utf-8") as stream:
+            for index in range(240):
+                for role, part, text in (
+                    ("user", "input_text", f"question {index}"),
+                    ("assistant", "output_text", answer),
+                ):
+                    event = {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message", "role": role,
+                            "content": [{"type": part, "text": text}],
+                        },
+                    }
+                    stream.write(json.dumps(event) + "\n")
+        assert rollout.stat().st_size > 2 * 1024 * 1024
     marker = f"local operator import {uuid4()}"
     source.write_text(f"# Facts\n\n- shared {marker}\n", encoding="utf-8")
+    space_admin = None
     if existing_space:
         give_test_clients_membership(home, discovery, reader=target.actor)
+    else:
+        admin_token = issue_token()
+        admin_scope = Scope(org="local", user="default-space-owner")
+        with closing(LocalTokenStore(str(home.data_dir / "tokens.db"))) as store:
+            store.register(
+                "default-space-owner", token_digest(admin_token), admin_scope, Role.ADMIN,
+            )
+        space_admin = ServiceClient(discovery, admin_token)
+        status, body = space_admin.post("/v1/create_space", {
+            "spec": {"org": "local", "space": "default", "owner": asdict(admin_scope)},
+        })
+        assert status == 200, body
 
     browser = Browser(f"http://127.0.0.1:{discovery.port}")
     browser.bootstrap(operator_url(home))
@@ -3003,10 +3193,41 @@ def test_operator_portal_imports_history_into_the_default_space(
         selection["root_ids"] = [project["id"]]
     assert options["target"] == {"org": "local", "space": "default"}
     assert "readers" not in options
+    if host == "codex":
+        session_preview = import_request(
+            "preview", source_id=options["source_id"], types=["session_turn"],
+        )
+        assert session_preview["plan_id"], session_preview
+        assert session_preview["added"] == 240
+        assert session_preview["truncated"] == 0
+        with rollout.open("a", encoding="utf-8") as stream:
+            for role, text in (
+                ("user", "orphan question"),
+                ("user", "x" * (16 * 1024 * 1024 + 1)),
+                ("assistant", "answer to oversized question"),
+                ("user", "complete question"),
+                ("assistant", "complete answer"),
+            ):
+                event = {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message", "role": role,
+                        "content": [{"type": "input_text" if role == "user" else "output_text",
+                                     "text": text}],
+                    },
+                }
+                stream.write(json.dumps(event) + "\n")
+        code, incomplete = browser.call("agent_import", {
+            "action": "preview", "source_key": source_key,
+            "source_id": options["source_id"], "types": ["session_turn"],
+        })
+        assert code == 200, incomplete
+        assert incomplete["added"] == 240 and incomplete["truncated"] == 1, incomplete
     preview = import_request(
         "preview", source_id=options["source_id"], types=["fact"], **selection,
     )
     assert preview["added"] == 1, preview
+    assert "readers" not in preview
     if existing_space:
         give_test_clients_membership(
             home, discovery, reader=Scope(org="local", user="added-during-import"),
@@ -3021,6 +3242,7 @@ def test_operator_portal_imports_history_into_the_default_space(
         time.sleep(0.05)
         job = import_request("status", job_id=job["job_id"])["job"]
     assert (job["state"], job["added"], job["unprocessed"]) == ("complete", 1, 0), job
+    assert "readers" not in job
 
     status, page = browser.call("list", personal_list(source=host))
     assert status == 200, page
@@ -3038,6 +3260,17 @@ def test_operator_portal_imports_history_into_the_default_space(
     assert item["system_metadata"]["author_principal"] == "user:portal-operator"
     assert marker in source.read_text(encoding="utf-8")
     assert browser.perform("scan")[host, edition]["status"] == "available"
+    if space_admin is not None:
+        status, body = space_admin.post(
+            "/v1/list_space_members", {"org": "local", "space": "default"},
+        )
+        assert status == 200, body
+        members = body["members"] if isinstance(body, dict) else body
+        member = next(
+            item for item in members
+            if item["scope"].get("user") == "portal-operator"
+        )
+        assert (member["content_role"], member["governance_role"]) == ("contributor", "none")
 
     status, detail = browser.call(
         "get", {"scope": item["scope"], "unit_id": item["id"]},
@@ -3249,7 +3482,12 @@ def test_local_portal_disconnect_does_not_stop_history_import(
         monkeypatch.setenv(name, str(tmp_path / name))
     monkeypatch.setenv("PATH", str(tmp_path))
     agent_launcher(tmp_path, "dsh")
-    _create_codex_and_hermes(tmp_path)
+    codex_home, _ = _create_codex_and_hermes(tmp_path)
+    summary = codex_home / "memories_v2" / "memory_summary.md"
+    summary.parent.mkdir(parents=True)
+    summary.write_text(
+        "# preferences\n\n- Keep history reload checks explicit.\n", encoding="utf-8",
+    )
     dsh = tmp_path / "JIUWEN_DSH_HOME"
     for variant in ("desktop", "web"):
         (dsh / "profiles" / variant).mkdir(parents=True)
@@ -3320,6 +3558,13 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         "action": action, "source_key": source_key, **fields,
                     })
 
+                second_key = cards["codex", ""]["import_target"]
+
+                def request_second(action, **fields):
+                    return reader.call("agent_import", {
+                        "action": action, "source_key": second_key, **fields,
+                    })
+
                 def assert_import_running(expected_id):
                     active = reader.agents()["import_jobs"][source_key]
                     assert (active["job_id"], active["state"], active["unprocessed"]) == (
@@ -3340,11 +3585,19 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                     raise AssertionError("Portal did not report the completed operation")
 
                 try:
+                    code, second_options = request_second("options")
+                    assert code == 200, second_options
+                    code, second_preview = request_second(
+                        "preview", source_id=second_options["source_id"], types=["fact"],
+                    )
+                    assert code == 200 and second_preview["plan_id"], second_preview
                     code, options = request("options")
                     assert code == 200, options
                     selection = {"source_id": options["source_id"], "types": ["session_turn"]}
                     code, preview = request("preview", **selection)
                     assert code == 200 and preview["added"] == 4, preview
+                    code, duplicate_preview = request("preview", **selection)
+                    assert code == 200 and duplicate_preview["added"] == 4, duplicate_preview
                     code, result = request("apply", plan_id=preview["plan_id"])
                     assert code == 200, result
                     assert entered.wait(10)
@@ -3368,6 +3621,22 @@ def test_local_portal_disconnect_does_not_stop_history_import(
                         assert cards["hermes", "work"]["status"] == "connected"
                         hermes_target = cards["hermes", "work"]["target"]
                         assert not release.is_set()
+                        code, replay = request("apply", plan_id=preview["plan_id"])
+                        assert code == 200, replay
+                        assert replay["job"]["job_id"] == job_id
+                        code, busy = request(
+                            "apply", plan_id=duplicate_preview["plan_id"],
+                        )
+                        assert (code, busy.get("error")) == (
+                            409, "AgentImportBusyError",
+                        )
+                        code, rejected = request_second(
+                            "apply", plan_id=second_preview["plan_id"],
+                        )
+                        assert (code, rejected.get("error")) == (
+                            409, "AgentImportReloadingError",
+                        )
+                        assert second_key not in reader.agents()["import_jobs"]
                     assert_import_running(job_id)
                 finally:
                     release.set()

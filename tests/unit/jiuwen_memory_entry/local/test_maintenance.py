@@ -17,6 +17,7 @@ from jiuwen_memory.api import (
     SpaceInfo,
     SpaceMember,
     SpaceStatus,
+    SpaceUnavailableError,
     ValidationError,
 )
 from jiuwen_memory.api.memory_api_impl.space_maintenance import LocalSpaceMaintenance
@@ -155,9 +156,79 @@ def test_ensure_space_membership_rejects_non_active_spaces(home, status):
         space_maintenance=LocalSpaceMaintenance(manager, lambda _org, _space: None),
     )
 
-    with pytest.raises(ValidationError, match=f"status={status.value}"):
+    with pytest.raises(SpaceUnavailableError, match=f"status={status.value}"):
         LocalService.ensure_space_membership(local, "local", "default", actor)
 
+    assert manager.added == []
+
+
+@pytest.mark.parametrize("status", [
+    SpaceStatus.FROZEN, SpaceStatus.ARCHIVED, SpaceStatus.DELETING, SpaceStatus.DELETED,
+])
+def test_ensure_space_contributor_rejects_non_active_spaces(home, status):
+    actor = Scope(org="local", user="portal-operator")
+    manager = FakeSpaceManager(status=status)
+    local = LocalService(
+        home, space_maintenance=LocalSpaceMaintenance(manager, lambda _org, _space: None),
+    )
+    with pytest.raises(SpaceUnavailableError, match=f"status={status.value}"):
+        local.ensure_space_contributor("local", "default", actor)
+    assert manager.added == []
+
+
+def test_ensure_space_contributor_adds_only_ordinary_membership(home):
+    actor = Scope(org="local", user="portal-operator")
+    manager = FakeSpaceManager()
+    invalidated = []
+    local = LocalService(
+        home,
+        space_maintenance=LocalSpaceMaintenance(
+            manager, lambda org, space: invalidated.append((org, space)),
+        ),
+    )
+
+    result = local.ensure_space_contributor("local", "default", actor)
+
+    assert result["member"] == "contributor"
+    assert manager.created_owner is None
+    assert [(member.content_role, member.governance_role) for member in manager.added] == [
+        (SpaceContentRole.CONTRIBUTOR, SpaceGovernanceRole.NONE),
+    ]
+    assert invalidated == [("local", "default")]
+
+
+def test_ensure_space_contributor_preserves_an_existing_role(home):
+    actor = Scope(org="local", user="portal-operator")
+    existing = SpaceMember(
+        scope=actor,
+        content_role=SpaceContentRole.EDITOR,
+        governance_role=SpaceGovernanceRole.MANAGER,
+    )
+    manager = FakeSpaceManager(members=[existing])
+    local = LocalService(
+        home,
+        space_maintenance=LocalSpaceMaintenance(manager, lambda _org, _space: None),
+    )
+
+    result = local.ensure_space_contributor("local", "default", actor)
+
+    assert result["member"] == "existing"
+    assert manager.added == []
+    assert manager.members == [existing]
+
+
+def test_ensure_space_contributor_requires_an_existing_space(home):
+    actor = Scope(org="local", user="portal-operator")
+    manager = FakeSpaceManager(exists=False)
+    local = LocalService(
+        home,
+        space_maintenance=LocalSpaceMaintenance(manager, lambda _org, _space: None),
+    )
+
+    with pytest.raises(SpaceUnavailableError, match="space is not initialized"):
+        local.ensure_space_contributor("local", "default", actor)
+
+    assert manager.created_owner is None
     assert manager.added == []
 
 

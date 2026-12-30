@@ -32,7 +32,11 @@ from jiuwen_memory.api import (
     Scope,
     ValidationError,
 )
-from jiuwen_memory_entry.local.http_agents import AgentImportBusyError, AgentImportStorageError
+from jiuwen_memory_entry.local.http_agents import (
+    AgentImportBusyError,
+    AgentImportReloadingError,
+    AgentImportStorageError,
+)
 from jiuwen_memory_entry.local.locks import (
     initialize_private_directory,
     private_directory,
@@ -255,7 +259,7 @@ class PortalImportActivity:
             return self._accepts(install_id, target)
 
     def _accepts(self, install_id: str, target: str) -> bool:
-        if self._closed or self.reload_starting() or len(self._queue) >= _MAX_QUEUED:
+        if self._closed or self.reload_pending or len(self._queue) >= _MAX_QUEUED:
             return False
         return not self.has_target_job(install_id, target)
 
@@ -290,10 +294,6 @@ class PortalImportActivity:
     def busy(self) -> bool:
         with self.lock:
             return self._current is not None or bool(self._queue)
-
-    def reload_starting(self) -> bool:
-        with self.lock:
-            return self.reload_pending and not (self.busy() or self.restoring)
 
     def stop_target(self, target: str) -> tuple[list[_ImportTask], _ImportTask | None]:
         with self.lock:
@@ -696,7 +696,7 @@ class PortalAgentImports:
             if row.root in grant.roots and row.item_id.partition("|")[0] in grant.types
         }
 
-    def _confirmed_grant(self, install, security):
+    def _confirmed_grant(self, install):
         grant = self._load_grant(install.install_id)
         if grant is None or grant.revoked or grant.target_space != self._grant_target:
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
@@ -730,7 +730,7 @@ class PortalAgentImports:
                 raise ConflictError(message=_SOURCE_CHANGED)
             prior = selection.prior_grant
         else:
-            grant = self._confirmed_grant(sources, security)
+            grant = self._confirmed_grant(sources)
             prior = grant
         return self._preview(
             sources, grant.roots, grant.types, security, reimport=True,
@@ -738,7 +738,7 @@ class PortalAgentImports:
         )
 
     def _retry_preview(self, install, job_id, security):
-        grant = self._confirmed_grant(install, security)
+        grant = self._confirmed_grant(install)
         latest = self._job(install.install_id, include_changed=False)
         if (
             not latest or latest["job_id"] != job_id
@@ -794,6 +794,8 @@ class PortalAgentImports:
             prior, grant = authorization
             if current != prior:
                 raise ConflictError(message=_AUTHORIZATION_CHANGED)
+        elif retry is not None:
+            raise ConflictError(message=_AUTHORIZATION_CHANGED)
         elif current is None or current.revoked or current.target_space != self._grant_target:
             grant = replace(
                 new_grant(
@@ -830,7 +832,10 @@ class PortalAgentImports:
         if recheck_authorization and (
             any(code == "SyncAuthorizationChanged" for _, code in report.failed)
             or not self._grant_matches(
-                install, current, security, operation="read",
+                install,
+                current,
+                security,
+                operation="read",
             )
         ):
             raise ConflictError(message=_AUTHORIZATION_CHANGED)
@@ -855,7 +860,9 @@ class PortalAgentImports:
                 summary["reimport_unconfirmed"] = True
             active_targets = targets or None
         response = {
-            "egress": egress, "target": self._target_info(),
+            "egress": egress,
+            "target": self._target_info(),
+            "contains_profile": "profile" in report.pending_kinds,
             **summary,
         }
         if reimport and not targets:
@@ -891,11 +898,13 @@ class PortalAgentImports:
             )
         return response
 
-    def _check_pending(self, source_key, preview):
+    def _check_pending(self, source_key, preview, *, confirming=False):
         if self._activity.has_target_job(source_key, self._target):
             raise AgentImportBusyError()
-        if self._closed or self._activity.reload_starting():
+        if self._closed:
             raise ConflictError(message="Agent import service is closing")
+        if confirming and self._activity.reload_pending:
+            raise AgentImportReloadingError()
         if (
             preview is None or preview.plan.install_id != source_key
             or time.time() - preview.plan.created_at > _PLAN_TTL
@@ -911,7 +920,7 @@ class PortalAgentImports:
             if previous is not None:
                 return {"job": self._job_view(previous)}
             preview = self._plans.get(plan_id)
-            self._check_pending(source_key, preview)
+            self._check_pending(source_key, preview, confirming=True)
         probe_error = None
         try:
             sources = self._http.source_roots(self._home, source_key, raise_on_failure=True)
@@ -923,7 +932,7 @@ class PortalAgentImports:
             previous = self._job(source_key, plan_id)
             if previous is not None:
                 return {"job": self._job_view(previous)}
-            self._check_pending(source_key, preview)
+            self._check_pending(source_key, preview, confirming=True)
             if self._plans.get(plan_id) is not preview:
                 raise ConflictError(message="Agent import plan expired; preview again")
             if probe_error is not None:
@@ -954,7 +963,7 @@ class PortalAgentImports:
         if preview.egress != self._egress(security):
             raise ConflictError(message="Agent import destinations changed; preview again")
         with self._lock:
-            self._check_pending(install_id, preview)
+            self._check_pending(install_id, preview, confirming=True)
             if not self._activity.accepts(install_id, self._target):
                 raise AgentImportBusyError()
             if self._prepare_write is not None:

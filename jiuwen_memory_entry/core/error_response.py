@@ -11,6 +11,7 @@ _RETRY_AFTER_SECONDS = 1
 _HTTP_ERROR_POLICIES = {
     "BadRequest": (400, False, None),
     "ValidationError": (400, False, None),
+    "SpaceUnavailableError": (400, False, "target space is unavailable"),
     "PolicyError": (400, False, None),
     "AuthenticationError": (401, False, "authentication failed"),
     "ModelDisabled": (403, False, "MODEL_DISABLED"),
@@ -22,6 +23,7 @@ _HTTP_ERROR_POLICIES = {
     "MethodNotAllowed": (405, False, "method not allowed"),
     "ConflictError": (409, False, "resource conflict"),
     "AgentImportBusyError": (409, False, "another Agent import is running"),
+    "AgentImportReloadingError": (409, True, "the Agent import service is reloading"),
     "AgentImportStorageError": (
         403,
         False,

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 from jiuwen_memory_entry.local.sync.grant import SyncGrant
 
@@ -59,6 +62,14 @@ class SourceAccess:
                 raise AccessDenied(TRUNCATED_FILE_REASON)
         self.opened.append(str(path))
         return data[:MAX_READ_BYTES]
+
+    @contextmanager
+    def open_binary(self, relative: str | Path, *, kind: str) -> Iterator[BinaryIO]:
+        """Open an authorized file for incremental, read-only consumption."""
+        path = self._authorized(relative, kind)
+        with path.open("rb") as stream:
+            self.opened.append(str(path))
+            yield stream
 
     def _authorized(self, relative: str | Path, kind: str) -> Path:
         if kind not in self.grant.types:

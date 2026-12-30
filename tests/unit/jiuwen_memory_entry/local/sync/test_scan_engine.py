@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import closing, contextmanager
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from jiuwen_memory.api import (
     Scope,
 )
 from jiuwen_memory_entry.local.capture_filter import CONTEXT_CLOSE, CONTEXT_OPEN
+from jiuwen_memory_entry.local.locks import file_lock
 from jiuwen_memory_entry.local.sync.access import SourceAccess
 from jiuwen_memory_entry.local.sync.engine import SyncEngine
 from jiuwen_memory_entry.local.sync.grant import change_grant, new_grant
@@ -25,6 +27,7 @@ from jiuwen_memory_entry.local.sync.ledger import PendingCleanup, SourceRow, Syn
 from jiuwen_memory_entry.local.sync.model import ImportItem, ItemId, RangeKey, ScanResult
 from jiuwen_memory_entry.local.sync.plan import PlanChanged, SyncPlan
 from jiuwen_memory_entry.local.sync.readers import split_markdown
+from jiuwen_memory_entry.local.sync.readers.codex import CodexReader
 from jiuwen_memory_entry.local.sync.readers.hermes import HermesReader
 from jiuwen_memory_entry.local.sync.readers.workbuddy import WorkBuddyReader
 
@@ -95,6 +98,80 @@ def test_scan_writes_and_skips_repeat(tmp_path):
     ledger.close()
 
 
+def test_preview_records_frozen_pending_kinds_without_changing_wire_result(tmp_path):
+    ledger = SyncLedger(tmp_path / "l.db")
+    api = API()
+    grant = new_grant(
+        [str(tmp_path)], types={"profile", "fact"}, target_space="init",
+    )
+    result = ScanResult(
+        items=[
+            ImportItem(item_id=ItemId("profile", "USER", "profile-one"), text="profile"),
+            ImportItem(item_id=ItemId("fact", "MEMORY", "fact-one"), text="fact"),
+        ],
+        complete={
+            RangeKey(str(tmp_path), "profile"): True,
+            RangeKey(str(tmp_path), "fact"): True,
+        },
+    )
+    try:
+        report = SyncEngine(api, ledger).run_scan(
+            None, _install(), Reader(result), Access(), grant, dry_run=True,
+        )
+    finally:
+        ledger.close()
+    assert report.pending_kinds == frozenset({"profile", "fact"})
+    assert "pending_kinds" not in report.as_dict()
+
+
+def test_codex_oversized_event_cannot_shift_existing_ledger_ids(tmp_path):
+    root = tmp_path / "codex"
+    session = root / "sessions" / "rollout-test.jsonl"
+    session.parent.mkdir(parents=True)
+
+    def event(role, text):
+        return {"type": "response_item", "payload": {
+            "type": "message", "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        }}
+
+    def write(first):
+        events = [event("user", first), event("assistant", "answer A"),
+                  event("user", "question B"), event("assistant", "answer B")]
+        session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+
+    grant = new_grant([str(root)], types={"session_turn"}, target_space="init")
+    api = API()
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        engine = SyncEngine(api, ledger)
+        write("x" * (16 * 1024 * 1024 + 1))
+        limited = engine.run_scan(None, _install(), CodexReader(), SourceAccess(grant), grant)
+        assert limited.added == 0 and limited.truncated_sources == {str(session)}
+        assert api.added == []
+        write("question A")
+        restored = engine.run_scan(None, _install(), CodexReader(), SourceAccess(grant), grant)
+        assert (restored.added, restored.updated) == (2, 0)
+        refs = [
+            ledger.get_source(
+                "i", str(root), f"session_turn|{session.name}|turn:{index}", "init",
+            ).refs
+            for index in range(2)
+        ]
+        write("x" * (16 * 1024 * 1024 + 1))
+        limited_again = engine.run_scan(None, _install(), CodexReader(), SourceAccess(grant), grant)
+        assert (limited_again.added, limited_again.updated) == (0, 0)
+        write("question A")
+        final = engine.run_scan(None, _install(), CodexReader(), SourceAccess(grant), grant)
+        assert (final.added, final.updated, final.already_imported) == (0, 0, 2)
+        assert [
+            ledger.get_source(
+                "i", str(root), f"session_turn|{session.name}|turn:{index}", "init",
+            ).refs
+            for index in range(2)
+        ] == refs
+        assert api.deleted == []
+
+
 @pytest.mark.parametrize("existing,new", [(9, 1), (5, 0), (0, 0)])
 def test_progress_counts_processed_sources_including_unchanged_items(tmp_path, existing, new):
     api = API()
@@ -159,6 +236,12 @@ def test_source_lock_blocks_another_ledger_from_reading_the_same_history(tmp_pat
     first.start()
     try:
         assert entered.wait(5)
+        with closing(SyncLedger(tmp_path / "preview.db")) as ledger:
+            preview = SyncEngine(API(), ledger).run_scan(
+                None, _install(), Reader(result), Access(), grant,
+                source_lock_path=lock, dry_run=True,
+            )
+        assert preview.added == 1
         second = sync(tmp_path / "two.db")
         assert second is None
         assert isinstance(errors.pop(), ConflictError)
@@ -183,6 +266,25 @@ def test_source_lock_io_error_propagates(tmp_path, monkeypatch):
                 None, _install(), Reader(ScanResult()), Access(), grant,
                 source_lock_path=tmp_path / "source.lock",
             )
+
+
+@pytest.mark.parametrize("outcome", ["complete", "error", "interrupted"])
+def test_source_lock_is_released_after_scan(tmp_path, outcome):
+    class TestReader(Reader):
+        def scan(self, access, *, types, since, limit):
+            if outcome == "error":
+                raise OSError("unreadable source")
+            return self.result
+
+    grant = new_grant([str(tmp_path)], types={"fact"}, target_space="shared")
+    lock = tmp_path / "source.lock"
+    with closing(SyncLedger(tmp_path / "ledger.db")) as ledger:
+        engine = SyncEngine(API(), ledger, grant_check=lambda _: outcome != "interrupted")
+        engine.run_scan(
+            None, _install(), TestReader(ScanResult()), Access(), grant, source_lock_path=lock,
+        )
+    with file_lock(lock, timeout=0):
+        assert lock.exists()
 
 
 def test_install_lock_is_acquired_before_source_lock(tmp_path, monkeypatch):

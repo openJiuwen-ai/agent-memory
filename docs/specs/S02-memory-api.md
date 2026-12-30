@@ -15,6 +15,10 @@
 
 索引模式的群体 `add` 可以在 `system_metadata.sources` 中附带 `role=user_context` 的先前用户原话，必须同时有本轮 `user` 来源。只有历史原话可以附带 `observed_at`，值为带时区的 ISO 8601 时间。当前轮在等待回写锁前记录的时间通过顶层 `occurred_at` 传递，后续引用复用该时间。原话参与同一批次的去敏与唯一 ID 校验，只供消解指代。适配器与服务端共用 `COLLECTIVE_MAX_SOURCE_SEGMENTS`（64 段）和 `COLLECTIVE_MAX_SOURCE_CHARS`（96000 字符），优先保留当前来源。显式日记、普通消息与文档模式沿用原有契约。详见 [F12](../features/control/F12-collective-memory.md)。
 
+## 本机空间维护
+
+本机空间维护的 `ensure_contributor` 要求目标空间已存在且处于活动状态；空间不存在、正在删除或不可写时抛出 `SpaceUnavailableError`（`ValidationError` 子类），Portal 返回稳定错误码并保留待确认导入计划。`ensure_membership` 对缺失空间仍按原语义创建。
+
 ## 对话消息角色
 
 首版在**不改动 `MemoryAPI` 公开方法签名及 HTTP/CLI/MCP 协议**的前提下，通过 `system_metadata["message_role"]` 与标准 `filters` 交付对话消息角色的写入、按角色检索原话与对话抽取归因。设计取舍与验收见 [F16](../features/construction/F16-dialogue-message-roles.md)。
@@ -366,8 +370,8 @@ Operator 跨空间目录返回的每个任务和正文命中都带 `space`。页
 
 | `action` | 请求附加字段 | 结果 |
 |---|---|---|
-| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`、授权内未知项数 `unconfirmed_count`。共享导入另返回目标 `target` 与 `profile_warning` |
-| `preview` | `source_id` 和普通选择、失败重试、重新提取或未知项重导之一。普通选择传非空 `types`，WorkBuddy 可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`。仅 `retry_job_id` 重试返回 `retry_requires_confirmation`；共享导入另返回目标 |
+| `options` | 无 | `source_id`、原扫描范围 `roots` 和 `types`、可选的 WorkBuddy 来源 `root_choices`、数据去向 `egress`、最近一次 `job`、授权内未知项数 `unconfirmed_count`；共享导入另返回目标 `target` 与 `profile_warning` |
+| `preview` | `source_id` 和普通选择、失败重试、重新提取或未知项重导之一。普通选择传非空 `types`，WorkBuddy 可附带 `root_ids` | `plan_id`（预览失败时为 null）、计数与 `egress`；重试预览另返回 `retry_requires_confirmation`。共享导入另返回目标 |
 | `apply` | `plan_id` | `job`，重复确认同一计划返回同一任务 |
 | `status` | 可选 `job_id` | `job`；省略时查询当前来源最近一次任务 |
 
@@ -398,8 +402,10 @@ WorkBuddy 可导入时，`root_choices` 的每项含 `id`、展示路径 `path` 
 来源、数据去向和可用的私有导入目录后，保存按来源键与目标范围
 分区的 Portal 授权并启动任务；该授权不覆盖 CLI 定时同步授权。启动前的冲突返回 409。
 执行期间与 CLI 同步共用按来源身份选择的执行锁，防止两套账本并发抽取同一历史。每次提交前复核导入授权和目标权限。断开第三方接入不会取消导入，
-Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。通过正式成员管理接口撤销的非默认成员权限，后续导入写入按标准 MemoryAPI PEP 校验并拒绝；在单机 Local 装配中，`portal-operator` 是默认空间的受信默认成员，由本机空间维护在首次初始化/导入确认时确保存在，它不是单机 Portal 提供给管理员撤销的普通共享成员，移除该内部成员记录不是受支持的产品撤销路径。成员名单、实例数及其快照不属于共享导入的确认内容，成员变化不使原确认失效，页面也不
-新增导入后通过 MCP 检索的提示。共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
+Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_deferred` 标明待执行；待执行期间新的导入确认返回 409 `AgentImportReloadingError`，已有队列任务继续完成，只读查询不因此禁用。连接流程先校验状态响应的 `instance_nonce` 与 discovery 一致，再跳过旧运行时的连接状态并用 discovery 端口完成宿主配置。外部直接撤销项目权限仍会阻止后续写入。
+共享导入目标必须已存在且活动；缺少成员记录时只为当前同组织 `USER` Operator 补充
+`CONTRIBUTOR + NONE`，不授予治理权、不修改已有角色，也不创建缺失空间。普通导入、重新提取、失败重试和未知项重导都不查询、展示、保存或比较成员名单及其快照；成员变化不使导入计划失效，页面也不新增导入后通过 MCP 检索的提示。
+共享输出引用使用 `data/local_sync.db`，Portal 来源以稳定命名空间独立登记，
 和 CLI 共用输出引用及实际空间锁。每次提交前复核目标权限和有效授权，并在同一账本
 检查其他入口的未确认操作与引用。后台复核发现来源、目标或数据去向变化时，任务置为
 `changed`，上次实际导入记录仍可查询。任务还可处于 `queued`、`running`、`complete`、
@@ -409,7 +415,8 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 同一服务一次只执行一个导入，确认后的任务进入 FIFO。其他来源仍可预览并排队。
 同一 `plan_id` 重放返回已有批次。同一来源键与目标范围已有待办时，确认其他计划优先返回
-`AgentImportBusyError`（409），包括等待热重载期间。入队即创建 `queued`
+`AgentImportBusyError`（409）；热重载待执行后，所有新的确认返回
+`AgentImportReloadingError`（409）。入队即创建 `queued`
 批次，执行时才更新 `started_at`，进度只统计该次执行开始的账本记录。轮到任务前重新核对
 来源范围和授权、目标范围、来源归属及去向。目标撤权或失效、本机来源探测失败或响应无效时，
 任务置为 `interrupted`。探测确认来源消失、范围变化或复核发现去向变化时，任务置为 `changed`。
@@ -469,7 +476,7 @@ Local 热重载推迟到共享 FIFO 队列完成，状态接口以 `reload_defer
 
 历史会话已处理但没有记忆输出时，`previously_without_output` 记录预览时已处理的来源条目，`without_output` 记录本次任务处理完成的来源条目。这两项与 `already_imported` 和本次有输出的 `added`、`updated` 分开。来源内容变化后，普通预览可重新纳入该条目。
 
-对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 仅在目标、出站目的地和待处理条数均与已展示预览一致时，跳过无输出重抽的第二次确认；任一变化须展示并确认新计划。
+对支持 `session_turn` 的来源，`reextract="without_output"` 预览内容未变且此前没有输出的已处理对话。`reextract="with_output"` 仅预览仍有完整有效输出的已处理对话。两种模式沿用冻结计划、授权和数据去向复核，始终暂缓写入结果未知的条目。新抽取无输出时保留旧记忆引用。普通预览的 `processed_sessions_with_output` 供 Portal 展示重抽入口，实际重抽预览会复核输出状态。Portal 的普通导入、两类重抽和失败重试都先展示预览，用户再次确认后才以该预览的 `plan_id` 提交；目标和出站目的地相同也不自动提交。改选、切换动作或返回选择撤销页面确认，服务端计划和任务不受影响。
 
 ### 项目共享记忆能力与 Local 双 Scope 召回
 

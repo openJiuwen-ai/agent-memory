@@ -614,6 +614,18 @@ ul.portrait-object-list li::before {
     .agent-import-details .agent-import-choice + .agent-import-choice { margin-top:6px; }
     .agent-import-job { margin-top:10px; }
     .agent-import-job .agent-note { margin-left:0; }
+    #agent-import-dialog[open] { display:flex; flex-direction:column; }
+    #agent-import-dialog .dialog-header, #agent-import-dialog .dialog-footer { flex:0 0 auto; }
+    #agent-import-dialog .dialog-body { overflow:auto; min-height:0; }
+    .agent-import-meta { display:grid; gap:6px; margin-top:12px; }
+    .agent-import-meta > p { margin:0; overflow-wrap:anywhere; }
+    .agent-import-hint { margin-top:8px; font-size:12px; }
+    .agent-import-reextract { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:12px; }
+    .agent-import-reextract .agent-btn { white-space:normal; text-align:left; }
+    @media(max-width:600px) {
+      .agent-import-reextract { align-items:stretch; flex-direction:column; }
+      .agent-import-reextract .agent-btn { width:100%; }
+    }
     @media(max-width:600px) {
       .agent-card { column-gap:10px; padding:12px 14px; }
       .agent-card > .agent-actions { grid-column:1/-1; grid-row:2; justify-self:start; max-width:calc(100% - 38px); margin:8px 0 0 38px; }
@@ -943,13 +955,16 @@ ul.portrait-object-list li::before {
   <div class="dialog-header"><h2 id="agent-import-title"></h2><button id="close-agent-import" class="quiet" type="button" aria-label="关闭" data-i18n-label="closeDialog">×</button></div>
   <div class="dialog-body">
     <div id="agent-import-options">
-      <p class="muted" data-i18n="agentImportDestination">导入到当前记忆库。原客户端文件保留。</p>
-      <div id="agent-import-target"></div>
+      <p class="muted" data-i18n="agentImportDestination">选择历史来源后预览，再确认导入到当前记忆库。原客户端文件会保留。</p>
       <div id="agent-import-sources"></div>
       <div id="agent-import-types" class="agent-import-types"></div>
       <p id="agent-import-profile-notice" class="muted" data-i18n="agentImportProfileNotice" hidden>本次选择包含用户画像，可能含个人信息。</p>
+      <p id="agent-import-hint" class="muted agent-import-hint" role="status" hidden></p>
     </div>
-    <p id="agent-import-egress" class="muted"></p>
+    <div id="agent-import-meta" class="agent-import-meta" hidden>
+      <div id="agent-import-target"></div>
+      <p id="agent-import-egress" class="muted"></p>
+    </div>
     <p id="agent-import-summary" role="status"></p>
     <p id="agent-import-background" class="muted" data-i18n="agentImportBackground" hidden>关闭弹窗后，导入会在后台继续。</p>
     <p id="agent-import-wait" class="muted" role="status" hidden></p>
@@ -1142,24 +1157,33 @@ const messages = {
   agentReplacementRequired: ["检测到旧接入配置，请确认是否替换后继续接入。", "An existing Jiuwen Memory connection requires confirmation before it is replaced."],
   agentConfirmReplace: ["替换并接入", "Replace and connect"],
   agentImport: ["导入历史记忆", "Import history"],
+  agentImportViewProgress: ["查看导入进度", "View import progress"],
+  agentImportIndependent: ["历史导入不依赖接入状态，可继续导入此客户端的历史。", "History import does not depend on connection status and can continue for this client."],
   agentImportTitle: [name => "导入 " + name + " 的历史记忆", name => "Import history from " + name],
-  agentImportDestination: ["导入到当前记忆库。原客户端文件保留。", "Import into the current memory library. Source files are kept."],
-  agentImportPreview: ["授权读取并预览", "Allow reading and preview"],
+  agentImportDestination: ["选择历史来源后预览，再确认导入到当前记忆库。原客户端文件会保留。", "Choose history sources, preview them, then confirm the import into this memory library. Source files are kept."],
+  agentImportPreview: ["预览导入内容", "Preview import"],
+  agentImportLoadingOptions: ["正在读取导入选项…", "Loading import options…"],
+  agentImportPreviewing: ["正在预览…", "Previewing…"],
+  agentImportSubmitting: ["正在提交…", "Submitting…"],
   agentImportApply: ["确认导入", "Confirm import"],
-  agentImportNoSource: ["未找到该客户端可导入的历史数据。", "No importable history was found for this client."],
-  agentImportNoChanges: ["当前选择没有待导入的新增或更新记忆。", "There are no new or updated memories in the current selection."],
-  agentImportReady: [n => `可导入 ${n} 项内容。`, n => n === 1 ? '1 entry is ready to import.' : `${n} entries are ready to import.`],
-  agentImportSaved: [n => `已导入 ${n} 条记忆`, n => n === 1 ? 'Imported 1 memory' : `Imported ${n} memories`],
+  agentImportNoSource: ["当前未找到可导入的历史。", "No importable history was found."],
+  agentImportNoChanges: ["当前没有待导入的新内容。", "There are no new items to import in this selection."],
+  agentImportReady: [n => `本次待处理 ${n} 项。`, n => `${n} ${n === 1 ? 'item' : 'items'} ready to import.`],
+  agentImportSaved: [n => `本批新建 ${n} 条记忆`, n => `Created ${n} ${n === 1 ? 'memory' : 'memories'}`],
   agentImportUpdated: ["已更新已有记忆", "Existing memories updated"],
+  agentImportNoMemories: ["处理完成，本次未生成新记忆", "Finished without creating new memories"],
   agentImportNone: ["没有新增记忆", "No new memories"],
   agentImportOutcome: [(result, remainder) => result + remainder + '。', (result, remainder) => result + remainder + '.'],
   agentImportWithFailures: ["，部分内容未完成", ", with some entries incomplete"],
   agentImportWithPaused: ["，部分内容的写入结果无法确认", ", with some write results unconfirmed"],
   agentImportPaused: ["部分内容的写入结果无法确认。", "Some write results could not be confirmed."],
   agentImportNoRetry: ["当前没有可重试的失败项。", "No failed entries are available to retry."],
-  agentImportRetry: ["重试失败项", "Retry failed entries"],
+  agentImportRetry: ["预览重试", "Preview retry"],
+  agentImportRetryConfirm: ["确认重试", "Confirm retry"],
+  agentImportRetryReady: [n => `本次将重试 ${n} 项失败内容。`, n => `Retry ${n} failed ${n === 1 ? 'item' : 'items'}.`],
+  agentImportRetryReview: ["请核对本次处理范围和数据去向。", "Check the entries and data destinations for this retry."],
   agentImportContinue: ["继续导入未处理项", "Continue importing unprocessed entries"],
-  agentImportContinueHint: ["请选择来源和内容，点击「授权读取并预览」继续导入未处理项。普通预览也会列出新增和更新的内容。", "Select sources and content, then allow reading and preview to continue. The preview also includes new and updated entries."],
+  agentImportContinueHint: ["请选择来源和内容，点击「预览导入内容」继续导入未处理项。普通预览也会列出新增和更新的内容。", "Select sources and content, then preview import to continue. The preview also includes new and updated entries."],
   agentImportReimport: ["重试未确定项", "Retry unconfirmed entries"],
   agentImportReimportConfirm: ["确认重新导入", "Confirm re-import"],
   agentImportUnknownSessions: [n => `有 ${n} 条对话的写入结果无法确认。`, n => n === 1 ? "One conversation has an unconfirmed write." : `${n} conversations have unconfirmed writes.`],
@@ -1168,20 +1192,53 @@ const messages = {
   agentImportSourceChanged: [n => `其中 ${n} 项的源内容已变化，将按最新内容重新导入。`, n => `Source content changed for ${n} of these entries. Re-import will use the latest content.`],
   agentImportUnavailable: [n => `有 ${n} 项源内容无法读取，仍将保留为未知项。`, n => `Unavailable sources will remain unconfirmed (${n}).`],
   agentImportRecovered: [n => `已核实 ${n} 项历史写入。`, n => n === 1 ? "Verified one previous write." : `Verified ${n} previous writes.`],
-  agentImportReextract: ["重新提取", "Extract again"],
-  agentImportReextractWithOutput: [n => `重新提取 ${n} 段已有结果的对话`, n => `Re-extract ${n} conversations with saved results`],
+  agentImportReextractGroup: ["重新提取对话", "Re-extract conversations"],
+  agentImportReextractWithout: [n => `预览重新提取 ${n} 段未生成记忆的对话`, n => `Preview re-extraction of ${n} conversations without memories`],
+  agentImportReextractWith: [n => `预览重新提取 ${n} 段已有记忆的对话`, n => `Preview re-extraction of ${n} conversations with memories`],
   agentImportReextractConfirm: ["确认重新提取", "Confirm re-extraction"],
-  agentImportReextractReady: [n => `将重新提取 ${n} 段对话。`, n => `Ready to re-extract ${n} conversations.`],
-  agentImportReextractNone: ["当前没有符合条件的对话。", "No eligible conversations to re-extract."],
-  agentImportReextractOffer: [n => `有 ${n} 段对话此前未提取到记忆。`,
-    n => `${n} conversations previously produced no memories.`],
+  agentImportReextractReadyWithout: [n => `本次将重新提取 ${n} 段未生成记忆的对话。`, n => `Re-extract ${n} conversations without memories.`],
+  agentImportReextractReadyWith: [
+    n => `本次将重新提取 ${n} 段已有记忆的对话；提取到新结果时可能更新旧记忆，没有新结果时保留旧记忆。`,
+    n => `Re-extract ${n} conversations with saved memories. New results may update old memories; existing memories are kept when extraction returns nothing.`,
+  ],
+  agentImportReextractNone: ["当前没有可重新提取的对话。", "No conversations are available to re-extract."],
+  agentImportReextractOffer: [n => `有 ${n} 段对话此前未生成记忆，可在详情中预览重新提取。`,
+    n => `${n} conversations previously produced no memories. Preview re-extraction in details.`],
   agentImportDone: ["完成", "Done"],
+  agentImportClose: ["关闭", "Close"],
+  agentImportCloseBackground: ["关闭，后台继续", "Close; import continues"],
+  agentImportReturnSelection: ["返回选择", "Back to selection"],
+  agentImportChooseAgain: ["返回选择", "Back to selection"],
   agentImportViewDetails: ["查看详情", "View details"],
   agentImportPrevious: [time => `上次导入 · ${time}`, time => `Last import · ${time}`],
   agentImportReviewPending: ["部分条目的写入结果无法确认。普通导入会重新写入这些条目，可能产生重复记忆。", "Some write results are unconfirmed. Normal imports write them again and may create duplicates."],
   agentImportUnconfirmedUnavailable: ["当前无法读取同步账本，未能刷新历史未知项数量。", "Unable to read the sync ledger to refresh unconfirmed counts."],
-  agentImportChanged: ["来源、授权或数据去向已变化，请重新预览。", "The source, permission, or data destinations changed. Preview again."],
-  agentImportFailed: ["暂时无法完成导入，请重新预览后重试。", "Could not finish the import. Preview again to retry."],
+  agentImportChanged: ["原预览已失效，请重新预览。", "The previous preview is no longer valid. Preview again."],
+  agentImportFailed: ["暂时无法完成导入，请重试。", "Could not finish the import. Try again."],
+  agentImportSpaceUnavailable: ["目标空间当前不存在或不可用，请先创建或激活空间后再重试。", "The target space does not exist or is unavailable. Create or activate it before retrying."],
+  agentImportPreviewFailed: ["暂时无法完成预览，请重试。", "Could not finish the preview. Try again."],
+  agentImportPreviewIncomplete: [
+    (blocked, truncated, reextract) => [
+      blocked
+        ? `有 ${blocked} 项无法完成核对，本次没有生成确认计划。`
+        : '本次预览没有生成确认计划。',
+      truncated && `另有 ${truncated} 处来源内容因读取限制未纳入。`,
+      reextract && '下方仍可单独预览重新提取此前未生成记忆的对话。',
+    ].filter(Boolean).join(''),
+    (blocked, truncated, reextract) => [
+      blocked
+        ? `${blocked} item${blocked === 1 ? '' : 's'} could not be verified, so no confirmation plan was created.`
+        : 'No confirmation plan was created for this preview.',
+      truncated && `${truncated} additional source location${truncated === 1 ? '' : 's'} `
+        + 'were omitted because of read limits.',
+      reextract && 'You can still preview re-extraction separately below.',
+    ].filter(Boolean).join(' '),
+  ],
+  agentImportPreviewAgain: ["请重新预览后再确认。", "Preview again before confirming."],
+  agentImportSubmitUnknown: ["尚未确认提交状态。可以刷新查看任务，或再次确认同一次操作。", "The submission result is not confirmed. Refresh to check tasks, or confirm the same operation again."],
+  agentImportReloading: ["服务正在重载，请稍后重新预览。", "The service is reloading. Preview again shortly."],
+  agentImportPermission: ["当前账号没有执行这次导入的空间权限，请检查权限后再试。", "This account does not have space permission for this import. Check permissions and try again."],
+  agentImportProgressUnavailable: ["暂时无法获取最新导入进度，当前显示上次状态。", "The latest import progress is unavailable; showing the last known status."],
   agentImportStorage: [
     "请检查 Windows 本地导入目录、SQLite 数据库及其附属文件的权限，并确认这些路径是普通目录或文件且不是链接；修正后重试，若仍提示存储异常，请重启 Local 服务后再试。",
     "Check the permissions of the Windows local import directories and the SQLite database and its sidecar files, and make sure those paths are regular directories or files without links. Then try again; if the storage error persists, restart the Local service and try again.",
@@ -1202,11 +1259,12 @@ const messages = {
     name => name ? `Importing memories from ${name}. Wait for this import to finish.` : "A memory import is running. Wait for it to finish.",
   ],
   agentImportComplete: ["导入完成", "Import complete"],
-  agentImportPartial: ["导入未全部完成", "Import incomplete"],
-  agentImportInterrupted: ["导入中断", "Import interrupted"],
+  agentImportPartial: ["部分完成", "Partially complete"],
+  agentImportInterrupted: ["导入已中断", "Import interrupted"],
   agentImportView: ["查看该来源的记忆", "View memories from this source"],
   agentImportExisting: ["导入已有记忆", "Import existing memories"],
   agentImportDetails: ["选择导入内容", "Choose what to import"],
+  agentImportSourceDetails: ["来源详情", "Source details"],
   agentImportFacts: ["长期事实与经验", "Long-term facts and experience"],
   agentImportProfile: ["用户画像", "User profile"],
   agentImportProfileNotice: ["本次选择包含用户画像，可能含个人信息。", "Your selection includes a user profile that may contain personal information."],
@@ -1216,23 +1274,28 @@ const messages = {
   agentImportDshShared: ["DSH 桌面版和 Web UI 共用此目录下的会话历史，只需导入一次。", "DSH Desktop and Web UI share the conversations in this directory. Import them once from either client."],
   agentImportUserRoot: ["包含用户记忆", "Include user memories"],
   agentImportMoreProjects: [n => '另有 ' + n + ' 个项目', n => n + ' more project' + (n === 1 ? '' : 's')],
-  agentImportSelectedProjects: [(n,total) => '包含项目记忆（已选 ' + n + '/' + total + '）', (n,total) => 'Include project memories (' + n + '/' + total + ' selected)'],
+  agentImportSelectedProjects: [(user,n,total) => `${user ? '包含' : '不包含'}用户记忆 · 已选项目 ${n}/${total}`,
+    (user,n,total) => `${user ? 'Includes' : 'Excludes'} user memories · ${n}/${total} projects selected`],
   agentImportProjectSearch: ["搜索项目名称或路径", "Search project names or paths"],
   agentImportAllProjects: ["全选项目", "Select all projects"],
   agentImportMatchedProjects: ["全选搜索结果", "Select all matches"],
   agentImportNoProjects: ["没有匹配的项目", "No matching projects"],
   agentImportChooseSource: ["请选择用户记忆或至少一个项目。", "Select user memories or at least one project."],
+  agentImportChooseType: ["请选择要导入的内容。", "Select what to import."],
   agentImportSharedTarget: [(org, space) => `目标共享空间：${org} / ${space}`, (org, space) => `Shared destination: ${org} / ${space}`],
   agentImportEgress: [destinations => "导入时可能将数据发送到：" + destinations, destinations => "Import may send data to: " + destinations],
   agentImportTruncated: [n => `有 ${n} 处来源内容因读取限制未导入。`, n => `${n} source locations hit read limits and were omitted.`],
-  agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a}`, u && `更新 ${u}`, i && `此前已处理 ${i}`,
-    s && `跳过 ${s}`, f && `失败 ${f}`, p && `写入结果未知 ${p}`, n && `未处理 ${n}`].filter(Boolean).join(' · '),
-    (a,u,i,s,f,p,n) => [a && `${a} new`, u && `${u} updated`, i && `${i} previously processed`,
+  agentImportTruncatedSummary: [n => `另有 ${n} 处来源内容因读取限制未纳入。`,
+    n => `${n} additional source locations were omitted because of read limits.`],
+  agentImportCounts: [(a,u,i,s,f,p,n) => [a && `新增 ${a} 项`, u && `更新 ${u} 项`, i && `此前已导入 ${i} 项`,
+    s && `跳过 ${s} 项`, f && `失败 ${f} 项`, p && `写入结果未知 ${p} 项`, n && `未处理 ${n} 项`].filter(Boolean).join(' · '),
+    (a,u,i,s,f,p,n) => [a && `${a} new`, u && `${u} updated`, i && `${i} previously imported`,
       s && `${s} skipped`, f && `${f} failed`, p && `${p} unconfirmed`, n && `${n} remaining`].filter(Boolean).join(' · ')],
-  agentImportWithoutOutput: [n => `本次处理了 ${n} 项，未生成新记忆。`,
-    n => `Processed ${n} without creating any new memories in this import.`],
-  agentImportPreviouslyWithoutOutput: [n => `此前处理过 ${n} 项，未生成新记忆。`,
-    n => `Previously processed ${n} without creating any new memories.`],
+  agentImportWithoutOutput: [n => `本次未生成新记忆 ${n} 项。`,
+    n => `${n} items finished without creating new memories.`],
+  agentImportPreviouslyWithoutOutput: [n => `此前有 ${n} 段对话未生成记忆。`,
+    n => `${n} conversations previously produced no memories.`],
+  agentImportRetryable: [n => `其中 ${n} 项可以安全重试。`, n => `${n} can be retried safely.`],
   agentCounts: [(found, connected) => `已发现 ${found} 个 · 已接入 ${connected} 个`, (found, connected) => `${found} discovered · ${connected} connected`],
   agentTotal: [(total, connected) => `支持 ${total} 个客户端 · 已接入 ${connected} 个`, (total, connected) => `${total} supported · ${connected} connected`],
   agentSupported: [total => `支持 ${total} 个客户端`, total => `${total} supported clients`],
@@ -3244,7 +3307,8 @@ function agentCard(client, busy) {
   }
   const canImport = agentState.history_import && client.history_importable === true
     && !!client.import_target;
-  const importAction = () => button(msg('agentImport'),
+  const importAction = () => button(msg(agentImportForTarget(client.import_target)
+    ? 'agentImportViewProgress' : 'agentImport'),
     () => showAgentImport(client, name), 'agent-btn');
   if (client.conflict) {
     card.append(node('p', msg('agentConflict', name, (client.install_ids || []).join(', ')), 'agent-issue'));
@@ -3253,6 +3317,7 @@ function agentCard(client, busy) {
         node('code', client.cleanup_command, 'agent-cleanup-command'));
     }
     if (canImport) {
+      card.append(node('p', msg('agentImportIndependent'), 'agent-note'));
       const actions = node('div', undefined, 'agent-actions');
       actions.append(importAction());
       card.append(actions);
@@ -3410,7 +3475,8 @@ function renderAgentImportTasks() {
     const sourceName = sources.length > 1 && sources[0].host === 'dsh'
       ? 'DSH' : sources.length ? agentDisplayName(sources[0]) : '';
     const status = job.state === 'queued'
-      ? msg('agentImportQueuePosition', job.queue_position)
+      ? (job.queue_position != null ? msg('agentImportQueuePosition', job.queue_position)
+        : msg('agentImportQueued'))
       : job.state === 'running' && job.unprocessed != null
         ? agentImportProgress(job) : agentImportJobLabel(job);
     const row = node('div', undefined, 'agent-import-task');
@@ -3568,6 +3634,8 @@ async function loadAgents(
       agentState = {...agentState, busy:false};
       renderAgents();
     }
+    const tracked = trackedAgentImport();
+    if (tracked) setText($('agent-import-summary'), msg('agentImportProgressUnavailable'));
     agentFeedback(msg(action === 'status' ? 'agentUnavailable' : 'agentFailed'), 'error');
     $('agent-policy-actions').hidden = true;
     $('agent-retry').hidden = false;
@@ -3614,12 +3682,19 @@ function showImportEgress(egress) {
   const services = [...new Set(egress.map(row => row.destination))];
   setText($('agent-import-egress'), services.length
     ? msg('agentImportEgress', services.join(', ')) : '');
+  syncAgentImportMeta();
+}
+
+function syncAgentImportMeta() {
+  $('agent-import-meta').hidden = !$('agent-import-egress').textContent
+    && !$('agent-import-target').textContent;
 }
 
 function showAgentImportShared(data) {
   const target = data?.target;
   setText($('agent-import-target'), target
     ? msg('agentImportSharedTarget', target.org, target.space) : '');
+  syncAgentImportMeta();
 }
 
 function agentImportChoice(caption, checked, onchange) {
@@ -3636,11 +3711,14 @@ function agentImportChoice(caption, checked, onchange) {
 function renderAgentImportSources(selection, previous) {
   const container = $('agent-import-sources');
   const {roots, root_choices: choices} = selection.options;
-  container.append(node('p', msg('agentImportSources'), 'muted'));
   if (!choices?.some(choice => choice.project)) {
-    for (const root of roots) container.append(node('p', root, 'agent-consent-meta'));
+    const details = node('details', undefined, 'agent-import-details agent-import-source-paths');
+    details.append(node('summary', msg('agentImportSourceDetails')));
+    for (const root of roots) details.append(node('p', root, 'agent-consent-meta'));
+    container.append(details);
     return;
   }
+  container.append(node('p', msg('agentImportSources'), 'muted'));
   const paths = node('p', undefined, 'agent-consent-meta agent-import-paths');
   container.append(paths);
   const details = node('details', undefined, 'agent-import-details agent-import-projects');
@@ -3705,11 +3783,12 @@ function renderAgentImportSources(selection, previous) {
   function updateSelection() {
     const selected = choices.filter((_, i) => selection.rootInputs[i].checked);
     const count = selected.filter(item => item.project).length;
+    const user = choices.some((item, i) => !item.project && selection.rootInputs[i].checked);
     const first = selected[0]?.path || msg('agentImportChooseSource');
     setText(paths, selected.length > 1
       ? joinText([first, msg('agentImportMoreProjects', selected.length - 1)], ' · ') : first);
     paths.title = selected.map(item => item.path).join('\n');
-    setText(summary, msg('agentImportSelectedProjects', count, projects.length));
+    setText(summary, msg('agentImportSelectedProjects', user, count, projects.length));
     updateAll();
   }
   function changed() {
@@ -3773,10 +3852,23 @@ function renderAgentImportTypes(selection, selected, projectOptions) {
 
 function clearAgentImportPreview(selection) {
   selection.preview = null;
-  selection.plan = null;
-  selection.reextractPlan = false;
+  selection.pending = null;
   setText($('agent-import-summary'), '');
   showAgentImportDetails(null);
+}
+
+async function returnToAgentImportSelection(selection) {
+  selection.preview = null;
+  selection.pending = null;
+  selection.job = null;
+  selection.retryUnavailable = false;
+  selection.busyNotice = false;
+  if (!selection.inputs.length) return loadAgentImportOptions(selection);
+  setText($('agent-import-summary'), msg('agentImportPreviewAgain'));
+  setText($('agent-import-error'), '');
+  showImportEgress(selection.options?.egress || []);
+  showAgentImportDetails(null);
+  updateAgentImportControls();
 }
 
 function agentImportTypesChanged() {
@@ -3786,6 +3878,7 @@ function agentImportTypesChanged() {
   clearAgentImportPreview(selection);
   showImportEgress(selection.options.egress || []);
   setText($('agent-import-error'), '');
+  setText($('agent-import-summary'), msg('agentImportPreviewAgain'));
   showAgentImportDetails(selection.options.job, selection.host, true);
   updateAgentImportControls();
 }
@@ -3827,17 +3920,33 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
   if (countUnavailable) {
     details.append(node('p', msg('agentImportUnconfirmedUnavailable'), 'agent-note'));
   }
+  if (result?.retryable) {
+    details.append(node('p', msg('agentImportRetryable', result.retryable), 'agent-note'));
+  }
   const action = (label, onClick) => {
     const link = button(label, onClick, 'agent-btn quiet');
     selection.detailActions.push(link);
     details.append(link);
   };
-  if (offerReextract && result?.previously_without_output && (result.added || result.updated)) {
-    action(msg('agentImportReextract'), () => runAgentImport('without_output'));
-  }
-  if (offerReextract && result?.processed_sessions_with_output) {
-    action(msg('agentImportReextractWithOutput', result.processed_sessions_with_output),
-      () => runAgentImport('with_output'));
+  const reextract = offerReextract && (
+    result.previously_without_output || result.processed_sessions_with_output
+  );
+  if (reextract) {
+    details.append(node('p', msg('agentImportReextractGroup'), 'agent-note'));
+    const group = node('div', undefined, 'agent-import-reextract');
+    if (result.previously_without_output) {
+      const link = button(msg('agentImportReextractWithout', result.previously_without_output),
+        () => previewAgentImportSelection('without_output'), 'agent-btn quiet');
+      selection.detailActions.push(link);
+      group.append(link);
+    }
+    if (result.processed_sessions_with_output) {
+      const link = button(msg('agentImportReextractWith', result.processed_sessions_with_output),
+        () => previewAgentImportSelection('with_output'), 'agent-btn quiet');
+      selection.detailActions.push(link);
+      group.append(link);
+    }
+    details.append(group);
   }
   if (historical && result && canRetryAgentImport(result) && selection.staleJobId !== result.job_id) {
     action(msg('agentImportRetry'), () => {
@@ -3845,13 +3954,12 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
         selection !== agentImportSelection || selection.sending
         || activeAgentImport(selection.target)
       ) return;
-      showAgentImportResult(selection, result);
-      updateAgentImportControls();
-      return $('submit-agent-import').onclick();
+      selection.job = result;
+      return previewAgentImportSelection('retry');
     });
   }
   if (unknown && !countUnavailable) {
-    action(msg('agentImportReimport'), () => runAgentImport(null, true));
+    action(msg('agentImportReimport'), () => previewAgentImportSelection('reimport'));
   }
   if (countUnavailable && historical) {
     action(msg('agentImportReloadOptions'), () => loadAgentImportOptions(selection));
@@ -3866,12 +3974,16 @@ function showAgentImportDetails(result, host, historical = false, offerReextract
       }
     });
   }
-  if (host && result && (result.created_memories || result.added || result.updated || result.already_imported
-      || result.recovered)) {
-    details.append(button(msg('agentImportView'), () => {
+  if (selection?.job && selection?.options
+      && result?.state && !['queued', 'running'].includes(result.state)) {
+    action(msg('agentImportChooseAgain'), () => returnToAgentImportSelection(selection));
+  }
+  if (host && result && (result.created_memories || result.added || result.updated
+      || result.already_imported || result.recovered)) {
+    action(msg('agentImportView'), () => {
       $('agent-import-dialog').close();
       return openMemoryFilter('active', host);
-    }, 'agent-btn quiet'));
+    });
   }
   container.append(details);
 }
@@ -3884,27 +3996,28 @@ function selectedAgentImportTypes(selection) {
   return selection.inputs.filter(input => input.checked).map(input => input.value);
 }
 
-function canReextractEmptySessions(selection) {
-  return !selection?.plan && !selection?.job && selection?.preview?.previously_without_output > 0
-    && selectedAgentImportTypes(selection).includes('session_turn');
-}
-
 function agentImportPrimaryAction(selection) {
-  if (selection?.plan && selection.preview?.reimport_unconfirmed) return 'agentImportReimportConfirm';
-  if (selection?.plan) return selection.reextractPlan ? 'agentImportReextractConfirm' : 'agentImportApply';
+  if (selection?.pending) {
+    if (selection.pending.kind === 'import') return 'agentImportApply';
+    if (selection.pending.kind === 'retry') return 'agentImportRetryConfirm';
+    return selection.pending.kind === 'reimport'
+      ? 'agentImportReimportConfirm' : 'agentImportReextractConfirm';
+  }
   if (selection?.job?.state === 'queued') return 'agentImportQueued';
   if (selection?.job?.state === 'running') return 'agentImportRunning';
   if (selection?.job?.state === 'changed' || selection?.optionsFailed) return 'agentImportReloadOptions';
   if (selection?.job) {
     return canRetryAgentImport(selection.job) && !selection.retryUnavailable ? 'agentImportRetry' : 'agentImportDone';
   }
-  return canReextractEmptySessions(selection) ? 'agentImportReextract' : 'agentImportPreview';
+  if (selection?.options && !selection.options.roots.length) return 'agentImportReloadOptions';
+  return 'agentImportPreview';
 }
 
 function showAgentImportResult(selection, job) {
   selection.job = job;
   if (job.state === 'queued') {
-    setText($('agent-import-summary'), msg('agentImportQueuePosition', job.queue_position));
+    setText($('agent-import-summary'), job.queue_position != null
+      ? msg('agentImportQueuePosition', job.queue_position) : msg('agentImportQueued'));
   } else if (job.state === 'running') {
     const progress = agentImportProgress(job);
     if ($('agent-import-summary').textContent !== textOf(progress)) {
@@ -3915,7 +4028,7 @@ function showAgentImportResult(selection, job) {
   } else {
     const result = job.created_memories ? msg('agentImportSaved', job.created_memories)
       : job.updated ? msg('agentImportUpdated')
-        : job.created_memories === 0 ? msg('agentImportNone') : agentImportJobLabel(job);
+        : job.created_memories === 0 ? msg('agentImportNoMemories') : agentImportJobLabel(job);
     const remainder = job.failed || job.unprocessed ? msg('agentImportWithFailures')
       : job.unconfirmed ? msg('agentImportWithPaused') : '';
     const notes = [];
@@ -3937,32 +4050,58 @@ function updateAgentImportControls() {
   setText(waiting, waiting.hidden ? '' : msg('agentImportBusy'));
   const submit = $('submit-agent-import');
   const job = selection?.job;
+  const activeJob = job && ['queued', 'running'].includes(job.state);
   const loading = !!selection?.sending;
-  const reimporting = !!(selection?.plan && selection.preview?.reimport_unconfirmed);
+  const reimporting = selection?.pending?.kind === 'reimport';
   types.hidden = reimporting;
   $('agent-import-sources').hidden = reimporting;
   $('agent-import-options').hidden = !!job;
-  $('agent-import-egress').hidden = !!job && !selection.plan;
-  $('cancel-agent-import').hidden = !!job && !selection.plan;
-  $('agent-import-profile-notice').hidden = !selection || (selection.plan && selection.reextractPlan)
-    || !(reimporting ? selection.preview.unconfirmed_kinds : selectedAgentImportTypes(selection)).includes('profile');
-  const primary = agentImportPrimaryAction(selection);
+  syncAgentImportMeta();
+  if (job) $('agent-import-meta').hidden = true;
+  const cancel = $('cancel-agent-import');
+  cancel.hidden = false;
+  cancel.disabled = loading;
+  setText(cancel, msg(activeJob ? 'agentImportCloseBackground'
+    : selection && (selection.pending || selection.preview) ? 'agentImportReturnSelection'
+      : job ? 'agentImportClose' : 'cancel'));
+  const usesFrozenPlan = !!selection?.pending
+    && selection.pending.kind !== 'import';
+  const showProfileNotice = !!selection && !job && (
+    usesFrozenPlan
+      ? selection.pending.result.contains_profile === true
+      : selectedAgentImportTypes(selection).includes('profile')
+  );
+  $('agent-import-profile-notice').hidden = !showProfileNotice;
+  const primary = loading
+    ? (selection.sendingKind === 'apply' ? 'agentImportSubmitting'
+      : selection.sendingKind === 'options' ? 'agentImportLoadingOptions' : 'agentImportPreviewing')
+    : agentImportPrimaryAction(selection);
   setText(submit, msg(primary));
   const roots = selection?.rootInputs || [];
   const noSource = roots.length > 0 && !roots.some(input => input.checked);
+  const noType = !selection?.inputs.some(input => input.checked);
   submit.disabled = loading || ['agentImportQueued', 'agentImportRunning'].includes(primary)
     || (running && primary !== 'agentImportDone')
-    || (primary === 'agentImportPreview' && (noSource || !selection?.inputs.some(input => input.checked)));
+    || (primary === 'agentImportPreview' && (noSource || noType));
+  const hint = $('agent-import-hint');
+  let hintKey = '';
+  if (selection && !loading && !job && !selection.pending && selection.options) {
+    if (noSource) hintKey = 'agentImportChooseSource';
+    else if (noType) hintKey = 'agentImportChooseType';
+  }
+  hint.hidden = !hintKey;
+  setText(hint, hintKey ? msg(hintKey) : '');
   for (const input of types.querySelectorAll('input')) {
     input.disabled = running || loading;
   }
   for (const action of selection?.detailActions || []) action.disabled = running || loading;
-  $('agent-import-background').hidden = job?.state !== 'running';
+  $('agent-import-background').hidden = !activeJob;
 }
 
 async function showAgentImport(client, name) {
   const selection = {target: client.import_target, host: client.host, options: null, inputs: [],
-    plan: null, job: null, sending: false, retryUnavailable: false};
+    rootInputs: [], preview: null, pending: null, job: null, sending: false,
+    sendingKind: '', retryUnavailable: false, optionsFailed: false, busyNotice: false};
   agentImportSelection = selection;
   setText($('agent-import-title'), msg('agentImportTitle', name));
   setText($('agent-import-error'), '');
@@ -3979,10 +4118,15 @@ async function loadAgentImportOptions(selection) {
     ? new Set(selection.rootInputs.filter(input => input.checked).map(input => input.value)) : null;
   selection.rootInputs = [];
   selection.sending = true;
+  selection.sendingKind = 'options';
   selection.busyNotice = false;
   selection.optionsFailed = false;
   selection.options = null;
   selection.inputs = [];
+  selection.preview = null;
+  selection.pending = null;
+  selection.job = null;
+  setText($('agent-import-summary'), msg('agentImportLoadingOptions'));
   $('agent-import-sources').replaceChildren();
   $('agent-import-types').replaceChildren();
   showImportEgress([]);
@@ -4015,135 +4159,216 @@ async function loadAgentImportOptions(selection) {
     setText($('agent-import-error'), msg('agentImportOptionsFailed'));
   } finally {
     selection.sending = false;
+    selection.sendingKind = '';
     if (agentImportSelection === selection) updateAgentImportControls();
   }
 }
 
-$('submit-agent-import').onclick = () => runAgentImport(
-  canReextractEmptySessions(agentImportSelection) ? 'without_output' : null,
-);
-
-async function restoreAgentImportChoices(selection) {
-  // Opening a running job skips rendering the source and type controls.
-  if (!selection.inputs.length) {
-    clearAgentImportPreview(selection);
-    await loadAgentImportOptions(selection);
+function agentImportPreviewSummary(kind, result, pending) {
+  let summary;
+  if (kind === 'without_output') {
+    summary = textOf(pending ? msg('agentImportReextractReadyWithout', pending)
+      : msg('agentImportReextractNone'));
+  } else if (kind === 'with_output') {
+    summary = textOf(pending ? msg('agentImportReextractReadyWith', pending)
+      : msg('agentImportReextractNone'));
+  } else if (kind === 'retry') {
+    const review = pending && result.retry_requires_confirmation
+      ? textOf(msg('agentImportRetryReview')) : '';
+    summary = review + (pending ? textOf(msg('agentImportRetryReady', pending))
+      : textOf(msg('agentImportNoRetry')));
+  } else if (kind === 'reimport') {
+    const sessions = result.unconfirmed_kinds?.length === 1
+      && result.unconfirmed_kinds[0] === 'session_turn';
+    if (!pending) {
+      return result.reimport_unconfirmed && result.unconfirmed_unavailable
+        ? textOf(msg('agentImportUnavailable', result.unconfirmed_unavailable))
+        : textOf(msg('agentImportNoChanges'));
+    }
+    const notes = [
+      textOf(msg(sessions ? 'agentImportUnknownSessions' : 'agentImportUnknownEntries', pending)),
+      textOf(msg('agentImportReimportRisk')),
+    ];
+    if (result.unconfirmed_changed) {
+      notes.push(textOf(msg('agentImportSourceChanged', result.unconfirmed_changed)));
+    }
+    if (result.unconfirmed_unavailable) {
+      notes.push(textOf(msg('agentImportUnavailable', result.unconfirmed_unavailable)));
+    }
+    return joinText(notes, ' ');
+  } else if (pending) {
+    summary = textOf(msg('agentImportReady', pending));
+  } else if (result.previously_without_output) {
+    summary = textOf(msg('agentImportReextractOffer', result.previously_without_output));
+  } else {
+    summary = result.truncated ? '' : textOf(msg('agentImportNoChanges'));
   }
-  return selection === agentImportSelection && !selection.job && !selection.optionsFailed;
+  if (result.replayed_unconfirmed) {
+    summary += textOf(msg('agentImportReimportRisk'));
+    if (result.unconfirmed_changed) {
+      summary += textOf(msg('agentImportSourceChanged', result.unconfirmed_changed));
+    }
+  }
+  if (result.unconfirmed_unavailable) {
+    summary += textOf(msg('agentImportUnavailable', result.unconfirmed_unavailable));
+  }
+  if (result.unconfirmed) summary += textOf(msg('agentImportPaused'));
+  if (result.truncated) summary += textOf(msg(
+    summary ? 'agentImportTruncatedSummary' : 'agentImportTruncated', result.truncated,
+  ));
+  return summary;
 }
 
-async function runAgentImport(reextract = null, reimport = false) {
-  const selection = agentImportSelection;
-  const submit = $('submit-agent-import');
-  if (!selection || selection.sending || (!reimport && submit.disabled)) return;
-  const scopePlan = reimport && selection.preview?.plan_id;
-  if (reimport) {
-    if (activeAgentImport(selection.target)) return;
-    selection.job = null;
-    // Retain the open details and preview scope for retry, but never apply the old plan.
-    selection.plan = null;
-    setText($('agent-import-summary'), '');
-  } else if (agentImportPrimaryAction(selection) === 'agentImportReloadOptions') {
-    selection.job = null;
+function handleAgentImportBusy(selection) {
+  selection.busyNotice = true;
+  setText($('agent-import-error'), msg('agentImportBusy'));
+  updateAgentImportControls();
+  void loadAgents().then(refreshed => {
+    if (!refreshed || agentImportSelection !== selection || !selection.busyNotice
+        || !$('agent-import-dialog').open) return;
+    const active = agentImportForTarget(selection.target);
+    if (!active) return;
+    selection.busyNotice = false;
+    selection.retryUnavailable = false;
     clearAgentImportPreview(selection);
     setText($('agent-import-error'), '');
-    setText($('agent-import-summary'), msg('agentWorking'));
-    return loadAgentImportOptions(selection);
-  }
-  const retry = canRetryAgentImport(selection.job) && !selection.retryUnavailable;
-  if (selection.job && !selection.plan && !retry) return $('agent-import-dialog').close();
+    showAgentImportResult(selection, active);
+    updateAgentImportControls();
+  });
+}
+
+async function reloadAgentImportOptions(selection) {
+  selection.job = null;
+  selection.retryUnavailable = false;
+  clearAgentImportPreview(selection);
+  setText($('agent-import-error'), '');
+  setText($('agent-import-summary'), msg('agentWorking'));
+  return loadAgentImportOptions(selection);
+}
+
+async function restoreAgentImportChoices(selection) {
+  if (!selection.inputs.length) await loadAgentImportOptions(selection);
+  return selection === agentImportSelection && !selection.optionsFailed;
+}
+
+async function previewAgentImportSelection(kind) {
+  const selection = agentImportSelection;
+  if (!selection || selection.sending) return;
   const selected = selectedAgentImportTypes(selection);
-  if (reextract && (!selection.preview || !selected.includes('session_turn'))) return;
-  if (reextract) selection.plan = null;
-  let plan = selection.plan;
+  if (!['import', 'retry', 'reimport'].includes(kind) && !selected.includes('session_turn')) return;
+  if (kind === 'reimport' && activeAgentImport(selection.target)) return;
+  const previousJob = kind === 'retry' ? selection.job : null;
+  const previousPreview = selection.preview;
+  const scopePlan = kind === 'reimport' ? previousPreview?.plan_id : '';
+  if (kind === 'retry' && !canRetryAgentImport(previousJob)) return;
+  selection.job = null;
+  selection.pending = null;
+  selection.preview = null;
   selection.sending = true;
+  selection.sendingKind = 'preview';
   selection.busyNotice = false;
-  if (plan) agentImportApplying = selection.target;
   setText($('agent-import-error'), '');
   updateAgentImportControls();
-  if (plan) renderAgents();
   try {
-    if (!plan) {
-      const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
-      const result = await request('agent_import', {
-        action: 'preview', source_key: selection.target, source_id: selection.options.source_id,
-        ...(!retry && !reimport && selection.rootInputs.length ? {root_ids: rootIds} : {}),
-        ...(reimport ? {reimport_unconfirmed:true, ...(scopePlan ? {plan_id:scopePlan} : {})}
-          : retry ? {retry_job_id: selection.job.job_id} : reextract ? {reextract} : {types: selected}),
-      });
-      if (agentImportSelection !== selection) return;
-      const pending = (result.added || 0) + (result.updated || 0);
-      if (reimport && (!result.plan_id || !pending)) {
-        if (!await restoreAgentImportChoices(selection)) return;
-        if (!result.reimport_unconfirmed || pending) {
-          setText($('agent-import-error'), msg('agentImportFailed'));
-        } else {
-          setText($('agent-import-summary'), result.unconfirmed_unavailable
-            ? msg('agentImportUnavailable', result.unconfirmed_unavailable) : msg('agentImportNoChanges'));
-        }
-        return;
-      }
-      showAgentImportShared(result);
-      if (!result.plan_id) {
-        clearAgentImportPreview(selection);
-        setText($('agent-import-error'), msg('agentImportFailed'));
-        return;
-      }
-      showImportEgress(result.egress);
-      if (reimport) {
-        clearAgentImportPreview(selection);
-        const sessions = result.unconfirmed_kinds.length === 1 && result.unconfirmed_kinds[0] === 'session_turn';
-        const notes = [msg(sessions ? 'agentImportUnknownSessions' : 'agentImportUnknownEntries', pending),
-          msg('agentImportReimportRisk')];
-        if (result.unconfirmed_changed) notes.push(msg('agentImportSourceChanged', result.unconfirmed_changed));
+    const rootIds = selection.rootInputs.filter(input => input.checked).map(input => input.value);
+    const result = await request('agent_import', {
+      action: 'preview', source_key: selection.target, source_id: selection.options.source_id,
+      ...(!['retry', 'reimport'].includes(kind) && selection.rootInputs.length
+        ? {root_ids: rootIds} : {}),
+      ...(kind === 'retry' ? {retry_job_id: previousJob.job_id}
+        : kind === 'reimport'
+          ? {reimport_unconfirmed:true, ...(scopePlan ? {plan_id:scopePlan} : {})}
+          : kind === 'import' ? {types: selected} : {reextract: kind}),
+    });
+    if (agentImportSelection !== selection) return;
+    showAgentImportShared(result);
+    showImportEgress(result.egress || []);
+    const pending = (result.added || 0) + (result.updated || 0);
+    if (kind === 'reimport') {
+      selection.pending = result.plan_id && pending > 0
+        ? {planId: result.plan_id, kind, result, jobId: ''} : null;
+      if (selection.pending) {
         selection.preview = result;
-        selection.plan = result.plan_id;
-        if (result.unconfirmed_unavailable) notes.push(msg('agentImportUnavailable', result.unconfirmed_unavailable));
-        setText($('agent-import-summary'), joinText(notes, ' '));
-        return;
+        showAgentImportDetails(null);
+      } else if (!selection.inputs.length) {
+        await restoreAgentImportChoices(selection);
+      } else {
+        selection.preview = previousPreview;
       }
-      const previousPreview = selection.preview;
-      selection.preview = retry || reextract ? null : result;
-      const offerReextract = !!selection.preview && selected.includes('session_turn');
-      showAgentImportDetails(result, null, false, offerReextract);
-      let summary = pending
-        ? msg(reextract ? 'agentImportReextractReady' : 'agentImportReady', pending)
-        : reextract ? msg('agentImportReextractNone')
-          : offerReextract && result.previously_without_output
-            ? msg('agentImportReextractOffer', result.previously_without_output)
-            : msg(retry ? 'agentImportNoRetry' : result.unconfirmed ? 'agentImportPaused' : 'agentImportNoChanges');
-      if (result.replayed_unconfirmed || result.unconfirmed_unavailable) {
-        const notes = [summary];
-        if (result.replayed_unconfirmed) {
-          notes.push(msg('agentImportReimportRisk'));
-          if (result.unconfirmed_changed) {
-            notes.push(msg('agentImportSourceChanged', result.unconfirmed_changed));
-          }
-        }
-        if (result.unconfirmed_unavailable) {
-          notes.push(msg('agentImportUnavailable', result.unconfirmed_unavailable));
-        }
-        summary = joinText(notes, ' ');
-      }
-      setText($('agent-import-summary'), summary);
-      selection.plan = pending ? result.plan_id : null;
-      selection.reextractPlan = !!reextract;
-      if (retry && !pending) selection.retryUnavailable = true;
-      const sameReextractScope = reextract === 'without_output'
-        && pending === previousPreview.previously_without_output
-        && JSON.stringify(result.egress) === JSON.stringify(previousPreview.egress)
-        && JSON.stringify(result.target) === JSON.stringify(previousPreview.target);
-      if (!selection.plan || !(sameReextractScope || (retry && result.retry_requires_confirmation === false))) return;
-      plan = selection.plan;
-      agentImportApplying = selection.target;
-      renderAgents();
+      setText($('agent-import-summary'), agentImportPreviewSummary(kind, result, pending));
+      return;
     }
+    const offerReextract = kind === 'import' && selected.includes('session_turn');
+    showAgentImportDetails(result, null, false, offerReextract);
+    if (!result.plan_id) {
+      selection.pending = null;
+      const separateReextract = offerReextract && !!result.previously_without_output;
+      setText($('agent-import-error'), result.failed || result.truncated || separateReextract
+        ? msg('agentImportPreviewIncomplete', result.failed || 0, result.truncated || 0,
+          separateReextract)
+        : msg('agentImportPreviewFailed'));
+      setText($('agent-import-summary'), '');
+      return;
+    }
+    selection.preview = result;
+    selection.pending = pending > 0
+      ? {planId: result.plan_id, kind, result, jobId: previousJob?.job_id || ''} : null;
+    if (kind === 'retry' && !pending) selection.retryUnavailable = true;
+    setText($('agent-import-summary'), agentImportPreviewSummary(kind, result, pending));
+  } catch (error) {
+    if (agentImportSelection !== selection) return;
+    if (error.code === 'AgentImportBusyError') {
+      handleAgentImportBusy(selection);
+      return;
+    }
+    if (error.status === 409) {
+      if (kind === 'retry' && previousJob) selection.staleJobId = previousJob.job_id;
+      selection.job = null;
+      selection.retryUnavailable = false;
+      clearAgentImportPreview(selection);
+      setText($('agent-import-summary'), msg('agentWorking'));
+      await loadAgentImportOptions(selection);
+      if (agentImportSelection === selection && !selection.job && !selection.optionsFailed) {
+        setText($('agent-import-error'), msg('agentImportChanged'));
+      }
+      return;
+    }
+    if (kind === 'retry' && previousJob) selection.job = previousJob;
+    if (kind === 'reimport') {
+      if (!selection.inputs.length) await restoreAgentImportChoices(selection);
+      else selection.preview = previousPreview;
+    }
+    setText($('agent-import-error'), error.code === 'AgentImportStorageError'
+      ? msg('agentImportStorage') : error.status === 403
+        ? msg('agentImportPermission') : msg('agentImportPreviewFailed'));
+  } finally {
+    selection.sending = false;
+    selection.sendingKind = '';
+    if (agentImportSelection === selection) {
+      updateAgentImportControls();
+      if (selection.pending && $('agent-import-dialog').open) $('submit-agent-import').focus();
+    }
+  }
+}
+
+async function applyAgentImportSelection() {
+  const selection = agentImportSelection;
+  const pending = selection?.pending;
+  if (!selection || !pending || selection.sending) return;
+  selection.sending = true;
+  selection.sendingKind = 'apply';
+  selection.busyNotice = false;
+  agentImportApplying = selection.target;
+  setText($('agent-import-error'), '');
+  updateAgentImportControls();
+  renderAgents();
+  try {
     const {job} = await request('agent_import', {
-      action: 'apply', source_key: selection.target, plan_id: plan,
+      action: 'apply', source_key: selection.target, plan_id: pending.planId,
     });
     // A fast import may finish before the first poll sees it in the queue.
     pendingImports.set(selection.target, job.job_id);
-    selection.plan = null;
+    selection.pending = null;
     selection.preview = null;
     selection.retryUnavailable = false;
     if (agentState) {
@@ -4153,58 +4378,72 @@ async function runAgentImport(reextract = null, reimport = false) {
     if (agentImportSelection === selection) showAgentImportResult(selection, job);
     return loadAgents();
   } catch (error) {
-    if (reimport && selection === agentImportSelection && error.status !== 409) {
-      if (!await restoreAgentImportChoices(selection)) return;
-    }
+    if (agentImportSelection !== selection) return;
     if (error.code === 'AgentImportBusyError') {
-      if (plan) agentImportApplying = null;
-      if (agentImportSelection === selection) {
-        selection.busyNotice = true;
-        setText($('agent-import-error'), msg('agentImportBusy'));
-        updateAgentImportControls();
-      }
-      void loadAgents().then(refreshed => {
-        if (!refreshed || agentImportSelection !== selection || !selection.busyNotice
-            || !$('agent-import-dialog').open) return;
-        const active = agentImportForTarget(selection.target);
-        if (!active) return;
-        selection.busyNotice = false;
-        selection.retryUnavailable = false;
-        clearAgentImportPreview(selection);
-        setText($('agent-import-error'), '');
-        showAgentImportResult(selection, active);
-        updateAgentImportControls();
-      });
+      handleAgentImportBusy(selection);
       return;
     }
-    if (agentImportSelection !== selection) return;
     if (error.status === 409) {
-      if (retry) selection.staleJobId = selection.job.job_id;
+      const reloading = error.code === 'AgentImportReloadingError';
+      if (pending.kind === 'retry' && pending.jobId) selection.staleJobId = pending.jobId;
       selection.job = null;
       selection.retryUnavailable = false;
       clearAgentImportPreview(selection);
       setText($('agent-import-summary'), msg('agentWorking'));
       await loadAgentImportOptions(selection);
       if (agentImportSelection === selection && !selection.job && !selection.optionsFailed) {
-        setText($('agent-import-error'), msg('agentImportChanged'));
+        setText($('agent-import-error'), msg(
+          reloading ? 'agentImportReloading' : 'agentImportChanged'));
       }
-    } else if (error.code === 'AgentImportStorageError') {
-      setText($('agent-import-error'), msg('agentImportStorage'));
-    } else {
-      setText($('agent-import-error'), msg('agentImportFailed'));
+      return;
     }
+    if (error.code === 'AgentImportStorageError') {
+      setText($('agent-import-error'), msg('agentImportStorage'));
+      return;
+    }
+    if (error.code === 'SpaceUnavailableError') {
+      setText($('agent-import-error'), msg('agentImportSpaceUnavailable'));
+      return;
+    }
+    if (error.status === 403) {
+      setText($('agent-import-error'), msg('agentImportPermission'));
+      return;
+    }
+    setText($('agent-import-error'), error.status && error.status < 500
+      ? msg('agentImportFailed') : msg('agentImportSubmitUnknown'));
   } finally {
     selection.sending = false;
-    if (plan) {
+    selection.sendingKind = '';
+    if (agentImportApplying === selection.target) {
       agentImportApplying = null;
       renderAgents();
     }
     if (agentImportSelection === selection) updateAgentImportControls();
   }
 }
-for (const id of ['cancel-agent-import', 'close-agent-import']) {
-  $(id).onclick = () => $('agent-import-dialog').close();
-}
+
+$('submit-agent-import').onclick = () => {
+  const selection = agentImportSelection;
+  if (!selection || selection.sending) return;
+  if (selection.pending) return applyAgentImportSelection();
+  const primary = agentImportPrimaryAction(selection);
+  if (primary === 'agentImportReloadOptions') return reloadAgentImportOptions(selection);
+  if (primary === 'agentImportRetry') return previewAgentImportSelection('retry');
+  if (primary === 'agentImportDone') return $('agent-import-dialog').close();
+  return previewAgentImportSelection('import');
+};
+$('cancel-agent-import').onclick = () => {
+  const selection = agentImportSelection;
+  if (!selection || (selection.job && ['queued', 'running'].includes(selection.job.state))) {
+    return $('agent-import-dialog').close();
+  }
+  if (selection.pending || selection.preview) {
+    returnToAgentImportSelection(selection);
+    return;
+  }
+  $('agent-import-dialog').close();
+};
+$('close-agent-import').onclick = () => $('agent-import-dialog').close();
 $('agent-import-dialog').addEventListener('close', () => {
   if (!$('agent-import-dialog').open) agentImportSelection = null;
 });
