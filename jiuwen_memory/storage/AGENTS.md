@@ -145,6 +145,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 5. **KV list 先过滤再分页**
    `KVStore.list` 只查询 `/memory/` MemoryUnit；在完整 Scope 内依次执行
    `memory_types AND filters`、精确计数、稳定排序和分页。`count` 不受 offset/limit 影响。
+   KV 列表按摄入时间和 ID 降序，未指定时区的摄入时间按 UTC 比较，缺失时间沿用 UTC 最小时间，不改写原始记录。
    `CompositeDomainStore.list` 在文档模式下只读取 `shadow.list_units`，不合并 KV；
    即使同时装配 KV 端口，记忆列表、点读与文档更新/删除仍使用同一文档真源。
 

@@ -17,6 +17,8 @@ def _memory_type(unit: MemoryUnit) -> str:
 
 def _sort_key(unit: MemoryUnit) -> tuple[datetime, str]:
     ingested_at = unit.temporal.t_ingest or datetime.min.replace(tzinfo=UTC)
+    if ingested_at.tzinfo is None:
+        ingested_at = ingested_at.replace(tzinfo=UTC)
     return ingested_at, unit.id
 
 
@@ -37,7 +39,8 @@ def list_memory_entries(
         memory_type = str(raw_memory_type).strip()
         if memory_type:
             wanted.add(memory_type)
-    matches: list[tuple[str, bytes, MemoryUnit]] = []
+    # 排序只保留键和原始字节，避免为一页结果持有全部解码对象。
+    matches: list[tuple[str, bytes, tuple[datetime, str]]] = []
     for key, raw in entries:
         unit = load_memory_unit(raw, scope=scope, key=key)
         if unit is None:
@@ -46,8 +49,8 @@ def list_memory_entries(
             continue
         if not matches_memory_unit(unit, filters):
             continue
-        matches.append((key, raw, unit))
-    matches.sort(key=lambda item: _sort_key(item[2]), reverse=True)
+        matches.append((key, raw, _sort_key(unit)))
+    matches.sort(key=lambda item: item[2], reverse=True)
     count = len(matches)
     page = matches[offset:offset + limit]
     return KVMemoryListResult(
