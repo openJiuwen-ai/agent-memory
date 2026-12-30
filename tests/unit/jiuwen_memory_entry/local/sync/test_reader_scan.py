@@ -409,7 +409,6 @@ def test_workbuddy_user_and_daily_same_text_are_distinct(tmp_path):
     ("reader", "types", "large_name", "small_name"),
     [
         (CodexReader, {"fact"}, "memories/a.md", "memories/b.md"),
-        (CodexReader, {"session_turn"}, "sessions/rollout-a.jsonl", "sessions/rollout-b.jsonl"),
         (HermesReader, {"fact", "profile"}, "memories/MEMORY.md", "memories/USER.md"),
         (WorkBuddyReader, {"profile", "daily_log"}, "USER.md", "memory/b.md"),
         (WorkBuddyReader, {"daily_log"}, "memory/a.md", "memory/b.md"),
@@ -509,6 +508,134 @@ def _codex_event(role: str, text: str, timestamp=_MISSING) -> dict:
     if timestamp is not _MISSING:
         event["timestamp"] = timestamp
     return event
+
+
+def test_codex_rollout_streams_files_larger_than_the_read_limit(tmp_path):
+    codex = tmp_path / "codex"
+    session = codex / "sessions" / "rollout-large.jsonl"
+    session.parent.mkdir(parents=True)
+    answer = "a" * 6000
+    turns = 420
+    with session.open("w", encoding="utf-8") as stream:
+        for index in range(turns):
+            stream.write(json.dumps(_codex_event("user", f"question {index}")) + "\n")
+            stream.write(json.dumps(_codex_event("assistant", answer)) + "\n")
+    assert session.stat().st_size > MAX_READ_BYTES
+
+    access = _access(codex, {"session_turn"})
+    result = CodexReader().scan(
+        access, types=frozenset({"session_turn"}), since=None, limit=None,
+    )
+    assert len(result.items) == turns
+    assert result.items[0].item_id.inner == "turn:0"
+    assert result.items[-1].item_id.inner == f"turn:{turns - 1}"
+    assert not result.skipped and not access.truncated
+    assert all(result.complete.values())
+    assert access.opened == [str(session)]
+
+
+def test_codex_rollout_stops_file_at_an_oversized_event(tmp_path):
+    codex = tmp_path / "codex"
+    session = codex / "sessions" / "rollout-oversized-event.jsonl"
+    session.parent.mkdir(parents=True)
+    oversized = {
+        "type": "response_item",
+        "payload": {
+            "type": "function_call_output", "call_id": "large",
+            "output": "x" * (16 * 1024 * 1024 + 1),
+        },
+    }
+    events = [
+        _codex_event("user", "question before"),
+        _codex_event("assistant", "answer before"),
+        oversized,
+        _codex_event("user", "question after the large event"),
+        _codex_event("assistant", "answer after the large event"),
+    ]
+    with session.open("w", encoding="utf-8") as stream:
+        for event in events:
+            stream.write(json.dumps(event) + "\n")
+
+    access = _access(codex, {"session_turn"})
+    result = CodexReader().scan(
+        access, types=frozenset({"session_turn"}), since=None, limit=None,
+    )
+    assert [item.text for item in result.items] == [
+        "user: question before\nassistant: answer before",
+    ]
+    assert result.skipped == [(str(session), "session event exceeds 16 MiB")]
+    assert access.truncated == [str(session)]
+    assert not all(result.complete.values())
+
+
+@pytest.mark.parametrize("oversized_role", ["user", "assistant"])
+def test_codex_rollout_oversized_message_does_not_pair_across_gap(tmp_path, oversized_role):
+    codex = tmp_path / "codex"
+    session = codex / "sessions" / "rollout-gap.jsonl"
+    session.parent.mkdir(parents=True)
+    events = [
+        _codex_event("user", "question A"),
+        _codex_event(oversized_role, "x" * (16 * 1024 * 1024 + 1)),
+        _codex_event("assistant", "answer after skipped event"),
+        _codex_event("user", "question C"),
+        _codex_event("assistant", "answer C"),
+    ]
+    with session.open("w", encoding="utf-8") as stream:
+        for event in events:
+            stream.write(json.dumps(event) + "\n")
+
+    result = CodexReader().scan(
+        _access(codex, {"session_turn"}), types=frozenset({"session_turn"}),
+        since=None, limit=None,
+    )
+    assert result.items == []
+    assert result.skipped == [(str(session), "session event exceeds 16 MiB")]
+    assert not all(result.complete.values())
+
+
+def test_codex_rollout_continues_other_files_after_oversized_event(tmp_path):
+    root = tmp_path / "codex"
+    directory = root / "sessions"
+    directory.mkdir(parents=True)
+    large = directory / "rollout-a.jsonl"
+    large.write_text(json.dumps(_codex_event("user", "x" * (16 * 1024 * 1024 + 1))),
+                     encoding="utf-8")
+    other = directory / "rollout-b.jsonl"
+    other.write_text("\n".join(map(json.dumps, [
+        _codex_event("user", "question"), _codex_event("assistant", "answer"),
+    ])), encoding="utf-8")
+    access = _access(root, {"session_turn"})
+    result = CodexReader().scan(access, types=access.grant.types, since=None, limit=None)
+    assert [item.text for item in result.items] == ["user: question\nassistant: answer"]
+    assert result.items[0].item_id.collection == other.name
+    assert access.truncated == [str(large)]
+
+
+def test_codex_read_and_scan_preserve_their_source_identifiers(tmp_path):
+    codex = tmp_path / "codex"
+    session = codex / "sessions" / "rollout-identifiers.jsonl"
+    session.parent.mkdir(parents=True)
+    events = []
+    for index in range(2):
+        events.extend((_codex_event("user", f"question {index}"),
+                       _codex_event("assistant", f"answer {index}")))
+    session.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    reader = CodexReader()
+    source = next(iter(reader.discover(codex, sessions=True)))
+    read = list(reader.read(source))
+    scanned = reader.scan(
+        _access(codex, {"session_turn"}), types=frozenset({"session_turn"}),
+        since=None, limit=None,
+    ).items
+    assert [(item.text, item.occurred_at) for item in read] == [
+        (item.text, item.occurred_at) for item in scanned
+    ]
+    assert [item.source_key for item in read] == [
+        f"codex:{session.name}#turn:{index}" for index in range(2)
+    ]
+    assert [item.source_key for item in scanned] == [
+        f"session_turn|{session.name}|turn:{index}" for index in range(2)
+    ]
 
 
 def _codex_turn_results(

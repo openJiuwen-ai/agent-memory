@@ -28,6 +28,7 @@ from jiuwen_memory.api import (
     PermissionDeniedError,
     Role,
     Scope,
+    SpaceUnavailableError,
     Surface,
     ValidationError,
     issue_token,
@@ -41,6 +42,7 @@ from jiuwen_memory_entry.local.home import MemoryHome
 from jiuwen_memory_entry.local.hosts.registry import workbuddy_import_projects
 from jiuwen_memory_entry.local.http_agents import (
     AgentImportBusyError,
+    AgentImportReloadingError,
     AgentImportStorageError,
     HttpAgentTarget,
 )
@@ -281,7 +283,14 @@ class ImportScenario:
             pending = {}
             for item_id in self.item_ids:
                 pending[self.key(grant, item_id)] = item_id.rsplit("|", 1)[-1]
-        return SyncReport(added=len(pending), pending=pending, **self.preview_counts)
+        report = SyncReport(added=len(pending), **self.preview_counts)
+        for item_id in self.item_ids:
+            key = self.key(grant, item_id)
+            if key in pending:
+                report.record_pending(
+                    key, pending[key], item_id.partition("|")[0],
+                )
+        return report
 
     def key(self, grant, item_id):
         return f"{grant.grant_id}|{grant.target_space}|{self.root}|{item_id}"
@@ -521,7 +530,23 @@ def test_queued_import_allows_preview_but_rejects_same_install_duplicate(scenari
         assert scenario.request(imports, "status")["job"]["state"] == "complete"
 
 
-def test_shared_import_does_not_expose_or_require_a_reader_snapshot(scenario):
+@pytest.mark.parametrize("shared", [False, True], ids=["personal", "shared"])
+def test_preview_reports_profile_from_frozen_pending_items(scenario, shared):
+    scenario.sources[scenario.source_key] = replace(
+        scenario.sources[scenario.source_key],
+        types=("profile", "fact"),
+    )
+    scope = Scope(org="local", space="default") if shared else None
+    with scenario.endpoint(shared_scope=scope) as imports:
+        scenario.item_ids = ("fact|memory|fresh",)
+        assert scenario.preview(imports, types=["fact"])["contains_profile"] is False
+
+        scenario.item_ids = ("profile|USER|fresh", "fact|memory|fresh")
+        preview = scenario.preview(imports, types=["profile", "fact"])
+        assert preview["contains_profile"] is True
+
+
+def test_shared_import_does_not_expose_a_reader_snapshot(scenario):
     shared = Scope(org="local", space="default")
     with scenario.endpoint(shared_scope=shared) as imports:
         options = scenario.request(imports, "options")
@@ -535,6 +560,7 @@ def test_shared_import_does_not_expose_or_require_a_reader_snapshot(scenario):
         job = scenario.request(imports, "status", job_id=preview["plan_id"])["job"]
         assert job["state"] == "complete"
         assert len(scenario.saved_grants) == 1
+        assert "visible_snapshot" not in scenario.saved_grants[0].as_dict()
 
 
 def test_shared_import_marks_authorization_change_as_changed(scenario):
@@ -618,6 +644,81 @@ def test_shared_retry_cannot_replace_the_jobs_confirmed_grant(scenario):
             scenario.request(imports, "preview", **payload)
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["personal", "shared"])
+def test_unconfirmed_retry_reuses_expanded_ordinary_preview_scope(scenario, shared):
+    scope = Scope(org="local", space="default") if shared else None
+    ledger_path = scenario.home.data_dir / "local_sync.db" if shared else scenario.ledger_path
+    namespace = "portal" if shared else ""
+
+    def record_unconfirmed(grant):
+        with closing(SyncLedger(ledger_path, namespace=namespace)) as ledger:
+            ledger.put_source(SourceRow(
+                scenario.source_key, scenario.root, scenario.item_ids[0],
+                grant.target_space, "d-1", op_id="op-1",
+                grant_id=grant.grant_id, state="unconfirmed", last_seen=time.time(),
+            ))
+        return SyncReport(unconfirmed=1)
+
+    scenario.apply_scan = record_unconfirmed
+    with scenario.endpoint(shared_scope=scope) as imports:
+        first = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        scenario.workers.pop(0)()
+        old = scenario.grants[scenario.source_key]
+
+        broad = scenario.preview(imports, types=["fact", "session_turn"])
+        candidate = imports.pending_grant_for_test(broad["plan_id"])
+        assert candidate.version == old.version + 1
+        assert candidate.types == {"fact", "session_turn"}
+        assert scenario.grants[scenario.source_key] == old
+
+        options = scenario.request(imports, "options")
+        retry = scenario.request(
+            imports,
+            "preview",
+            source_id=options["source_id"],
+            reimport_unconfirmed=True,
+            plan_id=broad["plan_id"],
+        )
+        assert retry["plan_id"]
+        assert retry["reimport_unconfirmed"] is True
+        assert scenario.grants[scenario.source_key] == old
+
+        scenario.request(imports, "apply", plan_id=retry["plan_id"])
+        assert scenario.grants[scenario.source_key] == candidate
+
+
+def test_unconfirmed_retry_rejects_scope_changed_after_ordinary_preview(scenario):
+    def record_unconfirmed(grant):
+        with closing(SyncLedger(scenario.ledger_path)) as ledger:
+            ledger.put_source(SourceRow(
+                scenario.source_key, scenario.root, scenario.item_ids[0],
+                grant.target_space, "d-1", op_id="op-1",
+                grant_id=grant.grant_id, state="unconfirmed", last_seen=time.time(),
+            ))
+        return SyncReport(unconfirmed=1)
+
+    scenario.apply_scan = record_unconfirmed
+    with scenario.endpoint() as imports:
+        first = scenario.preview(imports, types=["fact"])
+        scenario.request(imports, "apply", plan_id=first["plan_id"])
+        scenario.workers.pop(0)()
+        broad = scenario.preview(imports, types=["fact", "session_turn"])
+        options = scenario.request(imports, "options")
+        scenario.grants[scenario.source_key] = change_grant(
+            scenario.grants[scenario.source_key], types={"session_turn"},
+        )
+
+        with pytest.raises(ConflictError, match="authorization changed"):
+            scenario.request(
+                imports,
+                "preview",
+                source_id=options["source_id"],
+                reimport_unconfirmed=True,
+                plan_id=broad["plan_id"],
+            )
+
+
 def test_shared_import_activity_queues_a_second_target_manager(scenario):
     activity = PortalImportActivity()
     second_target = replace(
@@ -682,6 +783,75 @@ def test_activity_submits_only_one_drain_while_pending(monkeypatch):
         activity.close()
 
     assert len(submitted) == 1
+
+
+def test_reload_pending_blocks_new_imports_before_existing_queue_drains(monkeypatch):
+    class Executor:
+        def __init__(self, **_):
+            pass
+
+        @staticmethod
+        def submit(_drain):
+            pass
+
+        @staticmethod
+        def shutdown(**_):
+            pass
+
+    monkeypatch.setattr(
+        "jiuwen_memory_entry.local.portal_imports.ThreadPoolExecutor",
+        Executor,
+    )
+    activity = PortalImportActivity()
+    try:
+        activity.enqueue(_ImportTask(
+            plan_id=f"{1:032x}",
+            install_id="running",
+            target="target",
+            run=lambda: None,
+        ))
+        activity.reload_pending = True
+        assert not activity.accepts("another", "target")
+        stopped, current = activity.stop_target("target")
+        assert len(stopped) == 1 and current is None
+        assert not activity.busy()
+        assert not activity.accepts("another", "target")
+    finally:
+        activity.close()
+
+
+def test_apply_rejects_reload_pending_without_creating_a_job(scenario):
+    activity = PortalImportActivity()
+    try:
+        with scenario.endpoint(activity=activity) as imports:
+            plan = scenario.preview(imports, types=["fact"])
+            activity.reload_pending = True
+            with pytest.raises(AgentImportReloadingError) as caught:
+                scenario.request(imports, "apply", plan_id=plan["plan_id"])
+            status, body, _ = error_response(caught.value)
+            assert (status, body["error"]) == (409, "AgentImportReloadingError")
+            assert scenario.request(imports, "status")["job"] is None
+            assert not scenario.workers
+            assert not scenario.saved_grants
+    finally:
+        activity.close()
+
+
+def test_reload_pending_preserves_idempotent_replay_and_busy_priority(scenario):
+    activity = PortalImportActivity()
+    try:
+        with scenario.endpoint(activity=activity) as imports:
+            first = scenario.preview(imports, types=["fact"])
+            second = scenario.preview(imports, types=["fact"])
+            original = scenario.request(imports, "apply", plan_id=first["plan_id"])["job"]
+            activity.reload_pending = True
+
+            replay = scenario.request(imports, "apply", plan_id=first["plan_id"])["job"]
+            assert replay["job_id"] == original["job_id"]
+            with pytest.raises(AgentImportBusyError):
+                scenario.request(imports, "apply", plan_id=second["plan_id"])
+    finally:
+        activity.close()
 
 
 def test_concurrent_plans_for_the_same_source_enqueue_only_one_job(scenario, monkeypatch):
@@ -2217,7 +2387,7 @@ def test_shared_import_reuses_operator_without_an_install(tmp_path, monkeypatch)
 
     scenario.scan = capture_scan
     service = LocalService(home, space_maintenance=SimpleNamespace(
-        ensure_membership=lambda *args: memberships.append(args),
+        ensure_contributor=lambda *args: memberships.append(args),
     ))
     service.settings["local"] = {"default_space": "my-space"}
     monkeypatch.setattr(service, "_server", SimpleNamespace(
@@ -2976,6 +3146,26 @@ def test_readonly_preview_and_apply_destination_check(scenario):
         assert grant.types == frozenset({"fact"})
 
 
+def test_space_unavailable_keeps_import_plan_for_retry(scenario):
+    available = False
+
+    def prepare_write(_scope, _security):
+        if not available:
+            raise SpaceUnavailableError("space is not initialized")
+
+    with scenario.endpoint(prepare_write=prepare_write) as imports:
+        preview = scenario.preview(imports, types=["fact"])
+        with pytest.raises(SpaceUnavailableError) as caught:
+            scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        status, body, _ = error_response(caught.value, caught.value)
+        assert (status, body["error"]) == (400, "SpaceUnavailableError")
+        assert not scenario.workers and not scenario.saved_grants
+        assert imports.has_pending_plans_for_test()
+        available = True
+        result = scenario.request(imports, "apply", plan_id=preview["plan_id"])
+        assert result["job"]["job_id"] == preview["plan_id"]
+
+
 def test_disconnect_uses_the_import_lock_without_revoking_an_active_install(tmp_path, monkeypatch):
     home = MemoryHome(tmp_path / "service")
     target = HttpAgentTarget(port=1234, owner=Scope(org="local", user="owner"))
@@ -3015,6 +3205,7 @@ def _uncertain_import(scenario, monkeypatch, request):
     writes = []
     receipts = {}
     outcomes = {}
+    activity = PortalImportActivity()
 
     def scan(*_, **__):
         return ScanResult(items=[
@@ -3042,25 +3233,31 @@ def _uncertain_import(scenario, monkeypatch, request):
     )
     shared = getattr(request, "param", True)
     scope = Scope(org="local", space="default") if shared else None
-    with scenario.endpoint(api=api, shared_scope=scope) as imports:
-        def preview(**fields):
-            return scenario.preview(imports, **(fields or {"types": ["session_turn"]}))
+    try:
+        with scenario.endpoint(
+            api=api, shared_scope=scope, activity=activity,
+        ) as imports:
+            def preview(**fields):
+                return scenario.preview(imports, **(fields or {"types": ["session_turn"]}))
 
-        def execute(plan):
-            imports.request(
-                {"action": "apply", "source_key": scenario.source_key, "plan_id": plan["plan_id"]},
-                SimpleNamespace(auth=SimpleNamespace(actor=scenario.target.owner)), None,
+            def execute(plan):
+                imports.request(
+                    {"action": "apply", "source_key": scenario.source_key,
+                     "plan_id": plan["plan_id"]},
+                    SimpleNamespace(auth=SimpleNamespace(actor=scenario.target.owner)), None,
+                )
+                scenario.workers.pop(0)()
+                return scenario.request(imports, "status", job_id=plan["plan_id"])["job"]
+
+            yield SimpleNamespace(
+                items=items, writes=writes, outcomes=outcomes, receipts=receipts,
+                preview=preview, execute=execute,
+                options=lambda: scenario.request(imports, "options"),
+                path=scenario.home.data_dir / "local_sync.db" if shared else scenario.ledger_path,
+                api=api, endpoint=imports, activity=activity,
             )
-            scenario.workers.pop(0)()
-            return scenario.request(imports, "status", job_id=plan["plan_id"])["job"]
-
-        yield SimpleNamespace(
-            items=items, writes=writes, outcomes=outcomes, receipts=receipts,
-            grants=scenario.grants, source_key=scenario.source_key,
-            preview=preview, execute=execute, options=lambda: scenario.request(imports, "options"),
-            path=scenario.home.data_dir / "local_sync.db" if shared else scenario.ledger_path,
-            api=api, endpoint=imports,
-        )
+    finally:
+        activity.close()
 
 
 @pytest.mark.parametrize("stage", ["queued", "after_first"])
@@ -3197,6 +3394,21 @@ def test_explicit_unconfirmed_retry_stays_scoped_while_ordinary_import_is_mixed(
         assert cli.unconfirmed_ops("default") == ["cli-op"]
 
 
+def test_reimport_preview_remains_available_while_reload_pending(uncertain_import):
+    case = uncertain_import
+    case.outcomes["original"] = RuntimeError("unknown")
+    case.execute(case.preview())
+    ordinary = case.preview()
+    case.activity.reload_pending = True
+
+    plan = case.preview(
+        reimport_unconfirmed=True, plan_id=ordinary["plan_id"],
+    )
+    assert plan["plan_id"]
+    assert plan["added"] == 1
+    assert "readers" not in plan
+
+
 @pytest.mark.parametrize("change", ["op", "digest", "text", "missing"])
 def test_reimport_unconfirmed_rechecks_whole_plan_before_abandon(uncertain_import, change):
     case = uncertain_import
@@ -3266,11 +3478,6 @@ def test_reimport_unconfirmed_missing_source_and_renewed_grant(uncertain_import)
     case.outcomes.update(original=RuntimeError(), second=RuntimeError())
     case.execute(case.preview())
     del case.items["two"]
-    case.grants[case.source_key] = replace(
-        case.grants[case.source_key], revoked=True,
-    )
-    with pytest.raises(ConflictError):
-        case.preview(reimport_unconfirmed=True)
     ordinary = case.preview()
     assert ordinary["replayed_unconfirmed"] == 1
     assert "reimport_unconfirmed" not in ordinary

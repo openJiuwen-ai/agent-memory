@@ -350,6 +350,10 @@ class ValidationError(AgentMemoryError):
     """
 
 
+class SpaceUnavailableError(ValidationError):
+    """The requested space does not exist or is not active."""
+
+
 class VideoAssemblyError(ValidationError):
     """A video component failed during startup, before any request was accepted."""
 

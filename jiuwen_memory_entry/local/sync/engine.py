@@ -319,7 +319,7 @@ class ScanSyncMixin:
                         verify_plan is not None and recovered
                         and _digest(filtered_text(item.text)) == previous.digest
                     ):
-                        report.pending[key] = previous.digest
+                        report.record_pending(key, previous.digest, item_id.kind)
                     continue
             elif self._isolate_unconfirmed or self._retry_writes is not None:
                 # The source identity is stable across grant and content changes.
@@ -463,7 +463,7 @@ class ScanSyncMixin:
                     or (replaying and not missing_outputs)
                 )
             )
-            report.pending[key] = digest
+            report.record_pending(key, digest, item_id.kind)
             if row_changed:
                 report.replacements.add(key)
             if dry_run:

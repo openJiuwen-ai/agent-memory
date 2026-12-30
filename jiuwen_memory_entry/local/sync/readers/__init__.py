@@ -71,7 +71,10 @@ def finish_scan(access, result: ScanResult) -> ScanResult:
         for key in result.complete:
             result.complete[key] = False
     issues = [*result.skipped, *access.skipped]
-    issues.extend((path, TRUNCATED_FILE_REASON) for path in access.truncated)
+    skipped_paths = {path for path, _reason in result.skipped}
+    issues.extend(
+        (path, TRUNCATED_FILE_REASON) for path in access.truncated if path not in skipped_paths
+    )
     result.skipped = list(dict.fromkeys(issues))
     return result
 
