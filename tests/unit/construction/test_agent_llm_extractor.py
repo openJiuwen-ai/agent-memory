@@ -758,6 +758,9 @@ def test_memory_request_is_not_a_fact(request_text, memory_class, tier):
 @pytest.mark.parametrize(("prefix", "fact"), [
     ("请记住", "我的生日是 3 月 5 日"),
     ("麻烦你记住", "我的居住城市是克拉玛依"),
+    ("请记住", "我每周三跑步"),
+    ("请记住", "我每天早上都阅读"),
+    ("请记住", "我每个星期五不游泳"),
     ("Please remember that ", "my birthday is March 5"),
     ("Remember ", "I live in Berlin"),
 ])
@@ -774,6 +777,9 @@ def test_remember_request_keeps_only_supported_fact(prefix, fact, whole_request)
 @pytest.mark.parametrize(("message", "quote"), [
     ("请记住我不住在广州", "住在广州"),
     ("请记住我的生日是3月5日", "我的生日是3月"),
+    ("请记住我每周三不跑步", "我每周三跑步"),
+    ("请记住我每周三跑步前要量血压", "我每周三跑步"),
+    ("请记住我每周三跑步的提醒要改到周四", "请记住我每周三跑步的提醒要改到周四"),
     ("请记住把我的居住城市从呼伦贝尔改成克拉玛依", "请记住把我的居住城市从呼伦贝尔改成克拉玛依"),
 ])
 def test_remember_request_rejects_clipped_or_imperative_evidence(message, quote):
