@@ -352,8 +352,10 @@ not an item.
   "user_profile" - the user's stable profile: identity, preferences, habits, skills,
 long-term circumstances ("The user prefers written handovers over verbal ones").
   "long_term_memory" - facts, decisions and knowledge with lasting value across
-sessions: project and technical decisions, matters the user raises about the world and
-other people ("The user's project chose the Hangzhou region").
+sessions: confirmed project, technical or global decisions, standing cross-task rules,
+enduring key facts about the world or others, reusable external identifiers and credentials.
+"The user's alma mater was founded in 1928" describes the school and belongs in
+"long_term_memory" with "project_fact" set to false.
   "daily_memory" - short-lived content: near-term arrangements, to-dos, same-day plans
 and process ("The user plans a dinner for Friday night").
   Record the daily event first. Extract a stable profile or lasting fact separately only
@@ -439,7 +441,7 @@ Output schema:
 - "source_id"："[ID: n]" 标记中的批内整数。一个输入块可包含多行，块内条目都使用该块的 n，绝不填写文本行号。上下文可提供指称对象或省略句所回应的内容，但绝不改变此 id；仅由上下文提出的事不是条目。
 - "memory_class"：条目的归属类别，三选一：
   "user_profile"——用户的稳定画像：身份、偏好、习惯、能力、长期处境（"用户偏好书面交接而非口头交接"）。
-  "long_term_memory"——跨会话有长期价值的事实、决定与知识：项目与技术决策、用户谈到的关于世界与他人之事（"用户的项目选了杭州区域"）。
+  "long_term_memory"——跨会话有长期价值的事实、决定与知识，包括已确认长期有效的项目、技术或全局决策、跨任务约定、关于世界与他人且持续有效的关键事实、可复用外部标识与凭据。“用户的母校创办于 1928 年”描述学校的创办时间，归 "long_term_memory"，"project_fact" 为 false。
   "daily_memory"——短期时效内容：近期安排、待办、当日计划与过程（"用户计划周五晚聚餐"）。
   先记录当天事项，再单独提炼稳定画像或长期事实。拿不准长期价值时只保留 "daily_memory"。
 - "confidence"：直接陈述 1.0，直接蕴含 0.7，弱暗示 0.5。绝不低于 0.5。
@@ -481,14 +483,17 @@ Output schema:
 | 类别 | 语义 | 例 | md 路径 |
 |---|---|---|---|
 | `user_profile` | 用户的稳定画像：身份、偏好、习惯、能力、长期处境 | "用户偏好书面交接而非口头交接" | `{root}/USER.md` |
-| `long_term_memory` | 跨会话有长期价值的事实、决定与知识：项目与技术决策、世界与他人之事 | "用户的项目选了杭州区域" | `{root}/memory/{project}/MEMORY.md` |
+| `long_term_memory` | 长期有效的项目、技术或全局决策、跨任务约定、关于世界与他人且持续有效的关键事实、可复用外部标识与凭据 | "用户的项目选了杭州区域" | `{root}/memory/{project}/MEMORY.md` |
 | `daily_memory` | 短期时效内容：近期安排、待办、当日计划与过程 | "用户计划周五晚聚餐" | `{root}/memory/{project}/daily_memory/日期.md` |
 
 先按来源和独立事项记录 `daily_memory`，再从用户提供或确认的信息中提炼有长期价值的
 `user_profile` 和 `long_term_memory`。价值不确定时只记日记。用户候选类别缺失或非法时，
 解析层仍按 `long_term_memory` 兜底。
 
-表中“杭州区域”示例要求来源已绑定项目（见 §4.4）。验证无项目来源的长期分类时，可使用非项目事实，如“用户的母校创办于 1928 年”。
+表中“杭州区域”示例要求来源已绑定项目（见 §4.4）。验证无项目来源的长期分类时，按事实主体区分画像与外部事实。
+“用户毕业于某校”描述用户本人的教育经历，可归入 `user_profile`。
+“用户的母校创办于 1928 年”描述学校，长期条目归入 `long_term_memory`，
+且 `project_fact=false`，无项目时写入 `memory/MEMORY.md`。
 
 **数据通路**（零新增数据结构，全程复用既有通道）：
 

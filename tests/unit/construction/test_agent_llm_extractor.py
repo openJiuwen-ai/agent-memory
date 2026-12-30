@@ -202,6 +202,34 @@ def test_memory_class_described_in_prompts():
     )
 
 
+@pytest.mark.parametrize(
+    ("language", "order", "world_facts", "example", "reference"),
+    [
+        ("cn", "判定顺序", "世界与他人", "用户的母校创办于 1928 年", "上述定义"),
+        (
+            "en", "Order of decision", "world or others",
+            "The user's alma mater was founded in 1928", "definitions above",
+        ),
+    ],
+    ids=["cn", "en"],
+)
+def test_world_facts_in_durable_memory_prompt(language, order, world_facts, example, reference):
+    """F09 §4.3：两阶段规则与长期类别都覆盖外部事实，判定顺序复用字段定义。"""
+    extractor, llm = _make(["[]"], language)
+    extractor.extract([_message("source", "user", example)])
+    prompt = llm.calls[0][0].content
+    rules = prompt.split("(2)", 1)[1].split("\n\n", 1)[0]
+    fields, decision = prompt.split('- "memory_class"', 1)[1].split(order, 1)
+    long_term = " ".join(fields.split('"long_term_memory"', 1)[1].split())
+    assert world_facts in " ".join(rules.rsplit('"long_term_memory"', 1)[1].split())
+    assert world_facts in long_term
+    assert example in long_term
+    classification = long_term.split(example, 1)[1]
+    assert '"long_term_memory"' in classification
+    assert '"project_fact"' in classification and "false" in classification
+    assert reference in decision.split('- "confidence"', 1)[0]
+
+
 # ---------------------------------------------------------------------------
 # T-AL-13/14/15：memory_class 抽取时同步判定与值域收口（F09）
 # ---------------------------------------------------------------------------
