@@ -40,7 +40,7 @@ def test_sdk_work_code_coexist_and_close_independently(tmp_path, close_first):
                 user_id="user", scope_id="org", agent_id="same-agent", session_id="",
             ) for provider in providers.values()))
             results = await asyncio.gather(write("agent", "Work fact"), write("code", "Code fact"))
-            assert all(result == {"success": True} for result in results)
+            assert all(result == {"success": True} for result in results), results
             assert "Work fact" in (tmp_path / "memory/work-project/MEMORY.md").read_text()
             assert "Code fact" in (tmp_path / "memory/code-project/MEMORY.md").read_text()
             work = await providers["agent"].prefetch("fact", project="work-project")

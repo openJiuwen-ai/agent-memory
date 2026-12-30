@@ -78,7 +78,7 @@ async function cancelWhilePreparing(stage) {
     },
     window:{innerHeight:900,addEventListener(name,fn){windowListeners[name]=fn;}, removeEventListener(){}}, memoryViewContext:()=>({view:['cards-poll','category-reset'].includes(stage)?'video':'memories',mode:'text',filters:{lifecycle:'active'}}), URL, URLSearchParams,
     $: id => byId[id], language: 'zh', browserReady: Promise.resolve(), sessionExpired: false,
-    portalSession:'test-tab-session', sharedPortal:stage==='shared-settings',
+    portalSession:'test-tab-session', sharedPortal:stage.startsWith('shared-settings'),
     videoModelSettingsAvailable:false, renderSettings(){},
     expireSession(){context.sessionExpired=true;},
     setTimeout:stage==='cards-poll'?()=>0:setTimeout, clearTimeout,
@@ -129,8 +129,17 @@ async function cancelWhilePreparing(stage) {
   });
   context.PortalVideoPreview = {loadImage:(image,path)=>{pictureLoads.push({image,path});},Scrubber: class {clear(){} detach(){} leave(){} isActive(){return false;} position(){return 0;} attach(){}}};
   if (stage === 'provider-presets') vm.runInContext(widget, context);
+  if (stage === 'shared-settings-late') {
+    context.settingsInstance = 'team A';
+    context.activeTab = 'settings';
+  }
   vm.runInContext(source, context);
   await flush();
+  if (stage === 'shared-settings-late') {
+    assert.deepEqual(instances, [['GET','team%20A']]);
+    assert.equal(context.videoModelSettingsAvailable, true);
+    return;
+  }
   if (stage === 'shared-settings') {
     await byId['tab-settings'].events.click();
     assert.deepEqual(instances, []);
@@ -413,6 +422,7 @@ async function cancelWhilePreparing(stage) {
   await cancelWhilePreparing('missing-asr');
   await cancelWhilePreparing('provider-presets');
   await cancelWhilePreparing('shared-settings');
+  await cancelWhilePreparing('shared-settings-late');
   await cancelWhilePreparing('/capabilities');
   await cancelWhilePreparing('/resources');
 })().catch(error => { console.error(error); process.exitCode = 1; });

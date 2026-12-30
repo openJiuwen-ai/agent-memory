@@ -619,6 +619,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         *,
         embedder: Embedder | None = None,
         embedding_space: str | None = None,
+        legacy_hashing_space: str | None = None,
         tokenizer: Tokenizer,
         config_source=None,
         config_namespace: str = "shadow_index",
@@ -627,6 +628,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         self._fallback_db_path = db_path
         self._embedder = embedder
         self._embedding_space = embedding_space
+        self._legacy_hashing_space = legacy_hashing_space
         self._tokenizer = tokenizer
         self._config_source = config_source
         self._config_namespace = config_namespace
@@ -641,6 +643,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         self._md_alias_version: tuple[int, int] | None = None
         self._vec_ext_loaded = False
         self._vec_enabled = False
+        self._hashing_verification_failed = False
 
     def capabilities(self) -> frozenset[StoreCapability]:
         return frozenset({StoreCapability.PROJECT_SHARED_MEMORY})
@@ -711,6 +714,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._vec_enabled = False
+        self._hashing_verification_failed = False
         try:
             self._initialize_connection(conn)
         except Exception:
@@ -761,14 +765,66 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 "id INTEGER PRIMARY KEY CHECK(id=1), space TEXT NOT NULL)"
             )
 
+            if self._legacy_hashing_space and existing_vec:
+                self._upgrade_hashing_space(conn)
+
+    def _upgrade_hashing_space(self, conn: sqlite3.Connection) -> None:
+        """Only relabel legacy vectors after reproducing them with the local encoder."""
+        if not isinstance(self._embedder, HashingEmbedder):
+            return
+        row = conn.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
+        if row and row[0] != self._legacy_hashing_space:
+            return
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
+            if current == row and conn.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone():
+                self._verify_hashing_vectors(conn)
+            conn.commit()
+        except Exception as exc:
+            if conn.in_transaction:
+                conn.rollback()
+            # Do not cache a degraded connection after a transient lock timeout.
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            self._hashing_verification_failed = True
+            self._vec_enabled = False
+            logger.warning(
+                "Cannot verify legacy Hashing vectors (%s). Full-text reads only, "
+                "inserts and content changes blocked.",
+                type(exc).__name__,
+            )
+
+    def _verify_hashing_vectors(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT m.unit_json, v.embedding FROM memory_vec v "
+            "LEFT JOIN memory_unit m ON m.rowid = v.rowid"
+        )
+        for raw, vector in rows:
+            unit = loads(raw) if raw else None
+            if unit is None:
+                raise ValidationError("Missing document for legacy Hashing vector")
+            encoded = self._embedder.embed([self._content_of(unit)])[0]
+            if _vec_to_blob(encoded) != vector:
+                raise ValidationError("Legacy Hashing vector differs from the configured encoder")
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_vec_space VALUES (1, ?)", (self._embedding_space,),
+        )
+
     def _check_embedding_space(self, conn: sqlite3.Connection) -> None:
         """Check and claim the encoder in the same transaction as its vector write."""
-        if not self._embedding_space:
+        if self._hashing_verification_failed:
+            raise ValidationError(
+                "Cannot verify legacy Hashing vectors. Restore the original encoder "
+                "or rebuild the index before adding or editing content."
+            )
+        if not self.vec_enabled or not self._embedding_space:
             return
         row = conn.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
         if row and row[0] == self._embedding_space:
             return
-        if row and conn.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone():
+        if conn.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone():
             raise ValidationError("Document embedding space differs from the existing index. "
                                   "Restore the previous model or rebuild the index.")
         conn.execute(
@@ -983,8 +1039,9 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
     def insert_units(self, scope: Scope, units: list[MemoryUnit]) -> None:
         with self._lock:
             conn = self._ensure_conn()
+            # Reserve the writer before the duplicate check reads from a shared index.
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("BEGIN")
                 for unit in units:
                     self._insert_one(conn, unit)
                 conn.execute("COMMIT")
@@ -999,6 +1056,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         if existing is not None:
             raise ConflictError("shadow", unit.id)
 
+        self._check_embedding_space(conn)
         content = self._content_of(unit)
         content_hash = self._content_hash(content)
         md_filename = self._md_filename_of(unit)
@@ -1057,7 +1115,6 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # ③ memory_vec：embedder 向量化 content，vec0 rowid 与 memory_unit 对齐。
         # 降级模式（embedder 为 None 或 vec 未加载）跳过向量写入，只留倒排+全量。
         if self.vec_enabled:
-            self._check_embedding_space(conn)
             vec = self._embedder.embed([content])[0]
             conn.execute(
                 "INSERT INTO memory_vec (rowid, embedding) VALUES (?,?)",
@@ -1197,6 +1254,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
 
         content = self._content_of(unit)
         new_hash = self._content_hash(content)
+        if new_hash != old_hash:
+            self._check_embedding_space(conn)
         md_filename = self._md_filename_of(unit)
         category = self._category_of(unit)
         project = self._project_of(unit)
@@ -1288,8 +1347,6 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             (rowid, fts_content),
         )
 
-        if self.vec_enabled:
-            self._check_embedding_space(conn)
         self._invalidate_vectors(conn, [rowid])
         if self.vec_enabled:
             vec = self._embedder.embed([content])[0]
@@ -2117,7 +2174,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             where_sql = f"{sys_where}{scope_where}"
             where_params = (*sys_params, *scope_params)
             if self._embedding_space:
-                where_sql += " AND NOT EXISTS (SELECT 1 FROM memory_vec_space WHERE space != ?)"
+                where_sql += " AND EXISTS (SELECT 1 FROM memory_vec_space WHERE id=1 AND space=?)"
                 where_params = (*where_params, self._embedding_space)
             if prefilter:
                 # Score exact distances after filtering memory_unit. CROSS JOIN keeps
@@ -2172,15 +2229,27 @@ def _vec_to_blob(vec: list[float]) -> bytes:
 logger = get_logger(__name__)
 
 
-def _has_indexed_documents(path: Path) -> bool:
+def _has_indexed_vectors(path: Path) -> bool:
     """Read-only startup check, before opening an index with a different embedder."""
     if not path.exists():
         return False
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         table = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_unit'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
         ).fetchone()
-        return bool(table and db.execute("SELECT 1 FROM memory_unit LIMIT 1").fetchone())
+        if not table:
+            return False
+        try:
+            extension = _try_import_sqlite_vec()
+            if extension is None:
+                return True
+            db.enable_load_extension(True)
+            extension.load(db)
+            db.enable_load_extension(False)
+            return db.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone() is not None
+        except (AttributeError, OSError, sqlite3.Error, RuntimeError):
+            # An unreadable vector table must never be treated as empty.
+            return True
 
 
 def _shadow_settings(config):
@@ -2252,7 +2321,7 @@ def _vector_index_probe(config):
 @ShadowIndexProducer.register(
     "sqlite",
     config_inspectors={
-        "document_probe": lambda config: _has_indexed_documents,
+        "document_probe": lambda config: _has_indexed_vectors,
         "vector_index_probe": _vector_index_probe,
         "at_rest_locations": lambda config: {
             "db_path": AtRestLocation(
@@ -2273,6 +2342,7 @@ def _build(config):
         db_path,
         embedder=embedder,
         embedding_space=config.params.get("embedding_space"),
+        legacy_hashing_space=config.params.get("legacy_hashing_space"),
         tokenizer=TokenizerProducer.dep(config, default="jieba"),
         config_source=config_source,
         markdown_root=markdown_root,

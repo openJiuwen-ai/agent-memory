@@ -219,6 +219,9 @@ from .memory_api_impl.assembly import (
     _document_index_probe as _document_index_probe,
 )
 from .memory_api_impl.assembly import (
+    _hashing_tokenizer_identity as _hashing_tokenizer_identity,
+)
+from .memory_api_impl.assembly import (
     _prepare_document_dreaming as _prepare_document_dreaming,
 )
 from .memory_api_impl.assembly import create_video_resources, resolve_deployment_context

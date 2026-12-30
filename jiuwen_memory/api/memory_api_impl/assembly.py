@@ -1949,6 +1949,28 @@ def create_video_resources(
     return factory.build(settings=settings)
 
 
+def _hashing_tokenizer_identity(config):
+    """Resolve the same named, inline or default tokenizer as HashingEmbedder."""
+    from jiuwen_memory.config.auto_overlay import _startup_context
+
+    ctx = _startup_context(config)
+    ref = ctx.lookup("embedder", "default").params.get("tokenizer")
+    if ref is None:
+        return ["whitespace"]
+    if isinstance(ref, str):
+        spec = ctx.lookup("tokenizer", ref)
+        target, params = spec.target, spec.params
+    else:
+        target, params = ref["target"], ref.get("params", {})
+    if target == "whitespace":
+        return [target]
+    if target == "jieba":
+        settings = {**ctx.globals, **params}
+        return [target, settings.get("tokenizer_jieba_mode", "search"),
+                settings.get("tokenizer_jieba_hmm", True)]
+    return [target, params]
+
+
 def _document_index_probe(config):
     """Resolve the same fixed local paths as Portal; never guess a dynamic store's location."""
     from jiuwen_memory.config.auto_overlay import _document_portal_paths, _local_document_context

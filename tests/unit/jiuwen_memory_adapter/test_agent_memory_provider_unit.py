@@ -931,6 +931,40 @@ class TestHttpScopePayload:
         assert payload["agent"] == "agent-1"
 
 
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (None, b""),
+        (503, b""),
+        (200, b""),
+        (200, b"[]"),
+        (200, b"null"),
+        (200, b"{}"),
+        (200, b'{"video_ingest":"true"}'),
+        (200, b'{"video_ingest":false}'),
+    ],
+)
+def test_video_health_failure_stops_submission(status, body):
+    import httpx
+
+    client = _HttpClient("http://memory.test")
+    client._video_model_updates = True
+    client._http = AsyncMock()
+    if status is None:
+        client._http.get.side_effect = httpx.ReadTimeout("timeout")
+    else:
+        request = httpx.Request("GET", "http://memory.test/healthz")
+        client._http.get.return_value = httpx.Response(status, content=body, request=request)
+
+    scope = AgentMemoryMemoryProvider().bound_scope()
+    result = asyncio.run(client.submit_video("file:///test.mp4", scope, project="test"))
+
+    assert result["success"] is False
+    expected = "Enable video and ASR" if body == b'{"video_ingest":false}' else "Please retry later"
+    assert expected in result["error"]
+    client._http.post.assert_not_awaited()
+
+
 # --------------------------------------------------------------------------- #
 # is_available
 # --------------------------------------------------------------------------- #
@@ -1003,14 +1037,18 @@ def test_video_tools_require_sdk_callable_capability(monkeypatch, capabilities, 
 
 
 @pytest.mark.parametrize("advertised", [None, "true", False, True])
-def test_work_http_video_capability_and_job_details(monkeypatch, advertised):
+@pytest.mark.parametrize("hot", [False, True])
+def test_work_http_video_capability_and_job_details(monkeypatch, advertised, hot):
     import httpx
 
     calls = []
 
     def respond(request):
         if request.url.path == "/healthz":
-            return httpx.Response(200, json={"video_ingest": advertised})
+            health = {"status": "ok", "video_model_updates": hot}
+            if advertised is not None:
+                health["video_ingest"] = advertised
+            return httpx.Response(200, json=health)
         calls.append(request.url.path)
         assert request.headers["Authorization"] == "Bearer test-only"
         body = json.loads(request.content)
@@ -1038,6 +1076,9 @@ def test_work_http_video_capability_and_job_details(monkeypatch, advertised):
         try:
             await provider.initialize(user_id="caller")
             assert (tool in provider.system_prompt_block()) is (advertised is True)
+            tools = {"agent_memory_video_submit", tool}
+            names = {item["name"] for item in provider.get_tool_schemas()}
+            assert names & tools == (tools if advertised is True else set())
             result = json.loads(await provider.handle_tool_call(tool, {"job_id": "job"}))
             if advertised is not True:
                 assert result["success"] is False and not calls
