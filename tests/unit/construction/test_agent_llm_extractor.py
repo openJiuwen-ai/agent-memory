@@ -735,12 +735,57 @@ def test_history_answers_cannot_be_relabelled_as_facts_or_deliveries(
     ("帮我把记忆里的城市改成克拉玛依。", "user_profile", "episodic"),
     ("请使用 agent_memory_read_md_file 工具读取我的记忆文件 USER.md。", "daily_memory", "episodic"),
     ("Please update my memory from Paris to Berlin.", "long_term_memory", "semantic"),
+    ("请把我的居住城市从呼伦贝尔改成克拉玛依", "user_profile", "semantic"),
+    ("请你将我的城市改为克拉玛依", "user_profile", "episodic"),
+    ("麻烦你帮我删除记忆", "daily_memory", "episodic"),
+    ("另外，请更新我的记忆。", "user_profile", "semantic"),
+    ("好的，顺便帮我读取 USER.md", "daily_memory", "episodic"),
+    ("劳驾，调用 agent_memory_read_md_file", "daily_memory", "episodic"),
+    ("我想请你记住我的生日。", "user_profile", "semantic"),
+    ("请记住我的城市从呼伦贝尔改为克拉玛依", "user_profile", "semantic"),
+    ("请记住我的生日是3月5日，另外请删除记忆", "user_profile", "semantic"),
+    ("Can you update my memory from Paris to Berlin", "user_profile", "semantic"),
+    ("Could you please delete my memory", "long_term_memory", "semantic"),
 ])
 def test_memory_request_is_not_a_fact(request_text, memory_class, tier):
     source = _message("source", "user", request_text)
     item = _row(1, request_text, request_text, memory_class=memory_class, tier=tier)
     ext, _ = _make([json.dumps([item])], extractor_type=DocumentFactExtractor)
     assert ext.extract([source]) == []
+
+
+@pytest.mark.parametrize("whole_request", [True, False])
+@pytest.mark.parametrize(("prefix", "fact"), [
+    ("请记住", "我的生日是 3 月 5 日"),
+    ("麻烦你记住", "我的居住城市是克拉玛依"),
+    ("Please remember that ", "my birthday is March 5"),
+    ("Remember ", "I live in Berlin"),
+])
+def test_remember_request_keeps_only_supported_fact(prefix, fact, whole_request):
+    source = _message("source", "user", prefix + fact)
+    quote = source.content if whole_request else fact
+    item = _row(1, source.content, quote, memory_class="user_profile")
+    ext, _ = _make([json.dumps([item])], extractor_type=DocumentFactExtractor)
+    [unit] = ext.extract([source])
+    assert unit.content == fact
+    assert unit.system_metadata["evidence"] == fact
+
+
+@pytest.mark.parametrize(("message", "quote"), [
+    ("请记住我不住在广州", "住在广州"),
+    ("请记住我的生日是3月5日", "我的生日是3月"),
+    ("请记住把我的居住城市从呼伦贝尔改成克拉玛依", "请记住把我的居住城市从呼伦贝尔改成克拉玛依"),
+])
+def test_remember_request_rejects_clipped_or_imperative_evidence(message, quote):
+    ext, _ = _make([json.dumps([_row(1, quote, quote)])])
+    assert ext.extract([_message("source", "user", message)]) == []
+
+
+@pytest.mark.parametrize("statement", ["我习惯用日历记住生日", "请把文件名改成报告"])
+def test_non_memory_statement_is_preserved(statement):
+    ext, _ = _make([json.dumps([_row(1, statement, statement)])])
+    [unit] = ext.extract([_message("source", "user", statement)])
+    assert unit.content == statement
 
 
 def test_memory_request_keeps_separate_profile_statement():

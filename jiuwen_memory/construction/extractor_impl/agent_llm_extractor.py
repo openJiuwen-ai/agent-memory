@@ -24,7 +24,6 @@ language 选双语常量对赋实例属性，带角色的候选经 agent_evidenc
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field, replace
 
 from jiuwen_memory.common.llm.base import LlmProducer
@@ -52,7 +51,7 @@ from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS, chun
 from ..base import ExtractContext
 from ..common import reject_deprecated_llm_attempt_keys
 from ..extractor import ExtractorProducer
-from .agent_evidence import ground_agent_item, source_project, usable_previous
+from .agent_evidence import ground_agent_item, is_memory_request, source_project, usable_previous
 from .llm_extractor import (
     _DEFAULT_EXTRACT_BATCH_SIZE,
     ExtractionCandidate,
@@ -62,14 +61,6 @@ from .llm_extractor import (
 from .observation_time import observation_content
 
 logger = get_logger(__name__)
-
-_MEMORY_REQUEST = re.compile(
-    r"(?:请\s*)?(?:帮我\s*)?(?:记住|(?:使用|调用)\s*agent_memory_|"
-    r"(?:把|将|更新|修改|编辑|删除|读取|查看|清空)(?:一下)?(?:我的?)?\s*(?:记忆(?!力)|USER\.md))"
-    r"|(?:please\s+)?(?:remember\b|(?:use|call)\s+agent_memory_|"
-    r"(?:update|edit|change|delete|read|clear)\s+(?:(?:my|your|the)\s+)?(?:memories\b|memory\b|USER\.md))",
-    re.IGNORECASE,
-)
 
 # ---------------------------------------------------------------------------
 # user↔agent 抽取规则及 memory_class 三类判定（F09 §4），中英文共享证据契约。
@@ -97,7 +88,8 @@ _EXTRACT_SYSTEM_PROMPT_CN = """\
 助手答“北京”，返回 []。用户说“我去年去了贾斯珀”，助手补充地理知识，只记用户原话。
 
 - 读取、写入、修改或删除记忆的指令本身不入任何类别。不要从编辑请求推断修改已完成，\
-也不要保留被替换的旧值。只提取用户独立陈述的事实，evidence 不含操作指令。
+也不要保留被替换的旧值。请求中明确陈述的事实仍须提取，例如“请记住我的生日是3月5日”\
+只引用“我的生日是3月5日”作为 evidence，不含操作指令。
 
 - 两阶段先记后筛，同一来源的一件事一条。
   (1) 第一阶段（先完整记入 "daily_memory"）：按独立主题整理同一来源的并列条件，\
@@ -276,8 +268,9 @@ even if the answer sounds correct. "Where do I live?" followed by "Beijing" yiel
 If the user visited Jasper last year, omit geographical details added by the assistant.
 
 - Exclude memory read, write, edit and delete commands from every category. Do not infer
-that a requested edit succeeded or retain the old value. Extract only independently
-stated facts from such requests and exclude the command from evidence.
+that a requested edit succeeded or retain the old value. Still extract explicit facts
+within requests. For "Please remember my birthday is March 5", quote only
+"my birthday is March 5" as evidence.
 
 - Two stages, one coherent item per independent matter from the same source.
   (1) Stage 1 ("daily_memory"): keep parallel requirements from one source together with
@@ -942,6 +935,7 @@ class AgentLlmExtractor(ExtractorImpl):
         scoped_items = []
         spans = []
         missing_source_project = 0
+        memory_requests = 0
         for item in valid:
             if not self._accept_project_flag(item):
                 continue
@@ -966,15 +960,18 @@ class AgentLlmExtractor(ExtractorImpl):
                 continue
             row, span = grounded
             # Grounding can replace model content with the user's original instruction.
-            if not credential and _MEMORY_REQUEST.match(row["content"].strip()):
-                logger.warning("AgentLlmExtractor: skipped a memory operation request")
+            if not credential and is_memory_request(row["content"].strip()):
+                memory_requests += 1
                 continue
             scoped_items.append(row)
             spans.append(span)
-        if len(scoped_items) < len(items):
+        if memory_requests:
+            logger.info("AgentLlmExtractor: skipped %d memory operation requests", memory_requests)
+        filtered = len(items) - len(scoped_items) - memory_requests
+        if filtered:
             logger.info(
                 "AgentLlmExtractor: filtered %d/%d candidates by project or source evidence",
-                len(items) - len(scoped_items), len(items),
+                filtered, len(items),
             )
         if missing_source_project:
             logger.warning(
