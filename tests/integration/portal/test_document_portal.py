@@ -2845,6 +2845,56 @@ def test_sdk_instances_cannot_mix_embedding_spaces(tmp_path, monkeypatch, legacy
     asyncio.run(run())
 
 
+def test_hashing_space_resolves_tokenizer_settings(tmp_path):
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import sdk_embedding_space
+
+    config = document_config(tmp_path)
+
+    def space():
+        return sdk_embedding_space(config)["shadow_index"]["default"]["params"]["embedding_space"]
+
+    whitespace = space()
+    config["tokenizer"]["default"] = "jieba"
+    search = space()
+    assert search != whitespace
+    config["globals"]["tokenizer_jieba_hmm"] = False
+    assert space() != search
+    config["embedder"]["default"]["params"]["tokenizer"] = {
+        "target": "jieba", "params": {"tokenizer_jieba_hmm": True},
+    }
+    assert space() == search
+    config["globals"]["tokenizer_jieba_mode"] = "exact"
+    assert space() != search
+
+
+def test_hashing_instances_cannot_mix_tokenizers(tmp_path):
+    pytest.importorskip("sqlite_vec")
+    pytest.importorskip("jieba")
+    security = internal_context(build_dev_authenticator())
+
+    async def write(tokenizer, name):
+        config = document_config(tmp_path)
+        config["tokenizer"]["default"] = tokenizer
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config, security_provider=lambda: security, portal={"instance_id": name},
+        )
+        await provider.initialize()
+        try:
+            return await provider.runtime.api.add_async(
+                "南京市长江大桥 " + name, security.auth.actor, security=security,
+            )
+        finally:
+            await provider.shutdown()
+
+    async def run():
+        assert await write("whitespace", "first")
+        with pytest.raises(ValidationError, match="embedding space"):
+            await write("jieba", "second")
+        assert await write("whitespace", "third")
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("old_marker", [False, True])
 def test_sdk_confirm_legacy_index_without_portal_pin(tmp_path, old_marker):
     import sqlite3

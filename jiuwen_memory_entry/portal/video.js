@@ -687,7 +687,7 @@
   modelPanel.hidden = true;
   $('settings-list').insertAdjacentElement('afterend', modelPanel);
   const cards = {};
-  let activeInstance = null;
+  let activeInstance = typeof settingsInstance === 'undefined' ? null : settingsInstance;
   window.addEventListener('portal-settings-instance', event => {
     if (event.detail === activeInstance) return;
     activeInstance = event.detail;
@@ -1038,6 +1038,7 @@
   }
   $('tab-settings').addEventListener('click', loadModels);
   $('reload-settings').addEventListener('click', loadModels);
+  if (activeInstance && typeof activeTab !== 'undefined' && activeTab === 'settings') void loadModels();
 
   const videoTopic=$('topic-video');
   void (async()=>{try{capabilities=await getCapabilities();if(videoTopic)videoTopic.hidden=!capabilities.available;textAdd.hidden=!capabilities.available;syncUpload(capabilities);if(!capabilities.available&&typeof activeTab!=='undefined'&&activeTab==='video')await switchTab('memories');else syncMemoryContext(memoryViewContext());}catch{if(videoTopic)videoTopic.hidden=true;textAdd.hidden=true;}})();

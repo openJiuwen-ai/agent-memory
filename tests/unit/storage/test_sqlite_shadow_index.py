@@ -102,6 +102,71 @@ def _unit(uid: str, content: str, metadata: dict | None = None) -> MemoryUnit:
     )
 
 
+def test_empty_vector_table_does_not_block_embedding_change(tmp_path):
+    from jiuwen_memory.storage.shadow_impl.sqlite_shadow_index import _has_indexed_vectors
+
+    pytest.importorskip("sqlite_vec")
+    tokenizer = WhitespaceTokenizer()
+    path = tmp_path / "shadow.db"
+    with closing(SqliteDocumentShadowIndex(
+        str(path), tokenizer=tokenizer, embedder=HashingEmbedder(tokenizer, dim=8),
+    )) as index:
+        index.insert_units(SCOPE, [_unit("a", "first")])
+        assert _has_indexed_vectors(path)
+        index.delete_units(SCOPE, ["a"])
+        assert not _has_indexed_vectors(path)
+
+
+def test_legacy_hashing_upgrade_checks_stored_vectors(tmp_path):
+    pytest.importorskip("sqlite_vec")
+    tokenizer = WhitespaceTokenizer()
+    encoder = HashingEmbedder(tokenizer, dim=8)
+    path = str(tmp_path / "shadow.db")
+    query = VectorQuery(vector=encoder.embed(["first"])[0], top_k=1)
+
+    def client(space, embedder, legacy=None):
+        return closing(SqliteDocumentShadowIndex(
+            path, tokenizer=tokenizer, embedder=embedder,
+            embedding_space=space, legacy_hashing_space=legacy,
+        ))
+
+    with client("old", encoder) as old:
+        old.insert_units(SCOPE, [_unit("a", "first")])
+
+    class DifferentTokenizer(WhitespaceTokenizer):
+        def tokenize(self, text):
+            return []
+
+    incompatible = HashingEmbedder(DifferentTokenizer(), dim=8)
+    with client("wrong", incompatible, "old") as wrong:
+        assert wrong.search_vector(SCOPE, query) == []
+        assert wrong.get_units(SCOPE, ["a"])[0].id == "a"
+    with client("new", encoder, "old") as upgraded:
+        assert [hit.id for hit in upgraded.search_vector(SCOPE, query)] == ["a"]
+        upgraded.insert_units(SCOPE, [_unit("b", "second")])
+    with client("old", encoder) as stale:
+        assert stale.search_vector(SCOPE, query) == []
+
+
+def test_populated_index_without_space_requires_verification(tmp_path):
+    pytest.importorskip("sqlite_vec")
+    path = str(tmp_path / "shadow.db")
+    tokenizer = WhitespaceTokenizer()
+    encoder = HashingEmbedder(tokenizer, dim=8)
+    with closing(SqliteDocumentShadowIndex(path, tokenizer=tokenizer, embedder=encoder)) as old:
+        old.insert_units(SCOPE, [_unit("old", "old fact")])
+    with closing(SqliteDocumentShadowIndex(
+        path, tokenizer=tokenizer, embedder=encoder, embedding_space="unconfirmed",
+    )) as index:
+        query = VectorQuery(vector=encoder.embed(["old fact"])[0], top_k=1)
+        assert index.search_vector(SCOPE, query) == []
+        with pytest.raises(ValidationError, match="embedding space"):
+            index.insert_units(SCOPE, [_unit("new", "new fact")])
+        assert [unit.id for unit in index.get_units(SCOPE, ["old", "new"])] == ["old"]
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT space FROM memory_vec_space").fetchall() == []
+
+
 def test_live_clients_check_embedding_space_on_each_write(tmp_path):
     pytest.importorskip("sqlite_vec")
     tokenizer = WhitespaceTokenizer()
