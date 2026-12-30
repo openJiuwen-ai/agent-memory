@@ -3077,6 +3077,35 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                             break
                         await asyncio.sleep(0.05)
                 assert status["status"] == "succeeded", status
+                code, state = await asyncio.to_thread(settings, browser, {
+                    "version": state["version"], "models": {"asr": {"enabled": False}},
+                })
+                assert code == 200 and not provider.runtime.api.supports_video_ingest(), state
+                blocked = await provider.handle_tool_call(
+                    "agent_memory_video_submit", {"uri": video.as_uri()},
+                )
+                assert json.loads(blocked) == {
+                    "success": False, "error": "Video memory tools are disabled",
+                }
+                current = provider.runtime.api.job_status(
+                    job["job_id"], scope=scope, security=internal_context(auth),
+                )
+                assert current.status.value == "succeeded"
+                previous = await provider.handle_tool_call(
+                    "agent_memory_video_status", {"job_id": job["job_id"]},
+                )
+                assert json.loads(previous) == status
+                assert video_tools() == {"agent_memory_video_status"}
+                assert "agent_memory_video_submit" not in provider.system_prompt_block()
+                assert "agent_memory_video_status" in provider.system_prompt_block()
+                unknown = await provider.handle_tool_call(
+                    "agent_memory_video_status", {"job_id": "ing_unknown"},
+                )
+                assert json.loads(unknown)["success"] is False
+                code, state = await asyncio.to_thread(settings, browser, {
+                    "version": state["version"], "models": {"asr": {"enabled": True}},
+                })
+                assert code == 200 and video_tools() == tools, state
                 code, _ = await asyncio.to_thread(settings, browser, {
                     "version": state["version"],
                     "models": {"asr": {**item, "provider": "unsupported"}},
