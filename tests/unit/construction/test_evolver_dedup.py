@@ -20,6 +20,7 @@ from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.embedder.base import Embedder
 from jiuwen_memory.common.errors import (
     ConflictError,
+    LLMServiceError,
     MissingShardPlacementError,
     NotFoundError,
 )
@@ -2333,7 +2334,9 @@ def test_single_agent_memory_classes_isolated_in_batch_dedup(
     assert [u.id for u, _ in kdedup.recall(cand_daily)] == ["k-daily"]
 
 
-def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
+@pytest.mark.parametrize("rejected", [False, True])
+def test_exact_repeats_bypass_model_and_related_pairs_share_one_review(rejected, monkeypatch):
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", lambda _: None)
     scope = Scope(org="local", user="alice")
     texts = {
         "a": "我喜欢吃苹果",
@@ -2353,6 +2356,8 @@ def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
     neighbors = {"b": ["a"], "c": ["a"], "d": ["a"], "f": ["e"]}
 
     def respond(messages, **_kwargs):
+        if rejected and model.chat.call_count == 1:
+            raise LLMServiceError(400, output_limit_exceeded=True, max_output_tokens=512)
         request = json.loads(messages[-1].content)
         by_text = {text: uid for uid, text in texts.items() if uid != "d"}
         labels = {
@@ -2366,7 +2371,7 @@ def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
             for pair in request["pairs"]
         ]})
 
-    model = Mock()
+    model = Mock(output_token_limit=4096, context_window=4096, count_tokens=len)
     model.chat.side_effect = respond
 
     def commit_pair(_before, _after, on_commit):
@@ -2384,7 +2389,11 @@ def test_exact_repeats_bypass_model_and_related_pairs_share_one_review():
         commit, lambda: None, lambda: model,
     )
 
-    assert model.chat.call_count == 1
+    messages = model.chat.call_args_list[0].args[0]
+    remaining = model.context_window - sum(len(message.content) for message in messages) - 64
+    assert 0 < remaining < model.output_token_limit
+    expected = [remaining, 512] if rejected else [remaining]
+    assert [c.kwargs["max_tokens"] for c in model.chat.call_args_list] == expected
     assert result.archived_ids == ["d", "b"]
     assert result.updated_ids == ["a"]
     assert commit.call_count == 2
@@ -2439,7 +2448,13 @@ def test_consolidation_finds_exact_duplicate_after_unreadable_member_in_large_cl
     assert store.get.call_count == len(existing)  # The center uses all readable members.
 
 
-def test_review_batch_keeps_all_ten_candidates_of_one_seed_in_a_single_call():
+@pytest.mark.parametrize("requested,configured,cap,expected_limit", [
+    (8192, 32768, 65536, 8192), (None, 32768, 65536, 32768),
+    (None, 4096, None, 4096), (None, None, 4096, 4096), (None, None, None, 16384),
+])
+def test_review_batch_keeps_all_ten_candidates_of_one_seed_in_a_single_call(
+    requested, configured, cap, expected_limit,
+):
     scope = Scope(org="local", user="alice")
     facts = {
         name: MemoryUnit(
@@ -2452,7 +2467,7 @@ def test_review_batch_keeps_all_ten_candidates_of_one_seed_in_a_single_call():
         "b-new": [facts[f"old-{i}"] for i in range(10)],
         "c-new": [facts["old-0"]],
     }
-    model = Mock()
+    model = Mock(output_token_limit=configured, max_output_tokens=cap)
 
     def respond(messages, **_kwargs):
         pairs = json.loads(messages[-1].content)["pairs"]
@@ -2463,11 +2478,12 @@ def test_review_batch_keeps_all_ten_candidates_of_one_seed_in_a_single_call():
         [facts[seed] for seed in candidates],
         {scoped_unit_key(scope, seed): peers for seed, peers in candidates.items()},
         dict.fromkeys((scoped_unit_key(scope, seed) for seed in candidates), "fruit"),
-        Mock(), lambda: None, lambda: model,
+        Mock(), lambda: None, lambda: model, max_tokens=requested,
     )
 
     requests = [json.loads(call.args[0][-1].content) for call in model.chat.call_args_list]
     assert [len(request["pairs"]) for request in requests] == [2, 10]
+    assert [call.kwargs["max_tokens"] for call in model.chat.call_args_list] == [expected_limit] * 2
     request = requests[1]
     assert {
         request["memories"][pair["older_id"]]["text"] for pair in request["pairs"]
@@ -2576,14 +2592,35 @@ def test_consolidation_review_and_write_boundaries(case, review, archive):
 
 
 @pytest.mark.parametrize("field", [
-    "project", "team", "group", "collective_parent_project", "collective_parent_team",
-    "shareable", "collective_destination",
+    "project", "team", "group", "shareable", "collective_destination",
 ])
 def test_consolidation_preserves_ownership_boundaries(field):
     scope = Scope(org="local", user="alice")
     left = MemoryUnit(id="a", scope=scope)
     right = MemoryUnit(id="b", scope=scope)
     left.system_metadata[field] = True if field == "shareable" else "team"
+    assert not _compatible(left, right)
+
+
+@pytest.mark.parametrize("destination, directory", [
+    ("project", "projects"), ("team", "teams"), ("agent", "agents"),
+])
+def test_collective_consolidation_uses_destination_not_source(destination, directory):
+    scope = Scope(org="local", user="alice", agent="owner")
+    path = f"memory/team_memory/{directory}/owner/MEMORY.md"
+
+    def fact(source):
+        metadata = {
+            "md_filename": path, "collective_destination": destination,
+            "project": source, "team": source, "group": source, "shareable": False,
+        }
+        if destination != "agent":
+            metadata[destination] = "owner"
+        return MemoryUnit(id=source, scope=scope, system_metadata=metadata)
+
+    left, right = fact("first"), fact("second")
+    assert _compatible(left, right)
+    right.system_metadata["shareable"] = True
     assert not _compatible(left, right)
 
 
@@ -2596,6 +2633,16 @@ def test_consolidation_keeps_diary_dates_separate():
     assert not _compatible(left, right)
     right.system_metadata["md_filename"] = "memory/MEMORY.md"
     assert not _compatible(left, right)
+
+    diary = "memory/team_memory/projects/P/daily_memory/2026-01-01.md"
+    for unit in (left, right):
+        unit.system_metadata.update(
+            md_filename=diary, collective_destination="project", project="P",
+            memory_class="daily_memory", team=unit.id,
+        )
+    assert not _compatible(left, right)
+    right.system_metadata["team"] = left.id
+    assert _compatible(left, right)
 
 
 @pytest.mark.parametrize("second_cluster", ["left", "right"])

@@ -122,6 +122,19 @@ def test_model_service_retry_policy(status, attempts):
     assert chat.calls == attempts
 
 
+@pytest.mark.parametrize("enabled,requested,expected", [
+    (False, 16384, [16384]), (True, 4096, [4096]), (True, 16384, [16384, 8192]),
+])
+def test_output_fallback_never_increases_budget_or_retries_twice(enabled, requested, expected):
+    chat = Mock(side_effect=LLMServiceError(400, output_limit_exceeded=True))
+    with pytest.raises(LLMServiceError):
+        call_llm_with_retry(
+            chat, [], max_attempts=3, backoff_ms=0, logger=_logger(), label="test",
+            max_tokens=requested, allow_output_fallback=enabled,
+        )
+    assert [call.kwargs["max_tokens"] for call in chat.call_args_list] == expected
+
+
 def test_invalid_model_response_is_not_retried():
     chat = _ScriptedChat([LLMServiceError(response_error=True)])
     with pytest.raises(LLMServiceError):

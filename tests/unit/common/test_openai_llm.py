@@ -281,6 +281,81 @@ def test_empty_response_can_recover_with_valid_empty_json(llm_class, first_conte
         llm.close()
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("target", ["openai", "dashscope"])
+@pytest.mark.parametrize("defaults,params,expected,ordinary", [
+    ({}, {}, 16384, 4096),
+    ({"llm_max_tokens": 4096}, {}, 4096, 4096),
+    ({}, {"llm_max_tokens": 4096}, 4096, 4096),
+    ({}, {"llm_max_tokens": 32768}, 32768, 32768),
+    ({"llm_max_tokens": 3072, "llm_max_tokens_as_default": True}, {}, 16384, 3072),
+    ({"llm_max_tokens_as_default": True}, {"llm_max_tokens": 4096}, 4096, 4096),
+])
+def test_dreaming_distinguishes_explicit_limits_from_chat_defaults(
+    target, defaults, params, expected, ordinary, monkeypatch,
+):
+    from jiuwen_memory.config import AssemblyContext
+    from jiuwen_memory.construction.profile_merge_impl.llm_profile_merge import LLMProfileMerge
+
+    monkeypatch.setattr(openai, "OpenAI", MagicMock())
+    ctx = AssemblyContext(globals=defaults)
+    model = LlmProducer.build(target, {"llm_api_key": "dummy", **params}, ctx)
+    try:
+        create = MagicMock(return_value=MockCompletionResponse("ok"))
+        model.client.chat.completions.create = create
+        assert LLMProfileMerge(lambda: model).merge("", ["test"]) == "ok"
+        assert model.generate("test") == "ok"
+        sent = [call.kwargs["max_tokens"] for call in create.call_args_list]
+        assert sent == [expected, ordinary]
+    finally:
+        model.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status,detail,expected", [
+    (400, {"message": "max_tokens is too large"}, 8192),
+    (400, {"message": "max_tokens is too large: 16384. Model supports at most 4096 tokens"}, 4096),
+    (400, {"message": "Range of max_tokens should be [1, 6144]"}, 6144),
+    (400, {"message": "max_tokens: 16384 > 4096, which is the maximum allowed"}, 4096),
+    (400, {"message": "max_tokens 不能超过 4096 个 token"}, 4096),
+    (400, {"code": "max_tokens_too_large", "max_output_tokens": 7168}, 7168),
+    (422, {"param": "max_tokens", "message": "must be less than or equal to 3072"}, 3072),
+    (400, {"param": "max_tokens", "message": "unsupported parameter"}, None),
+    (400, {"message": "maximum context length is 4096, reduce max_tokens"}, None),
+    (400, {"message": "input tokens plus max_tokens exceed the limit"}, None),
+    (400, {"message": "Prompt is too large. Reduce max_tokens."}, None),
+    (400, {"param": "messages", "message": "too large, reduce max_tokens"}, None),
+    (400, {"message": "max_tokens cannot exceed 32768"}, None),
+    (401, {"message": "max_tokens is too large"}, None),
+])
+def test_profile_retries_only_explicit_output_rejections(status, detail, expected, monkeypatch):
+    from jiuwen_memory.common.errors import LLMServiceError
+    from jiuwen_memory.construction.profile_merge_impl.llm_profile_merge import LLMProfileMerge
+
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", lambda _: None)
+    monkeypatch.setattr(openai, "OpenAI", MagicMock())
+    model = OpenAILLM(api_key="dummy")
+    request = httpx.Request("POST", "https://private.invalid/v1")
+    error = openai.APIStatusError(
+        "private", response=httpx.Response(status, request=request), body={"error": detail},
+    )
+    create = MagicMock(side_effect=[error, MockCompletionResponse("ok")])
+    try:
+        model.client.chat.completions.create = create
+        merger = LLMProfileMerge(lambda: model)
+        if expected is None:
+            with pytest.raises(LLMServiceError) as caught:
+                merger.merge("", ["test"])
+            assert not caught.value.retryable
+            assert "private" not in str(caught.value)
+        else:
+            assert merger.merge("", ["test"]) == "ok"
+        sent = [call.kwargs["max_tokens"] for call in create.call_args_list]
+        assert sent == ([16384, expected] if expected else [16384])
+    finally:
+        model.close()
+
+
 def test_openai_reports_request_local_usage_without_content():
     from types import SimpleNamespace
 

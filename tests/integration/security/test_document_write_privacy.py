@@ -754,7 +754,7 @@ def test_skill_and_dreaming_summary_round_trip(tmp_path):
             api.read_agent_skill("sample-skill", SCOPE, revision=digest, **args)
         api.add("联系电话 13800138000", SCOPE, security=security())
 
-        def summarize(messages):
+        def summarize(messages, *, max_tokens):
             payload = json.loads(messages[-1].content)
             contact, = payload["memories"]
             assert "[JW-PRIVATE:" in contact and "13800138000" not in contact

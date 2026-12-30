@@ -34,6 +34,10 @@ from jiuwen_memory.common.type_def.memory_filter import normalize_is_credential_
 from jiuwen_memory.common.type_def.retrieval_filter import passes_lifecycle
 from jiuwen_memory.common.type_def.scope import ScopedUnitKey, scoped_unit_key
 from jiuwen_memory.config.context import ComponentConfig
+from jiuwen_memory.construction.common import (
+    consolidation_output_limit,
+    consolidation_token_budget,
+)
 from jiuwen_memory.construction.dreaming import (
     MemoryConsolidationOperator,
     MemoryConsolidationProducer,
@@ -142,6 +146,7 @@ def _add_provenance(target: MemoryUnit, source: MemoryUnit) -> None:
 
 def _group_decisions(
     pairs: list[_Pair], units: dict[ScopedUnitKey, MemoryUnit], model: LLM, batch: str,
+    max_tokens: int | None,
 ) -> dict[_Pair, dict[str, str]]:
     keys = dict.fromkeys(key for pair in pairs for key in pair)
     labels = {key: str(index) for index, key in enumerate(keys, 1)}
@@ -161,7 +166,8 @@ def _group_decisions(
     ]
     return call_llm_with_retry(
         model.chat, messages, max_attempts=2, backoff_ms=250, logger=logger,
-        label="dedup_merge", temperature=0,
+        label="dedup_merge", temperature=0, allow_output_fallback=True,
+        max_tokens=consolidation_output_limit(model, max_tokens, messages),
         reply_check=ReplyCheck(
             lambda reply: _parse_decisions(reply, expected), "cluster", len(keys), batch,
         ),
@@ -324,7 +330,7 @@ def consolidate(
     ],
     check_cancelled: Callable[[], None],
     get_llm: Callable[[], LLM] | None,
-    *, result: EvolveResult | None = None,
+    *, result: EvolveResult | None = None, max_tokens: int | None = None,
 ) -> EvolveResult:
     """Review eligible pairs from persistent clusters and commit validated actions."""
     if result is None:
@@ -413,7 +419,7 @@ def consolidate(
     def review(item):
         group, snapshots, number = item
         check_cancelled()
-        return _group_decisions(group, snapshots, get_llm(), number)
+        return _group_decisions(group, snapshots, get_llm(), number, max_tokens)
 
     for depth in sorted(waves):
         check_cancelled()
@@ -448,12 +454,16 @@ def _partition(unit: MemoryUnit) -> str:
         day = recorded.date().isoformat() if recorded else _key(unit)
     destination = metadata.get("collective_destination")
     directory = memory_document_directory(filename)
+    if directory and day is None and destination in {"project", "team", "group", "agent"}:
+        # Other coordinates describe where a fact was collected, not who owns it.
+        owner = unit.scope.agent if destination == "agent" else metadata.get(destination)
+        return json.dumps([directory, destination, owner, metadata.get("shareable")])
     if filename == "USER.md":
         directory = "memory"
     return json.dumps([
         directory, day,
         metadata.get("project"), metadata.get("team"), metadata.get("group"),
-        metadata.get("collective_parent_project"), metadata.get("collective_parent_team"),
+        None, None,  # Preserve existing partition keys for personal, diary and KV records.
         unit.scope.agent if destination == "agent" else "",
         destination, metadata.get("shareable"),
     ])
@@ -519,9 +529,11 @@ class MemoryConsolidation(MemoryConsolidationOperator):
     def __init__(
         self, store: DomainStore,
         get_llm: Callable[[], LLM] | None,
+        *, max_tokens: int | None = None,
     ) -> None:
         self._store = store
         self._consolidation_llm = get_llm
+        self._max_tokens = consolidation_token_budget(max_tokens)
 
     supports_deferred_progress = True
 
@@ -724,6 +736,7 @@ class MemoryConsolidation(MemoryConsolidationOperator):
             batch.active, batch.candidates,
             {_key(unit): batch.assignments[_key(unit)].cluster_id for unit in batch.active},
             commit, check_cancelled, self._consolidation_llm, result=result,
+            max_tokens=self._max_tokens,
         )
         self._store.save_consolidation_members(
             scope, key, list(pending.values()), revision=revision, access=access,
@@ -736,4 +749,4 @@ def _build(config: ComponentConfig) -> MemoryConsolidation:
     if store is None:
         raise ValidationError("Memory consolidation requires an assembled Dreaming domain store")
     llm = LlmProducer.bind_named(config.params.get("llm", "default"), config.ctx)
-    return MemoryConsolidation(store, llm)
+    return MemoryConsolidation(store, llm, max_tokens=config.get("consolidation_max_tokens"))

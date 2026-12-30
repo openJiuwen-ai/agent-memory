@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from jiuwen_memory.common.errors import LLMServiceError
 from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Scope, Segment
 from jiuwen_memory.construction.evolver_impl import long_term_memory_summary
 from jiuwen_memory.storage.security import StorageAccessContext
@@ -205,7 +206,8 @@ def test_summary_keeps_same_id_from_two_scopes_as_separate_sources():
     def get_unit(bucket, ids, **_kwargs):
         return [unit for unit in units if unit.scope == bucket and unit.id in ids]
 
-    def select(messages):
+    def select(messages, *, max_tokens):
+        assert max_tokens == 16384, "未指定模型额度时使用整理额度"
         batch = json.loads(messages[-1].content)
         assert set(batch["memories"]) == {"Fact from a", "Fact from b"}
         return "综合两个会话的结论。"
@@ -360,7 +362,8 @@ def test_summary_reserves_output_and_reduces_parallel_batches_without_losing_inp
     model = SimpleNamespace(count_tokens=len, output_token_limit=100)
     model.context_window = _summary_window()
 
-    def chat(messages):
+    def chat(messages, *, max_tokens):
+        assert max_tokens == 100
         payload = messages[-1].content
         assert len(payload) <= 100
         batch = json.loads(payload)["memories"]
@@ -389,12 +392,26 @@ def test_summary_budget_counts_escaped_content_and_splits_single_long_entry():
     assert all(len(json.dumps(batch, ensure_ascii=False).encode()) <= 80 for batch in batches)
 
 
+def test_summary_reduces_only_the_rejected_request(monkeypatch):
+    monkeypatch.setattr("jiuwen_memory.construction.llm_retry.time.sleep", lambda _: None)
+    model = Mock(context_window=32768, output_token_limit=None)
+    model.chat.side_effect = [
+        LLMServiceError(400, output_limit_exceeded=True), "项目摘要", "新摘要",
+    ]
+    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
+    assert _synthesize(summary, ["输入"], "project") == "项目摘要"
+    assert _synthesize(summary, ["更新"], "project") == "新摘要"
+    assert [c.kwargs["max_tokens"] for c in model.chat.call_args_list] == [16384, 8192, 16384]
+
+
 def test_summary_first_empty_reply_retried_once_then_markdown():
-    model = Mock()
+    model = Mock(output_token_limit=4096)
     model.chat.side_effect = [" ", "## 项目\n\n**约束**"]
     summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
     assert _synthesize(summary, ["输入"], "project") == "## 项目\n\n**约束**"
     assert model.chat.call_count == 2
+    assert [call.kwargs["max_tokens"] for call in model.chat.call_args_list] == [4096, 4096]
+    assert model.output_token_limit == 4096
 
 
 def test_summary_fills_budget_before_splitting_again():
@@ -403,8 +420,18 @@ def test_summary_fills_budget_before_splitting_again():
     assert batches == [list("abc"), list("def"), ["g"]]
 
 
-def test_large_model_output_limit_does_not_starve_summary_input():
-    model = SimpleNamespace(context_window=32768, output_token_limit=28000)
+@pytest.mark.parametrize(
+    ("default_limit", "capability", "expected"),
+    [
+        (None, None, 16384), (4096, None, 4096), (28000, None, 16384),
+        (4096, 8192, 4096), (None, 8192, 8192), (28000, 4096, 4096),
+        (None, 4096, 4096),
+    ],
+)
+def test_summary_reserves_actual_output_budget(default_limit, capability, expected):
+    model = SimpleNamespace(
+        context_window=32768, output_token_limit=default_limit, max_output_tokens=capability,
+    )
     inputs = ["保留项目的验收规则。" * 4] * 110
     model.chat = Mock(return_value="项目摘要")
     summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
@@ -412,16 +439,33 @@ def test_large_model_output_limit_does_not_starve_summary_input():
     model.chat.assert_called_once()
     messages = model.chat.call_args.args[0]
     limit = model.chat.call_args.kwargs["max_tokens"]
-    assert limit == 16384
+    assert limit == expected
     assert sum(len(m.content.encode()) for m in messages) + limit + 64 <= model.context_window
-    assert model.output_token_limit == 28000
+    assert model.output_token_limit == default_limit
+
+
+@pytest.mark.parametrize("window", [None, 131072])
+def test_explicit_summary_output_can_exceed_default(window):
+    model = SimpleNamespace(context_window=window, output_token_limit=32768)
+    model.chat = Mock(return_value="项目摘要")
+    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
+    assert _synthesize(summary, ["输入"], "project") == "项目摘要"
+    assert model.chat.call_args.kwargs["max_tokens"] == 32768
+
+
+def test_summary_limits_configured_output_to_half_the_window():
+    model = Mock(context_window=16384, output_token_limit=16384)
+    model.chat.return_value = "项目摘要"
+    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
+    assert _synthesize(summary, ["输入"], "project") == "项目摘要"
+    assert model.chat.call_args.kwargs["max_tokens"] == 8192
 
 
 def test_summary_stops_before_repeating_unmergeable_drafts():
     window = _summary_window()
     model = SimpleNamespace(context_window=window, output_token_limit=100, count_tokens=len)
     model.chat = Mock(return_value="A" * 50)
-    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
+    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model, max_tokens=100)
     with pytest.raises(long_term_memory_summary.ValidationError, match="cannot combine"):
         _synthesize(summary, ["B" * 50, "C" * 50], "personal")
     assert model.chat.call_count == 2
@@ -432,13 +476,14 @@ def test_summary_carries_single_draft_forward_without_rewriting():
     model.context_window = _summary_window()
     calls = []
 
-    def chat(messages):
+    def chat(messages, *, max_tokens):
+        assert max_tokens == 100
         batch = json.loads(messages[-1].content)["memories"]
         calls.append(batch)
         return "".join(text.strip(".") for text in batch).ljust(20, ".")
 
     model.chat = chat
-    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model)
+    summary = long_term_memory_summary.LongTermMemorySummary(Mock(), lambda: model, max_tokens=100)
     inputs = [c.ljust(20, ".") for c in "ABCDEF"]
     assert _synthesize(summary, inputs, "personal").strip(".") == "ABCDEF"
     assert len(calls) == 5

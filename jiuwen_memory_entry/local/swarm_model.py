@@ -3,6 +3,7 @@
 
 from jiuwen_memory.api import get_logger, open_file_overlay
 from jiuwen_memory_entry.core.config_loader import load_layer
+from jiuwen_memory_entry.local.discovery import is_dedicated_swarm_home
 from jiuwen_memory_entry.local.install import _settings, _settings_lock, _write_settings
 
 logger = get_logger(__name__)
@@ -20,6 +21,9 @@ def load_service_settings(home):
     with _settings_lock(home):
         settings = load_layer(str(home.service_config))
         home.bind_storage_paths(settings)
+        if is_dedicated_swarm_home(home):
+            defaults = settings["memory_api"].setdefault("globals", {})
+            defaults.setdefault("llm_max_tokens_as_default", True)
         reference = settings.get("local", {}).get(_REFERENCE)
         if reference is None:
             return settings

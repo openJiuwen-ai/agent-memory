@@ -28,6 +28,7 @@ from jiuwen_memory.storage.markdown import MarkdownStore
 from jiuwen_memory.storage.markdown_impl._md_blocks import (
     document_line,
     edited_document_text,
+    has_document_block,
     memory_block_title,
 )
 from jiuwen_memory.storage.markdown_impl._md_path import class_from_md_path
@@ -36,7 +37,6 @@ from jiuwen_memory.storage.sync_gate import document_operation
 
 logger = get_logger(__name__)
 _EMPTY = ProtectedDocument("", ())
-_VISIBLE = (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
 
 
 def is_protected_text_unit(unit: MemoryUnit) -> bool:
@@ -114,7 +114,7 @@ class ProtectedDocuments:
     def adopt_external(self, path: str, build: Callable) -> bool:
         """Upgrade a legacy document only when its block identity is unambiguous."""
         rows = self.shadow.document_units(path)
-        active = [u for u in rows if u.lifecycle in _VISIBLE]
+        active = [u for u in rows if has_document_block(u)]
         if len(active) != 1 or active[0].lifecycle != LifecycleState.ACTIVE:
             return False
         previous = active[0]
@@ -327,7 +327,7 @@ class ProtectedDocuments:
         daily = class_from_md_path(path) == "daily_memory"
         candidates: dict[tuple[str, str], list[MemoryUnit]] = defaultdict(list)
         for unit in rows:
-            if unit.lifecycle in _VISIBLE:
+            if has_document_block(unit):
                 candidates[(memory_block_title(unit, daily=daily), unit.content)].append(unit)
         ordered = []
         used = set()
@@ -443,7 +443,7 @@ class ProtectedDocuments:
                     for uid, block in zip(old.unit_ids, _split_blocks(old.text), strict=True):
                         if uid in groups[path]:
                             unit = groups[path][uid]
-                            if unit is None or unit.lifecycle not in _VISIBLE:
+                            if unit is None or not has_document_block(unit):
                                 continue
                             if retire_archived and unit.lifecycle == LifecycleState.ARCHIVED:
                                 continue
@@ -484,7 +484,7 @@ class ProtectedDocuments:
                 ids = tuple(uid for i, uid in enumerate(ids) if start <= 3 * i + 2 <= end)
             return [
                 unit for unit in self.shadow.get_units(scope, list(ids))
-                if unit.lifecycle in _VISIBLE
+                if has_document_block(unit)
             ]
 
     def edit(self, scope: Scope, path: str, old_text: str, new_text: str) -> list[MemoryUnit]:

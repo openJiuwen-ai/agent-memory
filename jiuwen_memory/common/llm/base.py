@@ -11,10 +11,22 @@ from __future__ import annotations
 from abc import abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ..base import Plugin
 from ..factory.factory import Factory
 from ..type_def import ChatMessage
+
+if TYPE_CHECKING:
+    from jiuwen_memory.config.context import ComponentConfig
+
+
+def uses_chat_token_default(config: ComponentConfig) -> bool:
+    """A host-wide chat default never overrides an explicit per-model output limit."""
+    return (
+        config.ctx.globals.get("llm_max_tokens_as_default") is True
+        and "llm_max_tokens" not in config.params
+    )
 
 
 @dataclass
@@ -40,6 +52,10 @@ class LlmProducer(Factory):
 
 
 class LLM(Plugin):
+    """可选的 max_output_tokens 表示端点已知的输出硬上限，未知时保留 None。"""
+
+    max_output_tokens: int | None = None
+
     @abstractmethod
     def chat(self, messages: list[ChatMessage], **options: object) -> str:
         """执行一次对话补全，返回助手回复文本。

@@ -129,12 +129,26 @@ class _LocalSceneReader(SceneReadPort):
     def ordinary_request(self):
         return self.collective_request(None)
 
-    async def _invoke(self, verb, payload):
+    def _request_security(self, verb, payload):
         security = self._security
         coordinates = self._coordinates.get()
         if coordinates is not None:
             security = self._bind_collective(security, None, coordinates, verb, payload)
+        return security
+
+    async def _invoke(self, verb, payload):
+        security = self._request_security(verb, payload)
         return await asyncio.to_thread(invoke_api, self._api, verb, payload, security)
+
+    def collective_summary(self, scope: Scope, target: str) -> str:
+        context = Context(scope=scope, extensions={"collective_target": target})
+        payload = {
+            "context": asdict(context), "md_filename": "memory_summary.md", "whole_document": True,
+        }
+        security = self._request_security("read_md_file", payload)
+        return self._api.read_md_file(
+            context, "memory_summary.md", whole_document=True, security=security,
+        )["body"]
 
     async def _search_scope(self, query, scope, *, top_k=10, filters=None):
         payload = {
@@ -351,19 +365,26 @@ async def recall_scene(
         return await ordinary
 
     # Separate bounded pools let a slow summary leave the profile's slots available.
-    async def read(executor, filename, **read_options):
-        return await asyncio.to_thread(
-            executor.run,
-            partial(_read_dreaming_document, api, owner_security, filename, **read_options),
-            options.profile_timeout,
-        )
+    async def read(executor, operation):
+        return await asyncio.to_thread(executor.run, operation, options.profile_timeout)
 
+    coordinates = scene.get("coordinates") or {}
+    if name == "team" and coordinates:
+        summaries = {
+            target.title(): read(
+                options.summary_executor, partial(client.collective_summary, scope, target),
+            )
+            for target in ("project", "team") if coordinates.get(target)
+        }
+    else:
+        summary = partial(
+            _read_dreaming_document, api, owner_security, "memory_summary.md", project=project,
+        )
+        title = "Project" if project else "Personal"
+        summaries = {title: read(options.summary_executor, summary)}
+    profile = partial(_read_dreaming_document, api, owner_security, "user_profile.md")
     return await prefetch_with_dreaming_documents(
-        ordinary,
-        read(options.profile_executor, "user_profile.md"),
-        {"Project" if project else "Personal": read(
-            options.summary_executor, "memory_summary.md", project=project,
-        )},
+        ordinary, read(options.profile_executor, profile), summaries,
     )
 
 

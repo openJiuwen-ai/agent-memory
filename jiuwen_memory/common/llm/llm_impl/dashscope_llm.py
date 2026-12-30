@@ -13,7 +13,7 @@ from jiuwen_memory.common._support import (
 )
 from jiuwen_memory.common.egress import declare
 from jiuwen_memory.common.errors import ValidationError
-from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.common.llm.base import LlmProducer, uses_chat_token_default
 
 from .openai_llm import OpenAILLM
 
@@ -57,7 +57,7 @@ class DashScopeLLM(OpenAILLM):
         base_url: str | None = "https://dashscope.aliyuncs.com/compatible-mode/v1",
         api_key: str = "",
         default_temperature: float = 0.0,
-        default_max_tokens: int = 4096,
+        default_max_tokens: int | None = None,
         timeout: float = DEFAULT_OUTBOUND_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_OUTBOUND_MAX_RETRIES,
         enable_thinking: bool | None = False,
@@ -66,6 +66,7 @@ class DashScopeLLM(OpenAILLM):
         config_source=None,
         config_namespace: str = "llm",
         context_window: int | None = None,
+        chat_default_only: bool = False,
     ) -> None:
         super().__init__(
             model_name=model_name,
@@ -73,6 +74,7 @@ class DashScopeLLM(OpenAILLM):
             api_key=api_key,
             default_temperature=default_temperature,
             default_max_tokens=default_max_tokens,
+            chat_default_only=chat_default_only,
             context_window=context_window,
             timeout=timeout,
             max_retries=max_retries,
@@ -115,7 +117,8 @@ def _build(config):
         base_url=base_url,
         api_key=config.get("llm_api_key") or "",
         default_temperature=config.get("llm_temperature", 0.0),
-        default_max_tokens=config.get("llm_max_tokens", 4096),
+        default_max_tokens=config.get("llm_max_tokens"),
+        chat_default_only=uses_chat_token_default(config),
         context_window=config.get("llm_context_window"),
         timeout=call_policy.timeout,
         max_retries=call_policy.max_retries,

@@ -454,7 +454,7 @@ def test_existing_profile_index_tracks_edit_before_first_summary_after_restart(t
         assert upper > consumed
         page = store.profile_input_page(SCOPE, consumed, upper, 8)
         assert [(seq, uid) for seq, uid, _ in page] == [(upper, "u1")]
-        unit.system_metadata["collective_parent_project"] = "parent-project"
+        unit.system_metadata["team"] = "reviewers"
         store.update_units(SCOPE, [unit])
         after_move = store.profile_input_high_watermark(SCOPE)
         assert after_move > upper

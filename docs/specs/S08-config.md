@@ -6,7 +6,7 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-25 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
 
@@ -161,7 +161,10 @@ Portal 普通模型设置仅展示和提交 target、llm_model、llm_base_url、
 
 - target、llm_model、llm_base_url、llm_api_key；
 - llm_temperature、llm_max_tokens、llm_timeout、llm_max_retries；
-- OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`（默认 32768）。长期摘要输出预留取模型上限（缺失时 4096）、16384 和窗口一半的最小值。降低上限时同步限制该次请求的 max_tokens，不修改共享模型配置。
+- OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`。
+- 普通记忆合并判定、长期摘要和用户画像合并依次读取组件 `params.consolidation_max_tokens`、`globals.consolidation_max_tokens`。整理额度与模型 `output_token_limit` 仅设置一项时用该值，同时设置取较小值，均未设置时默认 16384。已知端点上限 `max_output_tokens` 始终生效。未指定输出额度的普通请求仍默认使用 4096。
+- 内置模型通常将 `llm_max_tokens` 作为显式输出额度。Swarm 内置装配和专属本机服务默认设置 `globals.llm_max_tokens_as_default: true`，此时 `globals.llm_max_tokens` 只提供普通请求的默认值。`llm.<实例>.params.llm_max_tokens` 始终作为显式输出额度。独立部署默认保留全局限制。
+- 长期摘要在已知窗口内最多预留一半输出，窗口未知时仅用 32768 估算输入分批大小，允许显式输出额度超过 16384。模型声明窗口时，判重和画像扣除输入和消息封装占用，画像还受窗口一半限制。三者将实际额度作为请求的 `max_tokens`，降额重试不改变共享模型配置。
 - DashScope 的 enable_thinking。
 
 字段键使用 llm.<name>.target 或 llm.<name>.params.<parameter>。保留实例的配置命名

@@ -30,11 +30,14 @@ SYSTEM_T_VALID_KEY = "t_valid_is_system_default"
 # 标记 t_event 由正文绝对日期推导（非显式 event_time / 抽取器 / LLM / schema 产出）；
 # 仅此类条目在 update 改写正文时重推导 t_event，其余保留原值；不向派生传播，禁止外部伪造。
 SYSTEM_T_EVENT_FROM_CONTENT_KEY = "t_event_from_content"
+# Dreaming physically removed this archived unit's block. Ordinary archives keep theirs.
+MD_BLOCK_RETIRED_KEY = "md_block_retired"
 _MAX_MESSAGE_ROLE_LEN = 64
 _MAX_MASKED_MESSAGE_ROLE_LEN = 256
 _PRIVACY_PLACEHOLDER_RE = re.compile(r"\[JW-PRIVATE:[0-9a-f]{48}\]")
 NON_PROPAGATED_SYSTEM_METADATA_KEYS = frozenset(
     {
+        MD_BLOCK_RETIRED_KEY,
         "dreaming_history",
         "infer",
         "procedural",
@@ -390,6 +393,7 @@ KERNEL_SYSTEM_METADATA_KEYS = frozenset(
         "merge_extract",
         DIRECT_KIND_KEY,
         "consolidation_sources",
+        MD_BLOCK_RETIRED_KEY,
         DIALOGUE_DUPLICATE_IDS,
         DIALOGUE_FORGET_IDS,
         "dreaming_history",

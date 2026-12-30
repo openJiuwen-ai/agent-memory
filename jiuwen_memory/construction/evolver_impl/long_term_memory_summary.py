@@ -15,6 +15,11 @@ from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import MD_FILENAME_KEY, ChatMessage, MemoryUnit, Scope
 from jiuwen_memory.common.type_def.scope import ScopedUnitKey, scoped_unit_key
 from jiuwen_memory.config.context import ComponentConfig
+from jiuwen_memory.construction.common import (
+    consolidation_output_limit,
+    consolidation_token_budget,
+    input_token_count,
+)
 from jiuwen_memory.construction.dreaming import (
     LongTermSummaryOperator,
     LongTermSummaryProducer,
@@ -25,13 +30,13 @@ from jiuwen_memory.construction.llm_retry import ReplyCheck, call_llm_with_retry
 from jiuwen_memory.storage.domain_store import DomainStore, DomainStoreProducer
 from jiuwen_memory.storage.markdown_impl import profile_document
 from jiuwen_memory.storage.markdown_impl._md_path import (
-    collective_document_lineage,
     collective_document_target,
     memory_document_directory,
 )
 from jiuwen_memory.storage.security import StorageAccessContext
 
 logger = get_logger(__name__)
+_DEFAULT_BATCH_WINDOW = 32768
 
 _SUMMARY_SYSTEM = """为下次接手任务的人写一份未来仍值得查阅的长期记忆摘要。
 
@@ -53,16 +58,6 @@ _SUMMARY_SYSTEM = """为下次接手任务的人写一份未来仍值得查阅�
 
 不要输出 JSON。材料均无长期价值时只输出 NO_MEMORY。
 """
-
-
-def _token_count(model: LLM, text: str) -> int:
-    """Use a provider counter when available, otherwise budget one token per UTF-8 byte."""
-    counter = getattr(model, "count_tokens", None)
-    if callable(counter):
-        count = counter(text)
-        if type(count) is int and count >= 0:
-            return count
-    return len(text.encode("utf-8"))
 
 
 def _revision(text: str | None) -> str:
@@ -115,11 +110,13 @@ class LongTermMemorySummary(LongTermSummaryOperator):
     """Publish a long-term summary of each authorized document scope."""
 
     def __init__(
-        self, store: DomainStore, get_llm: Callable[[], LLM], *, context_window: int = 32768,
+        self, store: DomainStore, get_llm: Callable[[], LLM], *, context_window: int | None = None,
+        max_tokens: int | None = None,
     ) -> None:
-        if type(context_window) is not int or context_window <= 0:
+        if context_window is not None and (type(context_window) is not int or context_window <= 0):
             raise ValidationError("long_term_summary.context_window must be a positive integer")
         self._context_window = context_window
+        self._max_tokens = consolidation_token_budget(max_tokens)
         self._store = store
         self._get_llm = get_llm
 
@@ -176,6 +173,7 @@ class LongTermMemorySummary(LongTermSummaryOperator):
         documents: dict[str, dict[ScopedUnitKey, MemoryUnit]] = {
             document or "memory/MEMORY.md": {},
         }
+        target_directory = memory_document_directory(document) if document is not None else None
         if document is None:
             for source in self._store.personal_summary_sources(scope, access=access):
                 documents[source] = {}
@@ -200,11 +198,7 @@ class LongTermMemorySummary(LongTermSummaryOperator):
                 identity = scoped_unit_key(unit.scope, unit.id)
                 directory = memory_document_directory(source)
                 if document is not None:
-                    # A child document can have a narrower audience than the shared summary.
-                    if (
-                        directory != memory_document_directory(document)
-                        and unit.system_metadata.get("shareable") is not True
-                    ):
+                    if directory != target_directory:
                         continue
                     if not authorize_read(unit):
                         return []
@@ -212,7 +206,9 @@ class LongTermMemorySummary(LongTermSummaryOperator):
                     continue
                 if not authorize_read(unit):
                     continue
-                documents["memory/MEMORY.md"][identity] = unit
+                if directory == "memory":
+                    documents["memory/MEMORY.md"][identity] = unit
+                    continue
                 if not directory:
                     continue
                 anchor = f"{directory}/MEMORY.md"
@@ -224,8 +220,8 @@ class LongTermMemorySummary(LongTermSummaryOperator):
                 )
                 if personal_project or (target and target[0] == "agent"):
                     documents.setdefault(anchor, {})[identity] = unit
-                project = collective_document_lineage(source).get("project")
-                if project:
+                if target and target[0] == "project":
+                    project = target[1]
                     project_source = f"memory/{project}/MEMORY.md"
                     try:
                         profile_document.long_term_path(project_source)
@@ -249,21 +245,23 @@ class LongTermMemorySummary(LongTermSummaryOperator):
         if not entries:
             return ""
         model = self._get_llm()
-        output = getattr(model, "output_token_limit", None)
-        limit = output if type(output) is int and output > 0 else 4096
         window = getattr(model, "context_window", None)
         capacity = window if type(window) is int and window > 0 else self._context_window
-        # A shared model may allow much longer answers than a 600-character summary.
-        # Keep room for reasoning, but never allocate over half the window to output.
-        reserve = min(limit, 16384, capacity // 2)
-        options = {"max_tokens": reserve} if reserve < limit else {}
-        budget = capacity - reserve - _token_count(model, _SUMMARY_SYSTEM) - 64
+        reserve = consolidation_output_limit(model, self._max_tokens)
+        if capacity is None:
+            # No model window was supplied. Keep the original input batch size without
+            # treating the batching estimate as an endpoint output limit.
+            input_space = max(_DEFAULT_BATCH_WINDOW // 2, _DEFAULT_BATCH_WINDOW - reserve)
+        else:
+            reserve = min(reserve, capacity // 2)
+            input_space = capacity - reserve
+        budget = input_space - input_token_count(model, _SUMMARY_SYSTEM) - 64
 
         def payload(items: list[str]) -> str:
             return json.dumps({"audience": audience, "memories": items}, ensure_ascii=False)
 
         def fits(items: list[str]) -> bool:
-            return _token_count(model, payload(items)) <= budget
+            return input_token_count(model, payload(items)) <= budget
 
         for level in range(8):
             check_cancelled()
@@ -282,12 +280,12 @@ class LongTermMemorySummary(LongTermSummaryOperator):
                         ChatMessage(role="user", content=payload(batch)),
                     ],
                     max_attempts=2, backoff_ms=250, logger=logger,
-                    label="long_term_summary",
+                    label="long_term_summary", allow_output_fallback=True,
                     reply_check=ReplyCheck(
                         _summary_body, audience, len(batch),
                         f"{round_index + 1}.{index}/{batch_count}",
                     ),
-                    **options,
+                    max_tokens=reserve,
                 )
 
             drafts = parallel(generate, list(enumerate(batches, 1)))
@@ -413,4 +411,7 @@ def _build(config: ComponentConfig) -> LongTermMemorySummary:
     if store is None:
         raise ValidationError("Long-term summary requires an assembled Dreaming domain store")
     llm = LlmProducer.bind_named(config.params.get("llm", "default"), config.ctx)
-    return LongTermMemorySummary(store, llm, context_window=config.get("context_window", 32768))
+    return LongTermMemorySummary(
+        store, llm, context_window=config.get("context_window"),
+        max_tokens=config.get("consolidation_max_tokens"),
+    )

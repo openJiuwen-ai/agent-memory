@@ -59,7 +59,6 @@ from jiuwen_memory.storage.markdown_impl._md_blocks import (
 from jiuwen_memory.storage.markdown_impl._md_path import (
     _FILE_NAME_TO_CLASS,
     COLLECTIVE_DOCUMENT_ROOT,
-    collective_document_lineage,
     collective_document_target,
     collective_landing_metadata,
     is_collective_diary_path,
@@ -776,9 +775,7 @@ class LocalWatchdog(Watchdog):
         predecessor = None
         all_loaded = True
         if collective_diary and to_insert_pairs:
-            visible_pairs = old_pairs + self._shadow.list_units_by_md(
-                scope, md_filename, lifecycle=LifecycleState.ARCHIVED.value,
-            )
+            visible_pairs = self._shadow.list_published_blocks(scope, md_filename)
             owners, all_loaded = self._load_units_for_sync(
                 [uid for uid, _ in (visible_pairs or all_pairs)], scope,
             )
@@ -944,11 +941,6 @@ class LocalWatchdog(Watchdog):
         if collective is not None:
             destination, key = collective
             collective_metadata = collective_landing_metadata(destination, key)
-            lineage = collective_document_lineage(md_filename)
-            collective_metadata.update({
-                f"collective_parent_{kind}": key
-                for kind, key in lineage.items() if kind != destination
-            })
         now = datetime.now(UTC)
         unit_id = str(uuid.uuid4())
         return MemoryUnit(
