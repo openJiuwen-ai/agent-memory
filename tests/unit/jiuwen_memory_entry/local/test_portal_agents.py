@@ -103,6 +103,70 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
     assert not list(home.installs_dir.glob("*/install.json"))
 
 
+def test_rescan_refreshes_saved_client_status_after_restart(home, tmp_path, monkeypatch):
+    results = [
+        ProbeResult("codex", {"config_root": str(tmp_path / "codex")}, (), (), (), "found"),
+        ProbeResult(
+            "workbuddy", {"config_root": str(tmp_path / "workbuddy"), "edition": "community"},
+            (), (), (), "found",
+        ),
+    ]
+    stale = [
+        replace(result, state="suspected", evidence=("config",), blocker="client_not_installed")
+        for result in results
+    ]
+    previous = portal_agents.scan_snapshot(ScanReport(stale, [], []))
+    save_snapshot(home, {**previous, "at": 1})
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: ScanReport(results, [], []))
+
+    def restart():
+        manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+        cards = manager.request({}, None)["clients"]
+        return _card_for(cards, "codex"), _card_for(cards, "workbuddy", "community")
+
+    assert all(card["issue"] == "client_not_installed" for card in restart())
+    response = portal_agents.run_action(home, "scan", "")
+    assert not response["issues"]
+    assert all(card["status"] == "available" for card in restart())
+    assert read_snapshot(home) == response["snapshot"]
+    assert not (home.root / "scan.json").exists()
+    assert not list(home.installs_dir.glob("*/install.json"))
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_empty_rescan_only_clears_stale_clients_when_complete(home, monkeypatch, incomplete):
+    previous = {"at": 1, "instances": [{"host": "codex", "instance": {"config_root": "/a"}}]}
+    save_snapshot(home, previous)
+    report = ScanReport([], [], [], read_failed=incomplete)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: report)
+    response = portal_agents.run_action(home, "scan", "")
+    assert response["snapshot"]["instances"] == []
+    assert read_snapshot(home) == (previous if incomplete else response["snapshot"])
+
+
+def test_rescan_preserves_newer_snapshot(home, monkeypatch):
+    newer = {"at": 200, "instances": []}
+    save_snapshot(home, newer)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: ScanReport([], [], []))
+    monkeypatch.setattr(portal_agents, "scan_snapshot", lambda _: {"at": 100, "instances": []})
+    portal_agents.run_action(home, "scan", "")
+    assert read_snapshot(home) == newer
+
+
+def test_rescan_returns_current_results_if_refresh_fails(home, monkeypatch):
+    def deny_write(*_args):
+        raise PermissionError
+
+    previous = {"at": 1, "instances": []}
+    save_snapshot(home, previous)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: ScanReport([], [], []))
+    monkeypatch.setattr("jiuwen_memory_entry.local.portal_catalog._write_private", deny_write)
+    response = portal_agents.run_action(home, "scan", "")
+    assert response["issues"] == ["worker_failed"]
+    assert response["snapshot"]["at"] > previous["at"]
+    assert read_snapshot(home) == previous
+
+
 def test_not_ready_card_keeps_the_same_instance_target_without_an_action(tmp_path):
     root = str(tmp_path / "dsh")
     instance = {"config_root": root, "profile": "web"}

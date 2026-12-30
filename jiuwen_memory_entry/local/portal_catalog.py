@@ -71,11 +71,19 @@ def scan_snapshot(report: ScanReport) -> dict:
     }
 
 
-def save_snapshot(home: MemoryHome, snapshot: dict) -> None:
-    """Publish a scan result unless a newer snapshot has already been saved."""
-    home.run_dir.mkdir(parents=True, exist_ok=True)
+def save_snapshot(home: MemoryHome, snapshot: dict, *, refresh_only: bool = False) -> None:
+    """Publish in timestamp order. A manual rescan may only refresh a valid snapshot."""
+    if refresh_only:
+        # A one-off scan must not create a service home or a grant lock.
+        if not (home.run_dir / _SNAPSHOT).is_file():
+            return
+    else:
+        home.run_dir.mkdir(parents=True, exist_ok=True)
     with scan_grant_lock(home):
-        if snapshot["at"] >= read_snapshot(home).get("at", 0):
+        previous = read_snapshot(home)
+        if refresh_only and not previous:
+            return
+        if snapshot["at"] >= previous.get("at", 0):
             _write_private(home.run_dir / _SNAPSHOT, json.dumps(snapshot))
 
 
