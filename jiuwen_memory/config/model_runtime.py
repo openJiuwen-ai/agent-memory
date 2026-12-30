@@ -108,6 +108,11 @@ class ManagedLLM(LLM):
             return getattr(model, "context_window", None)
 
     @property
+    def max_output_tokens(self) -> int | None:
+        with self.lease() as model:
+            return getattr(model, "max_output_tokens", None)
+
+    @property
     def output_token_limit(self) -> int | None:
         with self.lease() as model:
             return getattr(model, "output_token_limit", None)

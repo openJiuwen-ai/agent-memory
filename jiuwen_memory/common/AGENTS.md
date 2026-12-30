@@ -106,6 +106,7 @@ privacy_rule_ids / privacy_categories 诊断摘要，客户端不可赋值。私
 ## 行为铁律
 
 - `type_def/memory.py` 中 `DIRECT_KIND_KEY` 同时属于内核保留键和瞬态键。文档原文分类消费后不进入索引、编码或回执。
+- `MD_BLOCK_RETIRED_KEY` 记录去重归档时已移除的文档块，随历史记录持久化。禁止调用方赋值或向派生记忆传播。
 
 `type_def/memory.py` 的 `DIALOGUE_DUPLICATE_IDS` 和 `DIALOGUE_FORGET_IDS` 分别记录近期原文的
 重复目标和待核对的遗忘目标。两者均为个人对话近期原文专用的内核保留键，
@@ -244,6 +245,8 @@ JSON Base64 音频有大小预算，句子毫秒时间戳加分段偏移后统�
 
 ## 本地约束
 
+- LLM 插件只在已知端点输出硬上限时提供 `max_output_tokens`。内置适配器通过 `uses_chat_token_default` 区分宿主普通请求默认值与显式输出限制。只有普通默认值时 `output_token_limit` 为 `None`，实例参数始终优先。
+  `llm/llm_impl/_status_error.py` 共用输出超限判断，仅传递标记和数字上限，不记录响应正文。
 - **LLM 错误契约**：OpenAI/DashScope/Anthropic 把 SDK 服务异常转换为 `LLMServiceError`，
   保留原始异常链，公开文案不含上游正文；`retryable` 由该领域类型统一分类，
   超时仍用 `LLMTimeoutError`。空 `choices`、`None`、空串和纯空白正文标记

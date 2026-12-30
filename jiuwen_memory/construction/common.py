@@ -29,12 +29,14 @@ from jiuwen_memory.common.type_def import (
     ORIGIN_INFER,
     ORIGIN_KEY,
     ORIGIN_ORIGINAL,
+    ChatMessage,
     ImportanceCategory,
     MemoryTier,
     MemoryUnit,
 )
 
 __all__ = [
+    "DEFAULT_CONSOLIDATION_MAX_TOKENS",
     "DEFAULT_IMPORTANCE",
     "DEFAULT_IMPORTANCE_CATEGORY_MAP",
     "DEFAULT_VECTOR_PROJECTION_SCHEME",
@@ -47,6 +49,8 @@ __all__ = [
     "ImportanceCategory",
     "VectorProjectionSpec",
     "batch_source_table",
+    "consolidation_output_limit",
+    "consolidation_token_budget",
     "default_importance_for_category",
     "fill_missing_importance",
     "importance_category_map_from_config",
@@ -56,6 +60,7 @@ __all__ = [
     "merge_importance_max",
     "merge_unit_tags",
     "build_prompt_id_map",
+    "input_token_count",
     "is_ordinal_reference",
     "parse_importance",
     "parse_importance_category",
@@ -150,6 +155,57 @@ if TYPE_CHECKING:
 
 # LLM 抽的 tags 上限（prompt 要求 1-3 个，解析端兜底截断）。
 MAX_TAGS = 3
+
+# Leave room for model reasoning before the consolidation decision or summary.
+DEFAULT_CONSOLIDATION_MAX_TOKENS = 16384
+
+
+def input_token_count(model: object, text: str) -> int:
+    """Use a provider counter when available, otherwise budget one token per UTF-8 byte."""
+    counter = getattr(model, "count_tokens", None)
+    if callable(counter):
+        count = counter(text)
+        if type(count) is int and count >= 0:
+            return count
+    return len(text.encode("utf-8"))
+
+
+def consolidation_token_budget(value: int | None) -> int | None:
+    """Keep a missing setting unset until the model configuration is available."""
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValidationError("consolidation_max_tokens must be a positive integer")
+    return value
+
+
+def consolidation_output_limit(
+    model: object,
+    requested: int | None,
+    messages: Sequence[ChatMessage] = (),
+    *,
+    half_window: bool = False,
+) -> int:
+    """Respect both an explicit user limit and any known endpoint capability."""
+    configured = getattr(model, "output_token_limit", None)
+    if type(configured) is int and configured > 0:
+        limit = configured if requested is None else min(requested, configured)
+    else:
+        limit = requested if requested is not None else DEFAULT_CONSOLIDATION_MAX_TOKENS
+    cap = getattr(model, "max_output_tokens", None)
+    if type(cap) is int and cap > 0:
+        limit = min(limit, cap)
+    if not messages:
+        # Long-term summaries reserve the output budget before packing the input.
+        return limit
+    window = getattr(model, "context_window", None)
+    if type(window) is int and window > 0:
+        used = sum(input_token_count(model, message.content) for message in messages) + 64
+        limit = min(limit, window - used)
+        if half_window:
+            limit = min(limit, window // 2)
+        if limit < 1:
+            raise ValidationError("Consolidation input exceeds the model context window")
+    return limit
+
 
 _DEPRECATED_LLM_ATTEMPT_KEYS = {
     "extractor": {"extractor_retry_max": "extractor_max_attempts"},

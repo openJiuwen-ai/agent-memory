@@ -36,7 +36,8 @@ class _ProfileApi:
         self.reads.append((context, filename, whole_document, security.auth.actor))
         if filename == "memory_summary.md":
             project = context.extensions.get("coords", {}).get("project", "")
-            return {"body": self.summaries.get(project, "")}
+            target = context.extensions.get("collective_target", project)
+            return {"body": self.summaries.get(target, "")}
         if self.failure is not None:
             raise self.failure
         if self.release is not None:
@@ -57,12 +58,13 @@ def _recall_scene_fixture(monkeypatch):
 
     monkeypatch.setattr(hook_scene, "prefetch_scene_memories", prefetch)
     scope = Scope(org="local", space="selected-project", user="swarm-install", agent="expert")
-    scene = {"name": "agent", "project": "repo-a"}
 
-    def recall(api, *, timeout=0.5, top_k=None):
+    def recall(api, *, timeout=0.5, top_k=None, scene=None):
+        if scene is None:
+            scene = {"name": "agent", "project": "repo-a"}
         with (
             closing(RecallExecutor(max_workers=1)) as profile_executor,
-            closing(RecallExecutor(max_workers=1)) as summary_executor,
+            closing(RecallExecutor(max_workers=2)) as summary_executor,
             closing(RecallExecutor(max_workers=1)) as space_executor,
         ):
             try:
@@ -118,6 +120,25 @@ def test_scene_recall_includes_only_the_current_project_summary(recall_scene):
     assert whole_document and context.scope == actor
     assert context.scope.space == "selected-project"
     assert context.extensions == {"coords": {"project": "repo-a"}}
+
+
+def test_team_recall_uses_both_collective_summaries_and_the_member_scope(recall_scene):
+    api = _ProfileApi(summaries={
+        "repo-a": "personal project", "project": "release checklist", "team": "team review",
+        "agent": "expert workflow",
+    })
+    scene = {
+        "name": "team", "project": "repo-a", "coordinates": {"project": "repo-a", "team": "qa"},
+    }
+    result = recall_scene(api, scene=scene)
+    assert "## Project long-term memory\nrelease checklist" in result
+    assert "## Team long-term memory\nteam review" in result
+    assert "personal project" not in result
+    assert "prefers concise answers" in result
+    reads = [c for c, name, whole, _ in api.reads if whole and name == "memory_summary.md"]
+    assert "expert workflow" not in result
+    assert {c.extensions["collective_target"] for c in reads} == {"team", "project"}
+    assert all(c.scope.agent == "expert" for c in reads)
 
 
 @pytest.mark.parametrize("has_hits", [True, False])

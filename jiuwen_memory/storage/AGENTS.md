@@ -30,7 +30,7 @@
 | `shard_routing.py` | 分片路由与定位契约（F09 D2/D6）：`ShardResolver` ABC（`resolve` + `resolve_on_update`）+ `RuleBasedShardResolver`（有序规则 + shard_from + default_shard + on_unknown，启动校验路由字段；`resolve_on_update` 显式分片键被删除不搬）+ `ShardResolverProducer`（`shard_resolver` 命名空间，`rule_based` 自注册）、`ShardLocator` ABC、`ShardLocation` 部分结果（`found` / `unlocated` / `moving`）、保留前缀常量 |
 | `shard_search.py` | 分片检索共用件（F09 D8/D11/D13）：`parse_shards` 是 `extensions["shards"]` 形状判定的唯一实现（`[]`/`None`/空字符串成员报错），`selected_shards` 叠加已配置集合校验、`configured_shards` 按 `SHARD_LOCATOR` 能力读取分片集合、`with_shard_filter` 共享索引前置过滤、`merge_scored` 跨索引按分数合并去重、`unit_id_from_metadata` 记录 id 绑定校验、`require_distinct_shard_resources` 校验 split 各分片物理标识不重复、`LazyShardLocator` 装配期绑定桩（未绑定即报不支持，不运行期解析） |
 | `shard_port.py` | 分片装配期协议（F09 D12/D13）：`ShardRoutedPort`（`shards` / `locator_name` / `shard_descriptors`，`SHARD_ROUTED` 即承诺实现）、`ShardLocatorConsumer`（`bind_shard_locator`）、`ShardPlacementOwner`（`register_topology` / `read_topology` / `relocation_enabled` / `bind_relocatable_ports`，`SHARD_PLACEMENT`）、`ShardDependencyRebinder`（`rebind_dependencies`；声明 `SHARD_ROUTED` 的 KV 端口在统一加密开启时必须实现，否则拒绝启动）。装配器与加密准入只按能力取端口、按协议访问，不 `getattr` 探测方法 |
-| `collective_members.py` | 文档根下的群体成员真源，原子维护维度名册与主体反查；装配恢复保留已移出状态 |
+| `collective_members.py` | 文档根下的群体成员真源，原子维护维度名册与主体反查，按同一快照列出账号在籍的成员范围；装配恢复保留已移出状态 |
 | `types.py` | 存储层数据类型：`IndexWriteMode`/`IndexRemoveMode` 写删语义枚举、KVMemoryListResult/VectorRecord/Document/Node/Edge/FusionRecord/FileStat 等 |
 | `_schema_property_index.py` | Schema Entity → Property MemoryUnit ID 的 KV 派生反向索引；以 Scope watermark 作为全量回填提交标记，membership/pointer 支持幂等更新与硬删；canonical identity 按 `schema_entity_id` → `schema_entity_key` → `type::name` 解析且要求非空 `schema_property_name`；支持按 Scope 批量反查（`lookup_batch` 按实体数阈值分流：≤阈值走窄前缀、>阈值走一次全 Scope scan）；不缓存 watermark——派生索引在检索/构建/演进多实例间维护，缓存会让 invalidate 失效后读者仍信任派生索引；失效先写 `needs-repair` 再删 watermark，双故障下读侧仍回退真源，成功提交清标记；`indexed=True` 但 membership 为空时，消费方（检索层 `schema_temporal/reader.py` 的 `_list_properties`、冲突巩固）回退真源复核，覆盖并发写窗口的主要漏召场景；旧版本坏数据用 `repair_scope()` 清该 scope 全部 exclusion、失效后立即重建（重建失败保留 needs-repair），入口为维护命令 `repair-schema-index` |
 | `migration.py` | 受保护插件的可选明文记忆维护契约，插件声明枚举、物理身份和原子转换，不依赖实现私有状态 |
@@ -106,7 +106,7 @@ USER.md 旧块写入 `md_edit_superseded=true`；仅显式传入 API 授权的 `
 文件读改的可见性与副本失效契约见 S02 的 `read_md_file` / `edit_md_file`。
 普通文件读改通过 `MarkdownStore.resolve_md_path` 校验文件名、项目和团队均为单个路径分量。
 `edit_md_file` 在文档写锁内、修改 Markdown 前通过 `edited_block_hashes` 定位受影响块，
-以影子索引核验有效及归档副本全部属于目标 Scope 或显式授权的画像集合。
+通过影子索引 `list_published_blocks` 核验仍有正文的有效及归档副本全部属于目标 Scope 或显式授权的画像集合。
 标题和块间分隔符同样参与检查；未登记正文及跨授权范围的同正文副本拒绝编辑。
 
 
@@ -513,7 +513,7 @@ DocumentIndexBuilder 委托 DomainStore，ShadowDedup 读取 shadow。文档模�
     （`CloudEngine`/`AgentEngine`）。
 
 18. **看门狗只删 active，历史状态不因 md 块消失而清掉**
-    `_sync_one` 用该文件的全部已知正文判重，纠正、遗忘或归档的正文都不会因同步重新生效。归档流转移除普通记忆的 Markdown 块，历史单元保留在影子索引。
+    `_sync_one` 用该文件的全部已知正文判重，纠正、遗忘或归档的正文都不会因同步重新生效。普通归档保留 Markdown 块。Dreaming 去重移除重复块，影子索引保留历史单元并标记 `md_block_retired=true`。
     普通正文的 hash 完全消失时，删除全部匹配的 active 行，历史记录仍保留在 shadow。
     `list_units_by_md` 的 `lifecycle` 参数承载该过滤。写入和看门狗在读取旧状态前，
     通过 `document_operation` 获取文档根目录与索引资源锁，持有到完成或补偿结束。
@@ -574,7 +574,7 @@ DSL。只记录查询/过滤与向量维数，不记录凭证或完整向量；�
 经验正文存为 Markdown 根下 `memory/experience/EXPERIENCE.md` 的列表，同目录 `.EXPERIENCE.meta.json`
 记录索引重建所需的稳定 ID 和完整作用域。同一文件只接受一个组织和空间。
 存储和看门狗使用同一固定路径和配对格式，修改正文或删除条目时按 ID 同步。
-共享日期文档仅由 Project 路径识别，Team、Group 和 Agent 集体文档只使用 MEMORY.md。
+群体长期文档在 `memory/team_memory/` 下按落点平级存放，目录键只取该维度的稳定标识。写入和看门狗反查共用 `_md_path.py` 的双向映射。只有 Project 另有日期日记。
 长期摘要 Markdown 仅保存正文，影子库按文档路径及正文摘要绑定来源校验信息。摘要的无筛选文档扫描指定 `require_complete=True`，禁止将解码失败的缺项视为已删除。
 经验和普通文档数据面通过 `DocumentShadowIndex.scopes()` 的类型条件枚举作用域。
 Swarm 内置 SDK 文档模式的技能文件由文档构建器直接交给宿主技能库。

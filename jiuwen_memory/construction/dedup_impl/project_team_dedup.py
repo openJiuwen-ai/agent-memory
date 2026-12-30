@@ -55,11 +55,7 @@ class ProjectTeamDedup(ShadowDedup):
                     f"{date.today().isoformat()}.md"
                     if metadata.get("memory_class") == "daily_memory" else "MEMORY.md"
                 )
-                document = collective_document_path(
-                    destination, key, filename,
-                    project=str(metadata.get("collective_parent_project") or ""),
-                    team=str(metadata.get("collective_parent_team") or ""),
-                )
+                document = collective_document_path(destination, key, filename)
         return any(
             old.content == content
             and (document is None or old.system_metadata.get(MD_FILENAME_KEY) == document)

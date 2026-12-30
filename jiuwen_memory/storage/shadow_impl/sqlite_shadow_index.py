@@ -56,6 +56,7 @@ from jiuwen_memory.common.type_def import (
     Scope,
     iter_clauses,
 )
+from jiuwen_memory.common.type_def.memory import MD_BLOCK_RETIRED_KEY
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.common.type_def.memory_filter import (
     COLLECTIVE_DOCUMENT_PREFIXES,
@@ -1405,8 +1406,6 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         "tier",
         "system_metadata.team",
         "system_metadata.group",
-        "system_metadata.collective_parent_project",
-        "system_metadata.collective_parent_team",
         "system_metadata.collective_destination",
         "system_metadata.shareable",
     )
@@ -1823,6 +1822,18 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
                 params.append(lifecycle)
             rows = conn.execute(
                 f"SELECT unit_id, content_hash FROM memory_unit WHERE {where}", params,
+            ).fetchall()
+        return [(uid, ch) for uid, ch in rows]
+
+    def list_published_blocks(self, scope: Scope, md_filename: str) -> list[tuple[str, str]]:
+        with self._lock:
+            conn = self._ensure_conn()
+            where, params = self._md_filename_clause(conn, md_filename)
+            rows = conn.execute(
+                f"SELECT unit_id, content_hash FROM memory_unit WHERE {where} "
+                "AND (lifecycle='active' OR (lifecycle='archived' AND "
+                "json_type(CAST(unit_json AS TEXT), ?) IS NOT 'true'))",
+                [*params, f"$.system_metadata.{MD_BLOCK_RETIRED_KEY}"],
             ).fetchall()
         return [(uid, ch) for uid, ch in rows]
 

@@ -16,7 +16,7 @@ from jiuwen_memory.common.errors import (
     LLMTimeoutError,
     ValidationError,
 )
-from jiuwen_memory.common.llm.base import LLM, LlmProducer
+from jiuwen_memory.common.llm.base import LLM, LlmProducer, uses_chat_token_default
 from jiuwen_memory.common.llm.gateway import gateway_url, read_llm_headers, validate_sdk_headers
 from jiuwen_memory.common.loop_runner import LoopRunner
 from jiuwen_memory.common.type_def import ChatMessage
@@ -69,7 +69,9 @@ class AnthropicLLM(LLM):
             raise ValidationError("LLM headers require an explicit HTTPS llm_base_url")
         verify = gateway_verify(config, "llm", component="anthropic")
         self._pin_gateway = bool(self._headers) or has_headers or verify is False
-        self._tokens = _tokens(config.get("llm_max_tokens", 4096))
+        configured = config.get("llm_max_tokens")
+        self._tokens = _tokens(configured) if configured is not None else None
+        self._chat_default_only = uses_chat_token_default(config)
         self._policy = read_outbound_call_policy(config, "llm")
         messages = _load_messages()
         self._backend = messages(
@@ -81,8 +83,8 @@ class AnthropicLLM(LLM):
         self._closed = False
 
     @property
-    def output_token_limit(self) -> int:
-        return self._tokens
+    def output_token_limit(self) -> int | None:
+        return None if self._chat_default_only else self._tokens
 
     def plugin_type(self) -> PluginType:
         return PluginType.LLM
@@ -126,7 +128,7 @@ class AnthropicLLM(LLM):
                 turns.append({"role": msg.role, "content": msg.content})
         if not any(turn["role"] != "system" for turn in turns):
             raise ValidationError("anthropic requires a non-system message")
-        tokens = _tokens(options.get("max_tokens", self._tokens))
+        tokens = _tokens(options.get("max_tokens", self._tokens or 4096))
         endpoint = resolve_endpoint(
             self._source,
             namespace=self._namespace,

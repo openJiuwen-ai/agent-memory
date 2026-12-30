@@ -6,7 +6,7 @@
 |---|-------------|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | jiuwen_memory/common/ |
-| 最近一次修订日期 | 2026-12-24 |
+| 最近一次修订日期 | 2026-12-30 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F09-sdk-runtime-logging.md |
 | 规划中的变更 | 见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)「metadata 键」与「空间事实的传入通道」 |
 | 关联特性文档 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md)、docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/common/F01-memory-layer.md，docs/features/common/F02-dashscope-llm-provider.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F04-security-interfaces-and-encryption.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/common/F05-model-service-ssl.md，docs/features/common/F06-distributed-lock.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/construction/F12-importance-and-source-attribution.md，docs/features/common/F10-llm-reranker.md，docs/features/common/F11-new-trace.md，docs/features/common/F12-absolute-date-recall.md |
@@ -58,6 +58,8 @@ true 仅表示格式可识别，仍须 decrypt 认证；false 表示拒绝非信
 同样受这两项限制的 `_dialogue_forget_ids`（`DIALOGUE_FORGET_IDS`）保存待核对的遗忘目标
 ID 列表。只在删除授权后写入近期原文，不能单凭该键判定删除成功。原文退出上下文时清除此键。
 
+文档去重归档时，存储层用 `md_block_retired=true` 标记已移除正文块的历史条目。该键由内核保留，沿用现有编码持久化，禁止外部赋值或向派生记忆传播。普通归档不写入该键。
+
 ## 范围 / 边界
 
 **管什么**：
@@ -90,6 +92,9 @@ ID 列表。只在删除授权后写入近期原文，不能单凭该键判定�
    import security、audit、storage 等能力实现。
 5. **工厂注册发生在 import 时**：实现文件尾部 `@XxxProducer.register("name")` 绑定构建函数，`__init__.py` 导入实现文件触发注册。
 6. **LLM Provider 参数不上浮到业务层**：厂商专属请求字段只能由对应 Adapter 生成；消费 `LLM` 的算子只传递通用生成选项。
+   `LLM.max_output_tokens` 表示已知端点最大输出，`output_token_limit` 表示显式配置的输出额度。
+   内置模型将仅用于普通请求的宿主默认值排除在 `output_token_limit` 外，保留实例级显式限制。
+   两者均为可选正整数，缺失时为 `None`。`context_window` 表示输入与输出的总窗口。
 7. **CryptographyProvider 是字节级横切接口**：调用方在持久化字节写入前加密、读取后解密；接口不绑定 `MemoryUnit` 或存储后端，也不决定数据是否应该加密——是否启用由上层选择不同的存储适配器表达。
 8. **授权域已接管、审计完整性可选装配**：认证 / 密码学 / 保护 / 授权四域已实装；审计完整性须经安全 Runtime 显式引用 provider，并与业务及入口使用同一审计后端。未装配返回 unsupported，不能降级为 clean；已装配时写入故障必须失闭。DEV 经真实 Authorizer 判权，不注入 allow_all。HTTP / CLI 默认 required；显式 dev 的固定身份默认 USER，ROOT 须由可信部署额外配置，映射身份按其角色判定。详见 S10。
 9. **`RequestSecurityContext` 的受控构造入口**：`security/request_context.py` 的 `new_request_context` / `internal_context` 是唯一构造点——`request_id` 由服务端或受控适配层生成、`started_at` 取服务端时钟、`attributes` 只由系统组件写入；请求结束必须 reset。PEP 来源校验的正式接管归 PR2。
@@ -290,6 +295,10 @@ OpenAI 兼容模型的连接失败和上游 HTTP 失败转换为 `LLMServiceErro
 其他状态及响应校验异常为 false。构建层按该属性决定是否继续原有有限重试，HTTP
 错误包的 `retryable` 读取同一属性。仅有错误名称而无原异常信息时保守返回 false；
 超时保持不可重试。此标记不增加重试次数，也不要求调用方自动重放写入。
+
+内置适配器遇到 HTTP 400 或 422 时，仅对明确的输出参数超限标记
+`LLMServiceError.output_limit_exceeded`，可附带正整数上限 `max_output_tokens`。
+上游正文不进入公开异常或日志。原请求的 `retryable` 不变，普通记忆整理的降额规则见 S05。
 
 空 `choices` 或正文为 `None`、空串、纯空白时，使用 `LLMServiceError` 并标记
 `empty_response=True`、`retryable=True`，不交给业务层解析为参数错误。统一重试入口

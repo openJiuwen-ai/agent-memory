@@ -22,7 +22,7 @@ from typing import Never
 
 from jiuwen_memory.common.errors import UnsupportedStorageCapabilityError
 from jiuwen_memory.common.factory.factory import Factory
-from jiuwen_memory.common.type_def import MemoryUnit, Scope
+from jiuwen_memory.common.type_def import LifecycleState, MemoryUnit, Scope
 
 from .base import BaseStore, StoreType
 from .security import StorageAccessContext
@@ -219,6 +219,13 @@ class DocumentShadowIndex(BaseStore):
         active 行是 SUPERSEDE/治理留下的历史版本，本就不该在 md 里、不参与 hash
         对账）；None 不过滤（保持跨 scope 诊断原行为）。
         """
+
+    def list_published_blocks(self, scope: Scope, md_filename: str) -> list[tuple[str, str]]:
+        """Cross-scope ownership checks. Consolidation backends exclude retired duplicates."""
+        return [
+            row for state in (LifecycleState.ACTIVE, LifecycleState.ARCHIVED)
+            for row in self.list_units_by_md(scope, md_filename, lifecycle=state.value)
+        ]
 
     def list_md_filenames(self, scope: Scope) -> list[str]:
         """Distinct paths with indexed units or unowned Markdown blocks.

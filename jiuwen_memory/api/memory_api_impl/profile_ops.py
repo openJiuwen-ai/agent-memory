@@ -26,17 +26,41 @@ from jiuwen_memory.common.type_def import (
     MemoryUnit,
     Scope,
 )
-from jiuwen_memory.common.type_def.memory_filter import collective_destination_of
+from jiuwen_memory.common.type_def.memory_filter import (
+    collective_destination_of,
+    is_collective_diary,
+)
 from jiuwen_memory.construction import EvolveMode, EvolveResult
 from jiuwen_memory.construction.dreaming import MemoryConsolidationOperator
 from jiuwen_memory.control.jobs_impl.evolve_job import run_consolidation
 from jiuwen_memory.storage.markdown_impl import profile_document
 from jiuwen_memory.storage.markdown_impl._md_path import (
-    collective_document_lineage,
+    collective_document_path,
     collective_document_target,
     memory_document_directory,
 )
 from jiuwen_memory.storage.security import StorageAccessContext
+
+
+def _summary_dimension(scope: Scope, document: str | None) -> Dimension | None:
+    target = collective_document_target(document) if document else None
+    if target and target[0] in ("project", "team"):
+        return Dimension(scope.org, scope.space, *target)
+    return None
+
+
+def _matches_consolidation_target(target: str | Dimension | None, unit: MemoryUnit) -> bool:
+    """Use the same ownership boundary for consolidation and summary inputs."""
+    if target is None:
+        return True
+    metadata = unit.system_metadata
+    if isinstance(target, Dimension):
+        return (
+            collective_destination_of(metadata) == target.kind
+            and metadata.get(target.kind) == target.id
+        )
+    filename = str(metadata.get(MD_FILENAME_KEY) or "")
+    return memory_document_directory(filename) == memory_document_directory(target)
 
 
 class ProfileOpsMixin:
@@ -146,8 +170,7 @@ class ProfileOpsMixin:
             raise PermissionDeniedError(
                 "Memory consolidation requires an owner or a bound project/team",
             )
-        # Write child facts before a parent publishes a summary of the subtree.
-        return sorted(targets, key=lambda item: item[0].count("/"), reverse=True)
+        return targets
 
     def _consolidate_units(
         self, scope: Scope, security: RequestSecurityContext,
@@ -175,7 +198,32 @@ class ProfileOpsMixin:
                     self._summarize_target, scope, security, check_cancelled, path, buckets,
                     access, record_summary,
                 ))
+                if path is None and self._document_mode:
+                    # Personal consolidation already processed the facts. Only publish the
+                    # shared documents here, once per dimension, without replaying dedup.
+                    for document, reader in self._owner_summary_targets(scope, security):
+                        summaries.append(partial(
+                            self._summarize_target, scope, security, check_cancelled, document,
+                            buckets, access, record_summary, reader=reader,
+                        ))
         return summaries
+
+    def _owner_summary_targets(self, scope: Scope, security: RequestSecurityContext):
+        if not scope.user or security.auth.actor != scope or security.auth.delegation_id:
+            return
+        members = self._collective_members
+        if members is None or collective_coordinates(security) is not None:
+            return
+        for dimension, readers in members.owner_memberships(scope).items():
+            if dimension.kind not in ("project", "team"):
+                continue
+            for reader in readers:
+                try:
+                    self._authorize(security, reader, Action.WRITE, "edit_md_file")
+                except PermissionDeniedError:
+                    continue
+                yield collective_document_path(dimension.kind, dimension.id), reader
+                break
 
     def _consolidation_buckets(self, scope, security, path, candidates) -> list[Scope]:
         buckets = []
@@ -197,12 +245,21 @@ class ProfileOpsMixin:
     def _can_read_summary_input(
         self, unit: MemoryUnit, security: RequestSecurityContext, *,
         consolidation_owner: Scope | None = None,
+        reader: Scope | None = None, dimension: Dimension | None = None,
     ) -> bool:
         try:
             context = run_coro_sync(self._queries.permission_context_for_unit(unit.id, unit.scope))
             self._authorize(
                 security, context.scope, Action.READ, "get", unit.id, context=context,
             )
+            if dimension is not None and not is_collective_diary(unit.system_metadata):
+                # As for MEMORY.md, the reader must still belong to the dimension.
+                # Its roster includes historical contributions by departed agents.
+                if reader is None or reader.user != unit.scope.user:
+                    return False
+                if not _matches_consolidation_target(dimension, unit):
+                    return False
+                return (dimension, unit.scope) in self._member_store().contributors(reader)
             self._guard_collective_unit(unit, security, consolidation_owner=consolidation_owner)
         except (NotFoundError, PermissionDeniedError):
             return False
@@ -211,18 +268,7 @@ class ProfileOpsMixin:
     def _run_consolidation(
         self, scope, security, check_cancelled, groups, path, buckets, access, result, run,
     ) -> None:
-        def matches(unit: MemoryUnit) -> bool:
-            metadata = unit.system_metadata
-            filename = str(metadata.get(MD_FILENAME_KEY, "")).replace("\\", "/")
-            if isinstance(path, Dimension):
-                return (
-                    collective_destination_of(metadata) == path.kind
-                    and metadata.get(path.kind) == path.id
-                )
-            if path is None:
-                return True
-            return memory_document_directory(filename) == memory_document_directory(path)
-
+        matches = partial(_matches_consolidation_target, path)
         consolidation_owner = scope if path is None and not security.auth.delegation_id else None
 
         def authorize_read(unit: MemoryUnit) -> bool:
@@ -256,59 +302,60 @@ class ProfileOpsMixin:
 
     def _summarize_target(
         self, scope, security, check_cancelled, path, buckets, access, record_summary,
+        *, reader: Scope | None = None,
     ) -> list[str]:
         check_cancelled()
         document = path if isinstance(path, str) else None
-        coordinates = collective_document_target(document) if document else None
-        if coordinates is not None and coordinates[0] == "agent":
-            coordinates = None
+        dimension = _summary_dimension(scope, document)
 
         def inputs(candidates: list[Scope]) -> list[Scope]:
-            if coordinates is not None:
-                dimension = Dimension(scope.org, scope.space, *coordinates)
-                members = [
-                    member.scope for member in self._member_store().members(dimension)
-                    if member.status == "active"
-                ]
-                allowed_members = self._consolidation_buckets(scope, security, path, members)
-                if len(allowed_members) != len(members):
+            if dimension is None:
+                return self._consolidation_buckets(scope, security, path, candidates)
+            members = self._member_store().members(dimension)
+            if reader is not None:
+                # An owner run cannot publish a partial view of a multi-user document.
+                if any(m.scope.user != scope.user for m in members) or not any(
+                    m.scope == reader and m.status == "active" for m in members
+                ):
                     return []
-                owners = {(m.org, m.space, m.user) for m in allowed_members}
-                candidates = [*allowed_members, *(
-                    bucket for bucket in self._queries.candidate_scopes()
-                    if (bucket.org, bucket.space, bucket.user) in owners
-                )]
-            return self._consolidation_buckets(scope, security, path, candidates)
+            contributors = [
+                member.scope for member in members
+                if member.status == "active" or member.scope.user == scope.user
+            ]
+            allowed = self._consolidation_buckets(scope, security, path, contributors)
+            return allowed if len(allowed) == len(contributors) else []
 
         summary_buckets = inputs(buckets)
 
         def authorize_publish() -> None:
             self._dreaming.check_authorization(security, scope, EvolveMode.MEMORY_CONSOLIDATE)
+            if reader is not None:
+                self._authorize(security, reader, Action.WRITE, "edit_md_file")
+                if inputs(buckets) != summary_buckets:
+                    raise PermissionDeniedError("Long-term summary membership changed")
+                return
             current = dict(self._consolidation_targets(scope, security))
-            if path not in current or inputs(current[path]) != summary_buckets:
+            active_changed = dimension is not None and current.get(path) != buckets
+            if active_changed or path not in current or inputs(current[path]) != summary_buckets:
                 raise PermissionDeniedError("Long-term summary membership changed")
 
-        def summary_matches(unit: MemoryUnit) -> bool:
-            if document is None:
-                return True
-            filename = str(unit.system_metadata.get(MD_FILENAME_KEY) or "")
-            source = memory_document_directory(filename)
-            directory = memory_document_directory(document)
-            if source == directory or source.startswith(f"{directory}/"):
-                return True
-            # An older flat document may carry the same collective coordinates.
-            # Keep nested targets isolated by their enclosing project/team.
-            lineage = collective_document_lineage(document)
-            source_lineage = collective_document_lineage(filename)
-            return bool(lineage) and all(
-                source_lineage.get(kind) == identifier for kind, identifier in lineage.items()
+        if summary_buckets:
+            authorize = partial(
+                self._can_read_summary_input, security=security, reader=reader or scope,
+                dimension=dimension,
             )
 
-        if summary_buckets:
+            # The personal trigger has no bound diary coordinates. Keep private daily
+            # entries out of both the shared prompt and the published source list.
+            def matches(unit: MemoryUnit) -> bool:
+                if reader is not None:
+                    filename = str(unit.system_metadata.get(MD_FILENAME_KEY) or "")
+                    return filename.replace("\\", "/") == document
+                return _matches_consolidation_target(document, unit)
+
             return self._long_term_summary.summarize_documents(
-                scope, summary_buckets, document, summary_matches,
-                lambda unit: self._can_read_summary_input(unit, security),
-                check_cancelled, access, authorize_publish=authorize_publish,
+                scope, summary_buckets, document, matches,
+                authorize, check_cancelled, access, authorize_publish=authorize_publish,
                 on_publish=record_summary,
             )
         return []
@@ -335,9 +382,11 @@ class ProfileOpsMixin:
             )
         access = self._profile_storage_access(security)
         for source in documents:
-            snapshot = self._long_term_summary.read(
-                scope, source, lambda unit: self._can_read_summary_input(unit, security), access,
+            authorize = partial(
+                self._can_read_summary_input, security=security, reader=scope,
+                dimension=_summary_dimension(scope, source),
             )
+            snapshot = self._long_term_summary.read(scope, source, authorize, access)
             if snapshot["body"]:
                 return snapshot
         return {"body": "", "revision": ""}

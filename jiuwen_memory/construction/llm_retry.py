@@ -4,7 +4,8 @@
 超时是确定性失败（prompt 过大或后端饱和），原样重试只会把等待时间叠加成
 N×timeout（BUG2026092802777：实测 3×300s=900s 无响应）——因此对 LLM 契约的
 统一超时类型 LLMTimeoutError（由各适配器转换，见 common/llm/base.py 的 chat
-契约）与内建 TimeoutError 直接抛出，不重试；不可重试的 LLMServiceError 同样直接抛出。
+契约）与内建 TimeoutError 直接抛出，不重试。确定性拒绝不重发原请求。
+普通记忆整理遇到明确的输出超限时，可在原尝试预算内降低额度后再请求一次。
 空响应在总尝试预算内共用一次重试机会；其余异常按指数退避重试至 max_attempts。
 各算子的 ``_call_llm_with_retry``
 一律委托本入口，不再各自复制重试循环，也不感知具体 SDK 异常。
@@ -48,6 +49,17 @@ class ReplyCheck(Generic[_T]):
     batch: str = ""
 
 
+def _reduce_output_budget(exc: LLMServiceError, options: dict[str, Any]) -> bool:
+    if not exc.output_limit_exceeded:
+        return False
+    current = options.get("max_tokens")
+    reduced = exc.max_output_tokens if exc.max_output_tokens is not None else 8192
+    if type(current) is not int or type(reduced) is not int or not 0 < reduced < current:
+        return False
+    options["max_tokens"] = reduced
+    return True
+
+
 def call_llm_with_retry(
     chat: Callable[..., Any],
     messages: list,
@@ -57,9 +69,10 @@ def call_llm_with_retry(
     logger: logging.Logger,
     label: str,
     reply_check: ReplyCheck[_T] | None = None,
+    allow_output_fallback: bool = False,
     **options: Any,
 ) -> _T:
-    """执行模型调用（可含解析）：超时及确定性错误直接抛出，其余按预算重试。"""
+    """模型调用和解析共享尝试预算。仅显式启用时才允许超限后降低请求额度。"""
     last_exc: Exception | None = None
     empty_response_retries = 0
     batch = reply_check.batch if reply_check else ""
@@ -83,7 +96,8 @@ def call_llm_with_retry(
             if is_timeout_error(exc):
                 raise
             if isinstance(exc, LLMServiceError) and not exc.retryable:
-                raise
+                if not allow_output_fallback or attempt or not _reduce_output_budget(exc, options):
+                    raise exc
             if isinstance(exc, LLMServiceError) and exc.empty_response:
                 if empty_response_retries >= 1 or attempt == max_attempts - 1:
                     exc.exhaust_empty_response_retries()

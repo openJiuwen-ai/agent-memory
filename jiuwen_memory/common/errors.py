@@ -418,8 +418,12 @@ class LLMServiceError(AgentMemoryError):
         empty_response: bool = False,
         empty_content: bool = False,
         during_extraction: bool = False,
+        output_limit_exceeded: bool = False,
+        max_output_tokens: int | None = None,
     ):
         self.upstream_status = status_code
+        self.output_limit_exceeded = output_limit_exceeded
+        self.max_output_tokens = max_output_tokens
         self.during_extraction = during_extraction
         self.empty_response = empty_response
         # 仅标记有 choice 但正文为空；缺失 choices 不允许业务层当作空结果。
