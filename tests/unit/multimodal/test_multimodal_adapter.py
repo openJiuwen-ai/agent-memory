@@ -14,7 +14,10 @@ import requests
 import yaml
 
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
+from jiuwen_memory.common.embedder.embedder_impl.hashing_embedder import HashingEmbedder
 from jiuwen_memory.common.errors import BackendError, ValidationError
+from jiuwen_memory.common.llm.base import LlmProducer
+from jiuwen_memory.common.normalizer.base import NormalizerProducer
 from jiuwen_memory.common.normalizer.normalizer_impl import video_asr, video_pipeline
 from jiuwen_memory.common.normalizer.normalizer_impl.passthrough_normalizer import (
     PassthroughNormalizer,
@@ -27,6 +30,7 @@ from jiuwen_memory.common.normalizer.normalizer_impl.video_asr import (
     VideoAsrConfig,
     run_video_asr,
 )
+from jiuwen_memory.common.normalizer.normalizer_impl.video_compression import VideoCompressionPolicy
 from jiuwen_memory.common.normalizer.normalizer_impl.video_normalizer import VideoNormalizer
 from jiuwen_memory.common.security import internal_context
 from jiuwen_memory.common.type_def import (
@@ -41,6 +45,7 @@ from jiuwen_memory.common.type_def import (
     iter_clauses,
 )
 from jiuwen_memory.config import Config
+from jiuwen_memory.config.context import AssemblyContext
 from jiuwen_memory.control.job_impl.ingest_job import InProcessIngestJobController
 from jiuwen_memory.retrieval.base import RetrievalOperatorType
 from jiuwen_memory.retrieval.retriever import Retriever
@@ -366,6 +371,42 @@ def test_build_kernel_rejects_incompatible_normalizer_route() -> None:
         build_kernel(config=config)
 
 
+@pytest.mark.parametrize("options,expected", [
+    ({}, VideoCompressionPolicy(True, 480, 15, 26, "veryfast")),
+    ({"video_adaptive_sampling_enabled": False}, VideoCompressionPolicy(True, 480)),
+    ({"video_adaptive_sampling_enabled": True},
+     VideoCompressionPolicy(True, 480, 15, 26, "veryfast", True)),
+])
+def test_video_compression_reaches_pipeline(tmp_path, monkeypatch, options, expected):
+    seen = []
+
+    def run(source, root, config):
+        assert source.read_bytes() == b"original" and source.parent != tmp_path
+        assert config.cleanup and not config.resume_from_stream
+        seen.append(config.compression)
+        return {"short_term": [], "medium_term": []}
+
+    monkeypatch.setattr(video_pipeline, "run_video_memory_pipeline_off", run)
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"original")
+    scope = Scope(org="test", user="alice")
+    params = dict(options, local_media_roots=[{
+        "scope": {"org": "test", "user": "alice"}, "root": str(tmp_path),
+    }])
+    ctx = AssemblyContext(globals={"_video_embedding_configured": True})
+    video_asr.VideoAsrProducer.put("asr", object(), ctx=ctx)
+    LlmProducer.put("model", object(), ctx=ctx)
+    route = dict(params, asr_port="asr", llm_port="model", vlm_port="model")
+    routing = NormalizerProducer.build(
+        "routing", {"routes": {"video": {"target": "video", "params": route}}}, ctx,
+    )
+    for normalizer in (VideoNormalizer(**params), VideoNormalizer.from_config(params), routing):
+        normalizer.normalize(RawPayload(
+            id="video", scope=scope, modality=Modality.VIDEO, uri=video.as_uri(),
+        ))
+    assert seen == [expected] * 3
+
+
 def test_video_normalizer_uses_configured_temp_root(tmp_path, monkeypatch) -> None:
     video_path = tmp_path / "demo.mp4"
     video_path.write_bytes(b"video")
@@ -625,6 +666,15 @@ def test_multimodal_retriever_preserves_branch_errors(with_trajectory: bool) -> 
 
 
 def test_multimodal_config_add_and_search_end_to_end(tmp_path, monkeypatch) -> None:
+    # Capture the real embedding inputs, including any best-effort context recall.
+    batches = []
+    embed = HashingEmbedder.embed
+
+    def record_embed(self, texts):
+        batches.append(list(texts))
+        return embed(self, texts)
+
+    monkeypatch.setattr(HashingEmbedder, "embed", record_embed)
     settings = yaml.safe_load(
         (Path(__file__).parents[3] / "examples" / "config_multimodal.yml").read_text(
             encoding="utf-8"
@@ -666,6 +716,8 @@ def test_multimodal_config_add_and_search_end_to_end(tmp_path, monkeypatch) -> N
     )
 
     assert {unit.system_metadata["memory_level"] for unit in units} == {"clm", "elm"}
+    assert batches and set(batches[0]) == {unit.content for unit in units}
+    assert all('"clips":[' not in text for batch in batches for text in batch)
     result = kernel.api.search(
         "deployment",
         Context(scope),

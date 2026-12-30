@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from threading import Condition, RLock
+from time import perf_counter
 from typing import Any
 
 from jiuwen_memory.common.ingest_cancellation import (
@@ -12,12 +13,34 @@ from jiuwen_memory.common.ingest_cancellation import (
     check_ingest_cancelled,
     ingest_cancel_signal,
 )
+from jiuwen_memory.common.log import get_logger
+
+logger = get_logger(__name__)
+
+
+def validate_schedule(workers: int, limit: int, optimize: bool) -> None:
+    if not isinstance(workers, int) or isinstance(workers, bool) or not 1 <= workers <= 8:
+        raise ValueError("vlm_concurrency must be an integer between 1 and 8")
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        raise ValueError("vlm_prefetch_limit must be an integer")
+    if limit != 0 and not workers <= limit <= 4 * workers:
+        raise ValueError("vlm_prefetch_limit must be 0 or between vlm_concurrency and 4 times it")
+    if not isinstance(optimize, bool):
+        raise ValueError("video_event_optimization_enabled must be a boolean")
 
 
 class VideoPerceptionPool:
     """Bound lookahead and active calls, prioritizing requested split pairs."""
 
-    def __init__(self, workers: int, perceive: Callable[..., Any]) -> None:
+    def __init__(
+        self, workers: int, perceive: Callable[..., Any], limit: int = 0,
+    ) -> None:
+        validate_schedule(workers, limit, False)
+        self._limit = limit or 2 * workers
+        self._window = min(self._limit, 2 * workers)
+        self._peak = 0
+        self._wait = 0.0
+        self._blocked = 0
         self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="video-vlm")
         self._workers = workers
         self._perceive = perceive
@@ -92,7 +115,7 @@ class VideoPerceptionPool:
             if self._splits:
                 args, result = self._splits.popleft()
             else:
-                if len(self._base) >= 2 * self._workers:
+                if len(self._base) >= self._window:
                     break
                 segment = next(self._remaining, None)
                 if segment is None:
@@ -105,6 +128,7 @@ class VideoPerceptionPool:
                 )
                 result, reused = self._cached(args)
                 self._base.append((segment, result))
+                self._peak = max(self._peak, len(self._base))
                 if reused:
                     continue
             self._launch(args, result)
@@ -154,11 +178,26 @@ class VideoPerceptionPool:
                         self._ready.wait(timeout=0.1)
                         continue
                 segment, future = self._base[0]
+                # Grow only on consumer stalls. Shrink after the whole window drains.
+                if not future.done():
+                    self._blocked += 1
+                    if self._window < self._limit:
+                        self._window += 1
+                        self._pump()
+                elif self._window > 2 * self._workers and self._active == 0:
+                    self._window -= 1
+            started = perf_counter()
             value = self.result(future)
+            self._wait += perf_counter() - started
             with self._lock:
                 self._base.popleft()
                 self._pump()
             yield segment, value
+
+    @property
+    def peak_prefetch(self) -> int:
+        """Maximum number of unconsumed base segments observed by this pool."""
+        return self._peak
 
     def close(self) -> None:
         with self._lock:
@@ -172,3 +211,7 @@ class VideoPerceptionPool:
         # Completion callbacks acquire the lock, so join outside it.
         self._executor.shutdown(wait=True, cancel_futures=True)
         self._cache.clear()
+        logger.info(
+            "VideoPerception: limit=%d peak=%d blocked=%d wait_ms=%.1f",
+            self._limit, self._peak, self._blocked, self._wait * 1000,
+        )

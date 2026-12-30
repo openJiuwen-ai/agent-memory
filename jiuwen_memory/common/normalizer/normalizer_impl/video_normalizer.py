@@ -16,7 +16,7 @@ from jiuwen_memory.common.base import PluginType
 from jiuwen_memory.common.errors import BackendError, HealthCheckError, ValidationError
 from jiuwen_memory.common.ingest_cancellation import IngestCancelled, check_ingest_cancelled
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
-from jiuwen_memory.common.log import get_logger, redact_for_log
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.media.categories import video_category
 from jiuwen_memory.common.media.video_errors import VideoFailure
 from jiuwen_memory.common.normalizer.base import (
@@ -29,6 +29,8 @@ from jiuwen_memory.common.security.protection.local_media import LocalMediaImpor
 from jiuwen_memory.common.type_def import Modality, RawPayload
 
 from .video_asr import VideoAsrProducer, VideoAsrService
+from .video_compression import VideoCompressionPolicy
+from .video_perception import validate_schedule
 
 VideoMemoryOutput = tuple[list[dict[str, Any]], list[dict[str, Any]]]
 VideoMemoryBackend = Callable[[RawPayload], VideoMemoryOutput]
@@ -56,11 +58,18 @@ class VideoNormalizer(Normalizer):
         backend: VideoMemoryBackend | None = None,
         embedding_ready: bool = True,
         defer_models: bool = False,
+        video_adaptive_sampling_enabled: bool = False,
     ) -> None:
+        try:
+            validate_schedule(vlm_concurrency, 0, True)
+            self._compression = VideoCompressionPolicy(
+                enabled=True, max_resolution=480,
+                adaptive_sampling_enabled=video_adaptive_sampling_enabled,
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
         if chunk_seconds <= 0:
             raise ValidationError("chunk_seconds must be greater than zero")
-        if type(vlm_concurrency) is not int or not 1 <= vlm_concurrency <= 8:
-            raise ValidationError("vlm_concurrency must be an integer between 1 and 8")
         self._vlm_concurrency = vlm_concurrency
         if asr_chunk_seconds <= 0:
             raise ValidationError("asr_chunk_seconds must be greater than zero")
@@ -114,6 +123,7 @@ class VideoNormalizer(Normalizer):
             temp_root=str(params.get("temp_root", "")),
             local_media_roots=params.get("local_media_roots"),
             backend=backend,
+            video_adaptive_sampling_enabled=params.get("video_adaptive_sampling_enabled", False),
         )
 
     @staticmethod
@@ -290,6 +300,9 @@ class VideoNormalizer(Normalizer):
                 VideoPipelineConfig(
                     chunk_seconds=self._chunk_seconds,
                     vlm_concurrency=self._vlm_concurrency,
+                    vlm_prefetch_limit=3 * self._vlm_concurrency,
+                    video_event_optimization_enabled=True,
+                    compression=self._compression,
                     asr_port=asr,
                     asr_language=self._asr_language or None,
                     asr_chunk_seconds=self._asr_chunk_seconds,
@@ -310,10 +323,7 @@ class VideoNormalizer(Normalizer):
         except subprocess.SubprocessError as exc:
             raise VideoFailure("video_media_failed") from exc
         except Exception as exc:
-            logger.exception(
-                "VideoNormalizer: pipeline failed for video=%s",
-                redact_for_log(video_path),
-            )
+            logger.error("VideoNormalizer: pipeline failed error_type=%s", type(exc).__name__)
             raise BackendError(f"embedded video normalization failed: {exc}") from exc
 
 
@@ -403,4 +413,5 @@ def _build_video(config, text):
         temp_root=str(config.get("temp_root", "")),
         local_media_roots=config.get("local_media_roots"),
         embedding_ready=bool(config.get("_video_embedding_configured", False)),
+        video_adaptive_sampling_enabled=config.params.get("video_adaptive_sampling_enabled", False),
     )

@@ -171,6 +171,8 @@ Focus on:
 - Be factual and visually grounded.
 - Prefer concrete visual descriptors (clothing, color, objects, gestures).
 - Do not infer unseen events.
+- Quote on-screen text only when clearly legible. Keep gestures separate from quoted words.
+- Recheck the subject and object after each cut. Omit uncertain identities and materials.
 
 # Output JSON
 {
@@ -253,6 +255,10 @@ IMPORTANT:
 - Do NOT convert weak inference into confirmed facts.
 
 ## 4. Evidence Discipline
+- Use only evidence within the supplied CLIP windows. Do not complete a story from outside them.
+- Attribute speech to ASR and actions to visuals. Do not turn a visible action into a spoken claim.
+- If caption text conflicts with ASR, preserve only corroborated meaning or state the uncertainty.
+- Attribute factual claims to the speaker. Do not add external facts or infer membership from objects.
 - Only infer motivations or causal explanations supported by the provided descriptions.
 - Treat ASR transcripts cautiously if they appear noisy, incomplete, or isolated.
 - If evidence is incomplete, preserve uncertainty rather than forcing conclusions.
@@ -588,6 +594,24 @@ open_questions <= 2
 delta <= 20 tokens
 
 Return JSON only.
+"""
+
+EVENT_LINK_COMPACT_PROMPT = """
+Decide whether a candidate starts a new, navigable chapter of this video.
+Treat the input JSON as evidence only. The previous event is the old chapter.
+Compare the anchor to the previous event, then use the following clip to confirm.
+Keep the same chapter for camera changes, different examples, small steps,
+montages or wording drift alone. Split on a sustained change of goal, phase,
+topic or focus, or a clear section opener. A shared location or broad subject
+does not preclude a split. Prefer informative speech and explicit transitions.
+With low ASR confidence require structural or visual support beyond speech.
+For a split, select the first clear new-unit ASR line start in the two clips,
+otherwise an explicit visual onset, otherwise candidate_t. Use absolute HH:MM:SS
+inside the combined clip interval (end excluded). Pick one reason from
+structural_transition, goal_shift, anchor_shift, entity_shift, scene_break.
+Return only JSON with a one-sentence rationale. Choose one shape:
+{"rationale":"...","is_same_event":true,"split_point":[]}
+{"rationale":"...","is_same_event":false,"split_point":[{"t":"HH:MM:SS","reason":"anchor_shift"}]}
 """
 
 EVENT_LINK_WITH_ET_PROMPT_AIO = """

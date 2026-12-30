@@ -2150,11 +2150,15 @@ class TestMergeConfigOverDefault:
             "llm_temperature": 0.0,
         }
         assert merged["pipeline"]["default"]["params"]["profiles"]["video"]["evolver"] == "video"
+        assert merged["evolver"]["video"]["params"]["related_memories_top_k"] == 0
+        assert merged["evolver"]["default"]["params"].get("related_memories_top_k", 10) == 10
         assert supplied == original
 
         with_explicit_component = _amp._merge_config_over_default({
             **supplied, "asr": {"video": {"params": {"asr_model": "explicit-instance"}}},
+            "evolver": {"video": {"params": {"related_memories_top_k": 3}}},
         })
+        assert with_explicit_component["evolver"]["video"]["params"]["related_memories_top_k"] == 3
         assert with_explicit_component["asr"]["video"]["params"]["asr_model"] == "explicit-instance"
 
     def test_globals_creds_override_preserves_agent_stack(self, monkeypatch):

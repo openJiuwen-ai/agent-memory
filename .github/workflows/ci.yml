@@ -54,6 +54,9 @@ jobs:
       - name: Run unit tests
         run: pytest -m unit
 
+      - name: Verify video compression with FFmpeg and ffprobe
+        run: pytest tests/integration/test_video_compression.py
+
       - name: Run cross-process ingest coordination tests
         run: pytest tests/integration/control/test_ingest_replicas.py
 

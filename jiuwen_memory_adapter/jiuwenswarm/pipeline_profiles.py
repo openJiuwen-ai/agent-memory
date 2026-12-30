@@ -144,6 +144,7 @@ def configure_video_pipeline(
     config["evolver"]["video"] = {"target": "orchestrating", "params": {
         **config["evolver"]["default"]["params"],
         "extractor": "video", "message_store": "video_messages",
+        "related_memories_top_k": 0,
         "layer_annotator": None, "dedup_extract": False,
     }}
     pipeline = config.setdefault("pipeline", {}).setdefault("default", {"target": "metadata"})

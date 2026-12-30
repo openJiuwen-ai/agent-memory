@@ -69,8 +69,8 @@ class VideoAsrService(Plugin):
         *,
         language: str | None,
         chunk_seconds: int,
-    ) -> list[dict[str, str]]:
-        """Return monotonic ``start``/``end``/``text`` segments for one audio file."""
+    ) -> list[dict[str, Any]]:
+        """Return timed sentences, optionally with (start_s, end_s, text_end) word spans."""
 
 
 def _executable(name: str) -> str:
@@ -206,19 +206,19 @@ def _fix_monotonic_timestamps(segments: list[dict[str, Any]]) -> list[dict[str, 
         if previous_end is not None and start < previous_end:
             end += previous_end - start
             start = previous_end
-        fixed.append({"start": start, "end": max(start, end), "text": text})
+        fixed.append({**segment, "start": start, "end": max(start, end), "text": text})
         previous_end = end
     return fixed
 
 
-def _write_cleaned_segments(segments: list[dict[str, str]], path: Path) -> None:
+def _write_cleaned_segments(segments: list[dict[str, Any]], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as file:
         for segment in segments:
             file.write(f"[{segment['start']}-{segment['end']}]: {segment['text']}\n")
 
 
-def run_video_asr(video_path: str | Path, config: VideoAsrConfig) -> list[dict[str, str]]:
+def run_video_asr(video_path: str | Path, config: VideoAsrConfig) -> list[dict[str, Any]]:
     """Extract audio, send it to the configured remote ASR service, then clean up."""
     source_path = Path(video_path)
     output_json = Path(config.output_json) if config.output_json else None

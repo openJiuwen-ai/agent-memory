@@ -31,6 +31,8 @@ dev = [
     "jsonschema>=4.20",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
+    # Offline media integration tests require both ffmpeg and ffprobe.
+    "ffmpeg-binaries-compat==1.1.0",
     "markdown-it-py>=3,<5",
     "fakeredis>=2.41,<3",
     "ruff>=0.16",
@@ -119,6 +121,8 @@ dev = [
     "jsonschema>=4.20",
     "pytest>=8.0,<9.0",
     "pytest-cov>=6.0,<7.0",
+    # Offline media integration tests require both ffmpeg and ffprobe.
+    "ffmpeg-binaries-compat==1.1.0",
     "markdown-it-py>=3,<5",
     "fakeredis>=2.41,<3",
     "ruff>=0.16",
