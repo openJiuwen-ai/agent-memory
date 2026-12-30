@@ -758,7 +758,7 @@ search（task_id / anchor / duty）＋ Duty ─▶ TraversalRule ─▶ Retrieva
 
 - **含义**：一个事件的提交进度，键为 `digest, status, refs, connector, task_id`；启用派生构建时增加 `build_id, build_plan, derived, derivation_status, derivation_conflicts`；启用关系发现时（角色模式）增加 `association_status, relation_candidates`。
 - **创建者与读取者**：带 `continuity` 的 `add` / `batch_add` 创建和更新；重试、`continuity_recover(kind=event | derivation)` 读取；`WriteIncompleteError` 的 `operation_id`、`status`、`refs` 即来自它。
-- **生命周期**：`unknown`（已登记、写入未确认）→ `partial`（正文已保存，引用已记录，背景未关联）→ `committed`（背景已关联）。同一事件重试时，partial 会复用已保存的引用补完，不重写正文；unknown 必须先用恢复接口核对。关系发现失败只影响 `association_status`，不撤销已提交事件。`batch_add` 对整批回执做批量状态推进，但每个事件仍是独立回执。
+- **生命周期**：`unknown`（已登记、写入未确认）→ `partial`（正文已保存，引用已记录，背景未关联）→ `committed`（背景已关联）。同一事件重试时，partial 会复用已保存的引用补完，不重写正文；unknown 且无引用时在支持精确元数据查询的后端按 `system_metadata.continuity_operation_id == operation_id` 核对正文：唯一匹配只补引用，明确零条最多重写一次，多条或摘要/内容不匹配不写并返回 `recovery_conflict`，查询异常或无能力保持 unknown 并分别返回 `recover_then_retry` / `recovery_unavailable`；也可显式调用恢复接口。关系发现失败只影响 `association_status`，不撤销已提交事件。`batch_add` 对整批回执做批量状态推进，但每个事件仍是独立回执。
 - **示例**：
 
 ```json
@@ -768,7 +768,7 @@ search（task_id / anchor / duty）＋ Duty ─▶ TraversalRule ─▶ Retrieva
 
 #### `WriteIncompleteError`
 
-- **含义**：`PartialFailureError` 的子类，HTTP 映射 409。带 `continuity` 的 `add` 回执停在 unknown 或 partial 时抛出，字段 `operation_id`、`status`（unknown / partial）、`refs`（已确认保存的 MemoryRef，可能为空）、`retry_action`（partial 为 `retry_original_write`，unknown 为 `recover_then_retry`）。
+- **含义**：`PartialFailureError` 的子类，HTTP 映射 409。带 `continuity` 的 `add` 回执停在 unknown 或 partial 时抛出，字段 `operation_id`、`status`（unknown / partial）、`refs`（已确认保存的 MemoryRef，可能为空）、`retry_action`（partial 为 `retry_original_write`；unknown 通常为 `recover_then_retry`，恢复冲突为 `recovery_conflict`，后端无精确查询能力为 `recovery_unavailable`）。
 - **为什么不改返回类型**：`add` 的返回值 `list[MemoryUnit]` 是既有公开契约，接续写入只多出"未完成"这一种结果；用错误表达可以让不关心接续的调用方零改动，同时调用方无法把未完成误当成功。
 - **`batch_add`**：不抛此错误，逐项在 `BatchWriteOutcome` 中给出 `operation_id`、`continuity_status`（committed / partial / unknown / rejected）和 `error_type`。
 
@@ -992,7 +992,7 @@ globals:
 
 本是首批对外发布前的直接调整：九个 `role_*` 均属本特性首版新增、尚未发布到外部调用方，因此直接删除 / 改名、不设废弃周期（S09 §14 的兼容义务适用于已发布的冻结接口）。移除后调用旧签名得到「方法不存在」——HTTP 404、CLI / SDK `AttributeError`、MCP 工具注册列表里不再出现——改名项的新名见上表，`role_record` / `role_view` 迁移到 `add` / `batch_add` / `search` 的接续参数，不对旧 `role_*` 保留别名或双实现。
 
-**暴露方式**：HTTP 通过 `POST /v1/<方法名>` 暴露，CLI 由 `MemoryAPI` 签名反射生成，两者均由同一份公开接口契约生成，方法总览见 [S02](../../specs/S02-memory-api.md)。内核 MCP server（`jiuwen_memory_entry/mcp_server`）沿用 `memory_<方法名>`：`memory_add` / `memory_search` 增加接续参数，另注册 `memory_continuity_task`、`memory_continuity_recover`，角色模式再注册 `memory_continuity_relation`；来源治理通过 SDK、HTTP 或 CLI 使用，内核 MCP 不注册这两个工具；产品适配器工具集另按其配置决定。面向外部 Agent 的通用 MCP 桥与 JiuwenSwarm provider 的工具清单见 7.3。
+**暴露方式**：HTTP 通过 `POST /v1/<方法名>` 暴露，CLI 由 `MemoryAPI` 签名反射生成，两者均由同一份公开接口契约生成，方法总览见 [S02](../../specs/S02-memory-api.md)。内核 MCP server（`jiuwen_memory_entry/mcp_server`）沿用 `memory_<方法名>`：`memory_add` / `memory_search` 增加接续参数，另注册 `memory_continuity_task`、`memory_continuity_recover`，角色模式再注册 `memory_continuity_relation`；来源治理通过 SDK、HTTP 或 CLI 使用，内核 MCP 不注册这两个工具；产品适配器工具集另按其配置决定。显式远程 MCP、JiuwenSwarm provider 与第三方本机 stdio MCP 的工具清单见 7.3。
 
 **当前实现**：已落地为目标形态：`role_*` 并入 `add` / `batch_add` / `search` 并改名为 `continuity_task` / `continuity_relation` / `continuity_recover` 与治理面的 `quarantine_source` / `release_source`；内核 MCP 注册 `memory_continuity_*`，来源治理保留在 SDK、HTTP 和 CLI，适配器注册 `agent_memory_continuity_*`。
 
@@ -1415,7 +1415,7 @@ sequenceDiagram
 | --- | --- | --- |
 | 成功返回 / `committed` | 该操作要求的真源和回执已保存（关系还要求投影完成）；不表示任务完成 | 继续 |
 | `WriteIncompleteError`（`status=partial`，HTTP 409） | 带 `continuity` 的写入已有可恢复进度：正文已存但背景未关联 | 用相同参数重试原请求（`retry_action=retry_original_write`） |
-| `WriteIncompleteError`（`status=unknown`，HTTP 409） | 写入确认不足，不知道是否已保存 | 不能换新 `event_id` 重写；先查已保存记录，用 `continuity_recover(kind=event)` 核对，再用原 `event_id` 重试（`retry_action=recover_then_retry`） |
+| `WriteIncompleteError`（`status=unknown`，HTTP 409） | 写入确认不足，不知道是否已保存 | 不能换新 `event_id` 重写；用完全相同的请求重试，由后端精确核对正文并补回执或最多重写一次；也可用 `continuity_recover(kind=event)` 核对后再用原 `event_id` 重试。`recovery_conflict` / `recovery_unavailable` 时停止重试并说明 |
 | `BatchWriteOutcome.continuity_status` 为 partial / unknown | 批量写入中某项未完成，其他项不受影响 | 按上两行逐项处理；整批重放安全 |
 | 关系 `status=projecting` | 关系真源已提交，投影未完成 | 用相同参数重试，或 `continuity_recover(kind=relation)` |
 | 缺口 `relation_expansion_disabled` | 接续模式下请求了非 general 职责；结果是正常检索结果，未展开关系 | 不需重试；需要关系扩展时由部署方切到角色模式 |
@@ -1585,7 +1585,8 @@ Windows 持久 Registry 使用非阻塞 msvcrt 字节锁，POSIX 沿用 flock，
   改用安装令牌与 `/local/hook/{recall,capture}`，因此关掉任一宿主不再关闭记忆。
 - 7.1 的连接模型不变：远程仍走显式 URL + Bearer；本机模式是同一套 PEP 上的新认证器
   （`local_token`）与发现方式，不新增绕过授权的入口。
-- 7.3 的工具清单在远程模式不变；本机模式额外提供 `add`/`search` 并透传 409 回执。MCP 桥只允许
+- 7.3 的工具清单在远程模式不变；本机 Local 模式提供 `memory_add`/`memory_search` 与
+  `task_add`/`task_search`/`task_manage` 并透传 409 回执。MCP 桥只允许
   参与类操作：自己的连接可 `bind`/`unbind`，`close`/`attach` 与为其他连接绑定/解绑仍走 CLI/Portal。
 - 两项接续策略（`self_bind`、`admin_manage_tasks`）默认关闭，本机模板显式开启；详见
   `docs/specs/S11-cross-agent-continuity.md`。
@@ -1652,7 +1653,7 @@ Windows 持久 Registry 使用非阻塞 msvcrt 字节锁，POSIX 沿用 flock，
 
 只在服务端增加功能，Agent 不会自动发现。工具描述需说明"定位记忆并按职责扩展关系"，列出支持的 duty 和缺省行为；系统提示词或 Skill 只补充调用时机（恢复任务先读背景、缺证时展开、形成结果后记录），不能代替工具本身。验收须确认模型实际看到了 schema，并发出了携带 duty 或 anchor 的调用；角色模式下相同 query＋不同 duty、同一 anchor＋不同 duty 都要演示路径差异。
 
-**工具清单**（通用 MCP 桥与 JiuwenSwarm provider，名称前缀 `agent_memory_`）：
+**工具清单**（显式远程 MCP 与 JiuwenSwarm provider，名称前缀 `agent_memory_`）：
 
 | 工具 | 对应方法 | 接续模式 | 角色模式 |
 | --- | --- | --- | --- |
@@ -1662,11 +1663,23 @@ Windows 持久 Registry 使用非阻塞 msvcrt 字节锁，POSIX 沿用 flock，
 | `agent_memory_continuity_recover` | `continuity_recover` | ✓（`kind` 仅 event / derivation） | ✓ |
 | `agent_memory_continuity_relation` | `continuity_relation` | 不注册 | ✓ |
 
+第三方本机 stdio MCP 不在上述清单中，只暴露五个模型工具：`memory_add` / `memory_search`
+负责普通记忆，`task_add` / `task_search` / `task_manage` 负责任务事件、任务背景检索和任务管理；
+不注册关系与恢复工具。桥在调用现有 `add` / `search` / `continuity_task` 前校验每个工具的
+必填、可选和操作专属字段，缺参、空白值、错误类型或不允许的字段直接返回带字段名的错误，
+任务调用不得降级成普通记忆读写。`task_search` 只要求 `task_id`，`query` 可省略，省略或
+空串只读取任务登记背景，提供 `query` 时才追加语义检索结果；`memory_search` 的 `query`
+保持非空。`task_add` 返回 `unknown` 时模型用完全相同的四字段同事件重试，不新增恢复工具。
+`task_manage(bind)` 和带 `context_id` 的 `find` 由桥从
+当前安装记录注入连接器，模型不填写 `connector_id`。共享 `jiuwen-memory` Skill 统一使用
+`memory_search` / `memory_add` 处理两种模式的普通记忆；Local 另提供上述三个任务工具，
+独立 HTTP Portal 不提供任务工具。
+
 来源隔离与解除隔离不对内核 MCP 开放，外部产品适配器默认也不提供这两个治理工具。批量导入走导入脚本调用 `batch_add`，也不作为 Agent 工具。适配器启动时从服务端 health / capabilities 读取 `continuity_mode` 决定注册哪些工具；读取失败时按接续模式注册（少注册比误注册安全）。
 
 工具 schema 由公开 DTO 反射生成（`jiuwen_memory_adapter/continuity/__init__.py` 的 `tool_schemas`），嵌套字段完整保留；duty 不做枚举限制，以便使用配置新增的策略。宿主无法表达所需 schema 时由适配器显式转换并测试，不静默丢弃职责或路径。Agent 不需要掌握全部边类型，关系策略由服务端维护。
 
-**当前实现**：适配器工具按档位生成：两档都有 `agent_memory_continuity_task`、`agent_memory_continuity_recover`，角色档另有 `agent_memory_continuity_relation`，治理工具默认不暴露。通用 MCP 桥（`continuity/mcp.py`）在**本机模式**下用 `tool_schemas(include_io=True)` 额外提供 `agent_memory_add` / `agent_memory_search`，并把 `/v1/add` 的顶层数组与 409 `WriteIncompleteError` 的 `operation_id` / `status` / `refs` / `retry_action` 原样透传；显式远程模式仍只注册 `tool_schemas()` 生成的接续工具，工具与行为不变。JiuwenSwarm SDK 接续仍只用 `tool_schemas()`；其普通场景工具里的 `agent_memory_search` 不带接续参数。设计见[本机记忆服务](F17-local-memory-service.md) D10。内核 MCP 不注册来源治理工具，但仍静态注册 `memory_continuity_relation`（12.2）。
+**当前实现**：适配器工具按档位生成：两档都有 `agent_memory_continuity_task`、`agent_memory_continuity_recover`，角色档另有 `agent_memory_continuity_relation`，治理工具默认不暴露。通用 MCP 桥（`continuity/mcp.py`）的**本机模式**只生成 `memory_add`、`memory_search`、`task_add`、`task_search` 与 `task_manage`，独立 HTTP Portal 模式只生成同名的 `memory_add` / `memory_search`，并把 `/v1/add` 的顶层数组与 409 `WriteIncompleteError` 的 `operation_id` / `status` / `refs` / `retry_action` 原样透传；显式远程模式仍只注册 `tool_schemas()` 生成的接续工具，工具与行为不变。JiuwenSwarm SDK 接续仍只用 `tool_schemas()`；其普通场景工具里的 `agent_memory_search` 不带接续参数。设计见[本机记忆服务](F17-local-memory-service.md) D10。内核 MCP 不注册来源治理工具，但仍静态注册 `memory_continuity_relation`（12.2）。
 
 ### 7.4 G0 接入验收清单
 

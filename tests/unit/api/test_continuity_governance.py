@@ -1113,6 +1113,129 @@ def test_add_with_continuity_raises_write_incomplete_on_partial_receipt(tmp_path
         runtime.close()
 
 
+def test_continuity_add_unknown_retry_recovers_written_body_without_duplicate(
+    tmp_path, monkeypatch,
+):
+    runtime, api, project, owner, ops, config = _runtime(tmp_path)
+    actors = {
+        name: Scope(**value["actor"])
+        for name, value in config["globals"]["continuity_connectors"].items()
+    }
+    try:
+        task = api.continuity_task(
+            project, TaskRequest("create", "create"), security=_security(owner)
+        )
+        bound = api.continuity_task(
+            project,
+            TaskRequest(
+                "bind",
+                "workbuddy",
+                task["task_id"],
+                task["revision"],
+                connector_id="workbuddy",
+                context_id="session",
+            ),
+            security=_security(owner),
+        )
+        binding_id = bound["task"]["bindings"][-1]["binding_id"]
+        continuity = ContinuityWrite(task["task_id"], binding_id, "wb-evt-recover")
+        writer = _security(actors["workbuddy"])
+        service = api._continuity
+        operation_id = api._continuity_operation_id(project, continuity)
+        save = service.repository.save
+
+        def fail_partial_save(scope, kind, key, record):
+            if kind == "events" and record.get("status") == "partial":
+                raise OSError("simulated crash before references were saved")
+            save(scope, kind, key, record)
+
+        monkeypatch.setattr(service.repository, "save", fail_partial_save)
+        with pytest.raises(OSError):
+            api.add("recovered body", project, security=writer, continuity=continuity)
+        receipt = service.repository.get(project, "events", operation_id)
+        assert receipt["status"] == "unknown"
+        assert receipt["refs"] == []
+        stored = api.list(
+            project,
+            security=writer,
+            filters={"system_metadata.continuity_operation_id": {"eq": operation_id}},
+        ).items
+        assert [unit.content for unit in stored] == ["recovered body"]
+
+        monkeypatch.setattr(service.repository, "save", save)
+        units = api.add("recovered body", project, security=writer, continuity=continuity)
+        assert [unit.content for unit in units] == ["recovered body"]
+        receipt = service.repository.get(project, "events", operation_id)
+        assert receipt["status"] == "committed"
+        assert len(receipt["refs"]) == 1
+        task_state = service.repository.get(project, "tasks", task["task_id"])
+        assert len(task_state["background"]) == 1
+        revision = task_state["revision"]
+        replay = api.add("recovered body", project, security=writer, continuity=continuity)
+        assert [unit.id for unit in replay] == [unit.id for unit in units]
+        assert service.repository.get(project, "tasks", task["task_id"])["revision"] == revision
+        stored = api.list(
+            project,
+            security=writer,
+            filters={"system_metadata.continuity_operation_id": {"eq": operation_id}},
+        ).items
+        assert len(stored) == 1
+    finally:
+        runtime.close()
+
+
+def test_continuity_add_preserves_recovery_conflict_retry_action(tmp_path, monkeypatch):
+    from jiuwen_memory.api import WriteIncompleteError
+
+    runtime, api, project, owner, ops, config = _runtime(tmp_path)
+    actors = {
+        name: Scope(**value["actor"])
+        for name, value in config["globals"]["continuity_connectors"].items()
+    }
+    try:
+        task = api.continuity_task(
+            project, TaskRequest("create", "create"), security=_security(owner)
+        )
+        bound = api.continuity_task(
+            project,
+            TaskRequest(
+                "bind",
+                "workbuddy",
+                task["task_id"],
+                task["revision"],
+                connector_id="workbuddy",
+                context_id="session",
+            ),
+            security=_security(owner),
+        )
+        continuity = ContinuityWrite(
+            task["task_id"], bound["task"]["bindings"][-1]["binding_id"], "wb-evt-conflict",
+        )
+        service = api._continuity
+        operation_id = api._continuity_operation_id(project, continuity)
+
+        def conflict_record(*_args, **_kwargs):
+            return {
+                "status": "unknown",
+                "operation_id": operation_id,
+                "refs": [],
+                "retry_action": "recovery_conflict",
+            }
+
+        monkeypatch.setattr(service, "record", conflict_record)
+        with pytest.raises(WriteIncompleteError) as raised:
+            api.add(
+                "conflicted body",
+                project,
+                security=_security(actors["workbuddy"]),
+                continuity=continuity,
+            )
+        assert raised.value.status == "unknown"
+        assert raised.value.retry_action == "recovery_conflict"
+    finally:
+        runtime.close()
+
+
 def test_batch_add_with_continuity_is_per_item_idempotent(tmp_path):
     from jiuwen_memory.api import BatchWriteItem
 

@@ -841,6 +841,23 @@ class ContinuityOpsMixin:
         connector = service.binding_connector(scope, continuity.task_id, continuity.binding_id)
         return service.event_key(connector, continuity.binding_id, continuity.event_id)
 
+    def _continuity_metadata_lookup(
+        self,
+        scope: Scope,
+        security: RequestSecurityContext,
+        field: str,
+        value: str,
+        *,
+        limit: int,
+    ) -> list[MemoryUnit]:
+        """Read committed truth by one exact continuity metadata value."""
+        return self.list(
+            scope,
+            security=security,
+            limit=limit,
+            filters={f"system_metadata.{field}": {"eq": value}},
+        ).items
+
     def _continuity_add(
         self,
         content: str,
@@ -929,6 +946,7 @@ class ContinuityOpsMixin:
                    if document_memory_class is not None else {}),
             }
         )
+        exact_lookup = self._queries.supports_exact_metadata_lookup
         receipt = service.record(
             scope,
             event,
@@ -942,17 +960,16 @@ class ContinuityOpsMixin:
                 document_memory_class=document_memory_class,
             ),
             query_output=(
-                lambda output_key: (
-                    self.list(
-                        scope,
-                        security=security,
-                        limit=2,
-                        filters={"system_metadata.continuity_output": {"eq": output_key}},
-                    ).items
+                lambda output_key: self._continuity_metadata_lookup(
+                    scope, security, "continuity_output", output_key, limit=2,
                 )
             )
-            if self._queries.supports_exact_metadata_lookup
-            else None,
+            if exact_lookup else None,
+            query_event=(
+                lambda operation_id: self._continuity_metadata_lookup(
+                    scope, security, "continuity_operation_id", operation_id, limit=3,
+                )
+            ) if exact_lookup else None,
             request_fingerprint=request_fingerprint,
         )
         self._log(security.auth.actor, "add", continuity.event_id, target_scope=scope)
@@ -962,9 +979,12 @@ class ContinuityOpsMixin:
                 status=receipt["status"],
                 refs=tuple(MemoryRef.parse(item) for item in receipt.get("refs", [])),
                 retry_action=(
-                    "retry_original_write"
-                    if receipt["status"] == "partial"
-                    else "recover_then_retry"
+                    receipt.get("retry_action")
+                    or (
+                        "retry_original_write"
+                        if receipt["status"] == "partial"
+                        else "recover_then_retry"
+                    )
                 ),
             )
         return [read(MemoryRef.parse(item)) for item in receipt.get("refs", [])]
