@@ -29,6 +29,10 @@ _PERSONAL_FACT = re.compile(
     r"my\s+(?:[\w'-]+\s+)+(?:is|are)\b|I\s+(?:am|live|like|prefer|work)\b)\s*\w",
     re.IGNORECASE,
 )
+_PERSONAL_ROUTINE = re.compile(
+    r"我每(?:天|个?(?:周|星期)[一二三四五六日天]?)"
+    r"(?:早上|上午|中午|下午|晚上)?都?不?(?:跑步|散步|游泳|健身|锻炼|阅读|读书)"
+)
 _MEMORY_OPERATION = re.compile(
     rf"{_CN_LEAD}(?:(?:使用|调用)\s*agent_memory_|"
     r"(?:把|将|更新|修改|编辑|删除|读取|查看|清空)(?:一下)?(?:我的?)?\s*(?:记忆(?!力)|USER\.md)|"
@@ -99,7 +103,9 @@ def _remember_fact(passage: _Passage) -> _Passage:
     core = fact.rstrip(_END_PUNCTUATION)
     if any(comma in core for comma in _COMMAS):
         return passage
-    if not _PERSONAL_FACT.match(core) or _SENTENCE_END.search(core):
+    if _SENTENCE_END.search(core):
+        return passage
+    if not (_PERSONAL_FACT.match(core) or _PERSONAL_ROUTINE.fullmatch(core)):
         return passage
     if not prefix:
         return replace(passage, before="")
