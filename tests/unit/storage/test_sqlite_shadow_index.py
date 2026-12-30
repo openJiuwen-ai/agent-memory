@@ -141,11 +141,56 @@ def test_legacy_hashing_upgrade_checks_stored_vectors(tmp_path):
     with client("wrong", incompatible, "old") as wrong:
         assert wrong.search_vector(SCOPE, query) == []
         assert wrong.get_units(SCOPE, ["a"])[0].id == "a"
+        with pytest.raises(ValidationError, match="legacy Hashing"):
+            wrong.insert_units(SCOPE, [_unit("b", "second")])
+        with pytest.raises(ValidationError, match="legacy Hashing"):
+            wrong.update_units(SCOPE, [_unit("a", "changed")])
+        wrong.update_units(SCOPE, [_unit("a", "first", {"label": "updated"})])
+        hits = wrong.search_fulltext(SCOPE, TextQuery(text="first"))
+        assert [hit.id for hit in hits] == ["a"]
     with client("new", encoder, "old") as upgraded:
+        original, = upgraded.get_units(SCOPE, ["a", "b"])
+        assert original.segments[0].content == "first"
+        assert original.system_metadata["label"] == "updated"
         assert [hit.id for hit in upgraded.search_vector(SCOPE, query)] == ["a"]
         upgraded.insert_units(SCOPE, [_unit("b", "second")])
+        upgraded.update_units(SCOPE, [_unit("a", "changed")])
+        both = VectorQuery(vector=encoder.embed(["changed"])[0], top_k=2)
+        assert {hit.id for hit in upgraded.search_vector(SCOPE, both)} == {"a", "b"}
     with client("old", encoder) as stale:
         assert stale.search_vector(SCOPE, query) == []
+
+
+def test_legacy_hashing_upgrade_retries_after_writer_unlocks(tmp_path, monkeypatch):
+    pytest.importorskip("sqlite_vec")
+    path = str(tmp_path / "shadow.db")
+    tokenizer = WhitespaceTokenizer()
+    encoder = HashingEmbedder(tokenizer, dim=8)
+    with closing(SqliteDocumentShadowIndex(
+        path, tokenizer=tokenizer, embedder=encoder, embedding_space="old",
+    )) as old:
+        old.insert_units(SCOPE, [_unit("a", "first")])
+
+    with closing(sqlite3.connect(path)) as writer, closing(SqliteDocumentShadowIndex(
+        path, tokenizer=tokenizer, embedder=encoder,
+        embedding_space="new", legacy_hashing_space="old",
+    )) as index:
+        upgrade = index._upgrade_hashing_space
+
+        def contend(conn):
+            conn.execute("PRAGMA busy_timeout=0")
+            writer.execute("BEGIN IMMEDIATE")
+            upgrade(conn)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(index, "_upgrade_hashing_space", contend)
+            with pytest.raises(sqlite3.OperationalError) as error:
+                index.insert_units(SCOPE, [_unit("b", "second")])
+            assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        writer.rollback()
+        index.insert_units(SCOPE, [_unit("b", "second")])
+        query = VectorQuery(vector=encoder.embed(["first"])[0], top_k=2)
+        assert {hit.id for hit in index.search_vector(SCOPE, query)} == {"a", "b"}
 
 
 def test_populated_index_without_space_requires_verification(tmp_path):
