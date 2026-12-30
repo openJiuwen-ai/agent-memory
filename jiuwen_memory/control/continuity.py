@@ -29,6 +29,14 @@ ReadMemory = Callable[[MemoryRef], MemoryUnit]
 WriteMemory = Callable[[str, dict[str, Any]], list[MemoryUnit]]
 
 
+@dataclass(frozen=True)
+class EventBodyLookup:
+    """Event-body candidates and whether an empty result confirms absence."""
+
+    units: tuple[MemoryUnit, ...] = ()
+    absence_confirmed: bool = False
+
+
 class TaskConnectorPolicy(Protocol):
     """Connector governance supplied by the API PEP for task changes.
 
@@ -201,7 +209,7 @@ class Continuity(ABC):
         connector: str,
         read: ReadMemory,
         write: WriteMemory,
-        *, query_output=None, request_fingerprint: str = "",
+        *, query_output=None, query_event=None, request_fingerprint: str = "",
     ) -> dict:
         ...
 

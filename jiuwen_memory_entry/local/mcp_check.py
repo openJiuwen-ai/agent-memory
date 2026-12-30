@@ -24,6 +24,14 @@ CHECK_ERRORS = {
     "mcp_handshake_failed": "The memory bridge could not initialize or list its memory tools.",
     "mcp_config_changed": "The client's current configuration does not match this installation.",
 }
+LOCAL_TOOLS = frozenset({
+    "memory_add", "memory_search", "task_add", "task_search", "task_manage",
+})
+PORTAL_AGENT_TOOLS = frozenset({"memory_add", "memory_search"})
+
+
+def required_tools(install: HostInstall) -> frozenset[str]:
+    return PORTAL_AGENT_TOOLS if install.http_url else LOCAL_TOOLS
 
 
 class BridgeCheckError(Exception):
@@ -66,9 +74,7 @@ def check_bridge(install: HostInstall, directory: Path) -> None:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     listed = await session.list_tools()
-                    return {"agent_memory_add", "agent_memory_search"} <= {
-                        tool.name for tool in listed.tools
-                    }
+                    return required_tools(install) <= {tool.name for tool in listed.tools}
 
     with tempfile.TemporaryFile() as stderr:
         try:

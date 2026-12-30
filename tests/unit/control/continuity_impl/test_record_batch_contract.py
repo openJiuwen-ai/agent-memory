@@ -26,7 +26,7 @@ class _RecordOnlyPlugin(Continuity):
     # -- 回退路径需要的两个入口 ------------------------------------------ #
     def record(
         self, scope, event, connector, read, write, *, query_output=None,
-        request_fingerprint="",
+        query_event=None, request_fingerprint="",
     ):
         self.records.append(event.event_id)
         if event.event_id in self.failing:

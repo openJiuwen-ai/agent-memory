@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 
@@ -521,6 +522,7 @@ class ContinuityService(Continuity):
         write: WriteMemory,
         *,
         query_output=None,
+        query_event=None,
         request_fingerprint: str = "",
     ) -> dict:
         if self.derivation_extractor is not None and query_output is None:
@@ -552,29 +554,55 @@ class ContinuityService(Continuity):
                     "task_id": event.task_id,
                 }
                 repo.save(scope, "events", key, receipt)
+                write_body = True
+            else:
+                if receipt["digest"] != digest:
+                    raise ConflictError("event", message="event ID reused with different content")
+                write_body = False
+                if receipt["status"] == "unknown" and not receipt["refs"]:
+                    if query_event is None:
+                        return self._receipt_result(
+                            {**receipt, "retry_action": "recovery_unavailable"}, key,
+                        )
+                    try:
+                        lookup = query_event(key)
+                        found = list(lookup.units)
+                    except Exception:  # noqa: BLE001 - cannot distinguish absence from lookup failure
+                        return self._receipt_result(
+                            {**receipt, "retry_action": "recover_then_retry"}, key,
+                        )
+                    if found:
+                        try:
+                            receipt = self._recover_event_receipt(
+                                scope, key, [MemoryRef.of(unit) for unit in found], read,
+                            )
+                        except ConflictError:
+                            return self._receipt_result(
+                                {**receipt, "retry_action": "recovery_conflict"}, key,
+                            )
+                    else:
+                        if not lookup.absence_confirmed:
+                            return self._receipt_result(
+                                {**receipt, "retry_action": "recovery_unavailable"}, key,
+                            )
+                        # The exact source query is read-after-write consistent. No body
+                        # exists, so the original write may be attempted again once.
+                        write_body = True
+            if write_body:
                 try:
                     units = write(
                         event.content,
-                        {
-                            "continuity_kind": event.kind,
-                            "continuity_classification_confidence": event.classification_confidence,
-                            "continuity_task": event.task_id,
-                            "continuity_binding": event.binding_id,
-                            "continuity_event": event.event_id,
-                            "continuity_operation_id": key,
-                            "continuity_connector": connector,
-                            "continuity_source_locator": event.source_locator or "",
-                            "continuity_claimed_author": event.claimed_author or "",
-                            "continuity_duties": event.duty_ids,
-                            "continuity_envelope": canonical(envelope),
-                        },
+                        self._event_metadata(event, connector, key, envelope),
                     )
                 except Exception:
-                    return {"status": "unknown", "operation_id": key, "refs": []}
+                    return {
+                        "status": "unknown",
+                        "operation_id": key,
+                        "refs": [],
+                        "retry_action": "recover_then_retry",
+                    }
                 receipt.update(status="partial", refs=[asdict(MemoryRef.of(u)) for u in units])
                 repo.save(scope, "events", key, receipt)
-            if receipt["digest"] != digest:
-                raise ConflictError("event", message="event ID reused with different content")
             # Recheck all references even for retry; no cached private content escapes.
             for ref in receipt["refs"]:
                 read(MemoryRef.parse(ref))
@@ -600,15 +628,7 @@ class ContinuityService(Continuity):
                     self._associate_event(scope, key, task, receipt, read, write)
             for item in receipt.get("derived", []):
                 read(MemoryRef.parse(item["ref"]))
-            return {
-                **{
-                    k: v
-                    for k, v in receipt.items()
-                    if k not in {"relation_candidates", "build_plan"}
-                },
-                "index_status": "unchecked",
-                "operation_id": key,
-            }
+            return self._receipt_result(receipt, key)
 
     def _classify_event(self, scope, event, connector, key, request_fingerprint, read, repo):
         """校验单条事件并解析回执；明确拒绝由调用方决定是否降级为单项失败。"""
@@ -1668,9 +1688,82 @@ class ContinuityService(Continuity):
             return receipt.get("connector", "")
         return ""
 
-    def recover(self, scope, request, read):
-        import json
+    @staticmethod
+    def _event_content_matches(contents: list[str], expected: object) -> bool:
+        """Verify ordered SimpleIngestor parts reconstruct the frozen content."""
+        if not isinstance(expected, str) or not contents:
+            return False
+        if len(contents) == 1:
+            return contents[0] == expected
+        offsets = {0}
+        for index, content in enumerate(contents):
+            next_offsets: set[int] = set()
+            for offset in offsets:
+                if not expected.startswith(content, offset):
+                    continue
+                end = offset + len(content)
+                if index == len(contents) - 1:
+                    if end == len(expected):
+                        return True
+                    continue
+                for separator in ("", "\n\n"):
+                    if expected.startswith(separator, end):
+                        next_offsets.add(end + len(separator))
+            if not next_offsets:
+                return False
+            offsets = next_offsets
+        return False
 
+    def _recover_event_receipt(
+        self, scope: Scope, operation_id: str, refs: list[MemoryRef], read: ReadMemory,
+    ) -> dict:
+        """Attach verified body references to the existing event receipt."""
+        receipt = self.repository.get(scope, "events", operation_id)
+        entries: list[tuple[MemoryRef, MemoryUnit]] = []
+        expected: object = None
+        for ref in refs:
+            unit = read(ref)
+            envelope = json.loads(
+                str(unit.system_metadata.get("continuity_envelope", "{}"))
+            )
+            if (
+                unit.system_metadata.get("continuity_operation_id") != operation_id
+                or fingerprint(envelope) != receipt["digest"]
+            ):
+                raise ConflictError("recovery", message="event receipt does not match")
+            entries.append((ref, unit))
+            expected = envelope.get("content")
+        if not entries:
+            raise ConflictError("recovery", message="incomplete event content")
+        parts = [
+            (unit.system_metadata.get("_part"), unit.system_metadata.get("_parts"))
+            for _, unit in entries
+        ]
+        if len(entries) > 1:
+            if any(type(part) is not int or type(total) is not int for part, total in parts):
+                raise ConflictError("recovery", message="incomplete event content")
+            totals = {total for _, total in parts}
+            numbers = [part for part, _ in parts]
+            if (
+                len(totals) != 1
+                or next(iter(totals)) != len(entries)
+                or sorted(numbers) != list(range(1, len(entries) + 1))
+            ):
+                raise ConflictError("recovery", message="incomplete event content")
+            entries.sort(key=lambda entry: entry[1].system_metadata["_part"])
+        if not self._event_content_matches(
+            [unit.content for _, unit in entries], expected,
+        ):
+            raise ConflictError("recovery", message="incomplete event content")
+        serialized = [asdict(ref) for ref, _ in entries]
+        if receipt["refs"] and receipt["refs"] != serialized:
+            raise ConflictError("recovery", message="event already reconciled differently")
+        if receipt["status"] != "committed":
+            receipt.update(refs=serialized, status="partial")
+            self.repository.save(scope, "events", operation_id, receipt)
+        return receipt
+
+    def recover(self, scope, request, read):
         with self.repository.lock:
             if any(ref.scope != scope for ref in request.refs):
                 raise ValidationError("recovery references must belong to the target project")
@@ -1735,31 +1828,9 @@ class ContinuityService(Continuity):
                     "next_action": "retry_original_event",
                 }
             if request.kind == "event":
-                receipt = self.repository.get(scope, "events", request.operation_id)
-                contents = []
-                for ref in request.refs:
-                    unit = read(ref)
-                    contents.append(unit.content)
-                    envelope = json.loads(
-                        str(unit.system_metadata.get("continuity_envelope", "{}"))
-                    )
-                    # 改造前 `continuity_event` 存的就是幂等键；读旧数据时回退到它，
-                    # 否则历史上停在 unknown 的事件一律核不过。
-                    recorded = unit.system_metadata.get(
-                        "continuity_operation_id"
-                    ) or unit.system_metadata.get("continuity_event")
-                    if (
-                        recorded != request.operation_id
-                        or fingerprint(envelope) != receipt["digest"]
-                    ):
-                        raise ConflictError("recovery", message="event receipt does not match")
-                if "\n".join(contents) != envelope.get("content"):
-                    raise ConflictError("recovery", message="incomplete event content")
-                if receipt["refs"] and receipt["refs"] != [asdict(r) for r in request.refs]:
-                    raise ConflictError("recovery", message="event already reconciled differently")
-                if receipt["status"] != "committed":
-                    receipt.update(refs=[asdict(r) for r in request.refs], status="partial")
-                    self.repository.save(scope, "events", request.operation_id, receipt)
+                receipt = self._recover_event_receipt(
+                    scope, request.operation_id, request.refs, read,
+                )
                 return {
                     "status": receipt["status"],
                     "refs": receipt["refs"],
