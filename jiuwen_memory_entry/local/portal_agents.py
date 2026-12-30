@@ -184,8 +184,14 @@ def portal_action(payload: dict) -> tuple[str, str, bool, str]:
     return action, target, replacement_requested, token
 
 
-def operator_url(home: MemoryHome, *, target_install_id: str = "", agent: str = "") -> str:
+def operator_url(
+    home: MemoryHome, *, target_install_id: str = "", agent: str = "", tab: str = "agents",
+    hide_team_memory: bool = False,
+    experience_space: str | None = None,
+) -> str:
     """Open a browser session for the local OS user, including before the first install."""
+    if tab not in {"overview", "agents"}:
+        raise ValidationError("invalid Portal tab")
     from jiuwen_memory.api import LocalTokenStore, Role, issue_token, token_digest
     from jiuwen_memory_entry.local.client import ServiceClient
     from jiuwen_memory_entry.local.discovery import ensure_service
@@ -218,23 +224,27 @@ def operator_url(home: MemoryHome, *, target_install_id: str = "", agent: str = 
             store.close()
         _write_private(root / "host-homes.json", json.dumps(capture_host_homes()))
     client = ServiceClient(service, token)
+    launch = {"experience_space": experience_space} if experience_space is not None else {}
     if install:
+        launch["write_target"] = {
+            "space": install.project,
+            "agent": install.actor.agent or agent,
+            "session": "",
+        }
+    if launch:
         status, body = client.post(
             "/portal/api/launch",
-            {
-                "write_target": {
-                    "space": install.project,
-                    "agent": install.actor.agent or agent,
-                    "session": "",
-                }
-            },
+            launch,
         )
         if status != 200 or not isinstance(body.get("portal_url"), str):
             raise PermissionDeniedError(message="could not open target Portal")
         url = urlsplit(body["portal_url"])
     else:
         url = urlsplit(client.portal_url())
-    return urlunsplit(url._replace(query="tab=agents"))
+    query = f"tab={tab}"
+    if hide_team_memory:
+        query += "&hide_team_memory=1"
+    return urlunsplit(url._replace(query=query))
 
 
 def is_operator(security, token_db: str) -> bool:

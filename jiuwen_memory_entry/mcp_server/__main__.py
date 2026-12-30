@@ -1197,6 +1197,9 @@ def main() -> int:
         level=logging.INFO, format="[%(asctime)s] %(name)s %(levelname)s %(message)s"
     )
     try:
+        if os.environ.get("AUTOSWARM_CALL_ID"):
+            logger.error("AutoSwarm manages memory through its Hooks")
+            return 2
         use_http = _TRANSPORT in ("http", "streamable-http")
         if use_http:
             try:

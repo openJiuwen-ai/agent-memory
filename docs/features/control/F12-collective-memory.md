@@ -55,6 +55,8 @@ Core 在含可信真人来源的成功回合，以及子任务验收后提交带
 | 智能体专属记忆 | 归贡献专家，落点为 `agent`，分类为 `agent_memory`，默认 `shareable=true`。 |
 | 项目、团队、Group | 按各自维度归属，默认 shareable=false。 |
 
+AutoSwarm Desk 使用独立的 [Local adapter](../construction/F17-local-memory-service.md#autoswarm-接入)。
+
 ### 检索与文档权限
 
 可信 HTTP 服务按已装配的能力报告 `collective_document` 或 `collective_index`。受管 Team 连接未取得任何存储能力时结束本次初始化并释放连接，后续初始化重新探测。索引模式仅提供 Team 搜索和写入工具。

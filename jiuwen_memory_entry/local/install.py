@@ -651,6 +651,10 @@ def step_install_id(
             _write_record(home, install)
             return install
         install_id = f"{host}-{secrets.token_hex(8)}"
+        workspace_project = HOSTS[host].workspace_project
+        root = instance.project_root if instance else project_root
+        if not project and root and workspace_project:
+            project = workspace_project(root)
         project_name = project or str(
             (_settings(home).get("local") or {}).get("default_space", "default")
         )

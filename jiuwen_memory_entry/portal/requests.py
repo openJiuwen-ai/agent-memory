@@ -43,9 +43,10 @@ PROFILE_SUMMARY_VERBS = frozenset({
 })
 EXPERIENCE_VERBS = {"experience_list", "experience_get", "experience_rate"}
 AGENT_IMPORT_VERB = "agent_import"
+AGENT_PROFILE_VERBS = {"agent_profile_score_overrides", "agent_profile_score_override"}
 BROWSER_VERBS = CONFIG_VERBS | EXPERIENCE_VERBS | PROFILE_SUMMARY_VERBS | TASK_MEMORY_VERBS | {
     "list", "search", "add", "get", "update", "batch_update", "delete", "agent_connections",
-    AGENT_IMPORT_VERB,
+    AGENT_IMPORT_VERB, *AGENT_PROFILE_VERBS,
 }
 _MAX_EXPERIENCES = 10000
 
@@ -76,6 +77,7 @@ def _experience_item(unit):
         details[key] = value if isinstance(value, str) else ""
     return {
         "id": unit.id,
+        "title": metadata.get(MD_TITLE_KEY) if isinstance(metadata.get(MD_TITLE_KEY), str) else "",
         "content": unit.content,
         "tier": unit.tier.value,
         "lifecycle": unit.lifecycle.value,
@@ -396,10 +398,15 @@ def invoke_browser_api(
     task_memory_scope=None,
     configuration=None,
     agent_connections=None, source_app="portal",
+    agent_profile_scores=None,
 ):
     """Apply browser request restrictions before calling the public memory API."""
     if verb not in BROWSER_VERBS:
         raise ValidationError("unsupported browser API")
+    if verb in AGENT_PROFILE_VERBS:
+        if agent_profile_scores is None:
+            raise ValidationError("Agent profile score settings are unavailable")
+        return agent_profile_scores(verb, payload, security, write_scope)
     if verb in TASK_MEMORY_VERBS:
         return read_task_memory(
             api, verb, payload, security, task_memory_scope,

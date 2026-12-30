@@ -13,14 +13,118 @@ import pytest
 from jiuwen_memory.api import Scope
 from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory_entry.local.hooks import (
+    CaptureRequest,
     HookService,
     InstallPolicy,
     RecallExecutor,
     RecallRequest,
 )
-from jiuwen_memory_entry.local.turns import Selection, TurnKey, TurnStore
+from jiuwen_memory_entry.local.profile import explicit_user_profile_fact, explicit_work_location
+from jiuwen_memory_entry.local.turns import PendingTurn, Selection, TurnKey, TurnStore
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("我的工作地点在深圳", "我的工作地点在深圳"),
+    ("我的工作所在地是深圳。", "我的工作地点在深圳"),
+    ("我的工作地点在深圳吗？", None),
+    ("我的工作地点在深圳还是广州", None),
+    ("他的工作地点在深圳", None),
+    ("请总结：我的工作地点在深圳", None),
+])
+def test_only_explicit_first_person_work_locations_are_profile_facts(prompt, expected):
+    assert explicit_work_location(prompt) == expected
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("我喜欢吃西瓜", "我喜欢吃西瓜"),
+    ("我喜欢西瓜。", "我喜欢西瓜"),
+    ("我可能喜欢吃西瓜", None),
+    ("你喜欢吃西瓜吗", None),
+    ("我喜欢吃西瓜，也喜欢草莓", "我喜欢吃西瓜"),
+    ("我的工作地点在北京，我喜欢吃豆汁", "我的工作地点在北京；我喜欢吃豆汁"),
+])
+def test_only_explicit_first_person_preferences_are_profile_facts(prompt, expected):
+    assert explicit_user_profile_fact(prompt) == expected
+
+
+def test_autoswarm_captures_explicit_profile_fact_if_recall_created_no_pending(
+    tmp_path, monkeypatch,
+):
+    actor = Scope(org="local", agent="autoswarm-0123456789abcdef")
+    service, store = _service(
+        tmp_path, FakeApi(), capture="all", actor=actor, host="autoswarm",
+        write_captured_user_profile=Mock(),
+    )
+    captured = {}
+
+    def advance(_security, operation):
+        captured["operation"] = operation
+        return type("Result", (), {"status": "committed"})()
+
+    monkeypatch.setattr(service, "_advance", advance)
+    result = service.capture(
+        None, CaptureRequest("session-1", "turn-1", "我喜欢吃西瓜", "收到", user_input=True),
+    )
+
+    assert result.status == "committed"
+    assert captured["operation"].request["payload"]["content"] == "我喜欢吃西瓜"
+    assert store.get_pending(TurnKey("autoswarm-1", "p1", "session-1", "turn-1")) is None
+
+
+def test_autoswarm_root_user_fact_uses_user_profile_even_in_team_scene(tmp_path):
+    actor = Scope(org="local", user="alice")
+    service, _ = _service(
+        tmp_path, FakeApi(), capture="all", actor=actor, host="autoswarm",
+        scene_backend=object(), write_captured_user_profile=Mock(),
+    )
+    scene = {
+        "name": "team", "project": "p1", "agent": "main_agent", "session": "",
+        "coordinates": {"project": "p1", "team": "workspace-team"}, "background": False,
+    }
+    pending = PendingTurn(
+        key=TurnKey("autoswarm-1", "p1", "session-1", "turn-1"),
+        task_id="", binding_id="", user_text="我的工作地点在南京", expires_at=0, scene=scene,
+    )
+
+    write = service._ordinary_write(
+        "p1", pending,
+        CaptureRequest("session-1", "turn-1", "我的工作地点在南京", "收到", user_input=True),
+    )
+
+    assert write["verb"] == "add"
+    assert write["payload"] == {"content": "我的工作地点在南京", "captured_user_profile": True}
+    assert write["scope"] == {
+        "org": "local", "space": "p1", "user": "alice", "agent": "", "session": "",
+    }
+    assert write["coordinates"] is None
+
+
+def test_autoswarm_reads_user_profile_from_authenticated_install_scope():
+    from jiuwen_memory.api import Surface, new_request_context
+    from jiuwen_memory.common.security.types import AuthContext
+    from jiuwen_memory_adapter.autoswarm.conversation import recall_user_profile
+
+    actor = Scope(org="local", agent="autoswarm-0123456789abcdef")
+    security = new_request_context(
+        AuthContext(actor=actor, auth_method="local_token"), surface=Surface.INTERNAL,
+    )
+    api = Mock(spec=["list"])
+    api.list.return_value = SimpleNamespace(items=[SimpleNamespace(
+        id="user-profile-1", segments=[SimpleNamespace(content="我的工作地点在南京")],
+    )])
+
+    profile = recall_user_profile(api, security, "project-a")
+
+    assert profile == [{"unit_id": "user-profile-1", "content": "我的工作地点在南京"}]
+    api.list.assert_called_once()
+    args, kwargs = api.list.call_args
+    assert args == (Scope(org="local", space="project-a", agent=actor.agent),)
+    assert kwargs["filters"] == {"system_metadata.memory_class": {"eq": "user_profile"}}
+    assert kwargs["security"] is security
+    assert security.auth.actor == actor
+    assert security.surface is Surface.INTERNAL
 
 
 class Item:
@@ -74,9 +178,12 @@ def _service(tmp_path, api, **options):
     projects = tuple(options.get("projects", ("p1",)))
     project = options.get("project", "p1")
     store = TurnStore(tmp_path / "turns.db")
+    host = options.get("host", "")
+    install_id = f"{host or 'codex'}-1"
     policy = InstallPolicy(
-        install_id="codex-1",
-        connector_id="codex-1",
+        install_id=install_id,
+        connector_id=install_id,
+        host=host,
         capture=options.get("capture", "task"),
         fixed_project=project if len(projects) == 1 else None,
         projects=projects,
@@ -88,6 +195,7 @@ def _service(tmp_path, api, **options):
         store,
         policy,
         scene_backend=options.get("scene_backend"),
+        write_captured_user_profile=options.get("write_captured_user_profile"),
         shared_project_recall_allowed=options.get("shared_project_recall_allowed"),
     ), store
 

@@ -384,6 +384,9 @@ class HttpServer(Server):
         """Select the configured authenticator before consuming any request body."""
         return self.authenticator
 
+    def authorize_direct_memory_request(self, security, verb):
+        """Allow the deployment to restrict direct data-plane access by installation."""
+
     def bind_request_collective(self, security, credentials, coordinates, verb, payload):
         from jiuwen_memory.api import bind_collective_context
 
@@ -930,6 +933,7 @@ class HttpServer(Server):
                                 )
                             elif verb == "add":
                                 security = self._bind_direct_add(security, payload, self.headers)
+                            srv.authorize_direct_memory_request(security, verb)
                             body = srv.invoke_memory_request(
                                 verb, payload, security, headers=self.headers
                             )

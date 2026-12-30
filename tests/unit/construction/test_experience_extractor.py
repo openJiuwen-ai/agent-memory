@@ -21,7 +21,7 @@ from jiuwen_memory.common.type_def import (
     Segment,
     Temporal,
 )
-from jiuwen_memory.common.type_def.memory import MEMORY_CLASS_KEY, memory_key
+from jiuwen_memory.common.type_def.memory import MD_TITLE_KEY, MEMORY_CLASS_KEY, memory_key
 from jiuwen_memory.common.type_def.memory_codec import dumps as dump_unit
 from jiuwen_memory.construction.appraiser import Appraisal
 from jiuwen_memory.construction.base import ExtractContext
@@ -183,8 +183,10 @@ class TestDistillFlow:
         kv = InMemoryKVStore()
         llm = ScriptedLLM([
             _extract_payload(
-                facts=["config/app.yaml is required by python -m app"],
+                facts=[{"title": "App configuration path",
+                        "content": "config/app.yaml is required by python -m app"}],
                 tips=[{
+                    "title": "Restore app configuration",
                     "condition": "python -m app reports config/app.yaml missing",
                     "capability": "bash",
                     "action": "cp config/app.example.yaml config/app.yaml",
@@ -200,6 +202,8 @@ class TestDistillFlow:
         )
         assert len(units) == 2, "一条 fact 一条 tip 各成一个候选"
         fact, tip = units
+        assert fact.system_metadata[MD_TITLE_KEY] == "App configuration path"
+        assert tip.system_metadata[MD_TITLE_KEY] == "Restore app configuration"
         assert fact.tier is MemoryTier.SEMANTIC, "环境事实归 SEMANTIC"
         assert tip.tier is MemoryTier.PROCEDURAL, "条件动作归 PROCEDURAL"
         assert fact.content == "config/app.yaml is required by python -m app", (
@@ -210,6 +214,8 @@ class TestDistillFlow:
             "时，用 bash cp config/app.example.yaml config/app.yaml"
         )
         assert tip.content == expected, "tip 正文按模板渲染"
+        assert "Title: App configuration path" in llm.calls[-1][1].content
+        assert "Content: " + expected in llm.calls[-1][1].content
         for unit in units:
             assert unit.scope == EXP_SCOPE, "候选落点为经验空间（不属于任何用户）"
             meta = unit.system_metadata
@@ -297,6 +303,7 @@ class TestRevise:
         llm = ScriptedLLM([
             _extract_payload(),
             json.dumps({"tips": [{
+                "title": "Keep configuration for restart",
                 "condition": "restart needs the config present",
                 "capability": "bash",
                 "action": "keep config/app.yaml and run python -m app",
@@ -312,6 +319,7 @@ class TestRevise:
             ),
         )
         assert len(units) == 1, "修正产出的 tip 成为一个候选"
+        assert units[0].system_metadata[MD_TITLE_KEY] == "Keep configuration for restart"
         assert "keep config/app.yaml" in units[0].content, "修正内容进入候选"
         assert len(llm.calls) == 3, "提炼、修正、分类各一次调用"
 
@@ -520,3 +528,37 @@ class TestDeadlineAndParsing:
         ])
         units = _extractor(kv, llm).extract([_source_unit()], context=_context())
         assert units == [], "三段不齐的 tip 不产出候选"
+
+
+def test_mixed_legacy_facts_and_titled_facts_do_not_stringify_invalid_values():
+    llm = ScriptedLLM([
+        _extract_payload(
+            facts=["Legacy fact", {"title": " New title ", "content": " New fact "},
+                   {"title": "No body"}, {"content": None}, {"content": ["invalid"]},
+                   None, 42],
+            tips=[{"title": "Invalid tip", "condition": "c", "capability": "bash", "action": None}],
+        ),
+        _classify_payload({"e0": "other", "e1": "other"}),
+    ])
+    units = _extractor(InMemoryKVStore(), llm).extract([_source_unit()], context=_context())
+    assert [unit.content for unit in units] == ["Legacy fact", "New fact"]
+    assert MD_TITLE_KEY not in units[0].system_metadata
+    assert units[1].system_metadata[MD_TITLE_KEY] == "New title"
+
+
+@pytest.mark.parametrize("kind", ["fact", "tip"])
+def test_personal_identifier_in_title_drops_the_whole_candidate(kind):
+    llm = ScriptedLLM([
+        _extract_payload(
+            facts=[{"title": "Deploy as alice", "content": "Configuration is required"}]
+            if kind == "fact" else [],
+            tips=[{"title": "Deploy as alice", "condition": "config missing",
+                   "capability": "bash", "action": "copy example config"}]
+            if kind == "tip" else [],
+        ),
+        _classify_payload({"e0" if kind == "fact" else "t0": "other"}),
+    ])
+    units = _extractor(InMemoryKVStore(), llm).extract(
+        [_source_unit(user="alice")], context=_context(),
+    )
+    assert units == [], "标题与正文使用同一脱敏边界"

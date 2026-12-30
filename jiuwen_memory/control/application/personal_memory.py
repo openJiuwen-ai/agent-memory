@@ -114,30 +114,61 @@ def _summarize_overview(units: Sequence[MemoryUnit], zone: ZoneInfo) -> Personal
     return PersonalOverview(start.isoformat(), daily_counts, dict(sources))
 
 
-def _parse_page_anchor(value: dict[str, list[str]]) -> tuple[str, ScopedUnitKey]:
+def _parse_page_anchor(
+    value: dict[str, list[str]],
+) -> tuple[str, ScopedUnitKey, float | None]:
     if not isinstance(value, dict) or set(value) not in ({"before"}, {"after"}):
         raise ValidationError("invalid personal page anchor direction")
     direction, key = next(iter(value.items()))
-    if not isinstance(key, list) or len(key) != 6:
+    if not isinstance(key, list) or len(key) not in (6, 7):
         raise ValidationError("invalid personal page anchor key")
     if not all(isinstance(part, str) for part in key) or not key[-1]:
         raise ValidationError("invalid personal page anchor key")
-    return direction, ScopedUnitKey(*key)
+    timestamp = None
+    if len(key) == 7:
+        if not key[6]:
+            raise ValidationError("invalid personal page anchor timestamp")
+        try:
+            timestamp = as_utc(datetime.fromisoformat(key[6])).timestamp()
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("invalid personal page anchor timestamp") from exc
+    return direction, ScopedUnitKey(*key[:6]), timestamp
 
 
 def _page_bounds(
-    units: list[MemoryUnit], anchor: tuple[str, ScopedUnitKey], limit: int,
+    units: list[MemoryUnit], anchor: tuple[str, ScopedUnitKey, float | None], limit: int,
 ) -> tuple[int, int]:
-    # 只在已授权、已过滤的当前集合中定位。边界记录被移除时仍能按排序位置续读。
-    direction, boundary = anchor
+    # 列表按写入时间倒排；scope/id 用于时间相同的稳定排序。
+    direction, boundary, boundary_timestamp = anchor
 
-    def key(unit: MemoryUnit) -> ScopedUnitKey:
-        return scoped_unit_key(unit.scope, unit.id)
+    def timestamp(unit: MemoryUnit) -> float:
+        value = unit.temporal.t_ingest
+        return as_utc(value).timestamp() if value is not None else float("-inf")
+
+    def key(unit: MemoryUnit) -> tuple[float, ScopedUnitKey]:
+        return -timestamp(unit), scoped_unit_key(unit.scope, unit.id)
+
+    if boundary_timestamp is None:
+        boundary_index = next(
+            (index for index, unit in enumerate(units)
+             if scoped_unit_key(unit.scope, unit.id) == boundary),
+            None,
+        )
+        if boundary_index is None:
+            # A deleted six-field anchor has no position in a time-sorted list.
+            # Without any timestamps the original scope/id order is still sufficient.
+            if units and units[0].temporal.t_ingest is not None:
+                raise ConflictError(message="personal page anchor expired, restart pagination")
+            boundary_key = (float("inf"), boundary)
+        else:
+            boundary_key = key(units[boundary_index])
+    else:
+        boundary_key = (-boundary_timestamp, boundary)
 
     if direction == "before":
-        end = bisect_left(units, boundary, key=key)
+        end = bisect_left(units, boundary_key, key=key)
         return (max(0, end - limit), end) if end else (0, limit)
-    start = bisect_right(units, boundary, key=key)
+    start = bisect_right(units, boundary_key, key=key)
     if start == len(units):
         # 末尾记录已全部移除，停留在现有列表的最后一页。
         start = max(0, len(units) - limit)
@@ -225,7 +256,13 @@ def list_personal(
         if any(scope_key(unit.scope) != key for unit in page.items):
             raise ValidationError("personal list item does not match its source scope")
         units.extend(with_memory_source(unit) for unit in page.items)
-    units.sort(key=lambda unit: scoped_unit_key(unit.scope, unit.id))
+    units.sort(
+        key=lambda unit: (
+            -as_utc(unit.temporal.t_ingest).timestamp()
+            if unit.temporal.t_ingest is not None else float("inf"),
+            scoped_unit_key(unit.scope, unit.id),
+        )
+    )
     identities = [scoped_unit_key(unit.scope, unit.id) for unit in units]
     if len(set(identities)) != len(identities):
         raise ConflictError(message="personal list changed during pagination")

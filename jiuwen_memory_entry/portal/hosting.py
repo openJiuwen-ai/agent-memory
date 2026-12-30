@@ -117,7 +117,7 @@ def request_error(error):
 
 
 class _PortalServer:
-    def __init__(self, dispatch, *, port, shared=False):
+    def __init__(self, dispatch, *, port, shared=False, agent_profile_enabled=False):
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValidationError("Portal port must be an integer from 0 to 65535")
         self.sessions = BrowserSessions()
@@ -222,7 +222,9 @@ class _PortalServer:
             def handle_get(self):
                 if self.handle_video():
                     return
-                path = self.path.partition("?")[0] if shared else self.path
+                # Query parameters configure the browser page (for example AutoSwarm
+                # hides one Portal tab). They must not change static file routing.
+                path = self.path.partition("?")[0]
                 if not self.allowed() or not serve_portal_file(self, path):
                     self.respond(404, {"error": "NotFound"})
 
@@ -252,6 +254,8 @@ class _PortalServer:
                         if body is None:
                             self.respond(401, {"error": "AuthenticationError"})
                         else:
+                            if agent_profile_enabled:
+                                body["agent_profile_enabled"] = True
                             self.respond(200, body, cookie=cookie)
                         return
                     valid, binding = handle.sessions.lookup(

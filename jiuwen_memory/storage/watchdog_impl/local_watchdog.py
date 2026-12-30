@@ -62,6 +62,7 @@ from jiuwen_memory.storage.markdown_impl._md_path import (
     collective_document_lineage,
     collective_document_target,
     collective_landing_metadata,
+    is_agent_capability_document,
     is_collective_diary_path,
     is_diary_filename,
     team_from_md_path,
@@ -346,7 +347,11 @@ class LocalWatchdog(Watchdog):
         md_filename = self._to_rel_path(abs_path)
         if md_filename is None:
             return  # 不在 memory 目录下，忽略
-        if profile_document.is_derived_document(md_filename):
+        # A Markdown-only edit cannot supply a reviewed sample or its trusted ownership.
+        if (
+            is_agent_capability_document(md_filename)
+            or profile_document.is_derived_document(md_filename)
+        ):
             return
         if (
             md_filename != experience_blocks.DOCUMENT_PATH
@@ -691,7 +696,11 @@ class LocalWatchdog(Watchdog):
             return self._protected.sync_external(md_filename, self._build_unit)
         if md_filename == experience_blocks.DOCUMENT_PATH:
             return self._sync_experience(md_filename, deleted)
-        if profile_document.is_derived_document(md_filename):
+        # A Markdown-only edit cannot supply a reviewed sample or its trusted ownership.
+        if (
+            is_agent_capability_document(md_filename)
+            or profile_document.is_derived_document(md_filename)
+        ):
             return False
         collective_diary = is_collective_diary_path(md_filename)
         if (

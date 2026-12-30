@@ -1823,14 +1823,15 @@ def test_portal_continues_after_visible_edge_during_import(dev_http_endpoint):
     status, first = browser.call("list", {**personal_list(), "limit": 1})
     assert status == 200 and first["count"] == 2 and first["offset"] == 0
     edge = first["items"][0]
-    anchor = ["local", "", "developer", "b", "", edge["id"]]
+    anchor = ["local", "", "developer", edge["scope"]["agent"], "", edge["id"],
+              edge["temporal"]["t_ingest"]]
     add("a")
     stale = personal_list(snapshot=first["snapshot"])
     assert browser.call("list", {**stale, "offset": 1})[0] == 409
     page = personal_list(page_anchor={"after": anchor})
     status, following = browser.call("list", {**page, "limit": 1})
     assert status == 200 and following["count"] == 3 and following["offset"] == 2
-    assert following["items"][0]["scope"]["agent"] == "c"
+    assert following["items"][0]["scope"]["agent"] == "b"
     assert following["snapshot"] != first["snapshot"]
 
 

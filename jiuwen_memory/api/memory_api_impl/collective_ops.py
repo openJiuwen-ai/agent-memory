@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 
+from jiuwen_memory.api.capability import AGENT_CAPABILITY
 from jiuwen_memory.api.collective import (
     COLLECTIVE_MANAGER_ID,
     COLLECTIVE_MAX_SOURCE_CHARS,
@@ -58,6 +59,7 @@ from jiuwen_memory.retrieval.cross_space import space_error
 from jiuwen_memory.storage.collective_members import Dimension, Member, MemberStatus, MemberStore
 from jiuwen_memory.storage.markdown_impl._md_path import collective_landing_metadata
 
+from .capability_ops import EXCLUDE_CAPABILITIES, can_view_agent_capabilities
 from .local_support import (
     _recall_permission_context,
     _routing_clauses_of,
@@ -82,8 +84,13 @@ class CollectiveOpsMixin:
     def _guard_collective_unit(
         self, unit: MemoryUnit, security: RequestSecurityContext, *,
         consolidation_owner: Scope | None = None,
+        profile_read: bool = False,
     ) -> None:
         metadata = unit.system_metadata
+        if metadata.get("memory_type") == AGENT_CAPABILITY:
+            if profile_read and can_view_agent_capabilities(security, unit.scope):
+                return
+            raise PermissionDeniedError("agent capabilities are available through profile search")
         destination = collective_destination_of(metadata)
         if not destination or portal_owns_collective_scope(unit.scope, security):
             return
@@ -127,7 +134,7 @@ class CollectiveOpsMixin:
 
     async def _add_collective(
         self, sources, scope, *, security, system_metadata, user_metadata, tags,
-        occurred_at, event_time,
+        occurred_at, event_time, operation_id=None,
     ) -> list[MemoryUnit]:
         preview = self._privacy.preview if self._privacy and not self._document_mode else None
         bound = self._require_collective_subject(scope, security, Action.WRITE, "add")
@@ -446,6 +453,7 @@ class CollectiveOpsMixin:
             self._log(security.auth.actor, "search", target_scope=context.scope, decision="deny")
             raise PermissionDeniedError("authorization policy does not permit collective search")
         policy_clauses = _routing_clauses_of(policy_context, self._routing_fields_for("search"))
+        policy_clauses.append(EXCLUDE_CAPABILITIES)
         if self._queries.retrieval_pipeline_filter(query.pipeline) is None:
             filters = and_merge(query.filters, policy_clauses)
             route = route_value_of(query.extensions, filters, self._route_key())

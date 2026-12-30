@@ -418,6 +418,12 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
 
 **capture**
 
+### AutoSwarm 接入
+
+- AutoSwarm 通过 Desk 进程内的 HTTP 服务接入，复用本目录的安装身份、配置和 Hook 工具。主 Agent 和子 Agent 的普通钩子使用同一项目 Scope，HTTP 宿主调用 `search`、`add`、`batch_add`。详情见 [AutoSwarm HTTP 与经验记忆接入](../entry/F15-autoswarm-experience.md)。
+- Desk 主会话的用户输入可传 `user_input=true`。启用普通回写后，HTTP 宿主通过 Hook 识别明确的工作地点或个人喜好，使用当前项目和安装身份保存为 `user_profile`。文档模式写入 `USER.md`，召回时在同一安装项目内补充用户画像。
+- 主 Agent 在派工前查询能力画像，在验收子任务后写入样本。接口复用 `add` 和 `search`，由 HTTP 宿主复核主会话短期授权、派工关系及回执，再使用已绑定的 AutoSwarm 安装身份调用。文档模式写入 `autoswarm/agent_profiles/<安装项目摘要>/<目标 Agent ID>/MEMORY.md`，记录验收元数据。接口见 [S02](../../specs/S02-memory-api.md#autoswarm-agent-能力样本)。
+
 - 入参：`{host_session_id, turn_id, project?, assistant_text, tool_notes?}`；项目按 recall 的同一规则确定。
 - 服务取出本轮待写记录，与最终回答拼成一轮，按 D9 过滤后写入**该记录里的** task_id / binding_id，不重新查找。
 - **冻结本轮内容**：发起写入前，用 `{连接, 项目, 宿主会话, turn_id}` **原子创建**操作记录，并保存冻结请求的**内容摘要**（覆盖正文、Scope 与 `continuity` 参数）。并发的两个 capture 只有一个能创建成功；之后同轮的 capture：

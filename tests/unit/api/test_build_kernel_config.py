@@ -7,9 +7,11 @@ target 在 build 阶段报错；顶层段名拼错在解析期报错；具名实
 
 from __future__ import annotations
 
+from contextlib import closing
+
 import pytest
 
-from jiuwen_memory.api import assemble
+from jiuwen_memory.api import assemble, assemble_runtime
 from jiuwen_memory.api.memory_api_impl import assembly
 from jiuwen_memory.api.memory_api_impl.assembly import _build_kernel as build_kernel
 from jiuwen_memory.common.audit.base import AuditProducer
@@ -47,6 +49,7 @@ from jiuwen_memory.control.types import Action, Grant, PermissionContext
 from jiuwen_memory.storage.kv_impl.encrypted_kv_store import EncryptedKVStore
 from jiuwen_memory.storage.vector import VectorProducer
 from tests.support.scoped_authenticator import ScopedAuthenticator
+from tests.support.whitebox import private
 
 # 本文件验证装配出来的具体权限实现及 Factory 注册完整性，需要读取受保护状态。
 # pylint: disable=protected-access
@@ -164,16 +167,8 @@ def test_default_audit_config_uses_in_memory_sqlite() -> None:
     assert any(event.action == "add" for event in events)
 
 
-def test_audit_verify_limits_from_globals_reach_pep(monkeypatch) -> None:
+def test_audit_verify_limits_from_globals_reach_pep() -> None:
     """globals 是唯一配置入口；合法整数必须实际注入 LocalMemoryAPI。"""
-    captured: dict[str, AuditVerificationLimits] = {}
-    local_memory_api = assembly.LocalMemoryAPI
-
-    def _capture_limits(*args, **kwargs):
-        captured["limits"] = kwargs["audit_verify_limits"]
-        return local_memory_api(*args, **kwargs)
-
-    monkeypatch.setattr(assembly, "LocalMemoryAPI", _capture_limits)
     cfg = Config.from_dict(
         {
             "globals": {
@@ -183,12 +178,11 @@ def test_audit_verify_limits_from_globals_reach_pep(monkeypatch) -> None:
         }
     )
 
-    assemble(config=cfg)
-
-    assert captured["limits"] == AuditVerificationLimits(
-        max_page_size=2000,
-        max_samples=50,
-    )
+    with closing(assemble_runtime(config=cfg)) as runtime:
+        assert private(runtime.api, "_audit_verify_limits") == AuditVerificationLimits(
+            max_page_size=2000,
+            max_samples=50,
+        )
 
 
 @pytest.mark.parametrize(

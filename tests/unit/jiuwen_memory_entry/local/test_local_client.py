@@ -17,6 +17,31 @@ def _service_client():
     return ServiceClient(Discovery(1, 12345, 1, "test", "/tmp/test-memory", 0.0), "test-token")
 
 
+@pytest.mark.parametrize("headers", [None, {}])
+def test_post_without_headers_keeps_legacy_call_signature(client, monkeypatch, headers):
+    def legacy_call(method, path, payload, *, timeout):
+        assert (method, path, payload, timeout) == ("POST", "/local/hook/recall", {}, 3.5)
+        return 200, {}
+
+    monkeypatch.setattr(client, "_call", legacy_call)
+    assert client.post("/local/hook/recall", {}, timeout=3.5, headers=headers) == (200, {})
+
+
+def test_post_custom_headers_are_request_scoped(client, monkeypatch):
+    requests = []
+
+    def urlopen(request, *, timeout):
+        requests.append((request.get_header("X-project"), timeout))
+        response = io.BytesIO(b'{}')
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    client.post("/local/hook/recall", {}, headers={"X-Project": "one"}, timeout=3.5)
+    client.post("/local/hook/recall", {})
+    assert requests == [("one", 3.5), (None, 10.0)]
+
+
 @pytest.mark.parametrize("timeout", [120.0, 3.5])
 def test_post_timeout_override_does_not_change_default(client, monkeypatch, timeout):
     calls = []

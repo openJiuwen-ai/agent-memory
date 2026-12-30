@@ -237,6 +237,8 @@ def _reject_kernel_system_metadata(
     """
     if not metadata:
         return
+    if metadata.get("memory_type") == "agent_capability":
+        raise ValidationError("agent_capability requires a trusted profile write")
     reserved = KERNEL_SYSTEM_METADATA_KEYS | {
         "collective_destination",
         "personal_daily",
@@ -246,12 +248,13 @@ def _reject_kernel_system_metadata(
     }
     if not creation:
         reserved = reserved | IMMUTABLE_SYNC_METADATA_KEYS
-    clash = sorted(
-        (set(metadata) & reserved)
-        | {key for key in metadata if isinstance(key, str) and key.startswith("continuity_")}
-    )
+    prefixes = ("continuity_", "capability_", "collective_parent_")
+    clash = set(metadata) & reserved
+    for key in metadata:
+        if isinstance(key, str) and key.startswith(prefixes):
+            clash.add(key)
     if clash:
-        raise ValidationError(f"system_metadata 不得使用内核保留 key：{clash}")
+        raise ValidationError(f"system_metadata 不得使用内核保留 key：{sorted(clash)}")
 
 
 _MAX_MESSAGE_ROLE_LEN = 64

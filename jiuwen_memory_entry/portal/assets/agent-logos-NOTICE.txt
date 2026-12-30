@@ -1,3 +1,6 @@
+AutoSwarm logo
+Provided by the project maintainer as AutoSwarm-logo.png.
+
 DeepSeek Harness web app icon (DeepSeek)
 https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/apps/web/public/apple-touch-icon.png
 

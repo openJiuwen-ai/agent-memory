@@ -1,14 +1,48 @@
 """范围聚合只使用已授权回调，且显式报告截断或部分失败。"""
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from jiuwen_memory.common.errors import ConflictError, UnsupportedCapabilityError, ValidationError
-from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Scope, Segment
+from jiuwen_memory.common.type_def import MemoryTier, MemoryUnit, Scope, Segment, Temporal
 from jiuwen_memory.control.application.personal_memory import list_personal, search_personal
 from jiuwen_memory.control.types import MemoryListResult
 from jiuwen_memory.retrieval.types import RetrievalResult, RetrievedItem
 
 pytestmark = pytest.mark.unit
+
+
+def test_personal_list_is_sorted_by_ingest_time_newest_first_with_time_anchor():
+    scope = Scope(org="o", user="u")
+    base = datetime(2026, 12, 21, tzinfo=UTC)
+    units = [
+        MemoryUnit(id=str(index), scope=scope,
+                   temporal=Temporal(t_ingest=base + timedelta(seconds=index)))
+        for index in range(5)
+    ]
+
+    def read(_scope, offset, limit):
+        return MemoryListResult(units[offset:offset + limit], len(units))
+
+    page = list_personal([scope], read, limit=2)
+    assert [unit.id for unit in page.items] == ["4", "3"]
+    newest = page.items[-1]
+    anchor = ["o", "", "u", "", "", newest.id, newest.temporal.t_ingest.isoformat()]
+    following = list_personal([scope], read, limit=2, page_anchor={"after": anchor})
+    assert [unit.id for unit in following.items] == ["2", "1"]
+    previous = list_personal([scope], read, limit=2, page_anchor={"before": anchor})
+    assert [unit.id for unit in previous.items] == ["4"]
+
+    legacy = anchor[:6]
+    legacy_page = list_personal([scope], read, limit=2, page_anchor={"after": legacy})
+    assert legacy_page.items == following.items
+    units.remove(newest)
+    for direction in ("before", "after"):
+        with pytest.raises(ConflictError, match="restart pagination"):
+            list_personal([scope], read, limit=2, page_anchor={direction: legacy})
+    resumed = list_personal([scope], read, limit=2, page_anchor={"after": anchor})
+    assert resumed.items == following.items
 
 
 def test_anchor_tracks_filtered_neighbors_across_writes_and_removed_boundary():
