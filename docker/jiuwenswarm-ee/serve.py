@@ -61,6 +61,7 @@ from jiuwen_memory_entry.http_server.__main__ import (
 from jiuwen_memory_entry.http_server.recall_policy import WorkPrefetchPolicy
 
 logger = logging.getLogger("agent_memory.http.recall_policy")
+control_logger = logging.getLogger("agent_memory.http.control")
 
 # Read only the shipped template, with no environment expansion or deployment overrides.
 _TEMPLATE = Path(__file__).with_name("config.example.yml")
@@ -377,6 +378,29 @@ def build_server(config_path, key, host=None, desired=None):
     return server
 
 
+def _configure_control_logging():
+    # The SDK configures its parent logger only when the first snapshot is assembled.
+    control_logger.setLevel(logging.INFO)
+    control_logger.propagate = False
+    if not control_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
+        control_logger.addHandler(handler)
+
+
+def _log_activation(status):
+    if status["apply_state"] == "apply_failed":
+        control_logger.info(
+            "Remote configuration failed. Restored local LKG release_revision=%d. Opening :8137.",
+            status["applied_release_revision"],
+        )
+    elif status["apply_state"] == "synced":
+        control_logger.info(
+            "First configuration active, release_revision=%d. Opening :8137.",
+            status["applied_release_revision"],
+        )
+
+
 def _apply_remote_snapshot(host, body):
     if not isinstance(body, dict):
         raise ValueError("invalid snapshot")
@@ -387,6 +411,7 @@ def _apply_remote_snapshot(host, body):
         raise ValueError("invalid snapshot fields")
     return host.apply_host_snapshot(
         body["release_revision"], body["snapshot_hash"], body["desired_config"], pod_uid=uid,
+        on_activation=_log_activation,
     )
 
 
@@ -443,13 +468,35 @@ def control_handler(host, token):
     return Control
 
 
+def _log_reconcile_error(state: int | str, waiting: bool) -> None:
+    if isinstance(state, str):
+        control_logger.warning("Reconcile failed (%s). Retrying.", state)
+    elif state == 503 and waiting:
+        control_logger.info(
+            "Reconcile HTTP 503. Waiting for the first configuration to be published "
+            "in the admin console. :8137 is not open yet."
+        )
+    elif state == 503:
+        control_logger.info("Reconcile HTTP 503. Keeping the active configuration. Retrying.")
+    elif state == 403:
+        control_logger.warning(
+            "Reconcile HTTP 403. Authentication or Pod identity rejected. "
+            "Check AGENT_MEMORY_CONTROL_TOKEN and Pod identity. Retrying."
+        )
+    else:
+        control_logger.warning("Reconcile HTTP %d. Retrying.", state)
+
+
 def reconcile(host, token, stopped):
     base_url = os.environ["AGENT_RUNTIME_URL"].rstrip("/")
     url = f"{base_url}/api/v1/config-plane/reconcile"
     deadline = time.monotonic() + 15
     retry_delay = 2
+    last_state = None
+    last_restore_error = None
     with httpx.Client(trust_env=False, timeout=3) as client:
         while not stopped.is_set():
+            state = None
             try:
                 response = client.post(
                     url, headers={"Authorization": f"Bearer {token}"}, json=host.status()
@@ -457,16 +504,35 @@ def reconcile(host, token, stopped):
                 snapshot = response.raise_for_status().json()
                 if snapshot:
                     _apply_remote_snapshot(host, snapshot)
-            except Exception:
-                # Keep the running configuration. Never log a response or builder exception.
-                pass
-            if host.good and not host.server and time.monotonic() >= deadline:
+            except httpx.HTTPStatusError as exc:
+                state = exc.response.status_code
+            except Exception as exc:
+                state = type(exc).__name__
+            waiting = host.server is None
+            current = (state, waiting) if state == 503 else state
+            if state is not None and current != last_state:
+                _log_reconcile_error(state, waiting)
+            last_state = current
+            good = host.good
+            if good and not host.server and time.monotonic() >= deadline:
                 try:
-                    host.restore_last_good()
-                except Exception:
+                    restored = host.restore_last_good()
+                except Exception as exc:
+                    # Local retries must not reset the ongoing Runtime outage warning.
+                    error = type(exc).__name__
+                    if error != last_restore_error:
+                        control_logger.warning("Local LKG restore failed (%s). Retrying.", error)
+                        last_restore_error = error
                     # Back off expensive local startup only. Keep polling Runtime every second.
                     deadline = time.monotonic() + retry_delay
                     retry_delay = min(30, retry_delay * 2)
+                else:
+                    if restored and not stopped.is_set():
+                        control_logger.info(
+                            "Timed out waiting for a configuration snapshot. "
+                            "Restored local LKG release_revision=%d. Opening :8137.",
+                            good["release_revision"],
+                        )
             stopped.wait(30 if host.server else 1)
 
 
@@ -545,10 +611,15 @@ def main(config_path: str) -> None:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    _configure_control_logging()
     with ThreadingHTTPServer(("0.0.0.0", 8138), control_handler(host, token)) as control:
         control.daemon_threads = False
         listener = threading.Thread(target=control.serve_forever, args=(0.1,))
         worker = threading.Thread(target=reconcile, args=(host, token, stopped))
+        control_logger.info(
+            "Control plane listening on :8138. Waiting for a configuration snapshot. "
+            ":8137 is not open yet."
+        )
         listener.start()
         worker.start()
         serving = False
