@@ -4182,11 +4182,7 @@ class _InProcessClient(_AgentMemoryClient):
         return self._security_provider()
 
     def supports_video_ingest(self) -> bool:
-        if self._api.supports_video_ingest():
-            return True
-        models = getattr(getattr(self._api, "video_resources", None), "models", None)
-        updates = getattr(models, "model_updates", None)
-        return updates is not None and updates.available
+        return self._api.supports_video_ingest()
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._submit_video, uri, self._to_api_scope(scope), project)

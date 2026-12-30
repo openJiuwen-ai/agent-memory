@@ -642,6 +642,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         self._md_alias_version: tuple[int, int] | None = None
         self._vec_ext_loaded = False
         self._vec_enabled = False
+        self._hashing_verification_failed = False
 
     def capabilities(self) -> frozenset[StoreCapability]:
         return frozenset({StoreCapability.PROJECT_SHARED_MEMORY})
@@ -712,6 +713,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._vec_enabled = False
+        self._hashing_verification_failed = False
         try:
             self._initialize_connection(conn)
         except Exception:
@@ -781,9 +783,15 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         except Exception as exc:
             if conn.in_transaction:
                 conn.rollback()
+            # Do not cache a degraded connection after a transient lock timeout.
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            self._hashing_verification_failed = True
             self._vec_enabled = False
             logger.warning(
-                "Cannot verify legacy Hashing vectors (%s). Using full-text search only.",
+                "Cannot verify legacy Hashing vectors (%s). Full-text reads only, "
+                "inserts and content changes blocked.",
                 type(exc).__name__,
             )
 
@@ -805,7 +813,12 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
 
     def _check_embedding_space(self, conn: sqlite3.Connection) -> None:
         """Check and claim the encoder in the same transaction as its vector write."""
-        if not self._embedding_space:
+        if self._hashing_verification_failed:
+            raise ValidationError(
+                "Cannot verify legacy Hashing vectors. Restore the original encoder "
+                "or rebuild the index before adding or editing content."
+            )
+        if not self.vec_enabled or not self._embedding_space:
             return
         row = conn.execute("SELECT space FROM memory_vec_space WHERE id=1").fetchone()
         if row and row[0] == self._embedding_space:
@@ -1042,6 +1055,7 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         if existing is not None:
             raise ConflictError("shadow", unit.id)
 
+        self._check_embedding_space(conn)
         content = self._content_of(unit)
         content_hash = self._content_hash(content)
         md_filename = self._md_filename_of(unit)
@@ -1100,7 +1114,6 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
         # ③ memory_vec：embedder 向量化 content，vec0 rowid 与 memory_unit 对齐。
         # 降级模式（embedder 为 None 或 vec 未加载）跳过向量写入，只留倒排+全量。
         if self.vec_enabled:
-            self._check_embedding_space(conn)
             vec = self._embedder.embed([content])[0]
             conn.execute(
                 "INSERT INTO memory_vec (rowid, embedding) VALUES (?,?)",
@@ -1240,6 +1253,8 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
 
         content = self._content_of(unit)
         new_hash = self._content_hash(content)
+        if new_hash != old_hash:
+            self._check_embedding_space(conn)
         md_filename = self._md_filename_of(unit)
         category = self._category_of(unit)
         project = self._project_of(unit)
@@ -1331,8 +1346,6 @@ class SqliteDocumentShadowIndex(DocumentShadowIndex):
             (rowid, fts_content),
         )
 
-        if self.vec_enabled:
-            self._check_embedding_space(conn)
         self._invalidate_vectors(conn, [rowid])
         if self.vec_enabled:
             vec = self._embedder.embed([content])[0]

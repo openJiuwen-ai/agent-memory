@@ -392,7 +392,7 @@ supported_in_conditions 由已确认 `supports` 关系提升其语义 target 的
 `source_app` 只用于展示、分面与筛选，不参与鉴权；历史记录缺少该字段时，Portal 可按
 记录中的 `continuity_connector` 或作者安装身份做历史兼容解析，不要求当前安装登记
 仍然存在。格式匹配不是安装身份证明。个人来源搜索与列表、详情使用同一记录解析
-语义，只有精确匹配的来源记录计入 10000 条候选预算，详见来源归因 F20。
+语义，只有精确匹配的来源记录计入 10000 条候选预算，详见 [F17 本地来源归因归一化](../features/construction/F17-local-memory-service.md#本地来源归因归一化)。
 
 ### 导入清单（manifest）
 
