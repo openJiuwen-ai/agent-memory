@@ -95,8 +95,9 @@ _EXTRACT_SYSTEM_PROMPT_CN = """\
 过程、待决状态或反复出现的通用输出模板塞进 "user_profile" 或 "long_term_memory"。仅当\
 明确具有跨会话长期价值时，才在完整 "daily_memory" 之外另行提炼精炼条目——用户本人\
 跨项目长期成立的稳定画像或本人常用非凭据标识记入 "user_profile"（必须取自 user 行 \
-source_id，且勿将助手推荐误作用户偏好）；已确认长期有效的项目/技术/全局决策、跨任务\
-约定、可复用外部标识或凭据记入 "long_term_memory"。严禁把局部个例过度泛化成全局结论。\
+source_id，且勿将助手推荐误作用户偏好）；按下文 "memory_class" 定义提炼 "long_term_memory"，\
+包括关于世界与他人且持续有效的关键事实。按事实主体分类，不能仅凭“用户的”就归入画像。\
+严禁把局部个例过度泛化成全局结论。\
 拿不准是否有长期价值时，只保留在 "daily_memory"。
 
 - 对先前立场的否定、撤回或修正：若推翻先前已记录的偏好或事实，第一阶段可在 \
@@ -203,12 +204,12 @@ false（绝不写进 "user_profile"），避免无关会话开场自动注入、
 跨项目长期成立的身份、偏好、习惯、能力、长期处境与本人常用非凭据标识，绝不混入\
 单次指令、项目背景或临时细节（"用户偏好书面交接而非口头交接"）。
   "long_term_memory"——跨会话有长期价值的事实、决定与知识（第二阶段高门槛提炼）：\
-仅限已确认长期有效的项目与技术决策、关于世界与他人且持续有效的关键事实、可复用\
-外部标识与凭据（"用户的项目选了杭州区域，须控制在大陆预算内"）。
+仅限已确认长期有效的项目、技术或全局决策、跨任务约定、关于世界与他人且持续有效的\
+关键事实、可复用外部标识与凭据。例如“用户的项目选了杭州区域，须控制在大陆预算内”。\
+“用户的母校创办于 1928 年”描述学校的创办时间，归 "long_term_memory"，"project_fact" 为 false。
   判定顺序：本轮实质事项先按独立主题完整记入 "daily_memory"（保持信息原貌不碎片化，\
-且事件正文绝不复述凭据明文）；在此基础上，仅当确有跨会话长期价值时，才另为其中\
-用户本人跨项目稳定属性输出 "user_profile"，或为长期有效的项目/技术决策、可复用\
-外部标识及凭据输出 "long_term_memory"。拿不准是否有长期价值时只记入 "daily_memory"。
+且事件正文绝不复述凭据明文）；仅当确有跨会话长期价值时，才按上述定义另行提炼\
+"user_profile" 或 "long_term_memory"。拿不准是否有长期价值时只记入 "daily_memory"。
 - "confidence"：直接陈述 1.0，直接蕴含 0.7，弱暗示 0.5。绝不低于 0.5。
 - "tier"："episodic" 发生在某个时间点；"semantic" 是事实、概念或偏好；\
   "procedural" 是某事的做法。拿不准时用 "semantic"。
@@ -272,9 +273,10 @@ constraints, pending/undecided details, or repeated boilerplate templates into
 "user_profile" or "long_term_memory". Only when clear lasting cross-session value exists,
 additionally emit a concise durable item alongside "daily_memory": "user_profile" strictly
 for explicitly user-stated cross-project personal traits or regular personal non-credential
-identifiers (MUST cite a user line's source_id, never assistant output); "long_term_memory"
-for confirmed lasting project/technical decisions, standing cross-task rules, reusable
-external identifiers, and credentials. Never over-generalize a single sample into a global
+identifiers (MUST cite a user line's source_id, never assistant output). Apply the
+"memory_class" definition below for "long_term_memory", including enduring key facts about
+the world or others. Classify by the subject of the fact. "The user's" alone does not
+imply a profile item. Never over-generalize a single sample into a global
 rule. When unsure whether something has lasting value, keep it in "daily_memory" only.
 
 - Negation, retraction or correction of an earlier position: Stage 1 may still record the
@@ -413,14 +415,15 @@ cross-project identity, preferences, habits, skills, long-term circumstances, an
 personal non-credential identifiers - never one-off instructions, project context, or
 assistant guesses ("The user prefers written handovers over verbal ones").
   "long_term_memory" - facts, decisions, and knowledge with lasting cross-session value
-(Stage 2 high bar): only confirmed lasting project/technical decisions, enduring facts about
-the world or others, reusable external identifiers, and credentials ("The user's project
-chose the Hangzhou region under the mainland budget constraint").
+(Stage 2 high bar): only confirmed lasting project, technical or global decisions, standing
+cross-task rules, enduring key facts about the world or others, reusable external identifiers,
+and credentials. Example: "The user's project chose the Hangzhou region under the mainland
+budget constraint". "The user's alma mater was founded in 1928" describes the school's
+founding date and belongs in "long_term_memory" with "project_fact" set to false.
   Order of decision: first record each substantive matter completely in "daily_memory"
 without fragmenting (and never repeat raw credentials in event text); only when lasting
-cross-session value is clear, additionally emit "user_profile" for the user's own
-cross-project stable attributes or "long_term_memory" for lasting project/technical
-decisions, reusable external identifiers, and credentials. When unsure whether an item has
+cross-session value is clear, additionally emit "user_profile" or "long_term_memory"
+according to the definitions above. When unsure whether an item has
 lasting value, keep it in "daily_memory" only.
 - "confidence": 1.0 stated outright, 0.7 directly entailed, 0.5 weakly suggested. Never
 emit below 0.5.
