@@ -499,6 +499,12 @@ def run_action(
     report = probe_all(replace(grant, allowed=True))
     snapshot = scan_snapshot(report)
     if action == "scan":
+        if not report.incomplete:
+            try:
+                save_snapshot(home, snapshot, refresh_only=True)
+            except (OSError, ConflictError):
+                logger.warning("Could not refresh Agent discovery snapshot", exc_info=True)
+                return {"snapshot": snapshot, "issues": ["worker_failed"]}
         return {"snapshot": snapshot, "issues": []}
     if action == "enable":
         save_snapshot(home, snapshot)
