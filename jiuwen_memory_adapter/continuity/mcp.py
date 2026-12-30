@@ -10,6 +10,7 @@ active bindings; cross-connector binding management and attach remain unavailabl
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -329,10 +330,14 @@ def _connect_wait_seconds() -> float:
     if not raw:
         return _CONNECT_WAIT_SECONDS
     try:
-        return max(0.0, float(raw))
+        value = float(raw)
     except ValueError:
         logger.warning("ignoring invalid %s=%r", _CONNECT_WAIT_ENV, raw)
         return _CONNECT_WAIT_SECONDS
+    if not math.isfinite(value):
+        logger.warning("ignoring invalid %s=%r", _CONNECT_WAIT_ENV, raw)
+        return _CONNECT_WAIT_SECONDS
+    return max(0.0, value)
 
 
 def _wait_for_discovery(home, live_discovery):

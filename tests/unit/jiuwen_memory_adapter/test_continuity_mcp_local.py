@@ -441,6 +441,33 @@ def test_connect_keeps_discovery_failure_message_after_timeout(tmp_path, monkeyp
     assert clock.sleeps == [0.25] * 4
 
 
+@pytest.mark.parametrize("raw", ["inf", "1e309", "nan", "-inf", "abc"])
+def test_connect_invalid_wait_falls_back_to_default(tmp_path, monkeypatch, raw):
+    from jiuwen_memory_entry.local.discovery import ServiceUnavailable
+
+    _local_bridge_install(tmp_path, monkeypatch)
+
+    def live(_home):
+        return None
+
+    monkeypatch.setattr(discovery_module, "live_discovery", live)
+    import jiuwen_memory_adapter.continuity.mcp as mcp
+
+    clock = _Clock()
+    monkeypatch.setattr(mcp, "time", clock)
+    monkeypatch.setenv("JIUWEN_MEMORY_MCP_CONNECT_WAIT", raw)
+    monkeypatch.setattr(mcp, "_CONNECT_RETRY_SECONDS", 0.25)
+    start = clock.now
+
+    with pytest.raises(
+        ServiceUnavailable,
+        match="^start the memory service before connecting the MCP bridge$",
+    ):
+        mcp._connect()
+    assert clock.now - start == pytest.approx(15.0)
+    assert clock.sleeps == [0.25] * 60
+
+
 def test_connect_does_not_wait_when_service_is_already_live(tmp_path, monkeypatch):
     home = _local_bridge_install(tmp_path, monkeypatch)
     discovery = discovery_module.Discovery(
