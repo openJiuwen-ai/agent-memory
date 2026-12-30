@@ -22,6 +22,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from jiuwen_memory.common.time_utils import (
+    ISO_DATE_RANGE,
     YEAR_MONTH_RANGE,
     first_absolute_date_match,
     local_calendar_boundary,
@@ -52,8 +53,8 @@ def _rule_based(text: str, now: datetime, *, local_calendar: bool) -> TimeWindow
     date_hit = first_absolute_date_match(t, calendar_now)
     if date_hit is not None:
         start, month_only = date_hit
-        if month_only and YEAR_MONTH_RANGE.search(t):
-            # 保留完整年月范围，交给自动时序检索处理。
+        if (month_only and YEAR_MONTH_RANGE.search(t)) or ISO_DATE_RANGE.search(t):
+            # 范围交给自动时序检索处理，避免提前按其中一天或一个月过滤。
             return None, None
         try:
             end = next_month(start) if month_only else start + timedelta(days=1)
