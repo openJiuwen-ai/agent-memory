@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from jiuwen_memory.api import (
@@ -568,6 +570,12 @@ def swarm_hooks(tmp_path, monkeypatch):
 
     from jiuwen_memory.common.llm.base import LlmProducer
 
+    # Check completed storage results independently of the recall deadline.
+    # Real executor deadlines and degradation are covered in test_hooks_recall.py.
+    def complete_recall(function, _timeout):
+        return function()
+
+    recall_executor = SimpleNamespace(run=complete_recall)
     home = MemoryHome(tmp_path / "home")
     init_home(home, document_root=tmp_path / "docs", model=MODEL)
     actor = Scope(org="local", user="jiuwenswarm-1")
@@ -675,6 +683,8 @@ def swarm_hooks(tmp_path, monkeypatch):
                     host="jiuwenswarm",
                 ),
                 scene_backend=swarm_hook_scene,
+                executor=recall_executor,
+                space_executor=recall_executor,
             )
 
             yield hooks, user_sec, api

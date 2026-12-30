@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 
+from jiuwen_memory.common._support import scope_path_parts
 from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
 from jiuwen_memory.common.type_def.scope import Scope
 
@@ -29,18 +30,31 @@ class _ImportRoot:
     inode: int
 
 
+def scope_directory(root: Path, owner: Scope, target: Scope) -> Path | None:
+    """Resolve an exact target partition below a host-provisioned directory."""
+    if not owner.org or not owner.user or any(
+        getattr(owner, dim) and getattr(owner, dim) != getattr(target, dim) for dim in _DIMS
+    ):
+        return None
+    path = root.joinpath(*scope_path_parts(target))
+    return path if path.resolve() == path else None
+
+
 class LocalMediaImports:
     """Immutable server configuration; omitted Scope dimensions mean empty, not wildcard."""
 
     def __init__(self, bindings: object = None) -> None:
         self._roots: dict[tuple[str, ...], tuple[_ImportRoot, ...]] = {}
+        self._partitions: list[tuple[Scope, _ImportRoot]] = []
         if bindings is None:
             return
         if not isinstance(bindings, list):
             raise ValidationError("local_media_roots must be a list of scope/root bindings")
         for binding in bindings:
-            if not isinstance(binding, Mapping) or set(binding) != {"scope", "root"}:
-                raise ValidationError("local_media_roots entries require only scope and root")
+            if not isinstance(binding, Mapping) or set(binding) not in (
+                {"scope", "root"}, {"scope", "root", "per_scope"},
+            ):
+                raise ValidationError("invalid local_media_roots binding fields")
             scope = binding["scope"]
             if not isinstance(scope, Mapping):
                 raise ValidationError(
@@ -73,12 +87,17 @@ class LocalMediaImports:
                 ) from None
             key = tuple(scope.get(dim, "") for dim in _DIMS)
             entry = _ImportRoot(root, identity.st_dev, identity.st_ino)
-            self._roots[key] = (*self._roots.get(key, ()), entry)
+            if "per_scope" in binding:
+                if binding["per_scope"] is not True or not scope.get("user"):
+                    raise ValidationError("partitioned local media requires an org and user")
+                self._partitions.append((Scope(**scope), entry))
+            else:
+                self._roots[key] = (*self._roots.get(key, ()), entry)
 
     @property
     def has_bindings(self) -> bool:
         """Whether any local import roots are configured."""
-        return bool(self._roots)
+        return bool(self._roots or self._partitions)
 
     def stage(
         self,
@@ -116,12 +135,18 @@ class LocalMediaImports:
         reject_links: bool = False,
     ) -> Iterator[tuple[Path, BinaryIO]]:
         roots = self._roots.get(tuple(getattr(scope, dim) for dim in _DIMS), ())
-        if not roots:
+        if not roots and not self._partitions:
             raise PermissionDeniedError(_DENIED)
         path = _local_path(uri)
         try:
             resolved = path.resolve(strict=True)
             root = next((root for root in roots if resolved.is_relative_to(root.path)), None)
+            if root is None:
+                for owner, entry in self._partitions:
+                    partition = scope_directory(entry.path, owner, scope)
+                    if partition is not None and resolved.is_relative_to(partition):
+                        root = entry
+                        break
             if root is None or resolved == root.path:
                 raise PermissionDeniedError(_DENIED)
             if reject_links and resolved != path:

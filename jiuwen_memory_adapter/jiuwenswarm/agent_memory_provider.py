@@ -2823,6 +2823,7 @@ class _HttpClient(_AgentMemoryClient):
         self._identity_org = identity_org or "local"
         self._identity_user = identity_user or "developer"
         self._managed_http = managed_http
+        self._video_model_updates = False
         self._video_ingest = False
         self.collective_document = False
         self.collective_index = False
@@ -2890,6 +2891,7 @@ class _HttpClient(_AgentMemoryClient):
         )
 
         self._video_ingest = False
+        self._video_model_updates = False
         # A managed Team must discover storage before the host registers its tools.
         # Other connections keep the existing best-effort health check.
         self.collective_document = False
@@ -2899,6 +2901,9 @@ class _HttpClient(_AgentMemoryClient):
             if resp.status_code == 200:
                 health = resp.json()
                 self._video_ingest = isinstance(health, dict) and health.get("video_ingest") is True
+                self._video_model_updates = (
+                    isinstance(health, dict) and health.get("video_model_updates") is True
+                )
                 self.collective_document = (
                     isinstance(health, dict) and health.get("collective_document") is True
                 )
@@ -2929,9 +2934,14 @@ class _HttpClient(_AgentMemoryClient):
     # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
 
     def supports_video_ingest(self) -> bool:
-        return self._is_initialized and self._video_ingest
+        # A host registers tools once. A hot-configurable service decides readiness at call time.
+        return self._is_initialized and (self._video_ingest or self._video_model_updates)
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
+        if self._video_model_updates:
+            response = await self._http.get("/healthz")
+            if response.raise_for_status().json().get("video_ingest") is not True:
+                return {"success": False, "error": "Enable video and ASR in Memory settings."}
         # The service replaces this wire identity after authorizing the server-local URI.
         payload_id = video_payload_id(project, uri)
         submission = await self._post_verb(
@@ -3745,9 +3755,19 @@ def _prepare_document_portal(
     return None
 
 
-def _assemble_sdk_runtime(config, store, owner, current_security=None, *, consolidation_ready=None):
+def _assemble_sdk_runtime(
+    config, store, owner, current_security=None, *, consolidation_ready=None, document=None,
+):
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import (
+        migrate_sdk_embedding_space,
+        sdk_embedding_space,
+    )
+
+    migrate_sdk_embedding_space(config)
     if store is None:
-        return assemble_runtime(config=config, consolidation_ready=consolidation_ready)
+        return assemble_runtime(
+            config=sdk_embedding_space(config), consolidation_ready=consolidation_ready,
+        )
 
     def authorize(security, operation):
         if security.auth.actor != owner:
@@ -3759,10 +3779,32 @@ def _assemble_sdk_runtime(config, store, owner, current_security=None, *, consol
         )
         return True
 
-    runtime = assemble_managed_runtime(
-        config=config, store=store, llm_instances=document_llm_instances(config),
-        authorize=authorize, consolidation_ready=consolidation_ready,
-    )
+    def build(candidate):
+        return assemble_managed_runtime(
+            config=sdk_embedding_space(candidate), store=store,
+            llm_instances=document_llm_instances(candidate),
+            authorize=authorize, consolidation_ready=consolidation_ready,
+        )
+
+    if document is not None:
+        try:
+            from jiuwen_memory_adapter.jiuwenswarm.sdk_video import prepare_sdk_video
+
+            media = prepare_sdk_video(config, document.instance_id, owner)
+            if media is not None:
+                candidate, attach = media
+                runtime = build(candidate)
+                try:
+                    attach(runtime.api.video_resources, authorize)
+                except Exception as exc:
+                    logger.warning("SDK video settings unavailable (%s)", type(exc).__name__)
+                return runtime
+        except Exception as exc:
+            logger.warning("Retrying SDK memory without Portal video (%s)", type(exc).__name__)
+        from jiuwen_memory_entry.portal.video_impl.document_embedding import restore_sdk_embedding
+
+        config = restore_sdk_embedding(config, document.instance_id, owner)
+    runtime = build(config)
     return runtime
 
 
@@ -3862,7 +3904,9 @@ class _SharedSDKClient(_AgentMemoryClient):
 
                 def assemble():
                     store = setup.open_overlay() if setup is not None else None
-                    return _assemble_sdk_runtime(self._config, store, owner)
+                    return _assemble_sdk_runtime(
+                        self._config, store, owner, document=setup.document if setup else None,
+                    )
 
                 lease = _SDK_RUNTIME_POOL.acquire(
                     self._config, principal, assemble, portal_setup=setup,
@@ -4065,6 +4109,7 @@ class _InProcessClient(_AgentMemoryClient):
             ready = self._profile_activity.ready if self._profile_activity is not None else None
             self._runtime = _assemble_sdk_runtime(
                 config, store, owner, security_provider, consolidation_ready=ready,
+                document=setup.document if manage_configuration else None,
             )
         except BaseException:
             self._portal_claim.close()
@@ -4123,7 +4168,11 @@ class _InProcessClient(_AgentMemoryClient):
         return self._security_provider()
 
     def supports_video_ingest(self) -> bool:
-        return self._api.supports_video_ingest()
+        if self._api.supports_video_ingest():
+            return True
+        models = getattr(getattr(self._api, "video_resources", None), "models", None)
+        updates = getattr(models, "model_updates", None)
+        return updates is not None and updates.available
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
         return await asyncio.to_thread(self._submit_video, uri, self._to_api_scope(scope), project)
@@ -5000,14 +5049,16 @@ class _LocalClient(_HttpClient):
         return result
 
     async def _local_post(self, path: str, payload: dict) -> tuple[int, dict]:
-        from jiuwen_memory_entry.local.client import is_connection_refused
+        from jiuwen_memory_entry.local.client import SYNC_REQUEST_TIMEOUT, is_connection_refused
         from jiuwen_memory_entry.local.discovery import ServiceUnavailable
 
         service = self._service
         if service is None:
             return 503, {}
+        # Capture can wait for extraction and embedding even after the chat has finished.
+        options = {"timeout": SYNC_REQUEST_TIMEOUT} if path == "/local/hook/capture" else {}
         try:
-            result = await asyncio.to_thread(service.post, path, payload)
+            result = await asyncio.to_thread(service.post, path, payload, **options)
         except (OSError, ServiceUnavailable) as exc:
             if not is_connection_refused(exc):
                 raise
@@ -5033,7 +5084,7 @@ class _LocalClient(_HttpClient):
         if service is None:
             return 503, {}
         try:
-            return await asyncio.to_thread(service.post, path, payload)
+            return await asyncio.to_thread(service.post, path, payload, **options)
         except (OSError, ServiceUnavailable) as retry_error:
             if not is_connection_refused(retry_error):
                 raise

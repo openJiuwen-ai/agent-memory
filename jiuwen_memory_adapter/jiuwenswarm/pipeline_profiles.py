@@ -100,31 +100,42 @@ def video_profile_conflict(config: dict) -> str:
     return "normalizer.default"
 
 
+def configure_deferred_video_pipeline(config: dict[str, Any], bindings: list[dict]) -> bool:
+    """Install an idle route for hosts that can activate both models from the Portal."""
+    if video_profile_conflict(config):
+        return False
+    configure_video_pipeline(config, bindings, None)
+    return True
+
+
 def configure_video_pipeline(
-    config: dict[str, Any], bindings: list[dict], values: dict, *,
+    config: dict[str, Any], bindings: list[dict], values: dict | None, *,
     asr_provider: str = "openai_transcription",
 ) -> None:
     """Attach the Swarm video profile using only host-resolved inputs."""
     conflict = video_profile_conflict(config)
     if conflict:
         return
-    config.setdefault("asr", {})["video"] = {"target": asr_provider, "params": {
-        "asr_base_url": values.get("asr_base_url", ""),
-        "asr_model": values.get("asr_model", ""),
-        "asr_api_key": values.get("asr_api_key", ""),
-    }}
-    config["llm"]["video_vision"] = {"target": "openai", "params": {
-        "llm_base_url": values.get("video_base_url", ""),
-        "llm_model": values.get("video_model", ""),
-        "llm_api_key": values.get("video_api_key", ""), "llm_temperature": 0.0,
-    }}
+    ports = {"defer_models": True}
+    if values is not None:
+        ports = {"asr_port": "video", "vlm_port": "video_vision"}
+        config.setdefault("asr", {})["video"] = {"target": asr_provider, "params": {
+            "asr_base_url": values.get("asr_base_url", ""),
+            "asr_model": values.get("asr_model", ""),
+            "asr_api_key": values.get("asr_api_key", ""),
+        }}
+        config["llm"]["video_vision"] = {"target": "openai", "params": {
+            "llm_base_url": values.get("video_base_url", ""),
+            "llm_model": values.get("video_model", ""),
+            "llm_api_key": values.get("video_api_key", ""), "llm_temperature": 0.0,
+        }}
     name = "default"
     if _normalizer_reference(config) != "default":
         name = "swarm_video"
         config["ingestor"]["default"]["params"]["normalizer"] = name
     config.setdefault("normalizer", {})[name] = {"target": "routing", "params": {
         "routes": {"video": {"target": "video", "params": {
-            "asr_port": "video", "llm_port": "default", "vlm_port": "video_vision",
+            **ports, "llm_port": "default",
             "local_media_roots": bindings,
         }}},
     }}

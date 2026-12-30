@@ -137,6 +137,21 @@ def test_partial_native_commit_preserves_ids_and_source(native_resource):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("code, expected", [
+    ("video_asr_auth", "video_asr_auth"),
+    ("private upstream diagnostics", "video_processing_failed"),
+])
+def test_native_failure_only_exposes_safe_reasons(native_resource, code, expected):
+    library, _, scope, api, security, _, _, rid = native_resource
+    library.record_completion(rid, scope, None, failed=True, error_code=code)
+    recovered = library._owned(rid, scope)
+    assert library.apply_completion(recovered, scope)
+    assert recovered["error"] == expected
+    library.complete_native(rid, scope, api, security, failed=True, error_code=code)
+    assert library._owned(rid, scope)["error"] == expected
+
+
+@pytest.mark.unit
 def test_second_runtime_does_not_reset_an_active_native_write(native_resource):
     library, settings, scope, api, security, source, uri, rid = native_resource
     other = VideoLibrary(settings)
@@ -355,7 +370,9 @@ def test_video_resource_host_factory_uses_registered_selection(tmp_path, monkeyp
 
 @pytest.mark.unit
 @pytest.mark.parametrize("boundary", ["stage", "probe", "digest"])
-def test_native_preparation_does_not_hold_global_portal_lock(native_resource, monkeypatch, boundary):
+def test_native_preparation_does_not_hold_global_portal_lock(
+    native_resource, monkeypatch, boundary,
+):
     from concurrent.futures import ThreadPoolExecutor
 
     from jiuwen_memory.control.video_archive_impl import native as module
@@ -430,7 +447,9 @@ def test_video_database_readers_continue_while_writer_is_pending(tmp_path):
 
 
 @pytest.mark.unit
-def test_close_waits_for_native_preparation_and_prevents_late_publication(native_resource, monkeypatch):
+def test_close_waits_for_native_preparation_and_prevents_late_publication(
+    native_resource, monkeypatch,
+):
     from concurrent.futures import ThreadPoolExecutor
 
     library, settings, scope, api, security, source, _, _ = native_resource
