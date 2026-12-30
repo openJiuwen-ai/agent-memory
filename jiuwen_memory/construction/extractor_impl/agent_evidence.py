@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from jiuwen_memory.common.type_def import COORDS_KEY, MemoryUnit
 from jiuwen_memory.construction.common import source_evidence
@@ -18,6 +18,34 @@ _QUESTION = re.compile(r"？|\?(?=$|[\s”’\"'])")
 _SENTENCE_END = re.compile(r"[。；;！!\n]|\.(?=\s|$)|" + _QUESTION.pattern)
 _COMMAS = ("，", ",")
 _END_PUNCTUATION = "。.!！"
+
+_CN_LEAD = r"(?:(?:另外|顺便|好的|还要|我想|请你?|麻烦你?|劳驾|帮我)[，,、\s]*)*"
+_EN_LEAD = r"(?:(?:please|kindly|(?:can|could)\s+you)[\s,]+)*"
+_REMEMBER = re.compile(
+    rf"(?:{_CN_LEAD}记住|{_EN_LEAD}remember\b(?:\s+that\b)?)[：:，,\s]*", re.IGNORECASE,
+)
+_PERSONAL_FACT = re.compile(
+    r"(?:我的[^，。！？\n]+?(?:是|在)|我(?:不|没)?(?:住在|叫|喜欢|偏好|来自)|"
+    r"my\s+(?:[\w'-]+\s+)+(?:is|are)\b|I\s+(?:am|live|like|prefer|work)\b)\s*\w",
+    re.IGNORECASE,
+)
+_PERSONAL_ROUTINE = re.compile(
+    r"我每(?:天|个?(?:周|星期)[一二三四五六日天]?)"
+    r"(?:早上|上午|中午|下午|晚上)?都?不?(?:跑步|散步|游泳|健身|锻炼|阅读|读书)"
+)
+_MEMORY_OPERATION = re.compile(
+    rf"{_CN_LEAD}(?:(?:使用|调用)\s*agent_memory_|"
+    r"(?:把|将|更新|修改|编辑|删除|读取|查看|清空)(?:一下)?(?:我的?)?\s*(?:记忆(?!力)|USER\.md)|"
+    r"(?:把|将)我的?[^，。！？\n]+(?:改成|改为|换成|更新为|修改为))"
+    rf"|{_EN_LEAD}(?:(?:use|call)\s+agent_memory_|"
+    r"(?:update|edit|change|delete|read|clear)\s+(?:(?:my|your|the)\s+)?(?:memories\b|memory\b|USER\.md))",
+    re.IGNORECASE,
+)
+
+
+def is_memory_request(text: str) -> bool:
+    """Match only leading commands, including those from untagged legacy sources."""
+    return bool(_REMEMBER.match(text) or _MEMORY_OPERATION.match(text))
 
 
 @dataclass(frozen=True)
@@ -63,6 +91,26 @@ def _locate(
         text[stop:end.start() if end else len(text)].strip(),
         bool(end and _QUESTION.fullmatch(end.group())),
     )
+
+
+def _remember_fact(passage: _Passage) -> _Passage:
+    """Remove only an exact request prefix, keeping the original fact's source offsets."""
+    prefix = _REMEMBER.match(passage.quote)
+    if not prefix and not _REMEMBER.fullmatch(passage.before):
+        return passage
+    offset = prefix.end() if prefix else 0
+    fact = passage.quote[offset:]
+    core = fact.rstrip(_END_PUNCTUATION)
+    if any(comma in core for comma in _COMMAS):
+        return passage
+    if _SENTENCE_END.search(core):
+        return passage
+    if not (_PERSONAL_FACT.match(core) or _PERSONAL_ROUTINE.fullmatch(core)):
+        return passage
+    if not prefix:
+        return replace(passage, before="")
+    start, end = passage.span
+    return replace(passage, quote=fact, span=(start + offset, end))
 
 
 def _standalone(passage: _Passage, mask: bytearray | None) -> bool:
@@ -162,8 +210,11 @@ def ground_agent_item(
     if kind == "user_statement" and role == "user":
         if credential and passage.question:
             return None
-        if not credential and not _standalone(passage, mask):
-            return None
+        if not credential:
+            passage = _remember_fact(passage)
+            if not _standalone(passage, mask):
+                return None
+            quote = passage.quote
         body = quote
         if not credential and quote.startswith("我"):
             if item["content"].strip() == "用户" + quote[1:]:
