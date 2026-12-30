@@ -57,6 +57,7 @@ from jiuwen_memory_entry.local.portal_catalog import (
     read_snapshot,
     save_snapshot,
     scan_snapshot,
+    snapshot_order,
 )
 from jiuwen_memory_entry.local.scan import (
     GRANT_FILE,
@@ -1017,7 +1018,7 @@ class PortalAgentConnections:
                 "confirmation": confirmation,
             }
         grant = load_scan_grant(self.home)
-        snapshot = max((snapshot, read_snapshot(self.home)), key=lambda s: s.get("at", 0))
+        snapshot = max((snapshot, read_snapshot(self.home)), key=snapshot_order)
         if confirmation is None and not busy:
             confirmation, pending_issues = _pending_replacement_state(
                 self.home, snapshot, grant, self.http,

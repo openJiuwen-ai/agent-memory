@@ -648,12 +648,19 @@ class ProbeResult:
     auto_connect_eligible: bool = True
 
 
+def _scan_start() -> tuple[int, int]:
+    # Windows wall time can repeat across probes. The performance counter is
+    # shared by processes on this machine and only breaks ties within a tick.
+    return time.time_ns(), time.perf_counter_ns()
+
+
 @dataclass
 class ScanReport:
     results: list[ProbeResult]
     truncated: list[str]
     skipped: list[str]
     read_failed: bool = False
+    started: tuple[int, int] = field(default_factory=_scan_start, compare=False)
 
     @property
     def incomplete(self) -> bool:
@@ -683,6 +690,7 @@ def probe_all(grant: ScanGrant) -> ScanReport:
         return ScanReport([], [], [])
     from jiuwen_memory_entry.local.hosts.macos_apps import application_roots
 
+    started = _scan_start()
     extra = [Path(item) for item in grant.extra_dirs]
     view = PathView(
         default_locations(),
@@ -696,7 +704,7 @@ def probe_all(grant: ScanGrant) -> ScanReport:
     for spec in HOSTS.values():
         if spec.probe is not None:
             results.extend(spec.probe(view))
-    return ScanReport(results, list(view.truncated), list(view.skipped), view.read_failed)
+    return ScanReport(results, list(view.truncated), list(view.skipped), view.read_failed, started)
 
 
 @dataclass
