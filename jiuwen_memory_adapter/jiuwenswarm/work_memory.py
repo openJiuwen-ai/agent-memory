@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import weakref
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any
@@ -152,6 +153,16 @@ def _merge_prefetch_lines(
 class WorkMemoryScene:
     """Preserve Work defaults while allowing independent scene instances."""
 
+    def __init__(self) -> None:
+        self._video_job_client: weakref.ReferenceType | None = None
+
+    def _has_video_job(self, context: MemorySceneContext) -> bool:
+        # Remember only the submitting client, never job data or authorization.
+        return (
+            context.client is not None and self._video_job_client is not None
+            and self._video_job_client() is context.client
+        )
+
     @staticmethod
     def write_route(operation: str = "fact") -> MemoryWriteRoute:
         """Ordinary tools and automatic turns share the same write profile."""
@@ -169,8 +180,7 @@ class WorkMemoryScene:
         """Resolve the per-call Work project without binding a Coding project."""
         return str(options.get("project") or "").strip()
 
-    @staticmethod
-    def get_tool_schemas(context: MemorySceneContext) -> list[dict[str, Any]]:
+    def get_tool_schemas(self, context: MemorySceneContext) -> list[dict[str, Any]]:
         """返回 OpenAI 风格 schema；Rail 自动包成 ToolCard（§4.8）。
 
         [本地修改 2026-10-17] ``agent_memory_profile`` / ``agent_memory_procedural``
@@ -183,6 +193,8 @@ class WorkMemoryScene:
         ]
         if context.video_enabled():
             schemas.extend((VIDEO_SUBMIT_SCHEMA, VIDEO_STATUS_SCHEMA))
+        elif self._has_video_job(context):
+            schemas.append(VIDEO_STATUS_SCHEMA)
         if context.continuity_enabled:
             from jiuwen_memory_adapter.continuity import tool_schemas
 
@@ -214,24 +226,27 @@ class WorkMemoryScene:
         if handler is None:
             logger.info("[AgentMemoryMemoryProvider] handle_tool_call unknown tool=%s", tool_name)
             return json.dumps({"success": False, "error": f"Unknown tool: {tool_name}"})
-        if tool_name in {"agent_memory_video_submit", "agent_memory_video_status"}:
-            if not context.video_enabled():
-                return json.dumps({"success": False, "error": "Video memory tools are disabled"})
         return await handler(context, args)
 
-    @staticmethod
-    async def _video_submit(context: MemorySceneContext, args: dict[str, Any]) -> str:
+    async def _video_submit(self, context: MemorySceneContext, args: dict[str, Any]) -> str:
         """Validate a local video URI before submitting the existing ingest job."""
+        if not context.video_enabled() and getattr(
+            context.client, "can_refresh_video_ingest", False,
+        ) is not True:
+            return json.dumps({"success": False, "error": "Video memory tools are disabled"})
         uri = args.get("uri")
         if not isinstance(uri, str) or not uri.startswith("file:///"):
             return json.dumps({"success": False, "error": "A local file:/// video URI is required"})
         project = str(args.get("project") or "").strip()
         result = await context.client.submit_video(uri, context.scope, project=project)
+        if result.get("job_id"):
+            self._video_job_client = weakref.ref(context.client)
         return json.dumps(result, ensure_ascii=False)
 
-    @staticmethod
-    async def _video_status(context: MemorySceneContext, args: dict[str, Any]) -> str:
+    async def _video_status(self, context: MemorySceneContext, args: dict[str, Any]) -> str:
         """Look up the host-authorized video job."""
+        if not self._has_video_job(context) and not context.video_enabled():
+            return json.dumps({"success": False, "error": "Video memory tools are disabled"})
         job_id = args.get("job_id")
         if not isinstance(job_id, str) or not job_id.strip():
             return json.dumps({"success": False, "error": "An ingest job ID is required"})
@@ -505,8 +520,7 @@ class WorkMemoryScene:
     def sync_metadata(_context: MemorySceneContext) -> dict[str, str]:
         return {}
 
-    @staticmethod
-    def system_prompt(context: MemorySceneContext) -> str:
+    def system_prompt(self, context: MemorySceneContext) -> str:
         """Describe Work tools and enabled capabilities to the model."""
         # [本地修改 2026-10-17] 显式路由规则：新增→conclude（append-only），
         # 修改/更正→read_md_file 定位 + edit_md_file 原地替换；删除→delete_md_file
@@ -551,6 +565,8 @@ class WorkMemoryScene:
                 "use agent_memory_video_submit with that URI. "
                 "Use agent_memory_video_status to check the resulting job."
             )
+        elif self._has_video_job(context):
+            prompt += "\nUse agent_memory_video_status to check previously submitted video jobs."
         if context.continuity_enabled:
             prompt += (
                 " Restore saved task background with agent_memory_search (task_id) before "

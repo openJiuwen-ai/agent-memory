@@ -1344,6 +1344,8 @@ class AgentMemoryMemoryProvider(MemoryProvider):
             if self._connection == "local":
                 await asyncio.to_thread(self._client.lease)
             self._initialized = True
+        elif isinstance(self._client, _HttpClient) and self._client.can_refresh_video_ingest:
+            await self._client.refresh_video_ingest()
         consolidation_registration = getattr(self._client, "register_memory_consolidation", None)
         if consolidation_registration is not None:
             await consolidation_registration(self.bound_scope())
@@ -2934,27 +2936,38 @@ class _HttpClient(_AgentMemoryClient):
     # -- scope 映射（§6.2-D：身份覆盖式） ------------------------------------ #
 
     def supports_video_ingest(self) -> bool:
-        # A host registers tools once. A hot-configurable service decides readiness at call time.
-        return self._is_initialized and (self._video_ingest or self._video_model_updates)
+        return self._is_initialized and self._video_ingest
+
+    @property
+    def can_refresh_video_ingest(self) -> bool:
+        """Cached tool calls may recheck readiness, but this does not register tools."""
+        return self._is_initialized and self._video_model_updates
+
+    async def refresh_video_ingest(self) -> bool | None:
+        """Refresh the registration snapshot without blocking synchronous tool discovery."""
+        import httpx
+
+        try:
+            response = await self._http.get("/healthz")
+            health = response.raise_for_status().json()
+        except (httpx.HTTPError, ValueError):
+            health = None
+        # Older servers omit video_ingest when the configured pipeline is not ready.
+        if isinstance(health, dict) and health.get("status") == "ok":
+            health.setdefault("video_ingest", False)
+        ready = health.get("video_ingest") if isinstance(health, dict) else None
+        self._video_ingest = ready is True
+        return ready if isinstance(ready, bool) else None
 
     async def submit_video(self, uri: str, scope: _Scope, *, project: str) -> dict[str, Any]:
         if self._video_model_updates:
-            import httpx
-
-            try:
-                response = await self._http.get("/healthz")
-                health = response.raise_for_status().json()
-            except (httpx.HTTPError, ValueError):
-                health = None
-            # Older servers omit video_ingest when the configured pipeline is not ready.
-            if isinstance(health, dict) and health.get("status") == "ok":
-                health.setdefault("video_ingest", False)
-            if not isinstance(health, dict) or not isinstance(health.get("video_ingest"), bool):
+            ready = await self.refresh_video_ingest()
+            if ready is None:
                 return {
                     "success": False,
                     "error": "Cannot verify video availability. Please retry later.",
                 }
-            if not health["video_ingest"]:
+            if not ready:
                 return {"success": False, "error": "Enable video and ASR in Memory settings."}
         # The service replaces this wire identity after authorizing the server-local URI.
         payload_id = video_payload_id(project, uri)
