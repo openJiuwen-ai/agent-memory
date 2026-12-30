@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,8 +13,9 @@ from types import SimpleNamespace
 import pytest
 
 from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
-from jiuwen_memory_entry.local import http_agents, install, portal_agents
+from jiuwen_memory_entry.local import cli, http_agents, install, portal_agents
 from jiuwen_memory_entry.local.home import MemoryHome, resolve_home
+from jiuwen_memory_entry.local.hosts import registry
 from jiuwen_memory_entry.local.hosts.codex import CodexMcpWriter
 from jiuwen_memory_entry.local.hosts.dsh import DshMcpWriter
 from jiuwen_memory_entry.local.install import (
@@ -101,6 +104,123 @@ def test_catalog_before_and_after_scan(home, tmp_path, monkeypatch):
     assert not web["target"]
     assert not read_snapshot(home) and not (home.root / "scan.json").exists()
     assert not list(home.installs_dir.glob("*/install.json"))
+
+
+def test_rescan_refreshes_saved_client_status_after_restart(home, tmp_path, monkeypatch):
+    results = [
+        ProbeResult("codex", {"config_root": str(tmp_path / "codex")}, (), (), (), "found"),
+        ProbeResult(
+            "workbuddy", {"config_root": str(tmp_path / "workbuddy"), "edition": "community"},
+            (), (), (), "found",
+        ),
+    ]
+    stale = [
+        replace(result, state="suspected", evidence=("config",), blocker="client_not_installed")
+        for result in results
+    ]
+    previous = portal_agents.scan_snapshot(ScanReport(stale, [], []))
+    save_snapshot(home, {**previous, "at": 1})
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: ScanReport(results, [], []))
+
+    def restart():
+        manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
+        cards = manager.request({}, None)["clients"]
+        return _card_for(cards, "codex"), _card_for(cards, "workbuddy", "community")
+
+    assert all(card["issue"] == "client_not_installed" for card in restart())
+    response = portal_agents.run_action(home, "scan", "")
+    assert not response["issues"]
+    assert all(card["status"] == "available" for card in restart())
+    assert read_snapshot(home) == response["snapshot"]
+    assert not (home.root / "scan.json").exists()
+    assert not list(home.installs_dir.glob("*/install.json"))
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_empty_rescan_only_clears_stale_clients_when_complete(home, monkeypatch, incomplete):
+    previous = {"at": 1, "instances": [{"host": "codex", "instance": {"config_root": "/a"}}]}
+    save_snapshot(home, previous)
+    report = ScanReport([], [], [], read_failed=incomplete)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: report)
+    response = portal_agents.run_action(home, "scan", "")
+    assert response["snapshot"]["instances"] == []
+    assert read_snapshot(home) == (previous if incomplete else response["snapshot"])
+
+
+@pytest.mark.parametrize("first", ["background", "portal"])
+@pytest.mark.parametrize("same_timestamp", [False, True])
+def test_slow_scan_cannot_replace_later_discovery(home, monkeypatch, first, same_timestamp):
+    save_scan_grant(home, ScanGrant(allowed=True, auto_connect=True))
+    save_snapshot(home, {"at": 1, "instances": []})
+    sampled = threading.Event()
+    release = threading.Event()
+    found = ProbeResult(
+        "codex", {"config_root": str(home.root / "codex")}, (), (), (), "found",
+        auto_connect_eligible=False,
+    )
+
+    def probe(_view):
+        if sampled.is_set():
+            return [found]
+        sampled.set()
+        assert release.wait(5)
+        return []
+
+    def scan(source):
+        if source == "background":
+            assert cli.main(["scan", "run", "--background", "--home", str(home.root)]) == 0
+            return None
+        response = portal_agents.run_action(home, "scan", "")
+        assert not response["issues"]
+        return response["snapshot"]
+
+    monkeypatch.setattr(registry, "HOSTS", {"codex": replace(registry.HOSTS["codex"], probe=probe)})
+    clock = 100
+    monkeypatch.setattr(time, "time_ns", lambda: clock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        slow = pool.submit(scan, first)
+        try:
+            assert sampled.wait(5)
+            if not same_timestamp:
+                clock = 200
+            scan("portal" if first == "background" else "background")
+            latest = read_snapshot(home)
+            assert [item["host"] for item in latest["instances"]] == ["codex"]
+            if not same_timestamp:
+                clock = 300
+        finally:
+            release.set()
+        earlier = slow.result(timeout=5)
+
+    assert read_snapshot(home) == latest
+    if first == "portal":
+        manager = _scanning_manager(home, earlier, monkeypatch)
+        assert _card_for(manager.request({}, None)["clients"], "codex")["status"] == "available"
+    restarted = portal_agents.PortalAgentConnections(home, lambda *_: True)
+    assert _card_for(restarted.request({}, None)["clients"], "codex")["status"] == "available"
+
+
+def test_rescan_preserves_newer_snapshot(home, monkeypatch):
+    newer = {"at": 200, "instances": []}
+    save_snapshot(home, newer)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: ScanReport([], [], []))
+    monkeypatch.setattr(portal_agents, "scan_snapshot", lambda _: {"at": 100, "instances": []})
+    portal_agents.run_action(home, "scan", "")
+    assert read_snapshot(home) == newer
+
+
+def test_rescan_returns_current_results_if_refresh_fails(home, monkeypatch):
+    def deny_write(*_args):
+        raise PermissionError
+
+    previous = {"at": 1, "instances": []}
+    save_snapshot(home, previous)
+    monkeypatch.setattr(portal_agents, "probe_all", lambda _: ScanReport([], [], []))
+    monkeypatch.setattr("jiuwen_memory_entry.local.portal_catalog._write_private", deny_write)
+    response = portal_agents.run_action(home, "scan", "")
+    assert response["issues"] == ["worker_failed"]
+    assert response["snapshot"]["at"] > previous["at"]
+    assert read_snapshot(home) == previous
 
 
 def test_not_ready_card_keeps_the_same_instance_target_without_an_action(tmp_path):
@@ -2253,8 +2373,6 @@ def test_unavailable_worker_thread_returns_an_issue_and_releases_busy(home, monk
 
 
 def test_worker_deadline_releases_slot_for_a_real_rescan(home, monkeypatch):
-    import time
-
     manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
 
     def scan():

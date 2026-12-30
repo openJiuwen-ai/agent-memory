@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -66,16 +65,31 @@ def scan_snapshot(report: ScanReport) -> dict:
             "auto_connect_eligible": result.auto_connect_eligible,
         })
     return {
-        "at": time.time_ns(),
+        "at": report.started[0],
+        "start_tick_ns": report.started[1],
         "instances": instances,
     }
 
 
-def save_snapshot(home: MemoryHome, snapshot: dict) -> None:
-    """Publish a scan result unless a newer snapshot has already been saved."""
-    home.run_dir.mkdir(parents=True, exist_ok=True)
+def snapshot_order(snapshot: dict) -> tuple[int, int]:
+    """Order scans by probe start, including legacy snapshots with only wall time."""
+    tick = snapshot.get("start_tick_ns", 0)
+    return snapshot.get("at", 0), tick if type(tick) is int else 0
+
+
+def save_snapshot(home: MemoryHome, snapshot: dict, *, refresh_only: bool = False) -> None:
+    """Publish in timestamp order. A manual rescan may only refresh a valid snapshot."""
+    if refresh_only:
+        # A one-off scan must not create a service home or a grant lock.
+        if not (home.run_dir / _SNAPSHOT).is_file():
+            return
+    else:
+        home.run_dir.mkdir(parents=True, exist_ok=True)
     with scan_grant_lock(home):
-        if snapshot["at"] >= read_snapshot(home).get("at", 0):
+        previous = read_snapshot(home)
+        if refresh_only and not previous:
+            return
+        if snapshot_order(snapshot) > snapshot_order(previous):
             _write_private(home.run_dir / _SNAPSHOT, json.dumps(snapshot))
 
 

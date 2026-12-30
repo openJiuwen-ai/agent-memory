@@ -57,6 +57,7 @@ from jiuwen_memory_entry.local.portal_catalog import (
     read_snapshot,
     save_snapshot,
     scan_snapshot,
+    snapshot_order,
 )
 from jiuwen_memory_entry.local.scan import (
     GRANT_FILE,
@@ -499,6 +500,12 @@ def run_action(
     report = probe_all(replace(grant, allowed=True))
     snapshot = scan_snapshot(report)
     if action == "scan":
+        if not report.incomplete:
+            try:
+                save_snapshot(home, snapshot, refresh_only=True)
+            except (OSError, ConflictError):
+                logger.warning("Could not refresh Agent discovery snapshot", exc_info=True)
+                return {"snapshot": snapshot, "issues": ["worker_failed"]}
         return {"snapshot": snapshot, "issues": []}
     if action == "enable":
         save_snapshot(home, snapshot)
@@ -1011,7 +1018,7 @@ class PortalAgentConnections:
                 "confirmation": confirmation,
             }
         grant = load_scan_grant(self.home)
-        snapshot = max((snapshot, read_snapshot(self.home)), key=lambda s: s.get("at", 0))
+        snapshot = max((snapshot, read_snapshot(self.home)), key=snapshot_order)
         if confirmation is None and not busy:
             confirmation, pending_issues = _pending_replacement_state(
                 self.home, snapshot, grant, self.http,
