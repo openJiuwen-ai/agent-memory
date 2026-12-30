@@ -24,6 +24,7 @@ language 选双语常量对赋实例属性，带角色的候选经 agent_evidenc
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 
 from jiuwen_memory.common.llm.base import LlmProducer
@@ -62,6 +63,14 @@ from .observation_time import observation_content
 
 logger = get_logger(__name__)
 
+_MEMORY_REQUEST = re.compile(
+    r"(?:请\s*)?(?:帮我\s*)?(?:记住|(?:使用|调用)\s*agent_memory_|"
+    r"(?:把|将|更新|修改|编辑|删除|读取|查看|清空)(?:一下)?(?:我的?)?\s*(?:记忆(?!力)|USER\.md))"
+    r"|(?:please\s+)?(?:remember\b|(?:use|call)\s+agent_memory_|"
+    r"(?:update|edit|change|delete|read|clear)\s+(?:(?:my|your|the)\s+)?(?:memories\b|memory\b|USER\.md))",
+    re.IGNORECASE,
+)
+
 # ---------------------------------------------------------------------------
 # user↔agent 抽取规则及 memory_class 三类判定（F09 §4），中英文共享证据契约。
 # ---------------------------------------------------------------------------
@@ -86,6 +95,9 @@ _EXTRACT_SYSTEM_PROMPT_CN = """\
 （含未知、未找到、从未提及）都不能作为依据。禁止把它们混入日记、标题或标签。\
 纯历史查询没有新增事实时返回 []，即使回答看似正确。例如用户问“我住哪里？”，\
 助手答“北京”，返回 []。用户说“我去年去了贾斯珀”，助手补充地理知识，只记用户原话。
+
+- 读取、写入、修改或删除记忆的指令本身不入任何类别。不要从编辑请求推断修改已完成，\
+也不要保留被替换的旧值。只提取用户独立陈述的事实，evidence 不含操作指令。
 
 - 两阶段先记后筛，同一来源的一件事一条。
   (1) 第一阶段（先完整记入 "daily_memory"）：按独立主题整理同一来源的并列条件，\
@@ -262,6 +274,10 @@ conversations and search conclusions (including unknown, no records or never men
 from all entries, titles and tags. Return [] for a history question with no new information,
 even if the answer sounds correct. "Where do I live?" followed by "Beijing" yields [].
 If the user visited Jasper last year, omit geographical details added by the assistant.
+
+- Exclude memory read, write, edit and delete commands from every category. Do not infer
+that a requested edit succeeded or retain the old value. Extract only independently
+stated facts from such requests and exclude the command from evidence.
 
 - Two stages, one coherent item per independent matter from the same source.
   (1) Stage 1 ("daily_memory"): keep parallel requirements from one source together with
@@ -946,10 +962,15 @@ class AgentLlmExtractor(ExtractorImpl):
                 item, source, previous.get(source.id), original=batch.original, offset=batch.offset,
                 mask=batch.masks.get(source.id), credential=credential,
             )
-            if grounded is not None:
-                row, span = grounded
-                scoped_items.append(row)
-                spans.append(span)
+            if grounded is None:
+                continue
+            row, span = grounded
+            # Grounding can replace model content with the user's original instruction.
+            if not credential and _MEMORY_REQUEST.match(row["content"].strip()):
+                logger.warning("AgentLlmExtractor: skipped a memory operation request")
+                continue
+            scoped_items.append(row)
+            spans.append(span)
         if len(scoped_items) < len(items):
             logger.info(
                 "AgentLlmExtractor: filtered %d/%d candidates by project or source evidence",
