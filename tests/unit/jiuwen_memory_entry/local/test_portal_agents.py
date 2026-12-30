@@ -2373,8 +2373,6 @@ def test_unavailable_worker_thread_returns_an_issue_and_releases_busy(home, monk
 
 
 def test_worker_deadline_releases_slot_for_a_real_rescan(home, monkeypatch):
-    import time
-
     manager = portal_agents.PortalAgentConnections(home, lambda *_: True)
 
     def scan():
