@@ -727,6 +727,35 @@ def test_history_answers_cannot_be_relabelled_as_facts_or_deliveries(
     assert user.content == question and reply.content == answer
 
 
+@pytest.mark.parametrize(("request_text", "memory_class", "tier"), [
+    (
+        "请把我记忆里的居住城市从呼伦贝尔改成克拉玛依，完成后告诉我编辑结果。",
+        "user_profile", "semantic",
+    ),
+    ("帮我把记忆里的城市改成克拉玛依。", "user_profile", "episodic"),
+    ("请使用 agent_memory_read_md_file 工具读取我的记忆文件 USER.md。", "daily_memory", "episodic"),
+    ("Please update my memory from Paris to Berlin.", "long_term_memory", "semantic"),
+])
+def test_memory_request_is_not_a_fact(request_text, memory_class, tier):
+    source = _message("source", "user", request_text)
+    item = _row(1, request_text, request_text, memory_class=memory_class, tier=tier)
+    ext, _ = _make([json.dumps([item])], extractor_type=DocumentFactExtractor)
+    assert ext.extract([source]) == []
+
+
+def test_memory_request_keeps_separate_profile_statement():
+    instruction = "请更新我的记忆"
+    fact = "我的居住城市是克拉玛依"
+    source = _message("source", "user", f"{instruction}，{fact}。")
+    items = [
+        _row(1, "用户已更新记忆", instruction, memory_class="user_profile"),
+        _row(1, "用户的居住城市是克拉玛依", fact, memory_class="user_profile"),
+    ]
+    ext, _ = _make([json.dumps(items)])
+    [unit] = ext.extract([source])
+    assert unit.content == "用户的居住城市是克拉玛依"
+
+
 @pytest.mark.parametrize("memory_class", ["user_profile", "long_term_memory", "daily_memory"])
 def test_user_quote_limits_claim_and_recall_metadata(memory_class):
     quote = "我之前说错了，我住在广州"
