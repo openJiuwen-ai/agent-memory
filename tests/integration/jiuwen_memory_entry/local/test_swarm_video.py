@@ -410,17 +410,56 @@ def test_connected_local_provider_uses_hot_video_models(swarm_home, tmp_path, mo
             local_home=str(swarm_home.root),
         )
         tool = "agent_memory_video_submit"
+        status = "agent_memory_video_status"
+
+        def video_tools():
+            return {tool, status} & {item["name"] for item in provider.get_tool_schemas()}
+
         try:
             await provider.initialize(agent_id="main_agent", session_id="")
-            assert tool in {item["name"] for item in provider.get_tool_schemas()}
+            assert not video_tools()
+            assert tool not in provider.system_prompt_block()
+            assert status not in provider.system_prompt_block()
             directory, = (swarm_home.data_dir / "video-imports").iterdir()
             path = directory / "chat.mp4"
             path.write_bytes(data)
             args = {"uri": path.as_uri(), "project": "alpha"}
-            assert json.loads(await provider.handle_tool_call(tool, args))["success"] is False
-            _save_video(browser)
+            denied = json.loads(await provider.handle_tool_call(tool, args))
+            assert denied["success"] is False
+            assert "Enable video and ASR" in denied["error"]
+            assert not video_tools()
+            saved = _save_video(browser)
+            await provider.initialize(agent_id="main_agent", session_id="")
+            assert video_tools() == {tool, status}
             job = json.loads(await provider.handle_tool_call(tool, args))
             assert job.get("job_id"), job
+            assert video_tools() == {tool, status}
+            code, disabled = browser.call("portal-videos/settings", {
+                "version": saved["version"], "models": {"asr": {"enabled": False}},
+            })
+            assert code == 200, disabled
+            await provider.initialize(agent_id="main_agent", session_id="")
+            assert video_tools() == {status}
+            denied = json.loads(await provider.handle_tool_call(tool, args))
+            assert denied["success"] is False and "Enable video and ASR" in denied["error"]
+            assert video_tools() == {status}
+            assert tool not in provider.system_prompt_block()
+            assert status in provider.system_prompt_block()
+            query = {"job_id": job["job_id"]}
+            previous = json.loads(await provider.handle_tool_call(status, query))
+            assert previous.get("job_id") == job["job_id"], previous
+            code, restored = browser.call("portal-videos/settings", {
+                "version": disabled["version"], "models": {"asr": {"enabled": True}},
+            })
+            assert code == 200, restored
+            another = directory / "restored.mp4"
+            another.write_bytes(data)
+            restored_job = json.loads(await provider.handle_tool_call(
+                tool, {**args, "uri": another.as_uri()},
+            ))
+            assert restored_job.get("job_id"), restored_job
+            assert restored_job["job_id"] != job["job_id"]
+            assert video_tools() == {tool, status}
         finally:
             await provider.shutdown()
 
@@ -515,6 +554,9 @@ def test_swarm_lexical_index_uses_saved_embedding_for_semantic_search(swarm_home
         assert "embedder" not in runtime["shadow_index"]["default"]["params"]
         models = server.video_library.models
         assert models.read(security)["models"]["embedding"]["provider"] == "hashing"
+        client = ServiceClient(live_discovery(swarm_home), token)
+        code, units = client.post("/v1/add", {"scope": scope, "content": "historical cedar"})
+        assert code == 200 and units, units
         assert _save_embedding(models, security)["embedding_requires_restart"]
     with serving(swarm_home) as server:
         runtime = server.config.settings["memory_api"]
@@ -530,6 +572,10 @@ def test_swarm_lexical_index_uses_saved_embedding_for_semantic_search(swarm_home
         })
         assert code == 200 and "autumn foliage" in embedded, result
         assert result["items"], "semantic matches must not require literal keyword overlap"
+        code, history = client.post("/v1/search", {
+            "context": {"scope": scope}, "query": "historical cedar", "top_k": 5,
+        })
+        assert code == 200 and "historical cedar" in json.dumps(history["items"]), history
     assert swarm_home.service_config.read_text(encoding="utf-8") == original
 
 

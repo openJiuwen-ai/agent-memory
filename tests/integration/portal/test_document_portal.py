@@ -3086,6 +3086,56 @@ def test_sdk_instances_cannot_mix_embedding_spaces(tmp_path, monkeypatch, legacy
     asyncio.run(run())
 
 
+def test_hashing_space_resolves_tokenizer_settings(tmp_path):
+    from jiuwen_memory_entry.portal.video_impl.document_embedding import sdk_embedding_space
+
+    config = document_config(tmp_path)
+
+    def space():
+        return sdk_embedding_space(config)["shadow_index"]["default"]["params"]["embedding_space"]
+
+    whitespace = space()
+    config["tokenizer"]["default"] = "jieba"
+    search = space()
+    assert search != whitespace
+    config["globals"]["tokenizer_jieba_hmm"] = False
+    assert space() != search
+    config["embedder"]["default"]["params"]["tokenizer"] = {
+        "target": "jieba", "params": {"tokenizer_jieba_hmm": True},
+    }
+    assert space() == search
+    config["globals"]["tokenizer_jieba_mode"] = "exact"
+    assert space() != search
+
+
+def test_hashing_instances_cannot_mix_tokenizers(tmp_path):
+    pytest.importorskip("sqlite_vec")
+    pytest.importorskip("jieba")
+    security = internal_context(build_dev_authenticator())
+
+    async def write(tokenizer, name):
+        config = document_config(tmp_path)
+        config["tokenizer"]["default"] = tokenizer
+        provider = AgentMemoryMemoryProvider(
+            config_dict=config, security_provider=lambda: security, portal={"instance_id": name},
+        )
+        await provider.initialize()
+        try:
+            return await provider.runtime.api.add_async(
+                "南京市长江大桥 " + name, security.auth.actor, security=security,
+            )
+        finally:
+            await provider.shutdown()
+
+    async def run():
+        assert await write("whitespace", "first")
+        with pytest.raises(ValidationError, match="embedding space"):
+            await write("jieba", "second")
+        assert await write("whitespace", "third")
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("old_marker", [False, True])
 def test_sdk_confirm_legacy_index_without_portal_pin(tmp_path, old_marker):
     import sqlite3
@@ -3190,12 +3240,16 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
             security_provider=lambda: internal_context(auth),
         )
         owner = internal_context(auth).auth.actor
-        registered = {schema["name"] for schema in provider.get_tool_schemas()}
+        tools = {"agent_memory_video_submit", "agent_memory_video_status"}
+
+        def video_tools():
+            return tools & {schema["name"] for schema in provider.get_tool_schemas()}
 
         async def invoke(name, args):
-            assert name in registered
+            assert name in video_tools()
             return json.loads(await provider.handle_tool_call(name, args))
 
+        assert video_tools() == (tools if stage == "reload" else set())
         await provider.initialize(
             scope_id=owner.org, user_id=owner.user, agent_id="main_agent", session_id="chat",
         )
@@ -3216,10 +3270,19 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                     with await asyncio.to_thread(browser.opener.open, url, timeout=5) as response:
                         assert response.status == 200 and response.read()
                 assert not provider.runtime.api.supports_video_ingest()
-                denied = await invoke(
-                    "agent_memory_video_submit", {"uri": (tmp_path / "chat.mp4").as_uri()},
+                assert not video_tools()
+                uri = (tmp_path / "chat.mp4").as_uri()
+                denied = await provider.handle_tool_call(
+                    "agent_memory_video_submit", {"uri": uri},
                 )
-                assert "ASR is disabled" in denied["error"], denied
+                assert json.loads(denied) == {
+                    "success": False, "error": "Video memory tools are disabled",
+                }
+                scope = Scope(org=owner.org, user=owner.user, agent="main_agent", session="chat")
+                with pytest.raises(ValidationError, match="ASR is disabled"):
+                    provider.runtime.api.prepare_video_ingest(
+                        uri, scope, security=internal_context(auth), project="",
+                    )
                 for name in ("vision", "asr"):
                     item = {
                         "base_url": "https://example.invalid/v1", "model": name,
@@ -3230,6 +3293,7 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                     })
                     assert code == 200 and "private-model-key" not in json.dumps(state), state
                     assert provider.runtime.api.supports_video_ingest() == (name == "asr")
+                    assert video_tools() == (tools if name == "asr" else set())
                 from jiuwen_memory.common.llm.llm_impl.echo_llm import EchoLLM
                 from jiuwen_memory.common.llm.llm_impl.openai_llm import OpenAILLM
                 from jiuwen_memory.common.security.protection.local_media import scope_directory
@@ -3239,7 +3303,6 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                 )
                 _offline_models(monkeypatch, [])
                 monkeypatch.setattr(EchoLLM, "chat", OpenAILLM.chat)
-                scope = Scope(org=owner.org, user=owner.user, agent="main_agent", session="chat")
                 directory, = tmp_path.glob(".portal-media-*/imports")
                 video = scope_directory(directory, owner, scope) / "chat.mp4"
                 video.parent.mkdir(parents=True, mode=0o700)
@@ -3255,16 +3318,47 @@ def test_sdk_video_cards_reload_and_degrade(tmp_path_factory, monkeypatch):
                             break
                         await asyncio.sleep(0.05)
                 assert status["status"] == "succeeded", status
+                code, state = await asyncio.to_thread(settings, browser, {
+                    "version": state["version"], "models": {"asr": {"enabled": False}},
+                })
+                assert code == 200 and not provider.runtime.api.supports_video_ingest(), state
+                blocked = await provider.handle_tool_call(
+                    "agent_memory_video_submit", {"uri": video.as_uri()},
+                )
+                assert json.loads(blocked) == {
+                    "success": False, "error": "Video memory tools are disabled",
+                }
+                current = provider.runtime.api.job_status(
+                    job["job_id"], scope=scope, security=internal_context(auth),
+                )
+                assert current.status.value == "succeeded"
+                previous = await provider.handle_tool_call(
+                    "agent_memory_video_status", {"job_id": job["job_id"]},
+                )
+                assert json.loads(previous) == status
+                assert video_tools() == {"agent_memory_video_status"}
+                assert "agent_memory_video_submit" not in provider.system_prompt_block()
+                assert "agent_memory_video_status" in provider.system_prompt_block()
+                unknown = await provider.handle_tool_call(
+                    "agent_memory_video_status", {"job_id": "ing_unknown"},
+                )
+                assert json.loads(unknown)["success"] is False
+                code, state = await asyncio.to_thread(settings, browser, {
+                    "version": state["version"], "models": {"asr": {"enabled": True}},
+                })
+                assert code == 200 and video_tools() == tools, state
                 code, _ = await asyncio.to_thread(settings, browser, {
                     "version": state["version"],
                     "models": {"asr": {**item, "provider": "unsupported"}},
                 })
                 assert code == 400
                 assert provider.runtime.api.supports_video_ingest()
+                assert video_tools() == tools
                 assert (await asyncio.to_thread(settings, browser))[1] == state
             else:
                 assert state["models"]["asr"]["model"] == "asr"
                 assert provider.runtime.api.supports_video_ingest() == (stage == "reload")
+                assert video_tools() == (tools if stage == "reload" else set())
             if stage == "broken":
                 code, added = await asyncio.to_thread(
                     browser.call, "add", {"content": "text after video failure", "scope": {}}
