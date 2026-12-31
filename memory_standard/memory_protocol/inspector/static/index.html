@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Memory Protocol Inspector</title>
+  <style>
+    :root { color-scheme: light; --ink:#17202a; --muted:#5d6d7e; --line:#cfd8dc; --bg:#f4f7f9; --card:#fff; --accent:#1e5a8a; --bad:#9b1c1c; --ok:#155724; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); background:var(--bg); }
+    header { background:#19324a; color:#fff; padding:14px 22px; }
+    header h1 { margin:0 0 4px; font-size:21px; }
+    main { max-width:1320px; margin:18px auto; padding:0 16px 40px; display:grid; gap:16px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+    section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; min-width:0; }
+    section.wide { grid-column:1 / -1; }
+    h2 { margin:0 0 10px; font-size:17px; }
+    label { display:block; margin-top:8px; color:var(--muted); }
+    input, select, textarea, button { font:inherit; }
+    input[type=text], input[type=password], input[type=number], select, textarea { width:100%; padding:6px 8px; margin-top:3px; border:1px solid var(--line); border-radius:4px; background:#fff; color:var(--ink); }
+    textarea { min-height:90px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+    button { padding:6px 10px; margin:4px 4px 0 0; border:1px solid #91a4b7; background:#fff; border-radius:4px; cursor:pointer; }
+    button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+    button.danger { border-color:var(--bad); color:var(--bad); }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#f7f9fa; border:1px solid var(--line); border-radius:4px; padding:8px; max-height:420px; overflow:auto; font-size:12px; }
+    .muted { color:var(--muted); font-size:12px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; }
+    .row > * { flex:1 1 130px; }
+    .pill { display:inline-block; border-radius:999px; padding:1px 8px; background:#e8eef3; margin-right:4px; font-size:12px; }
+    .status-ok { color:var(--ok); } .status-fail { color:var(--bad); }
+    #timeline { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0; }
+    .step-button { font-size:12px; }
+    .step-button.fail { border-color:var(--bad); color:var(--bad); }
+    .step-button.pass { border-color:#6aa84f; }
+    #logs { margin:0; padding-left:20px; max-height:260px; overflow:auto; }
+    #logs li { margin:3px 0; }
+    code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    @media (max-width:850px) { main { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Memory Protocol Inspector</h1>
+  <div>2026-12-25 草案 · 连接调试、隔离模拟、场景时间线与脱敏证据</div>
+</header>
+<main>
+  <section>
+    <h2>真实连接</h2>
+    <p class="muted">只使用当前身份；不支持切换身份或授权控制。正文、查询和 token 不会写入日志或导出。</p>
+    <label>HTTPS 基址<input id="real-base" type="text" placeholder="https://127.0.0.1:8443"></label>
+    <label>CA 文件（测试环境可填）<input id="real-ca" type="text" placeholder="path/to/ca.pem"></label>
+    <label>Bearer token<input id="real-token" type="password" autocomplete="off"></label>
+    <button class="primary" onclick="connectReal()">连接并握手</button>
+    <button onclick="disconnectReal()">断开</button>
+    <div id="real-status" class="muted">未连接</div>
+    <h2 style="margin-top:18px">请求调试</h2>
+    <label>方法
+      <select id="real-method">
+        <option>memory/recall</option><option>memory/write</option><option>memory/forget</option>
+      </select>
+    </label>
+    <label>params JSON<textarea id="real-params">{"ids": ["mem_..."]}</textarea></label>
+    <button class="primary" onclick="realRequest()">发送请求</button>
+    <pre id="real-output">尚未发送请求。</pre>
+  </section>
+
+  <section>
+    <h2>隔离模拟</h2>
+    <p class="muted">仅运行合成 A/B 身份与内存存储；控制动作不属于生产协议。</p>
+    <button class="primary" onclick="runCore()">运行核心共享场景</button>
+    <button onclick="simReset()">重置模拟</button>
+    <button onclick="simInit('A')">初始化 A</button>
+    <button onclick="simInit('B')">初始化 B</button>
+    <h3>授权模拟</h3>
+    <div class="row">
+      <label>Client<select id="grant-client"><option>A</option><option>B</option></select></label>
+      <label>Action<select id="grant-action"><option>read</option><option>write</option></select></label>
+    </div>
+    <label>类别/模式<input id="grant-category" type="text" value="pref.food.*"></label>
+    <label><input id="grant-sensitive" type="checkbox" style="width:auto"> 敏感单独授权</label>
+    <button class="primary" onclick="grantSim(true)">授予</button>
+    <button class="danger" onclick="grantSim(false)">撤销</button>
+    <div class="row">
+      <label>推进秒数<input id="clock-seconds" type="number" min="0" value="60"></label>
+      <div><button onclick="advanceClock()">推进时钟</button></div>
+    </div>
+    <h3>手动模拟请求</h3>
+    <div class="row">
+      <label>身份<select id="sim-client"><option>A</option><option>B</option></select></label>
+      <label>方法<select id="sim-method">
+        <option>memory/recall</option><option>memory/write</option>
+        <option>memory/forget</option><option>memory/initialize</option>
+      </select></label>
+    </div>
+    <label>params JSON<textarea id="sim-params">{"ids": []}</textarea></label>
+    <button onclick="simRequest()">发送模拟请求</button>
+    <pre id="sim-output">尚未发送模拟请求。</pre>
+  </section>
+
+  <section class="wide">
+    <h2>场景执行与失败定位</h2>
+    <div class="row">
+      <button onclick="loadCoreVector()">加载核心向量</button>
+      <button class="primary" onclick="runVectorText()">运行文本框中的向量</button>
+      <a href="#" onclick="downloadVector(); return false;">导出合成场景</a>
+      <a href="#" onclick="downloadBundle(); return false;">导出脱敏记录</a>
+    </div>
+    <label>场景 JSON（可修改预期以复核失败定位）<textarea id="vector-json" style="min-height:180px"></textarea></label>
+    <div id="scenario-status" class="muted">尚未运行场景。</div>
+    <div id="timeline"></div>
+    <pre id="step-detail">点击一个步骤查看请求、响应、断言和状态变化。</pre>
+  </section>
+
+  <section class="wide">
+    <h2>当前状态</h2>
+    <div id="summary" class="muted"></div>
+    <pre id="simulation-state"></pre>
+  </section>
+
+  <section class="wide">
+    <h2>脱敏日志</h2>
+    <ol id="logs"></ol>
+  </section>
+</main>
+<script>
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+let lastRun = null;
+const $ = (id) => document.getElementById(id);
+
+async function api(path, options = {}) {
+  const headers = {"X-Inspector-Token": TOKEN};
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, {...options, headers});
+  const text = await response.text();
+  let value = {};
+  try { value = text ? JSON.parse(text) : {}; } catch (_) { value = {raw: text}; }
+  if (!response.ok) {
+    const error = new Error(value.message || value.error || `HTTP ${response.status}`);
+    error.status = response.status;
+    error.payload = value;
+    throw error;
+  }
+  return value;
+}
+
+function show(id, value) { $(id).textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2); }
+
+async function refresh() {
+  try {
+    const state = await api("/api/state");
+    lastRun = state.last_run;
+    const sim = state.simulation.state;
+    const real = state.real || {};
+    $("real-status").textContent = real.connected
+      ? `已连接 ${real.base_url} · ${real.protocol_version} · TLS 验证开启`
+      : "未连接";
+    $("summary").innerHTML = "";
+    const summary = document.createElement("div");
+    summary.textContent = `模拟时钟 ${sim.now} · 记忆 ${sim.memory_count} · 墓碑 ${sim.tombstone_count} · 审计 ${sim.audit_count}`;
+    $("summary").appendChild(summary);
+    for (const [client, grants] of Object.entries(sim.grants || {})) {
+      const p = document.createElement("p");
+      p.textContent = `${client}: ` + (grants.length ? grants.map(g => `${g.action} ${g.category}${g.sensitive ? " (sensitive)" : ""}`).join("; ") : "无授权");
+      $("summary").appendChild(p);
+    }
+    show("simulation-state", sim);
+    const logs = $("logs"); logs.innerHTML = "";
+    for (const item of state.logs || []) {
+      const li = document.createElement("li");
+      li.textContent = `${item.at} · ${item.kind}/${item.action} · ${item.outcome}`;
+      logs.appendChild(li);
+    }
+    renderTimeline();
+  } catch (error) {
+    $("real-status").textContent = String(error.message);
+  }
+}
+
+function renderTimeline() {
+  const container = $("timeline"); container.innerHTML = "";
+  if (!lastRun) { $("scenario-status").textContent = "尚未运行场景。"; return; }
+  $("scenario-status").textContent = `${lastRun.case_id} · ${lastRun.status} · ${lastRun.reason}`;
+  (lastRun.steps || []).forEach((step, index) => {
+    const button = document.createElement("button");
+    button.className = `step-button ${step.status || ""}`;
+    button.textContent = `${index + 1}. ${step.step_id} · ${step.status || ""}`;
+    button.onclick = () => showStep(index);
+    container.appendChild(button);
+  });
+  if ((lastRun.steps || []).length) showStep(lastRun.steps.length - 1);
+}
+
+function showStep(index) {
+  const step = lastRun.steps[index];
+  const assertions = (lastRun.assertions || []).filter(item => item.step_id === step.step_id);
+  show("step-detail", {step, assertions});
+}
+
+async function connectReal() {
+  try {
+    const result = await api("/api/real/connect", {method: "POST", body: JSON.stringify({
+      base_url: $("real-base").value.trim(),
+      token: $("real-token").value,
+      ca_file: $("real-ca").value.trim() || null
+    })});
+    $("real-token").value = "";
+    show("real-output", {connected: true, protocol_version: result.protocol_version, limits: result.limits});
+    await refresh();
+  } catch (error) { show("real-output", {error: error.message}); }
+}
+
+async function disconnectReal() {
+  try { await api("/api/real/disconnect", {method: "POST", body: "{}"}); await refresh(); }
+  catch (error) { show("real-output", {error: error.message}); }
+}
+
+async function realRequest() {
+  let params;
+  try { params = JSON.parse($("real-params").value); }
+  catch (error) { show("real-output", {error: "params 不是合法 JSON: " + error.message}); return; }
+  const method = $("real-method").value;
+  let confirm = false;
+  if (method === "memory/write" || method === "memory/forget") {
+    confirm = window.confirm("这是真实连接上的写入或遗忘操作，确认发送？");
+    if (!confirm) return;
+  }
+  try {
+    const result = await api("/api/real/request", {method: "POST", body: JSON.stringify({method, params, confirm})});
+    show("real-output", result);
+    await refresh();
+  } catch (error) { show("real-output", error.payload || {error: error.message}); }
+}
+
+async function simReset() {
+  try { await api("/api/simulation/reset", {method: "POST", body: "{}"}); await refresh(); show("sim-output", "已重置"); }
+  catch (error) { show("sim-output", {error: error.message}); }
+}
+
+async function simInit(client) {
+  try { const result = await api("/api/simulation/initialize", {method: "POST", body: JSON.stringify({client})}); show("sim-output", result); await refresh(); }
+  catch (error) { show("sim-output", {error: error.message}); }
+}
+
+async function grantSim(approve) {
+  try {
+    const result = await api("/api/simulation/action", {method: "POST", body: JSON.stringify({
+      action: approve ? "grant" : "revoke",
+      params: {client: $("grant-client").value, action: $("grant-action").value,
+        category: $("grant-category").value, sensitive: $("grant-sensitive").checked}
+    })});
+    show("sim-output", result); await refresh();
+  } catch (error) { show("sim-output", {error: error.message}); }
+}
+
+async function advanceClock() {
+  try {
+    const result = await api("/api/simulation/action", {method: "POST", body: JSON.stringify({
+      action: "advance_clock", params: {seconds: Number($("clock-seconds").value)}
+    })});
+    show("sim-output", result); await refresh();
+  } catch (error) { show("sim-output", {error: error.message}); }
+}
+
+async function simRequest() {
+  let params;
+  try { params = JSON.parse($("sim-params").value); }
+  catch (error) { show("sim-output", {error: "params 不是合法 JSON: " + error.message}); return; }
+  const method = $("sim-method").value;
+  let confirm = false;
+  if (method === "memory/write" || method === "memory/forget") {
+    confirm = window.confirm("这是模拟环境的写入或遗忘操作，确认发送？");
+    if (!confirm) return;
+  }
+  try {
+    const result = await api("/api/simulation/request", {method: "POST", body: JSON.stringify({
+      client: $("sim-client").value, method, params, confirm
+    })});
+    show("sim-output", result); await refresh();
+  } catch (error) { show("sim-output", error.payload || {error: error.message}); }
+}
+
+async function loadCoreVector() {
+  try { const vector = await api("/api/vector/core"); $("vector-json").value = JSON.stringify(vector, null, 2); }
+  catch (error) { $("scenario-status").textContent = String(error.message); }
+}
+
+async function runVectorText() {
+  let vector;
+  try { vector = JSON.parse($("vector-json").value); }
+  catch (error) { $("scenario-status").textContent = "向量 JSON 非法: " + error.message; return; }
+  try {
+    const run = await api("/api/scenario/run", {method: "POST", body: JSON.stringify({vector})});
+    lastRun = run; renderTimeline(); await refresh(); renderTimeline();
+  } catch (error) { $("scenario-status").textContent = String(error.message); }
+}
+
+async function runCore() {
+  try { await loadCoreVector(); }
+  catch (error) { $("scenario-status").textContent = String(error.message); return; }
+  await runVectorText();
+}
+
+function downloadVector() {
+  let vector;
+  try { vector = JSON.parse($("vector-json").value); }
+  catch (_) { vector = null; }
+  if (!vector) { $("scenario-status").textContent = "请先加载核心向量。"; return; }
+  const blob = new Blob([JSON.stringify(vector, null, 2)], {type:"application/json"});
+  const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = "core-shared-vector.json"; link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function downloadBundle() {
+  const response = await fetch("/api/export/bundle", {headers: {"X-Inspector-Token": TOKEN}});
+  const blob = await response.blob();
+  const link = document.createElement("a"); link.href = URL.createObjectURL(blob); link.download = "inspector-bundle.json"; link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "id": 2,
+  "jsonrpc": "2.0",
+  "method": "memory/write",
+  "params": {
+    "items": [
+      {
+        "category": "pref.food.diet",
+        "content": "不吃辣",
+        "provenance": {
+          "origin": "stated"
+        }
+      },
+      {
+        "bogus": true,
+        "category": "pref.food.diet",
+        "content": "",
+        "provenance": {
+          "origin": "observed"
+        }
+      }
+    ]
+  }
+}

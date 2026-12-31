@@ -1,0 +1,10 @@
+{
+  "authentication": "mutual device authentication",
+  "control_state_encoding": "canonical grant and constraint records",
+  "id": "example-sync",
+  "membership": "enroll with account-bound device key",
+  "object_encoding": "canonical JSON objects with tombstones",
+  "receipts": "per-device applied set digest and monotonic time",
+  "url": "https://example.org/v1/sync",
+  "version": "1"
+}

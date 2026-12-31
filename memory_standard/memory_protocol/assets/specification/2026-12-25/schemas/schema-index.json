@@ -1,0 +1,30 @@
+{
+  "draft": "2020-12",
+  "note": "Schema validates structure only. write-request is deliberately loose at item boundaries; write-item is applied per item so mixed batches remain valid requests. initialize-response sync_max_seconds is validated with the selected capabilities context.",
+  "protocol_version": "2026-12-25",
+  "schemas": {
+    "common": "schemas/common.schema.json",
+    "export-manifest": "schemas/export-manifest.schema.json",
+    "forget-request": "schemas/forget-request.schema.json",
+    "forget-response": "schemas/forget-response.schema.json",
+    "implementation-declaration": "schemas/implementation-declaration.schema.json",
+    "initialize-request": "schemas/initialize-request.schema.json",
+    "initialize-response": "schemas/initialize-response.schema.json",
+    "memory-object": "schemas/memory-object.schema.json",
+    "platform-profile": "schemas/platform-profile.schema.json",
+    "portability-exchange-config": "schemas/portability-exchange-config.schema.json",
+    "recall-request": "schemas/recall-request.schema.json",
+    "recall-response": "schemas/recall-response.schema.json",
+    "report": "schemas/report.schema.json",
+    "rpc-error": "schemas/rpc-error.schema.json",
+    "rpc-request": "schemas/rpc-request.schema.json",
+    "rpc-response": "schemas/rpc-response.schema.json",
+    "sync-exchange-config": "schemas/sync-exchange-config.schema.json",
+    "sync-record": "schemas/sync-record.schema.json",
+    "tombstone": "schemas/tombstone.schema.json",
+    "vocabulary": "schemas/vocabulary.schema.json",
+    "write-item": "schemas/write-item.schema.json",
+    "write-request": "schemas/write-request.schema.json",
+    "write-response": "schemas/write-response.schema.json"
+  }
+}

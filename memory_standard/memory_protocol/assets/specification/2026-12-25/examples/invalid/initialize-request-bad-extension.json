@@ -1,0 +1,11 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "method": "memory/initialize",
+  "params": {
+    "protocol_version": "2026-12-25",
+    "shared_extensions": [
+      "Not A Category"
+    ]
+  }
+}

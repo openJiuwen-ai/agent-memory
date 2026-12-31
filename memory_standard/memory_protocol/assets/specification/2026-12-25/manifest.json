@@ -1,0 +1,549 @@
+{
+  "files": [
+    {
+      "bytes": 1104,
+      "kind": "package-documentation",
+      "path": "README.md",
+      "sha256": "38837fc4a000d1b0b1e82ec92712758109766381fa5fb6b09fa2974f70a7c589"
+    },
+    {
+      "bytes": 280,
+      "kind": "example",
+      "path": "examples/invalid/export-manifest-bad-digest.json",
+      "sha256": "cf499622685b12bc46731b6fef30b33c34e1c0a273d64893c6e24694bc6b68d0"
+    },
+    {
+      "bytes": 73,
+      "kind": "example",
+      "path": "examples/invalid/forget-response-bad-count.json",
+      "sha256": "45624ac9d73b11880414b3dc0be6a0fb383f571cdf7651e5823fd005499df8c6"
+    },
+    {
+      "bytes": 469,
+      "kind": "example",
+      "path": "examples/invalid/implementation-declaration-sync-without-exchange.json",
+      "sha256": "6391ac9d2d1549413ebb60a02e31b6a2039b74c825bca0b5b5d6840309aa405b"
+    },
+    {
+      "bytes": 180,
+      "kind": "example",
+      "path": "examples/invalid/initialize-request-bad-extension.json",
+      "sha256": "9cbba1a14d1e94d4f1c5b4716b450e7cf083dac62024ad7ba6b41f62c6217763"
+    },
+    {
+      "bytes": 838,
+      "kind": "example",
+      "path": "examples/invalid/initialize-response-defaults-over-max.json",
+      "sha256": "dbee310b7aedaa8f34843139d34b64921f89589513a88f014b70dd7ccd66f22e"
+    },
+    {
+      "bytes": 837,
+      "kind": "example",
+      "path": "examples/invalid/initialize-response-sync-missing.json",
+      "sha256": "391aadd688b98e8b05b1ce8254a4afbbd5ebaad41e9873ef7724e8940228d5d4"
+    },
+    {
+      "bytes": 866,
+      "kind": "example",
+      "path": "examples/invalid/initialize-response-sync-unexpected.json",
+      "sha256": "07d1b255db42b5b6bf2975a5c354f0a8d94a479d26d78ab8ad784b62dedf6caa"
+    },
+    {
+      "bytes": 364,
+      "kind": "example",
+      "path": "examples/invalid/memory-object-invalid-interval.json",
+      "sha256": "e26e6f35e30e8b96ae29377c416f844ba123a774292d4d447cd983674b0f2d7b"
+    },
+    {
+      "bytes": 297,
+      "kind": "example",
+      "path": "examples/invalid/memory-object-missing-content.json",
+      "sha256": "3745af134186bb3e37b85a755a32131bc0665bc3eeedfac15748b86fe3360ed5"
+    },
+    {
+      "bytes": 340,
+      "kind": "example",
+      "path": "examples/invalid/memory-object-unknown-field.json",
+      "sha256": "f03630b15d0718c559e90322b99d502f4862cc7f8eabc00acd0caf097e15ddb4"
+    },
+    {
+      "bytes": 459,
+      "kind": "example",
+      "path": "examples/invalid/platform-profile-missing-binding-spec.json",
+      "sha256": "6a1ec07a1b7ffab5cb44fc710250cf9d4e2f6c1a75d923c3466ab5ee04552a0e"
+    },
+    {
+      "bytes": 515,
+      "kind": "example",
+      "path": "examples/invalid/platform-profile-name-only.json",
+      "sha256": "3fcb69cd60f06b585b571a00e59e396d57b74e335299649f551389e56941a632"
+    },
+    {
+      "bytes": 587,
+      "kind": "example",
+      "path": "examples/invalid/platform-profile-sync-without-exchange.json",
+      "sha256": "d93034dbc34877eda5f209a61dd50d17f9d36454a68d8b5ffde12c7c963805c4"
+    },
+    {
+      "bytes": 359,
+      "kind": "example",
+      "path": "examples/invalid/portability-exchange-config-missing-restore.json",
+      "sha256": "4cce9a41edaab89a280427b06b824e5675e6d642196f30b474760a1f7037ccd1"
+    },
+    {
+      "bytes": 139,
+      "kind": "example",
+      "path": "examples/invalid/recall-request-query-and-ids.json",
+      "sha256": "d475b5a873df0c44dd8bed94a97aa3dfa8e9001af64196bf2a76020aaeacc336"
+    },
+    {
+      "bytes": 94,
+      "kind": "example",
+      "path": "examples/invalid/recall-response-bad-cursor.json",
+      "sha256": "c0fac3b50df793c391c17801e67663c2e03a3fe83f9a59ac4abde8ea12f9bd6a"
+    },
+    {
+      "bytes": 1258,
+      "kind": "example",
+      "path": "examples/invalid/report-failure-cannot-pass.json",
+      "sha256": "acc38201b4506e9c674dea368e00f25c8b66c3364d70d903133f95a1e70f8412"
+    },
+    {
+      "bytes": 1261,
+      "kind": "example",
+      "path": "examples/invalid/report-partial-cannot-pass.json",
+      "sha256": "ad6cfde5d849d909e35af43145fff150ee3d7890576fac621f4c7659881d3e1b"
+    },
+    {
+      "bytes": 181,
+      "kind": "example",
+      "path": "examples/invalid/rpc-error-bad-required-budget.json",
+      "sha256": "2c234058f8ee89d4b358181929dca44ccc58824f038db6f27b78c5e67ceebbf6"
+    },
+    {
+      "bytes": 392,
+      "kind": "example",
+      "path": "examples/invalid/sync-exchange-config-missing-key-management.json",
+      "sha256": "3470e4028e4244213dd6bdb97d6de1f0054173ca6408088f7f525cf4d911107c"
+    },
+    {
+      "bytes": 671,
+      "kind": "example",
+      "path": "examples/invalid/sync-record-missing-receipt-device.json",
+      "sha256": "e0d7dab210490d937d3634fb26f51d65cd65c3d79d49c0df4af7d2da880cce65"
+    },
+    {
+      "bytes": 92,
+      "kind": "example",
+      "path": "examples/invalid/tombstone-with-content.json",
+      "sha256": "361efa42301fada0f3294ea54bf448291bf5861c3621c50a909cb1548c895246"
+    },
+    {
+      "bytes": 2302,
+      "kind": "example",
+      "path": "examples/invalid/vocabulary-duplicate-category.json",
+      "sha256": "400a156b9cc15e7deef93140b973652bbe12d1ccd76f11f90985d03d94f27fcd"
+    },
+    {
+      "bytes": 417,
+      "kind": "example",
+      "path": "examples/invalid/write-request-missing-idempotency-key.json",
+      "sha256": "54617bb971958496389b1e101892a85c4a2495640d82a7ebc530617a060b0289"
+    },
+    {
+      "bytes": 148,
+      "kind": "example",
+      "path": "examples/invalid/write-response-both-outcomes.json",
+      "sha256": "6754a83c59b24170d55ec3b17715e7c6381e05840352a77c521b61a115b4958e"
+    },
+    {
+      "bytes": 16511,
+      "kind": "example",
+      "path": "examples/manifest.json",
+      "sha256": "04b919739efcf79babae94640d3a0541280c5ffb35e429e68a09018033579bd5"
+    },
+    {
+      "bytes": 332,
+      "kind": "example",
+      "path": "examples/valid/export-manifest-valid.json",
+      "sha256": "cc8ba5021bf0fa39adbf8907812bea908be6ce4bbf645605c8ed72734dbc80ca"
+    },
+    {
+      "bytes": 116,
+      "kind": "example",
+      "path": "examples/valid/forget-request-valid.json",
+      "sha256": "3916f93a069ab598ae0534faa79e9ca0b6e80368462be119b0c712fc02ae421f"
+    },
+    {
+      "bytes": 455,
+      "kind": "example",
+      "path": "examples/valid/implementation-declaration-valid.json",
+      "sha256": "c523387287f303571cc80925ecb9d726ed4c3fef65b2eb541dbeeac3d30d513a"
+    },
+    {
+      "bytes": 184,
+      "kind": "example",
+      "path": "examples/valid/initialize-request-valid.json",
+      "sha256": "6846bc973ae35bce3216294f527f85aa95d7e0cd2d7e2ce98624070e21aa2f74"
+    },
+    {
+      "bytes": 837,
+      "kind": "example",
+      "path": "examples/valid/initialize-response-valid.json",
+      "sha256": "391aadd688b98e8b05b1ce8254a4afbbd5ebaad41e9873ef7724e8940228d5d4"
+    },
+    {
+      "bytes": 323,
+      "kind": "example",
+      "path": "examples/valid/memory-object-valid.json",
+      "sha256": "5911ba521157689c050ec9e4ee584bebe44f1d804f64f9d126e888ad89c21fd9"
+    },
+    {
+      "bytes": 573,
+      "kind": "example",
+      "path": "examples/valid/platform-profile-valid.json",
+      "sha256": "96f25da56cc851ab59eb4e5bdfafa5fde94b688bbd9012f9b4090af036da29e3"
+    },
+    {
+      "bytes": 453,
+      "kind": "example",
+      "path": "examples/valid/portability-exchange-config-valid.json",
+      "sha256": "6e41a1b1a3e6140c0749c8f4078097e600a6143e30d20ab182854abb547c7d9d"
+    },
+    {
+      "bytes": 204,
+      "kind": "example",
+      "path": "examples/valid/recall-request-valid.json",
+      "sha256": "b1c4ff6848ce7a01a3847d9330d7f4cfb0f4491880069cdb64895d4cb624aead"
+    },
+    {
+      "bytes": 509,
+      "kind": "example",
+      "path": "examples/valid/recall-response-valid.json",
+      "sha256": "644033233e974a7006cbfbc024d74ee540c4ee9a828bb453199436976088764c"
+    },
+    {
+      "bytes": 1267,
+      "kind": "example",
+      "path": "examples/valid/report-valid-partial.json",
+      "sha256": "0ae0a25035cfdaaaa7cb0c2d3d16bc634e94805704fb23d5611380e47754a261"
+    },
+    {
+      "bytes": 164,
+      "kind": "example",
+      "path": "examples/valid/rpc-error-business-valid.json",
+      "sha256": "59e3d179fdaa410509b0c625c6701e0ba8afd9990274ae9739b4e32c2d1eae25"
+    },
+    {
+      "bytes": 52,
+      "kind": "example",
+      "path": "examples/valid/rpc-error-standard-valid.json",
+      "sha256": "9302efe2d9ea18cdb852e71018e8d4c1e369b9e865bc5525e7eaa1f552c4f21f"
+    },
+    {
+      "bytes": 123,
+      "kind": "example",
+      "path": "examples/valid/rpc-request-valid.json",
+      "sha256": "3910f1f14fd19cf59b4d3b30ab4bb128e8cc2752ba47167f8aac62e45c8221a3"
+    },
+    {
+      "bytes": 72,
+      "kind": "example",
+      "path": "examples/valid/rpc-response-valid.json",
+      "sha256": "bd16d3cf77f690253b05283ca63dde4547fddb607d039bea155bb13dfac3bd4f"
+    },
+    {
+      "bytes": 462,
+      "kind": "example",
+      "path": "examples/valid/sync-exchange-config-valid.json",
+      "sha256": "fd5f4fa489907be94f138a4d8429ba54722884a62ee214fdb996ae39ca79d3c2"
+    },
+    {
+      "bytes": 692,
+      "kind": "example",
+      "path": "examples/valid/sync-record-valid.json",
+      "sha256": "6e1cc46b817f25b4803a238a51b49c1f1aad002adf26e97469bfb540bb332ffd"
+    },
+    {
+      "bytes": 63,
+      "kind": "example",
+      "path": "examples/valid/tombstone-valid.json",
+      "sha256": "8622d300a97b3a8740c9d94dc80ee59001db89eadff2c1c1a12af482d12dde86"
+    },
+    {
+      "bytes": 2159,
+      "kind": "example",
+      "path": "examples/valid/vocabulary-valid.json",
+      "sha256": "e390027bb50174c0bb995a671000c55ec9a08950d561478a564c0870f39e835b"
+    },
+    {
+      "bytes": 451,
+      "kind": "example",
+      "path": "examples/valid/write-request-mixed-batch.json",
+      "sha256": "81702333e7d92e643a467cde805044ec2edfb6b9788a7276565f194bfc2b9e55"
+    },
+    {
+      "bytes": 107,
+      "kind": "example",
+      "path": "examples/valid/write-request-valid-item.json",
+      "sha256": "e855d1160b2467d41785d598cb6e4b2cd627895013eca1480d78e9d4a9b77200"
+    },
+    {
+      "bytes": 164,
+      "kind": "example",
+      "path": "examples/valid/write-response-mixed.json",
+      "sha256": "312d47fbb73ee3bc0cd3b2d5a640cfce5faabf2a9dfa1f1fc3164d310fe9fda3"
+    },
+    {
+      "bytes": 349890,
+      "kind": "obligation",
+      "path": "obligations/obligations-2026-12-25.json",
+      "sha256": "b7d4285a0e1080804483f53e207595924da0e8e61a1b0617b253c956536b4aec"
+    },
+    {
+      "bytes": 8075,
+      "kind": "schema",
+      "path": "schemas/common.schema.json",
+      "sha256": "575a3c6b3b62d93d03047f43df03b5e418d3a5d09b4454aff6bbd71a0e7526e4"
+    },
+    {
+      "bytes": 1155,
+      "kind": "schema",
+      "path": "schemas/export-manifest.schema.json",
+      "sha256": "5f7f32511b61a0e12b901972eb2aadcc09a6e59f00c3ce700a2fbb34bbbf109e"
+    },
+    {
+      "bytes": 755,
+      "kind": "schema",
+      "path": "schemas/forget-request.schema.json",
+      "sha256": "44b6342d54656701ec952a6a96485593b850cb5225dfcbe2a72525c835353c69"
+    },
+    {
+      "bytes": 707,
+      "kind": "schema",
+      "path": "schemas/forget-response.schema.json",
+      "sha256": "b94a0a24012feb646d2fb1ace13142a694e16621689ef1e593a4b94a527daadf"
+    },
+    {
+      "bytes": 4180,
+      "kind": "schema",
+      "path": "schemas/implementation-declaration.schema.json",
+      "sha256": "791e1ac34284253e6cf3eb4ae6131e4a5f98e415d9f91a1aaea1cd87060d3305"
+    },
+    {
+      "bytes": 990,
+      "kind": "schema",
+      "path": "schemas/initialize-request.schema.json",
+      "sha256": "c9ccb21ac0c7dcb9f624d0add671504e3349b0456c21dc4eb7dee9cd730d7470"
+    },
+    {
+      "bytes": 1871,
+      "kind": "schema",
+      "path": "schemas/initialize-response.schema.json",
+      "sha256": "ddcb8240e82473070a1bcc07a3801d17993db0a5ffe1f23c02283166ed258188"
+    },
+    {
+      "bytes": 250,
+      "kind": "schema",
+      "path": "schemas/memory-object.schema.json",
+      "sha256": "86eb186fe078577b89fcb48fec9ae877cb8925db261fd9ed0cbfe67a5943d93c"
+    },
+    {
+      "bytes": 3671,
+      "kind": "schema",
+      "path": "schemas/platform-profile.schema.json",
+      "sha256": "c2cf4c651226ffcc6b6e82d1830c9011c464105e2a133cab95a1d0504050a5b8"
+    },
+    {
+      "bytes": 1160,
+      "kind": "schema",
+      "path": "schemas/portability-exchange-config.schema.json",
+      "sha256": "9c3d4c46279cfef81621680a4620f784bce99eabe80b7fee9f93d5acfad5e18c"
+    },
+    {
+      "bytes": 1539,
+      "kind": "schema",
+      "path": "schemas/recall-request.schema.json",
+      "sha256": "9b04c906ec8741f6c2dfeb5634cc06777e34a3f2623dda2dd0d12760f0ef15a5"
+    },
+    {
+      "bytes": 1007,
+      "kind": "schema",
+      "path": "schemas/recall-response.schema.json",
+      "sha256": "597f6746df30997699bd41b5bdbd852097249787f74d78a3f0b6de6105584e20"
+    },
+    {
+      "bytes": 5356,
+      "kind": "schema",
+      "path": "schemas/report.schema.json",
+      "sha256": "3f143ecb6a5ced11f3d010422eb27e350788d309f294e228b069e8e472c2610a"
+    },
+    {
+      "bytes": 1972,
+      "kind": "schema",
+      "path": "schemas/rpc-error.schema.json",
+      "sha256": "2b32a01477075e5771ca5fc6f778d5079d8597ef6d699a127b5a8e9d671486b1"
+    },
+    {
+      "bytes": 443,
+      "kind": "schema",
+      "path": "schemas/rpc-request.schema.json",
+      "sha256": "d53723ac8fb0259efae4e25628eb06be885b0352c2efe8458a399d447e94664b"
+    },
+    {
+      "bytes": 648,
+      "kind": "schema",
+      "path": "schemas/rpc-response.schema.json",
+      "sha256": "8b63a608fea7d34770903a102a4027c90f4233bc9f1593e54f202b71b03dc41b"
+    },
+    {
+      "bytes": 1725,
+      "kind": "schema",
+      "path": "schemas/schema-index.json",
+      "sha256": "f0e51cc35d9b00b658730baf13db163b8dd3a29a0d2acaafe85295626a9f08a7"
+    },
+    {
+      "bytes": 1178,
+      "kind": "schema",
+      "path": "schemas/sync-exchange-config.schema.json",
+      "sha256": "c94f788533016c5f5b112285ab8b379551bb5503370908d2867bef912f41c664"
+    },
+    {
+      "bytes": 2256,
+      "kind": "schema",
+      "path": "schemas/sync-record.schema.json",
+      "sha256": "d11d2b1e1140fb969b8f51bf1f7dc02cd7e0c64afca50e338f543bab4852bf96"
+    },
+    {
+      "bytes": 469,
+      "kind": "schema",
+      "path": "schemas/tombstone.schema.json",
+      "sha256": "d2bdc2d119b760ef8f61cee5d379f7e1a9b3a74cae722b1d325a0e4f968b8602"
+    },
+    {
+      "bytes": 2058,
+      "kind": "schema",
+      "path": "schemas/vocabulary.schema.json",
+      "sha256": "f9a8e76e8aa93454079bf0af29c5f430eb6c692ad1719d0cceb1bb43d4e65e35"
+    },
+    {
+      "bytes": 248,
+      "kind": "schema",
+      "path": "schemas/write-item.schema.json",
+      "sha256": "176a23de3698d8b02a9af4a33740ddf76ff4e75deb69095c85ee2b9f68e38ef9"
+    },
+    {
+      "bytes": 1802,
+      "kind": "schema",
+      "path": "schemas/write-request.schema.json",
+      "sha256": "ae5fddf26666eb8e77258e1c2f4fe406900357028fd8e0a9efd582f1f177a0f2"
+    },
+    {
+      "bytes": 1440,
+      "kind": "schema",
+      "path": "schemas/write-response.schema.json",
+      "sha256": "ab84ce504d3a838038a01c1a11c882972170a7e7e598b4c7fcd1189e0128bcc0"
+    },
+    {
+      "bytes": 4927,
+      "kind": "normative-text",
+      "path": "text/01-architecture.md",
+      "sha256": "a8bceb1fe84c4f206fd74d9408f28b07a4658a3d4755e5d2ae27d33db270a6c5"
+    },
+    {
+      "bytes": 5768,
+      "kind": "normative-text",
+      "path": "text/02-data-model.md",
+      "sha256": "243bba0d489bc7c53a4068727a716baf78f1e024adaac484ddb4aee3699baa89"
+    },
+    {
+      "bytes": 15692,
+      "kind": "normative-text",
+      "path": "text/03-protocol.md",
+      "sha256": "3876b8b527492a36a3c3edd9b083d569679e9abcd44b34b71d90b99f0135f8bd"
+    },
+    {
+      "bytes": 6368,
+      "kind": "normative-text",
+      "path": "text/04-behavior.md",
+      "sha256": "b3522a93f6951a74020ed0b972cf778b828f5003a47b12cb1c44ba5517a0167d"
+    },
+    {
+      "bytes": 5710,
+      "kind": "normative-text",
+      "path": "text/05-authorization.md",
+      "sha256": "a7a8c71cbf5cf4355ae6f94d4630df1f826b6f9118b6960fcdb9ca28b3886e5d"
+    },
+    {
+      "bytes": 11982,
+      "kind": "normative-text",
+      "path": "text/06-bindings.md",
+      "sha256": "43d2bb4d73466ee2444ea835609fb3e62964e46baa3adbf1d5f7c469fbd20932"
+    },
+    {
+      "bytes": 18779,
+      "kind": "normative-text",
+      "path": "text/07-conformance.md",
+      "sha256": "8bc29f2a41a22f3cde6e790e4d16b6d22bedc6af45cea5390ff7236098e150aa"
+    },
+    {
+      "bytes": 1639,
+      "kind": "normative-text",
+      "path": "text/08-security-privacy.md",
+      "sha256": "8f3cbea34f3d8c3095cf739fd629f75cc5c33f3c85ba9f98328d689fd2c43ed6"
+    },
+    {
+      "bytes": 2722,
+      "kind": "normative-text",
+      "path": "text/09-category-vocabulary.md",
+      "sha256": "5a392956996d0e8343fff94a35f3d4aa092f882474feb24270406d6728af1948"
+    },
+    {
+      "bytes": 1325,
+      "kind": "normative-text",
+      "path": "text/10-omp-mapping.md",
+      "sha256": "ca83db8086ce8646d7a73c603b1b4bf4e4c78f5f0d7e2bb4c5183ab039bb2b8f"
+    },
+    {
+      "bytes": 23805,
+      "kind": "normative-text",
+      "path": "text/11-open-source-tooling.md",
+      "sha256": "f8686aa94e8b52aeb653f1afa7b1b3e765f70f47dc3323ce4a1782bbe594bd83"
+    },
+    {
+      "bytes": 7422,
+      "kind": "normative-text",
+      "path": "text/README.md",
+      "sha256": "0eae5f050b7d344a7914f517ada64f6130fa933ffaade5e4dbc84267ded2aae4"
+    },
+    {
+      "bytes": 5514,
+      "kind": "vector",
+      "path": "vectors/core-shared.json",
+      "sha256": "b2227add5a8fbba5cc72bf307aa020881b7f8c1c5e0ad57f5a8972c9f1c1b921"
+    },
+    {
+      "bytes": 72056,
+      "kind": "vector",
+      "path": "vectors/mandatory-cases.json",
+      "sha256": "f0a63e972010eb8f602cf72ee746d809141ab86e277f9fc59e8972eb500b9cb6"
+    },
+    {
+      "bytes": 956,
+      "kind": "vector",
+      "path": "vectors/manifest.json",
+      "sha256": "a968427a985f229206d96e91dcd7efbee25744d1cfa247b73c985370099626f0"
+    },
+    {
+      "bytes": 2159,
+      "kind": "vocabulary",
+      "path": "vocabulary/categories-2026-12-25.json",
+      "sha256": "e390027bb50174c0bb995a671000c55ec9a08950d561478a564c0870f39e835b"
+    }
+  ],
+  "package_format": "memory-spec-package/1",
+  "protocol_version": "2026-12-25",
+  "source_revision_date": "2026-12-25",
+  "status": "draft",
+  "tool_version": "0.1.0"
+}

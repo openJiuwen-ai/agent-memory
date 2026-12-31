@@ -1,0 +1,60 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/write-response.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/rpcId"
+    },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "result": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "$ref": "common.schema.json#/$defs/id"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "error": {
+                    "$ref": "common.schema.json#/$defs/businessError"
+                  }
+                },
+                "required": [
+                  "error"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "result"
+  ],
+  "title": "memory/write success response",
+  "type": "object"
+}

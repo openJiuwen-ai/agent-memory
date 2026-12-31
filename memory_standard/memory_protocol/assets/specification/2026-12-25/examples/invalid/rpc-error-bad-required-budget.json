@@ -1,0 +1,11 @@
+{
+  "code": -32000,
+  "data": {
+    "reason": "budget_too_small",
+    "required_budget": {
+      "max_items": 2,
+      "max_tokens": 15
+    }
+  },
+  "message": "budget_too_small"
+}

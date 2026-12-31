@@ -1,0 +1,170 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/platform-profile.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "role": {
+            "enum": [
+              "device_host",
+              "cloud_host"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "required_operations": {
+            "allOf": [
+              {
+                "contains": {
+                  "const": "memory/initialize"
+                }
+              },
+              {
+                "contains": {
+                  "const": "memory/write"
+                }
+              },
+              {
+                "contains": {
+                  "const": "memory/recall"
+                }
+              },
+              {
+                "contains": {
+                  "const": "memory/forget"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "required_capabilities": {
+            "contains": {
+              "const": "sync"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "exchange_configs": {
+            "required": [
+              "sync"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "required_capabilities": {
+            "contains": {
+              "const": "portability"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "exchange_configs": {
+            "required": [
+              "portability"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "acceptance_url": {
+      "format": "uri",
+      "pattern": "^https://",
+      "type": "string"
+    },
+    "authorization_url": {
+      "format": "uri",
+      "pattern": "^https://",
+      "type": "string"
+    },
+    "binding": {
+      "$ref": "common.schema.json#/$defs/binding"
+    },
+    "binding_spec": {
+      "$ref": "common.schema.json#/$defs/schemaRef"
+    },
+    "exchange_configs": {
+      "additionalProperties": {
+        "$ref": "common.schema.json#/$defs/schemaRef"
+      },
+      "propertyNames": {
+        "enum": [
+          "sync",
+          "portability"
+        ]
+      },
+      "type": "object"
+    },
+    "profile_id": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "profile_version": {
+      "$ref": "common.schema.json#/$defs/nonEmptyString"
+    },
+    "protocol_versions": {
+      "items": {
+        "$ref": "common.schema.json#/$defs/nonEmptyString"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "registration_url": {
+      "format": "uri",
+      "pattern": "^https://",
+      "type": "string"
+    },
+    "required_capabilities": {
+      "items": {
+        "$ref": "common.schema.json#/$defs/capability"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "required_operations": {
+      "items": {
+        "$ref": "common.schema.json#/$defs/operation"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "role": {
+      "$ref": "common.schema.json#/$defs/role"
+    }
+  },
+  "required": [
+    "profile_id",
+    "profile_version",
+    "role",
+    "binding",
+    "protocol_versions",
+    "required_capabilities",
+    "required_operations",
+    "binding_spec",
+    "registration_url",
+    "authorization_url",
+    "exchange_configs",
+    "acceptance_url"
+  ],
+  "title": "BD-21 platform ecosystem access profile",
+  "type": "object"
+}

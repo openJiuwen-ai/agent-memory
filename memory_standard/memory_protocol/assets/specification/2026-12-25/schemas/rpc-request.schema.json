@@ -1,0 +1,19 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/rpc-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "initialize-request.schema.json"
+    },
+    {
+      "$ref": "write-request.schema.json"
+    },
+    {
+      "$ref": "recall-request.schema.json"
+    },
+    {
+      "$ref": "forget-request.schema.json"
+    }
+  ],
+  "title": "Any protocol request"
+}

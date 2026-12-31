@@ -1,0 +1,45 @@
+{
+  "digests": {
+    "implementation": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "spec": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "vectors": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "environment": {
+    "config_ref": "evidence/config.json",
+    "id": "isolated-example"
+  },
+  "kind": "implementation",
+  "protocol_version": "2026-12-25",
+  "reason": "只运行一个分支，尚未覆盖全部适用义务",
+  "report_version": "1",
+  "results": [
+    {
+      "actual": "stop",
+      "case_id": "T-PR-02-1",
+      "clause": "PR-02",
+      "evidence": [
+        "evidence/host.json"
+      ],
+      "expected": "stop",
+      "input_ref": "evidence/steps.json",
+      "obligation": "client-no-common-version",
+      "reason": "双方无共同版本时终止连接，未发起业务请求",
+      "status": "pass"
+    }
+  ],
+  "run_id": "run-example",
+  "selection": "partial",
+  "status": "unverified",
+  "target": {
+    "binding": "https",
+    "capabilities": [],
+    "implementation_id": "example-client",
+    "implementation_version": "1.0",
+    "operations": [
+      "memory/initialize",
+      "memory/recall"
+    ],
+    "role": "client"
+  },
+  "tool_version": "0.1.0"
+}

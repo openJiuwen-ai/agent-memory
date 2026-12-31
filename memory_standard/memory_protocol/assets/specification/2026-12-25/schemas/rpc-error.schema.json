@@ -1,0 +1,85 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/rpc-error.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            -32700,
+            -32600,
+            -32601,
+            -32602,
+            -32603
+          ],
+          "type": "integer"
+        },
+        "data": {},
+        "message": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "const": -32000
+        },
+        "data": {
+          "additionalProperties": true,
+          "properties": {
+            "reason": {
+              "$ref": "common.schema.json#/$defs/businessError"
+            },
+            "required_budget": {
+              "additionalProperties": false,
+              "properties": {
+                "max_items": {
+                  "const": 1
+                },
+                "max_tokens": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "max_items",
+                "max_tokens"
+              ],
+              "type": "object"
+            },
+            "supported_versions": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        },
+        "message": {
+          "$ref": "common.schema.json#/$defs/businessError"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "data"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "JSON-RPC standard or business error"
+}

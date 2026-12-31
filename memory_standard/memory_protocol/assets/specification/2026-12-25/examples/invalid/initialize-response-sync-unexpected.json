@@ -1,0 +1,39 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "confirmation_timeout_seconds": 60,
+    "cursor_ttl_seconds": 300,
+    "grants": [
+      {
+        "action": "read",
+        "category": "pref.food.*",
+        "sensitive": false
+      },
+      {
+        "action": "write",
+        "category": "pref.food.*",
+        "sensitive": false
+      }
+    ],
+    "idempotency_ttl_seconds": 86400,
+    "limits": {
+      "default_items": 10,
+      "default_tokens": 1000,
+      "max_content_bytes": 4096,
+      "max_ids": 100,
+      "max_items": 100,
+      "max_request_bytes": 65536,
+      "max_tokens": 16384,
+      "max_write_items": 32
+    },
+    "max_transient_seconds": 120,
+    "protocol_version": "2026-12-25",
+    "supports_sensitive_cloud": false,
+    "sync_max_seconds": 300,
+    "token_counter": {
+      "algorithm": "utf8-bytes",
+      "version": "1"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "id": 3,
+  "jsonrpc": "2.0",
+  "method": "memory/forget",
+  "params": {
+    "ids": [
+      "mem_01"
+    ]
+  }
+}

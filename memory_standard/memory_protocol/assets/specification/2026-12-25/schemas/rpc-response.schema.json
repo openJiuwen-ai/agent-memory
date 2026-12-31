@@ -1,0 +1,35 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/rpc-response.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "oneOf": [
+    {
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "required": [
+        "error"
+      ]
+    }
+  ],
+  "properties": {
+    "error": {
+      "$ref": "rpc-error.schema.json"
+    },
+    "id": {
+      "$ref": "common.schema.json#/$defs/rpcId"
+    },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "result": {}
+  },
+  "required": [
+    "jsonrpc",
+    "id"
+  ],
+  "title": "JSON-RPC response envelope",
+  "type": "object"
+}

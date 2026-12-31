@@ -1,0 +1,69 @@
+{
+  "$comment": "Each item is validated separately against common.schema.json#/$defs/writeItem; structural item errors become positional {error: invalid_params}, not a whole-request failure.",
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/write-request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "$ref": "common.schema.json#/$defs/rpcId"
+    },
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "method": {
+      "const": "memory/write"
+    },
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "idempotency_key": {
+          "$ref": "common.schema.json#/$defs/nonEmptyString"
+        },
+        "items": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "category": {
+                "type": "string"
+              },
+              "content": {
+                "type": "string"
+              },
+              "derived_from": {
+                "type": "array"
+              },
+              "provenance": {
+                "type": "object"
+              },
+              "supersedes": {
+                "type": "array"
+              },
+              "valid_from": {
+                "type": "string"
+              },
+              "valid_until": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "idempotency_key",
+        "items"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "jsonrpc",
+    "id",
+    "method",
+    "params"
+  ],
+  "title": "memory/write request with item-level validation",
+  "type": "object"
+}

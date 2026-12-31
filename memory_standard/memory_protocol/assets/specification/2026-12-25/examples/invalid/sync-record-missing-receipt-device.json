@@ -1,0 +1,30 @@
+{
+  "base_changes": [
+    "memory-a",
+    "tombstone-b"
+  ],
+  "completed": true,
+  "ended_at": "2026-03-01T10:00:01Z",
+  "monotonic_clock": {
+    "source": "independent-clock",
+    "start_ms": 1000
+  },
+  "participants": [
+    "A",
+    "B"
+  ],
+  "protocol_version": "2026-12-25",
+  "receipts": [
+    {
+      "applied_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "completed_monotonic_ms": 150
+    },
+    {
+      "applied_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "completed_monotonic_ms": 170,
+      "device": "B"
+    }
+  ],
+  "round_id": "round-1",
+  "started_at": "2026-03-01T10:00:00Z"
+}

@@ -1,0 +1,23 @@
+{
+  "acceptance_url": "https://example.org/v1/acceptance",
+  "authorization_url": "https://example.org/v1/authorize",
+  "binding": "https",
+  "binding_spec": {
+    "id": "example-https",
+    "url": "https://example.org/v1/https",
+    "version": "1"
+  },
+  "exchange_configs": {},
+  "profile_id": "example-reader",
+  "profile_version": "1",
+  "protocol_versions": [
+    "2026-12-25"
+  ],
+  "registration_url": "https://example.org/v1/register",
+  "required_capabilities": [],
+  "required_operations": [
+    "memory/initialize",
+    "memory/recall"
+  ],
+  "role": "client"
+}

@@ -1,0 +1,383 @@
+{
+  "$defs": {
+    "binding": {
+      "enum": [
+        "ipc",
+        "https",
+        "cross_device",
+        "mcp"
+      ],
+      "type": "string"
+    },
+    "businessError": {
+      "enum": [
+        "unsupported_version",
+        "invalid_params",
+        "denied",
+        "conflict",
+        "rate_limited",
+        "budget_too_small",
+        "invalid_cursor",
+        "in_progress",
+        "internal_error"
+      ],
+      "type": "string"
+    },
+    "capability": {
+      "enum": [
+        "sync",
+        "portability",
+        "cross_device",
+        "mcp"
+      ],
+      "type": "string"
+    },
+    "category": {
+      "pattern": "^[a-z0-9_]+(?:\\.[a-z0-9_]+)*$",
+      "type": "string"
+    },
+    "categoryMode": {
+      "pattern": "^[a-z0-9_]+(?:\\.[a-z0-9_]+)*(?:\\.\\*)?$",
+      "type": "string"
+    },
+    "grant": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "read",
+            "write"
+          ],
+          "type": "string"
+        },
+        "category": {
+          "$ref": "#/$defs/categoryMode"
+        },
+        "sensitive": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action",
+        "category",
+        "sensitive"
+      ],
+      "type": "object"
+    },
+    "id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "idArray": {
+      "items": {
+        "$ref": "#/$defs/id"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "limits": {
+      "additionalProperties": false,
+      "properties": {
+        "default_items": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "default_tokens": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_content_bytes": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_ids": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_items": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_request_bytes": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_tokens": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_write_items": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_request_bytes",
+        "max_write_items",
+        "max_content_bytes",
+        "max_ids",
+        "default_items",
+        "max_items",
+        "default_tokens",
+        "max_tokens"
+      ],
+      "type": "object"
+    },
+    "memory": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[^.]+(?:\\.[^.]+)+$": {}
+      },
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/category"
+        },
+        "content": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "derived_from": {
+          "$ref": "#/$defs/idArray"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "provenance": {
+          "$ref": "#/$defs/provenance"
+        },
+        "sensitivity": {
+          "$ref": "#/$defs/sensitivity"
+        },
+        "supersedes": {
+          "$ref": "#/$defs/idArray"
+        },
+        "use_constraints": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "valid_from": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "valid_until": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "content",
+        "created_at",
+        "sensitivity",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "nonEmptyString": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "operation": {
+      "enum": [
+        "memory/initialize",
+        "memory/write",
+        "memory/recall",
+        "memory/forget"
+      ],
+      "type": "string"
+    },
+    "origin": {
+      "enum": [
+        "stated",
+        "observed",
+        "inferred"
+      ],
+      "type": "string"
+    },
+    "provenance": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[^.]+(?:\\.[^.]+)+$": {}
+      },
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/origin"
+        },
+        "source": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "user_confirmed": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "source",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "role": {
+      "enum": [
+        "device_host",
+        "cloud_host",
+        "client"
+      ],
+      "type": "string"
+    },
+    "rpcId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        }
+      ]
+    },
+    "schemaRef": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "url": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "url"
+      ],
+      "type": "object"
+    },
+    "sensitivity": {
+      "enum": [
+        "normal",
+        "personal",
+        "sensitive"
+      ],
+      "type": "string"
+    },
+    "sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "timestamp": {
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$",
+      "type": "string"
+    },
+    "tokenCounter": {
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "algorithm",
+        "version"
+      ],
+      "type": "object"
+    },
+    "writeItem": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[^.]+(?:\\.[^.]+)+$": {}
+      },
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/category"
+        },
+        "content": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$",
+          "type": "string"
+        },
+        "derived_from": {
+          "$ref": "#/$defs/idArray"
+        },
+        "id": {
+          "type": "string"
+        },
+        "provenance": {
+          "$ref": "#/$defs/writeProvenance"
+        },
+        "sensitivity": {
+          "$ref": "#/$defs/sensitivity"
+        },
+        "supersedes": {
+          "$ref": "#/$defs/idArray"
+        },
+        "use_constraints": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "valid_from": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "valid_until": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "category",
+        "content",
+        "provenance"
+      ],
+      "type": "object"
+    },
+    "writeProvenance": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[^.]+(?:\\.[^.]+)+$": {}
+      },
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/origin"
+        },
+        "source": {
+          "type": "string"
+        },
+        "user_confirmed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "origin"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/common.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Shared definitions"
+}

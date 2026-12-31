@@ -1,0 +1,57 @@
+{
+  "$id": "https://memory-interoperability.example/spec/2026-12-25/schemas/sync-exchange-config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "authentication": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "control_state_encoding": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "id": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "key_management": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "membership": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "object_encoding": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "receipts": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "url": {
+      "format": "uri",
+      "pattern": "^https://",
+      "type": "string"
+    },
+    "version": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "url",
+    "membership",
+    "authentication",
+    "key_management",
+    "object_encoding",
+    "control_state_encoding",
+    "receipts"
+  ],
+  "title": "BD-23 synchronization exchange configuration",
+  "type": "object"
+}
