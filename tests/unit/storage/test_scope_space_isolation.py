@@ -432,3 +432,125 @@ def test_fs_store_isolates_refs_by_space() -> None:
     assert store.get(_SPACE_B, ref_b).read() == b"b"
     with pytest.raises(NotFoundError):
         store.get(_SPACE_A, ref_b)
+
+
+def test_local_fs_store_rejects_symlinked_scope_directory_redirect(tmp_path) -> None:
+    store = LocalFSStore(root=str(tmp_path))
+    store.insert(_SPACE_A, "secret.bin", BytesIO(b"tenant-a-only"))
+
+    parts_a = scope_path_parts(_SPACE_A)
+    parts_b = scope_path_parts(_SPACE_B)
+    dir_a = tmp_path.joinpath(*parts_a)
+    dir_b = tmp_path.joinpath(*parts_b)
+    dir_b.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(dir_a, dir_b, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    with pytest.raises(ValidationError):
+        store.get(_SPACE_B, "secret.bin")
+    with pytest.raises(ValidationError):
+        store.insert(_SPACE_B, "overwrite.bin", BytesIO(b"cross-scope"))
+    with pytest.raises(ValidationError):
+        store.object_id(_SPACE_B, "secret.bin")
+
+
+def test_local_fs_store_rejects_symlinked_version_directory(tmp_path) -> None:
+    store = LocalFSStore(root=str(tmp_path))
+    external = tmp_path / "external_target"
+    external.mkdir()
+    version_dir = tmp_path / scope_path_parts(_SPACE_A)[0]
+    try:
+        os.symlink(external, version_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    with pytest.raises(ValidationError):
+        store.insert(_SPACE_A, "escape.bin", BytesIO(b"data"))
+
+
+def test_local_fs_store_rejects_symlink_leaf_and_toctou_swap(tmp_path) -> None:
+    store = LocalFSStore(root=str(tmp_path))
+    store.insert(_SPACE_A, "secret.bin", BytesIO(b"tenant-a"))
+    store.insert(_SPACE_B, "placeholder.bin", BytesIO(b"b"))
+
+    dir_a = tmp_path.joinpath(*scope_path_parts(_SPACE_A))
+    dir_b = tmp_path.joinpath(*scope_path_parts(_SPACE_B))
+    link_leaf = dir_b / "stolen.bin"
+    try:
+        os.symlink(dir_a / "secret.bin", link_leaf)
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    with pytest.raises(ValidationError):
+        store.get(_SPACE_B, "stolen.bin")
+    with pytest.raises(ValidationError):
+        store.stat(_SPACE_B, "stolen.bin")
+    with pytest.raises(ValidationError):
+        store.update(_SPACE_B, "stolen.bin", BytesIO(b"overwrite"))
+
+    supports_nofollow = (
+        os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+    )
+    if supports_nofollow:
+        # 模拟校验通过后、真正打开目录前发生目录替换（TOCTOU）
+        real_resolve_target = getattr(LocalFSStore, "_resolve_target")
+
+        def _swap_after_validate(self_store, scope, ref, *, require_leaf=False):
+            result = real_resolve_target(self_store, scope, ref, require_leaf=require_leaf)
+            if scope == _SPACE_B and dir_b.exists() and not dir_b.is_symlink():
+                for child in list(dir_b.iterdir()):
+                    child.unlink()
+                dir_b.rmdir()
+                os.symlink(dir_a, dir_b, target_is_directory=True)
+            return result
+
+        with patch.object(LocalFSStore, "_resolve_target", _swap_after_validate):
+            with pytest.raises(ValidationError):
+                store.get(_SPACE_B, "secret.bin")
+
+
+def test_local_fs_object_id_uses_single_root_snapshot_on_late_binding_switch(tmp_path) -> None:
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    roots = iter([str(root_a), str(root_b)])
+
+    class _SwitchingConfig:
+        def fetch(self, key: str) -> str | None:
+            if key == "fs_store.root":
+                return next(roots, str(root_b))
+            return None
+
+    store = LocalFSStore(root=str(root_a), config_source=_SwitchingConfig())
+    obj_id = store.object_id(_SPACE_A, "nested/../sample.bin")
+    assert obj_id == "sample.bin"
+    assert not obj_id.startswith("..")
+
+
+def test_local_fs_rejects_root_replaced_by_symlink_after_resolve(tmp_path) -> None:
+    if not (
+        os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+    ):
+        pytest.skip("POSIX dir_fd + O_NOFOLLOW required")
+
+    real_root = tmp_path / "real_root"
+    other_root = tmp_path / "other_root"
+    other_root.mkdir()
+    store = LocalFSStore(root=str(real_root))
+    real_resolve_target = getattr(LocalFSStore, "_resolve_target")
+
+    def _swap_root_after_validate(self_store, scope, ref, *, require_leaf=False):
+        result = real_resolve_target(self_store, scope, ref, require_leaf=require_leaf)
+        if real_root.exists() and not real_root.is_symlink():
+            real_root.rmdir()
+            os.symlink(other_root, real_root, target_is_directory=True)
+        return result
+
+    with patch.object(LocalFSStore, "_resolve_target", _swap_root_after_validate):
+        with pytest.raises(ValidationError):
+            store.insert(_SPACE_A, "escape.bin", BytesIO(b"data"))
