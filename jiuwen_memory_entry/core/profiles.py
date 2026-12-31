@@ -15,10 +15,26 @@ from typing import Any
 from jiuwen_memory.api import SECRET_PARAM_KEYS, ValidationError
 
 OFFLINE: dict[str, Any] = {"profile": "offline"}
+AGENT_EXPERIENCE_TOP_K = 5
 # ``local`` is the local-service section (data directory, default space, legacy
 # storages). It is read by the entry layer, never by the kernel, but it is a legitimate
 # top-level service key as long as kernel configuration stays under ``memory_api``.
 _SERVICE_KEYS = frozenset({"profile", "policies", "http", "local", "memory_api"})
+
+
+def experience_settings(memory_api: dict[str, Any] | None) -> dict[str, Any] | None:
+    """An explicit empty policy enables experience with its defaults."""
+    policy = ((memory_api or {}).get("globals") or {}).get("experience")
+    return policy if isinstance(policy, dict) else None
+
+
+def experience_space(memory_api: dict[str, Any] | None, write_space: str) -> str | None:
+    """Resolve the configured output space. None means experience is disabled."""
+    policy = experience_settings(memory_api)
+    if policy is None:
+        return None
+    space = str(policy.get("default_space", "")).strip()
+    return write_space if space in ("", "own") else space
 
 
 def _redact(obj: Any) -> Any:

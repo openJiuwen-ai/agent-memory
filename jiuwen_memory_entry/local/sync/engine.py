@@ -37,9 +37,11 @@ from jiuwen_memory_entry.local.sync.ledger import (
 from jiuwen_memory_entry.local.sync.model import ImportItem, RangeKey, SyncReport
 from jiuwen_memory_entry.local.sync.plan import PlanChanged, SyncPlan, diff_plan
 from jiuwen_memory_entry.local.sync.space import SpaceRecoveryReport, space_lock
+from jiuwen_memory_entry.local.trajectory import experience_metadata, trajectory_id
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 logger = logging.getLogger(__name__)
+_Presence = dict[tuple[str, ...], MemoryUnit | None]
 
 
 class SyncAuthorizationChanged(Exception):
@@ -215,9 +217,7 @@ class ScanSyncMixin:
                 else nullcontext()
             )
             with space:
-                target_presence: dict[str, MemoryUnit | None] | None = (
-                    {} if self._check_target_outputs else None
-                )
+                target_presence: _Presence | None = {} if self._check_target_outputs else None
                 if plan is not None and plan.pending_only:
                     preview = self._run_scan(
                         security, install, result, access, grant,
@@ -252,22 +252,23 @@ class ScanSyncMixin:
         dry_run: bool = False,
         since: datetime | None = None,
         limit: int | None = None,
-        target_presence: dict[str, MemoryUnit | None] | None = None,
+        target_presence: _Presence | None = None,
         verify_plan: SyncPlan | None = None,
         recovered_ops: frozenset[str] = frozenset(),
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> SyncReport:
         report = SyncReport()
 
-        def filtered_text(raw_text: str) -> str:
-            return strip_context_blocks(self.filter(raw_text)).strip()
+        def filtered_text(raw_text: str, kind: str) -> str:
+            text = self.filter(raw_text)
+            return (text if kind == "trajectory" else strip_context_blocks(text)).strip()
 
         def record_blocked(blocked_key: str, raw_text: str) -> None:
             report.blocked += 1
             # Only recheck previously approved sources. The ledger digest may
             # describe an older write, so verify the current filtered text.
             if verify_plan is not None and blocked_key in verify_plan.writes:
-                current_text = filtered_text(raw_text)
+                current_text = filtered_text(raw_text, item_id.kind)
                 if current_text:
                     report.blocked_digests[blocked_key] = _digest(current_text)
 
@@ -295,7 +296,8 @@ class ScanSyncMixin:
             if progress_callback is not None:
                 progress_callback(index - 1, total_items)
             item_id = item.item_id or item.frozen_item_id
-            if self._reextract is not None and item_id.kind != "session_turn":
+            session_input = item_id.kind in ("session_turn", "trajectory")
+            if self._reextract is not None and not session_input:
                 continue
             root = item.root or (grant.roots[0] if grant.roots else "")
             key = f"{prefix}{root}|{item_id}"
@@ -317,7 +319,7 @@ class ScanSyncMixin:
                     }
                     if (
                         verify_plan is not None and recovered
-                        and _digest(filtered_text(item.text)) == previous.digest
+                        and _digest(filtered_text(item.text, item.kind)) == previous.digest
                     ):
                         report.record_pending(key, previous.digest, item_id.kind)
                     continue
@@ -391,7 +393,7 @@ class ScanSyncMixin:
                         seen.add(key)
                         record_blocked(key, item.text)
                         continue
-            text = filtered_text(item.text)
+            text = filtered_text(item.text, item.kind)
             if not text:
                 report.skipped += 1
                 if group is not None:
@@ -404,41 +406,52 @@ class ScanSyncMixin:
                 continue
             report.writes[key] = digest
             row = self.ledger.get(install_id, key) if previous is None else None
+            hook_output = None
+            new_trajectory = item.kind == "trajectory" and row is None and previous is None
+            if new_trajectory and self._captured and item.host_session_id:
+                # A shared Portal import can use a different author than the Hook.
+                # Never claim ownership of outputs written by that installation.
+                hook_output = self._captured.get((item.host_session_id, trajectory_id(text)))
+                if hook_output and not replaying:
+                    seen.add(key)
+                    report.already_imported += 1
+                    report.skipped += 1
+                    continue
             old_refs = list(previous.old_refs) if previous else list(row.unit_ids) if row else []
             seen.add(key)
             missing_outputs = False
-            processed = row is not None and row.digest == digest and row.state in {
-                "ok", "cleanup_pending",
-            }
+            recorded = row is not None and row.state in {"ok", "cleanup_pending"}
+            processed = (recorded and row.digest == digest) or hook_output is False
             if self._reextract is not None:
                 if not processed or bool(old_refs) != (self._reextract == "with_output"):
                     continue
             if processed:
+                output_scope = self.output_scope(scope, item_id.kind)
                 if target_presence is not None and old_refs:
                     try:
                         if self._reextract == "with_output":
                             if not self._has_active_outputs(
-                                old_refs, scope, security, target_presence,
+                                old_refs, output_scope, security, target_presence,
                             ):
                                 continue
                         else:
                             missing_outputs = not any(
-                                self._target_output(unit_id, scope, security, target_presence)
-                                is not None for unit_id in old_refs
+                                self._target_output(uid, output_scope, security, target_presence)
+                                is not None for uid in old_refs
                             )
                     except Exception as exc:  # noqa: BLE001 - an uncertain read blocks import
                         report.failed.append((key, f"target read: {type(exc).__name__}"))
                         continue
                 if not missing_outputs and not replaying:
                     report.skipped += 1
-                    if target_presence is not None and item.kind == "session_turn" and not old_refs:
+                    if target_presence is not None and session_input and not old_refs:
                         report.previously_without_output += 1
                     else:
                         report.already_imported += 1
-                        if dry_run and target_presence is not None and item.kind == "session_turn":
+                        if dry_run and target_presence is not None and session_input:
                             try:
                                 if self._has_active_outputs(
-                                    old_refs, scope, security, target_presence,
+                                    old_refs, output_scope, security, target_presence,
                                 ):
                                     report.processed_sessions_with_output += 1
                             except Exception as exc:  # noqa: BLE001 - omit uncertain re-extracts
@@ -448,7 +461,7 @@ class ScanSyncMixin:
                                 )
                     if group is not None:
                         group["ok"].add(key)
-                    if not dry_run:
+                    if not dry_run and row is not None:
                         self.ledger.touch(install_id, key, _now())
                     continue
             if not dry_run and not self.grant_still_valid(grant):
@@ -503,15 +516,15 @@ class ScanSyncMixin:
                             self.api, text, scope,
                             security=security, item=item, digest=digest,
                             source_key=key, host=install.host, op_id=op_id,
-                            occurred_at=item.occurred_at,
+                            occurred_at=item.occurred_at, reextract=replaying or missing_outputs,
                         )
                     except (LLMTimeoutError, LLMServiceError) as exc:
-                        if item.kind != "session_turn" or not exc.during_extraction:
+                        if not session_input or not exc.during_extraction:
                             raise
                         self.ledger.update_source_state(source, "retryable")
                         report.failed.append((key, type(exc).__name__))
                         continue
-                if not units and _record_empty_extraction(self, source):
+                if not units and _record_empty_extraction(self, source, missing_outputs):
                     continue
                 if not units:
                     raise RuntimeError("no added unit")
@@ -544,7 +557,7 @@ class ScanSyncMixin:
                     return report
                 verdict = _recover_source(self, source, security)
                 if verdict.kind == "receipt" and not verdict.refs and _record_empty_extraction(
-                    self, source,
+                    self, source, missing_outputs,
                 ):
                     continue
                 if verdict.kind == "receipt":
@@ -611,7 +624,8 @@ class ScanSyncMixin:
                             report.truncated.append("sync authorization changed")
                             return report
                         deleted, retained = self.delete_outputs(
-                            security, [cleanup.unit_id], space=grant.target_space
+                            security, [cleanup.unit_id], space=grant.target_space,
+                            source_key=cleanup.source_key,
                         )
                 except Exception:  # noqa: BLE001 - another writer holds the boundary
                     report.truncated.append(
@@ -718,7 +732,7 @@ class ScanSyncMixin:
                             )
                         )
                     deleted, _retained = self.delete_outputs(
-                        security, tracked, space=grant.target_space
+                        security, tracked, space=grant.target_space, source_key=source_key,
                     )
                 legacy = [
                     unit_id for unit_id in unit_ids
@@ -749,11 +763,13 @@ class SyncEngine(ScanSyncMixin):
         receipt_epoch: str = "",
         grant_check=None,
         write_scope: Scope | None = None,
+        experience_space: str | None = None,
         check_target_outputs: bool = False,
         isolate_unconfirmed: bool = False,
         retry_writes: dict[str, str] | None = None,
         reimport_targets: dict[str, tuple[str, str]] | None = None,
         reimport_only: bool = True,
+        captured: dict[tuple[str, str], bool] | None = None,
         reextract: Literal["without_output", "with_output"] | None = None,
     ) -> None:
         self._api = api
@@ -763,23 +779,31 @@ class SyncEngine(ScanSyncMixin):
         self._receipt_epoch = receipt_epoch
         self._grant_check = grant_check
         self._write_scope = write_scope
+        self._experience_space = experience_space
         self._check_target_outputs = check_target_outputs
         self._isolate_unconfirmed = isolate_unconfirmed
         self._retry_writes = retry_writes
         self._reimport_targets = reimport_targets
         self._reimport_only = reimport_only
         self._reextract = reextract
+        self._captured = captured or {}
 
     def target_scope(self, org: str, space: str) -> Scope:
         """Resolve the ledger partition to the full target used by the memory API."""
         return self._write_scope if self._write_scope is not None else Scope(org=org, space=space)
 
-    def _target_output(
-        self, unit_id, scope, security, presence: dict[str, MemoryUnit | None],
-    ) -> MemoryUnit | None:
-        if unit_id not in presence:
-            presence[unit_id] = _get_output(self.api, unit_id, scope, security)
-        return presence[unit_id]
+    def output_scope(self, scope: Scope, kind: str) -> Scope:
+        """Only extracted lessons use the space alone. Receipts retain the input author."""
+        if kind != "trajectory":
+            return scope
+        space = self._experience_space if self._experience_space is not None else scope.space
+        return Scope(org=scope.org, space=space)
+
+    def _target_output(self, unit_id, scope, security, presence: _Presence) -> MemoryUnit | None:
+        key = (scope.org, scope.space, scope.user, scope.agent, scope.session, unit_id)
+        if key not in presence:
+            presence[key] = _get_output(self.api, unit_id, scope, security)
+        return presence[key]
 
     def _has_active_outputs(self, refs, scope, security, presence) -> bool:
         outputs = (self._target_output(unit_id, scope, security, presence) for unit_id in refs)
@@ -871,8 +895,10 @@ class SyncEngine(ScanSyncMixin):
     def resolve(self, *args, **kwargs):
         return _resolve(self, *args, **kwargs)
 
-    def delete_outputs(self, security, unit_ids, *, space=None):
-        return _delete_outputs(self, security, unit_ids, space=space)
+    def delete_outputs(self, security, unit_ids, *, space=None, source_key=""):
+        # SyncLedger keys are grant|target|root|kind|collection|inner.
+        kind = source_key.split("|", 3)[-1].partition("|")[0]
+        return _delete_outputs(self, security, unit_ids, space=space, kind=kind)
 
 
 
@@ -882,10 +908,12 @@ def _now() -> float:
     return time.time()
 
 
-def _sync_metadata(item: ImportItem, digest: str, source_key: str, host: str) -> dict[str, str]:
-    metadata = _metadata(item, digest, source_key)
-    metadata["source_app"] = host
-    return metadata
+def _input_scope(scope: Scope, kind: str, security) -> Scope:
+    """Keep the trajectory author on the input. Extracted lessons stay project-wide."""
+    if kind != "trajectory" or scope.user or scope.agent:
+        return scope
+    actor = security.auth.actor
+    return replace(scope, user=actor.user, agent=actor.agent)
 
 
 def _add_sync(
@@ -900,6 +928,7 @@ def _add_sync(
     host: str,
     op_id: str,
     occurred_at=None,
+    reextract=False,
 ):
     """Write one source item through the ordinary ``add`` port.
 
@@ -908,20 +937,25 @@ def _add_sync(
     it afterwards (dedup merges and updates never rewrite it). ``op_id`` doubles as
     the receipt key, so a lost response can be resolved by ``operation_receipt``.
     """
-    metadata = _sync_metadata(item, digest, source_key, host)
+    metadata = _metadata(item, digest, source_key)
+    metadata["source_app"] = host
+    if item.kind == "trajectory":
+        metadata.update(experience_metadata(host, text, item.tool_call_count))
+        if reextract:
+            metadata["trajectory_id"] = _digest(f"{metadata['trajectory_id']}|{op_id}")
     if isinstance(security, RequestSecurityContext) and item.kind in (
         "profile", "fact", "daily_log",
     ):
         security = bind_document_write(security, item.kind)
     if op_id:
         metadata["sync_created_by"] = op_id
-        if item.kind != "session_turn":
+        if item.kind not in ("session_turn", "trajectory"):
             # This digest identifies the source. The ledger independently hashes
             # each actual output, including when the ingestor splits long text.
             metadata["sync_initial_digest"] = digest
     return api.add(
         text,
-        scope,
+        _input_scope(scope, item.kind, security),
         security=security,
         system_metadata=metadata,
         occurred_at=occurred_at,
@@ -1013,10 +1047,14 @@ def _old_refs_key(self, source: SourceRow) -> str:
     return _source_key(source)
 
 
-def _record_empty_extraction(self, source: SourceRow) -> bool:
+def _record_empty_extraction(self, source: SourceRow, missing_outputs: bool = False) -> bool:
     """Record a confirmed empty extraction without releasing prior outputs."""
-    if not source.item_id.startswith("session_turn|"):
+    if not source.item_id.startswith(("session_turn|", "trajectory|")):
         return False
+    if missing_outputs and source.item_id.startswith("trajectory|"):
+        # A successful empty retry must not keep offering the same deleted lessons.
+        _commit_outputs(self, source, [], old_key=source.source_key, missing_outputs=True)
+        return True
     source = replace(
         source, intent="empty_extract", state="ok", refs=list(source.old_refs),
         pending_refs=[], last_seen=_now(),
@@ -1036,16 +1074,14 @@ def _recover_source(self, source: SourceRow, security=None) -> RecoveryVerdict:
             try:
                 actor = getattr(getattr(security, "auth", None), "actor", None)
                 org = getattr(actor, "org", "")
+                scope = _input_scope(
+                    self.target_scope(org, source.target_space),
+                    source.item_id.partition("|")[0], security,
+                )
                 try:
-                    receipt = probe(
-                        source.op_id,
-                        self.target_scope(org, source.target_space),
-                        security=security,
-                    )
+                    receipt = probe(source.op_id, scope, security=security)
                 except TypeError:
-                    receipt = probe(
-                        source.op_id, self.target_scope(org, source.target_space)
-                    )
+                    receipt = probe(source.op_id, scope)
             except Exception:  # noqa: BLE001 - read-only probe
                 receipt = None
             if receipt is not None:
@@ -1115,7 +1151,7 @@ def _get_output(api, unit_id: str, scope: Scope, security):
         return None
 
 
-def _delete_outputs(self, security, unit_ids: list[str], *, space: str):
+def _delete_outputs(self, security, unit_ids: list[str], *, space: str, kind: str):
     deleted: list[str] = []
     retained: list[str] = []
     if space and self.ledger.has_unconfirmed_ops(space):
@@ -1129,7 +1165,8 @@ def _delete_outputs(self, security, unit_ids: list[str], *, space: str):
             retained.append(unit_id)
             continue
         try:
-            unit = _get_output(self.api, unit_id, self.target_scope(org, space), security)
+            scope = self.output_scope(self.target_scope(org, space or output.target_space), kind)
+            unit = _get_output(self.api, unit_id, scope, security)
         except Exception:  # noqa: BLE001 - transient read failure is not a delete verdict
             retained.append(unit_id)
             continue
@@ -1174,7 +1211,7 @@ def _delete_outputs(self, security, unit_ids: list[str], *, space: str):
             continue
         selector = DeleteSelector(
             unit_ids=[unit_id],
-            scope=self.target_scope(org, space or output.target_space),
+            scope=scope,
             expected_digests={unit_id: output.initial_digest},
         )
         try:
@@ -1289,7 +1326,7 @@ def _recover_space(
                     ):
                         continue
                     deleted, retained = self.delete_outputs(
-                        security, [cleanup.unit_id], space=space
+                        security, [cleanup.unit_id], space=space, source_key=cleanup.source_key,
                     )
             except Exception:  # noqa: BLE001 - another writer holds the boundary
                 report.authorization_changed = True

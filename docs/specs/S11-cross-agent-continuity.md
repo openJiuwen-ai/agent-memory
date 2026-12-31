@@ -6,7 +6,7 @@
 | --- | --- |
 | 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-29 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -538,6 +538,10 @@ Swarm 的安装策略由插件开关控制。接入时省略 `--capture` 或传�
   标为 `interrupted`，禁止自动重放。
 
 ## Adapter 接入契约
+
+第三方 Hook 在普通问答写入确认后提交已授权的经验轨迹。恢复时仅重试尚未确认的阶段。
+历史导入查询轨迹回执时保留原写入者，查验和清理经验产物时使用服务端解析的经验空间。`own` 跟随本次写入空间，配置了空间名时使用该空间。
+轨迹作者取自认证身份，来源平台单独记录，不从平台名推断 Swarm 用户。提取结果按已授权的组织和空间共享。
 
 ### 认证与能力声明
 

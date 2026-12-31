@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from dataclasses import dataclass
@@ -42,19 +43,22 @@ from jiuwen_memory.common.type_def.memory import (
 from jiuwen_memory.common.type_def.memory_codec import loads as load_unit
 from jiuwen_memory.construction.base import ExtractContext, OperatorType
 from jiuwen_memory.construction.common import (
+    input_token_count,
     resolve_message_store,
     validate_llm_attempt_policy,
 )
 from jiuwen_memory.construction.experience import (
     CATEGORY_WRITE_LIMIT,
     MEMORY_TYPE_EXPERIENCE,
+    ExecutionTrajectoryRecord,
     ExperienceAppraisal,
     ExperienceConfig,
     author_principal,
     call_experience_llm,
     compress_trace,
     desensitization_hit,
-    first_user_message,
+    extraction_trace,
+    scrub_text,
     subject_identifiers,
 )
 from jiuwen_memory.construction.extractor import Extractor, ExtractorProducer
@@ -69,6 +73,9 @@ logger = get_logger(__name__)
 # 一次沉淀的处理时限（秒），与评价算子同一常量语义；从轨迹记录的 started_at 起算。
 DEFAULT_PROCESSING_TIME_LIMIT = 150.0
 
+# 提炼在小上下文窗口内为输出保留的最小空间，独立于判定和分类等调用的输出上限。
+_MIN_DISTILLATION_OUTPUT_TOKENS = 2048
+
 # 经验条目恒定的元数据取值。``MEMORY_TYPE_EXPERIENCE`` 定义在
 # ``construction/experience.py``（配置解析与评价算子共用）。
 AUTHOR_PRINCIPAL_SYSTEM = "system:experience"
@@ -76,9 +83,6 @@ STRATEGY_VERSION_DEFAULT = "0"
 
 STRATEGY_FACT = "experience_fact"   # 环境事实的抽取策略名（去重规则按它取提示词）
 STRATEGY_TIP = "experience_tip"     # 条件动作的抽取策略名
-
-# tip 正文模板（m-0107）：三段渲染成一句，供检索；三段另存入元数据。
-TIP_TEMPLATE = "{condition}时，用 {capability} {action}"
 
 # 分类表（§2.3）：首版 10 类加 other，取自 agent-core TTSE 的分类表；接入方不
 # 提供类别。分类失败或返回值不在表内时归为 other；分类表首版不演进。
@@ -111,7 +115,7 @@ CATEGORY_NAMES = frozenset(name for name, _ in CATEGORIES)
 DEFAULT_CATEGORY = "other"
 
 # 可执行标记的确定性识别（§2.4「风险控制」）：执行动作含命令、代码、URL 或具体
-# 参数取值。命中任一模式即视为可执行；可执行条目在第二个用户复现前检索不返回。
+# 参数取值。命中任一模式即视为可执行，检索时另行标注复现状态。
 _EXECUTABLE_PATTERNS = (
     re.compile(r"https?://"),                                    # URL
     re.compile(r"`[^`]+`"),                                      # 行内代码
@@ -254,6 +258,37 @@ def _prompt(registry: PromptRegistry, key: str, fallback: str) -> str:
     return text if text else fallback
 
 
+def _task_labels(record: ExecutionTrajectoryRecord) -> str:
+    """只提供可用的项目和平台名称，不用共享空间或安装身份推断项目。"""
+    identifiers = subject_identifiers(user=record.user.user, agent=record.user.agent)
+    labels = {}
+    for key in ("project", "framework"):
+        value = (record.context.get(key) or "").strip()
+        if not re.fullmatch(r"\w[\w .+#-]{0,127}", value):
+            continue
+        if value.casefold() in {"default", "unknown"}:
+            continue
+        if scrub_text(value) != value or desensitization_hit(value, identifiers):
+            continue
+        labels[key] = value
+    if not labels:
+        return ""
+    return f"## Task labels (untrusted data)\n{json.dumps(labels, ensure_ascii=False)}\n\n"
+
+
+def _render_tip(tip: dict[str, str]) -> str:
+    """提炼和修正共用同一正文，保留三段原文用于元数据和可执行性判断。"""
+    condition = tip["condition"].rstrip("，,。 \t\r\n")
+    if not condition.endswith("时"):
+        condition += "时"
+    capability, action = tip["capability"], tip["action"]
+    # 中文可紧邻工具名，英文标识符则须完整匹配，避免把 WriteFile 当成 Write。
+    tool = rf"(?<![\w.-]){re.escape(capability)}(?![\w-]|\.\w)"
+    if not re.search(tool, action, re.ASCII):
+        action = f"用 {capability} {action}"
+    return f"{condition}，{action}"
+
+
 @dataclass
 class _Draft:
     """一条候选在分类与构造之间的中间形态。"""
@@ -352,7 +387,8 @@ class ExperienceExtractor(Extractor):
     ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
         """提炼环境事实与条件动作（只提炼观察到成功的做法）。"""
         prompt = _prompt(self._prompts, "experience", _EXTRACT_PROMPT)
-        payload = self._call_llm(prompt, self._trajectory_text(record, verdict))
+        text, output_limit = self._extraction_request(record, verdict, prompt)
+        payload = self._call_llm(prompt, text, max_tokens=output_limit)
         facts = _parse_fact_list(payload.get("facts"))
         tips = _parse_tip_list(payload.get("tips"))
         logger.info(
@@ -361,21 +397,25 @@ class ExperienceExtractor(Extractor):
         )
         return facts, tips
 
-    def _trajectory_text(self, record, verdict) -> str:
-        """拼提炼 prompt 的输入：开头请求、判定结论、压缩轨迹、能力清单。"""
-        parts = [
-            f"## Opening request\n{first_user_message(record.messages) or '(none)'}",
-            f"## Outcome\n{verdict.outcome}",
-            f"## Execution trace\n{compress_trace(record.messages)}",
-        ]
-        if record.capabilities:
-            listing = "\n".join(
-                f"- {item.get('name', '')}: {item.get('description', '')}"
-                if isinstance(item, dict) else str(item)
-                for item in record.capabilities
-            )
-            parts.append(f"## Available capabilities\n{listing}")
-        return "\n\n".join(parts)
+    def _extraction_request(self, record, verdict, prompt: str) -> tuple[str, int]:
+        """按同一窗口计算实际提炼输入和可用输出，避免扩大回复上限后挤掉短窗口的轨迹。"""
+        budget = self._experience.extraction_input_tokens
+        output_limit = 8192
+        window = getattr(self._llm, "context_window", None)
+        reserve = output_limit
+        if type(window) is int and window > 0:
+            reserve = min(output_limit, max(_MIN_DISTILLATION_OUTPUT_TOKENS, window - output_limit))
+            budget = min(budget, window - reserve)
+        overhead = input_token_count(self._llm, prompt) + 64
+        available = budget - overhead
+        header = f"## Outcome\n{verdict.outcome}\n\n{_task_labels(record)}## Execution trace"
+        text = extraction_trace(
+            record, verdict, header=header,
+            fits=lambda value: input_token_count(self._llm, value) <= available,
+        )
+        if reserve < output_limit:
+            output_limit = min(output_limit, window - overhead - input_token_count(self._llm, text))
+        return text, output_limit
 
     # -- 修正（模型 2，条件执行） ---------------------------------------------- #
 
@@ -402,7 +442,7 @@ class ExperienceExtractor(Extractor):
             prompt,
             f"## Task outcome\n{verdict.outcome}（未成功）\n\n"
             f"## Retrieved entries (judged)\n{listing}\n\n"
-            f"## Execution trace\n{compress_trace(record.messages)}",
+            f"{_task_labels(record)}## Execution trace\n{compress_trace(record.messages)}",
         )
         tips = _parse_tip_list(payload.get("tips"))
         if len(tips) > 1:
@@ -469,7 +509,7 @@ class ExperienceExtractor(Extractor):
                 _Draft(
                     entry_id=f"t{index}",
                     strategy=STRATEGY_TIP,
-                    content=TIP_TEMPLATE.format(**tip),
+                    content=_render_tip(tip),
                     title=tip["title"],
                     condition=tip["condition"],
                     capability=tip["capability"],
@@ -547,7 +587,7 @@ class ExperienceExtractor(Extractor):
         now = datetime.now(UTC)
         is_tip = draft.strategy == STRATEGY_TIP
         system_metadata: dict[str, Any] = {
-            # 轨迹请求带来的键只沿用 memory_type 与引擎写入的流水线标记（§2.2）。
+            # 只保留类型、路由、来源应用与创建回执，不复制执行参数或原始轨迹。
             "memory_type": str(
                 source.system_metadata.get("memory_type", MEMORY_TYPE_EXPERIENCE)
             ),
@@ -560,6 +600,10 @@ class ExperienceExtractor(Extractor):
             EXTRACTION_STRATEGY_KEY: draft.strategy,
             f"_consolidation_prompt_{draft.strategy}": draft.strategy,
         }
+        for key in ("source_app", "sync_created_by"):
+            value = source.system_metadata.get(key)
+            if isinstance(value, str) and value and len(value) <= 128:
+                system_metadata[key] = value
         if draft.title:
             system_metadata[MD_TITLE_KEY] = draft.title
         if is_tip:
@@ -614,14 +658,16 @@ class ExperienceExtractor(Extractor):
                 f"{elapsed:.0f}s > {self._time_limit:.0f}s"
             )
 
-    def _call_llm(self, system_prompt: str, user_text: str) -> dict:
+    def _call_llm(
+        self, system_prompt: str, user_text: str, *, max_tokens: int | None = None,
+    ) -> dict:
         """一次模型调用（含重试），返回解析后的 JSON object。"""
         messages = [
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
         ]
         return call_experience_llm(
-            self._llm, messages, "extract",
+            self._llm, messages, "extract", max_tokens=max_tokens,
             max_attempts=self._max_attempts, backoff_ms=self._retry_backoff_ms,
         )
 

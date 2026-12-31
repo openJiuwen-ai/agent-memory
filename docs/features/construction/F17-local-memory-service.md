@@ -377,6 +377,12 @@ Worker 持锁期间拒绝 CLI 停止托管服务。释放锁后若清理卡住�
 启动过程中可能先登记子进程，随后才取得实例身份。此时即使进程已经退出，
 也无法把上一次的清理结果归给本次启动。只有确认从未创建子进程时，才能直接按无需清理处理。
 
+**经验整理调度**
+
+Local 使用文档调度器按空间登记经验整理，每 24 小时一次，区别于个人摘要的用户周期。
+同周期登记复用原任务，周期更新保留起算点。服务重载或历史导入繁忙时延后自动执行。
+手动入口、技能开关和文件位置见[经验记忆与技能沉淀](F14-experience-memory-and-skill.md)。
+
 ### D8：宿主 hook——服务做接续判断，宿主只做事件转换
 
 ```
@@ -486,8 +492,12 @@ JiuwenSwarm Provider 的任务接续模式调用这两个端点。Swarm 记忆�
   |---|---|---|---|
   | JiuwenSwarm | `prefetch` | `sync_turn` | Provider 本机连接模式，经两个端点读写 |
   | Codex | `UserPromptSubmit` → `additionalContext` | `Stop`；首版不注册 `PostToolUse`（工具操作记录留待后续） | 按事件写入独立的 `hooks` 命令组，复用 MCP 启动程序执行 `-m jiuwen_memory_entry.local.cli hook codex <事件> --install <ID> --non-blocking --home <目录>`。召回输出包含 `hookEventName` 和 `additionalContext`，用户需在 Codex 中确认信任 |
-  | DSH | `system-prompt/assemble`，需实测是否每轮可拿到当前问题，备选 `agent/pre-step` | `turn/end` + `user/message`（只取人发的 `source`） | npm 插件，服务不在时跳过当前轮次；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
+  | DSH | `system-prompt/assemble`，可在 `agent/pre-step` 取得当前问题 | `turn/end` 提交本轮人工输入、最终答复和配对工具步骤 | npm 插件，停服时跳过当前轮次；锁定 DSH 版本，对实际存在的受支持 profile 安装 |
 
+- Hook、MCP 和历史导入共用 `local/trajectory.py` 中的工具配对、错误识别和轨迹编码。只有历史导入需要源文件、轮次编号和导入账本，因此由 `local/sync/readers/sessions.py` 组装 `ImportItem`，实时接入不依赖历史扫描。历史导入沿用普通问答的文本和标识，按过滤后实际写入的轨迹与实时采集去重。关闭经验后，Hook 仍可保存普通问答，恢复未完成写入时也遵守该开关。
+- DSH 逐事件转接层按会话和轮次保留人工输入与最近事件。只转发 `tool/result` 会丢失工具名和参数，因此同时收集 `tool/call`，轮次结束后按调用标识配对。记忆工具本身不计入经验步骤，工具输出也不拼入普通对话正文。
+- 各入口在校验后统一 JSON 参数的键序和空白，避免同一次调用因序列化差异重复提取。DSH 前台命令有明确退出状态但没有文本输出时也保留该步骤。
+- 轨迹写入和回执查询保留作者。导入预览、重抽和清理按经验实际所在的组织与空间查找产物。确认全部旧产物已缺失时，按本次操作重新生成轨迹标识，避免内核将补提取视为已完成。
 - Swarm 本机场景的显式工具通过同一 Local 服务的 /v1 执行。任务工具复用 /v1/continuity_task。服务端沿用安装项目及 Team 成员授权。Portal 使用独立的浏览器会话，有效会话阻止空闲退出。
 - Work/Code 显式搜索可在同一 `/v1/search` 上启用项目共享召回。服务端只在装配器声明项目共享记忆能力且通过安装、项目校验后，保留原私有 Scope，并另查 `user / agent / session` 为空的项目共享 Scope；Hook 的场景召回每次也复用同一准入函数，不允许时只查原私有 Scope。Team/collective 请求和已带 collective 坐标的 HTTP 请求保持原单 Scope 路径，不进入共享双查。两路沿用原过滤与鉴权，结果按私有、共享的名次轮取、去重并截断 `top_k`，两路 `errors` 都保留。显式双查使用 Local HTTP Server 独立的 4 槽执行器成对准入和并行执行；少于两个槽时整个请求返回 429，不排队、不串行回退，也不占用 Hook 的召回执行器。两路完成后按私有、共享顺序解释结果：权限拒绝且另一路成功时返回成功路，两路均拒绝时保留私有路错误，非权限异常维持原串行路径的优先级。客户端读取超时不变；关闭先拒绝新双查，等待已接受任务实际结束，再关闭当前 Runtime。
 - hook 失败一律**不阻断对话**：召回超时返回空；写入失败记为"未确认"，不得显示为已保存。
@@ -551,7 +561,7 @@ HTTP Portal 使用已认证安装的专用入口。Local 桥仅给无任务的�
 主动写入不经过会话抽取，避免改写原文或因抽取为空丢失信息。
 
 - `continuity/mcp.py` 按安装配置选择目标。由 HTTP Portal 写入的配置带有明确的 HTTP 地址和凭据目录。由常驻服务写入的配置带有服务数据目录和安装 ID，桥接器据此发现该服务。独立配置的 `AGENT_MEMORY_URL` 仍用于已有远程模式。
-- MCP 按连接模式生成工具清单。常驻服务模式在接续工具之外提供 `add` 和 `search`，HTTP Portal 模式只提供当前实例的 `add` 和 `search`，显式远程模式沿用原有工具。HTTP 客户端保留 409 回执中的 `operation_id`、`status`、`refs` 和 `retry_action`。
+- MCP 按连接模式生成工具清单。常驻服务和固定个人 HTTP Portal 均提供普通记忆写入、搜索与经验提交、搜索。HTTP Portal 的客户端安装仅连接当前实例，关闭自动 Hook。常驻服务还提供接续工具。显式远程模式沿用原有工具。HTTP 客户端保留 409 回执中的 `operation_id`、`status`、`refs` 和 `retry_action`。
 - 不支持或未开启 hook 的宿主只经此桥显式调用；宿主接入的默认方式与 hook 开关见 D14。
 - **MCP 桥开放有参与范围的完成操作**：除查找、查看、为自己绑定 / 解绑、写入事件、检索与恢复外，Agent 可凭自己在任务上的有效绑定调用 `close`。创建者走 MCP 也必须提供自己的有效绑定。桥只读核对绑定，禁止夹带任务元数据或背景变更；`attach` 和管理其他连接仍不可用。内核在提交锁内再次核验显式绑定、连接和项目权限，关闭保留修订号和幂等回执，不授予空间治理权限。
 - 限制落在**实际调用路径**：现有桥按工具名分发、`continuity_task` 的 `operation` 是参数，因此在本机模式下桥与服务端都要按 `operation` 校验，拒绝管理类操作；不能只靠工具描述里不提。远程模式沿用既有的工具及调用行为。
@@ -871,7 +881,10 @@ jiuwen-memory sync revoke <宿主> [--install ID]
 保留原授权范围可维持重导、预览和删除的定位。普通第三方 Hook 继续从共享项目查询中
 排除画像，另在同一召回时限内补查当前作者写在纯项目 Scope 的非凭据画像。
 候选按完整 Scope、作者和类别过滤，检索后按原 Scope 复核个人归属和读取权限，
-再与普通结果去重、排序并按 `top_k` 和 16 KiB 限制裁剪。超时或无权时保留普通结果。
+再与普通结果去重、排序，共取前 `top_k` 条（默认 10 条）。
+启用经验时，同一问题还会并行查询授权项目内的经验，独立取最多 `min(top_k, 5)` 条。
+按经验查询的顺序追加，遇到相同 ID 或去掉首尾空白后相同的正文就跳过，经验分数不参与普通结果排序。
+默认合计最多 15 条，整份结果仍受 16 KiB 限制，超限时可能从末尾裁掉经验。补查超时或无权时保留普通结果。
 用户已授权的共享空间主动检索权限不变。
 
 - DSH 没有内置长期记忆，只能导入会话历史。v4 会话可能由连续追加的多个 zstd 帧组成，读取器跨帧解压并适配桌面版的 `data` 事件和旧版的 `payload` 事件。只读取真实用户发言与助手可见文本。未知格式、压缩帧未写完整或解压后超过 16 MiB 时，跳过对应文件并将扫描范围标为未完整。
@@ -1040,7 +1053,7 @@ jiuwen-memory scan revoke
 | Codex | `JIUWEN_CODEX_HOME` > `CODEX_HOME` > `~/.codex` | 单实例 | 长期记忆、会话 | 待实测（自带记忆默认关闭，开关位于 `config.toml`） |
 | DSH | `JIUWEN_DSH_HOME` > `DSH_HOME` > `~/.dsh`，以及 `desktop`、`web` 中实际存在的 profile；Windows 首次启动前 desktop 可由有效安装证据形成候选 | 每个 profile 一个实例；首次启动候选对应 desktop | 会话（无内置长期记忆） | 不涉及 |
 | Hermes | `JIUWEN_HERMES_HOME` > `HERMES_HOME` > Windows `%LOCALAPPDATA%\hermes` > `~/.hermes`，以及 `profiles/<名>/` | 每个 profile 一个实例 | `MEMORY.md`、`USER.md`；发现对应 `state.db` 后可选会话 | 待实测（内置记忆配置项） |
-| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目记忆位于工作区的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `MEMORY.md` 长期事实、`USER.md` 与画像缓存、记忆日志；会话不支持 | 待实测（能否单独关闭未知） |
+| WorkBuddy | 社区版 `JIUWEN_WORKBUDDY_HOME` > `WORKBUDDY_CONFIG_DIR` > `~/.workbuddy`；企业版 `JIUWEN_CODEBUDDY_HOME` > `~/.codebuddy`。项目记忆位于工作区的 `.workbuddy/memory/` 或 `.codebuddy/memory/` | 每个 edition 一个用户级实例；显式项目级接入按 edition + project root 独立识别 | `MEMORY.md` 长期事实、`USER.md` 与画像缓存、记忆日志；存在 `projects` 目录时支持 JSONL 会话 | 待实测（能否单独关闭未知） |
 
 - 每家的特征文件声明在宿主注册表中，以选定版本的实测结果定稿。只有目录且没有受支持的安装证据时标为"疑似"：列出供用户判断，不自动接入。
 - **Hermes 根实例**：探测到的 `profile=default` 是根实例，接入时写根 `config.yaml`（`profiles/default/config.yaml` 不是它的配置），避免默认实例与命名 profile 的配置目录混用。
@@ -1127,7 +1140,7 @@ D14 随本版交付；D15 先交付不含持久化回执的同步实现，逐次
 3. 由另一个获授权的 Agent 召回这条记忆；
 4. 对原目录再次同步，结果不重复。
 
-WorkBuddy 尚未核实的 hook 与会话格式按 D14 的能力表返回"不支持"，不影响上述两项核心功能在本版交付。
+WorkBuddy 的历史会话按目录探测，历史导入不依赖 Hook。自动采集能力仍为未验证。
 
 D16 已完成仓库内实现与自动化测试；四家宿主的特征文件、默认路径与接管配置项在选定版本真机实测后再宣称完整交付。
 
@@ -1527,7 +1540,7 @@ HTTP 原生数据替代）、macOS arm64 / Windows 11 / Linux 三平台矩阵、
 - 委托授权：为不希望项目成员自绑定的部署提供更严格的接手方式。
 - D16 四家宿主的特征文件与 Windows、Linux 默认路径须在选定版本实测后定稿；OpenClaw 等其他宿主的 `probe` 后续补充；周期扫描后续可改为监听目录变化。宿主把注入内容改写、摘要后记下的回流条目无法可靠识别，仍会作为新条目导入（D16）。
 - OpenClaw 等其他宿主的接入；WorkBuddy hook 事件与配置路径、Hermes 条目分隔方式须在选定版本实测后定稿（D14、D15）。
-- Hermes 会话导入已按本机 `state.db` 表结构校验，并使用测试对话走通 Portal 确认和模型抽取。真实会话输出质量随部署模型验收。WorkBuddy 会话历史暂不导入。
+- Hermes 会话导入已按本机 `state.db` 表结构校验，并使用测试对话走通 Portal 确认和模型抽取。真实会话输出质量随部署模型验收。WorkBuddy 仅读取授权根下的 `projects/**/*.jsonl` 会话。
 - 定期自动同步改为监听宿主记忆文件变化（目前按间隔轮询）。
 - DSH `system-prompt/assemble` 是否每轮触发、插件 API 随版本变化，须在锁定版本上实测。
 - Codex 每轮启动 hook 进程的延迟需实测；可评估 Codex 的 MCP 工具型 hook 替代命令型 hook。

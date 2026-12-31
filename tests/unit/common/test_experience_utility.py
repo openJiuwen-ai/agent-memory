@@ -2,7 +2,7 @@
 """经验记忆共用部件（common/experience.py）的单测，按源文件的节组织：
 
 - 效用记录：键构造、事件幂等写入、复现作者、类别计数、统计记录与基线读写
-- 取策略取值：首版取值的守恒（探索阈值、隔离期、半衰期等随策略版本调整）
+- 取策略取值：首版取值的守恒（探索阈值、半衰期等随策略版本调整）
 - 质量分：加权计数、有效性、新鲜度与合成
 - usage_ref：引用值的编解码（与接入方的回传约定）
 - 聚合：效用事件 → 统计记录与类别基线（周期整理第 1 步，§2.5.2/§3.2）
@@ -34,7 +34,6 @@ from jiuwen_memory.common.experience import (
     EXPLORATION_QUOTA,
     EXPLORATION_THRESHOLD,
     FRESHNESS_HALF_LIFE_DAYS,
-    ISOLATION_PERIOD_DAYS,
     OUTCOME_FAILURE,
     OUTCOME_SUCCESS,
     RANK_ALPHA,
@@ -383,7 +382,6 @@ def test_strategy_defaults() -> None:
     assert math.isclose(SMOOTHING_K, 2.0), "平滑强度"
     assert (RANK_ALPHA, RANK_BETA) == (2.0, 1.0), "排序分指数：相关性平方"
     assert (EXPLORATION_THRESHOLD, EXPLORATION_QUOTA) == (5, 1), "探索阈值与名额"
-    assert ISOLATION_PERIOD_DAYS == 7, "隔离期"
     assert math.isclose(FRESHNESS_HALF_LIFE_DAYS, 30.0), "新鲜度半衰期"
     assert math.isclose(DEFAULT_BASELINE, 0.5), "冷启动基线中性值"
 

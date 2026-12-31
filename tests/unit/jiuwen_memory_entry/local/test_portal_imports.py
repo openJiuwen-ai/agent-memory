@@ -483,6 +483,23 @@ def test_workbuddy_discovery_only_offers_direct_or_configured_workspaces(tmp_pat
     )
 
 
+@pytest.mark.parametrize("policy", [None, {}, {"default_space": "own"}])
+def test_import_uses_service_experience_policy_and_requires_dialogue_access(scenario, policy):
+    if policy is not None:
+        scenario.settings["globals"] = {"experience": policy}
+    with scenario.endpoint() as imports:
+        types = scenario.request(imports, "options")["types"]
+        assert "session_turn" in types
+        assert ("trajectory" in types) is (policy is not None)
+        with pytest.raises(ValidationError):
+            scenario.preview(imports, types=["trajectory"])
+        if policy is None:
+            with pytest.raises(ValidationError):
+                scenario.preview(imports, types=["session_turn", "trajectory"])
+        else:
+            assert scenario.preview(imports, types=["session_turn", "trajectory"])["plan_id"]
+
+
 @pytest.mark.parametrize("failure", ["truncated", "listing", "project", "missing"])
 def test_incomplete_workbuddy_project_scan_preserves_user_root(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))

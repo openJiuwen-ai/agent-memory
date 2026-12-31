@@ -55,12 +55,13 @@ class FakeSpaceManager:
         self.members = list(members or [])
         self.status = status
         self.created_owner = None
+        self.owners: list[Scope] = []
         self.added: list[SpaceMember] = []
 
     def get(self, org: str, space: str):
         if not self.exists:
             raise NotFoundError("space", f"{org}/{space}")
-        return SpaceInfo(org=org, space=space, status=self.status)
+        return SpaceInfo(org=org, space=space, status=self.status, owners=self.owners)
 
     def create(self, spec):
         self.exists = True
@@ -84,6 +85,19 @@ def home(tmp_path, monkeypatch) -> MemoryHome:
     FakeClient.status = 200
     FakeClient.calls = []
     yield memory_home
+
+
+def test_personal_space_does_not_enroll_another_user_or_agent():
+    manager = FakeSpaceManager(exists=True)
+    owner = Scope(org="local", space="personal", user="alice")
+    manager.owners = [owner]
+    port = LocalSpaceMaintenance(manager, lambda *_: None)
+    for actor in (Scope(org="local", user="bob"), Scope(org="local", agent="client")):
+        with pytest.raises(ValidationError):
+            port.ensure_membership("local", "personal", actor, owner_only=True)
+    result = port.ensure_membership("local", "personal", owner, owner_only=True)
+    assert result["member"] == "owner"
+    assert not manager.added
 
 
 def test_ensure_membership_uses_one_time_secret_and_audits(home):

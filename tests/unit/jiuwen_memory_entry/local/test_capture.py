@@ -7,6 +7,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,6 +26,7 @@ from jiuwen_memory_entry.local.hooks import (
     InstallPolicy,
 )
 from jiuwen_memory_entry.local.turns import TurnKey, TurnStore, scene_route
+from tests.support.whitebox import private
 
 pytestmark = pytest.mark.unit
 
@@ -82,7 +84,7 @@ class FakeApi:
 
 def _service(
     tmp_path, api, *, capture="task", scene_backend=None, bind_collective=None,
-    host="", classify_task_document=None,
+    host="", classify_task_document=None, experience_enabled=False,
 ):
     store = TurnStore(tmp_path / "turns.db")
     policy = InstallPolicy(
@@ -97,7 +99,7 @@ def _service(
     )
     return HookService(
         api, store, policy, scene_backend=scene_backend, bind_collective=bind_collective,
-        classify_task_document=classify_task_document,
+        classify_task_document=classify_task_document, experience_enabled=experience_enabled,
         write_captured_task_document=api.add if host == "jiuwenswarm" else None,
     ), store
 
@@ -1011,3 +1013,139 @@ def test_unknown_team_scene_write_skips_unavailable_kernel_receipt(tmp_path):
     assert "collective team writes do not produce" in retried.reason
     assert len(api.scene_adds) == 1, "an unknown team write must never be resent"
     assert api.receipt_calls == 0, "collective add has no readable operation receipt"
+
+
+def _experience_turn():
+    return CaptureRequest("s1", "t1", "", "answer", steps=[{"tool": "test", "result": "ok"}])
+
+
+def test_disabled_experience_keeps_ordinary_capture_without_tool_submission(tmp_path):
+    api = OrdinaryApi()
+    api.add = Mock(side_effect=TimeoutError("result unknown"))
+    service, store = _service(tmp_path, api, capture="all", host="codex")
+    try:
+        store.put_pending(KEY, "", "", "question")
+        assert service.capture(None, _experience_turn()).status == "committed"
+        assert len(api.batches) == 1
+        api.add.assert_not_called()
+        assert "experience_status" not in store.get_operation(KEY).receipt
+    finally:
+        store.close()
+
+
+def test_recovery_after_disabling_experience_keeps_existing_dialogue(tmp_path):
+    api = OrdinaryApi()
+    api.add = Mock(side_effect=TimeoutError("result unknown"))
+    service, store = _service(
+        tmp_path, api, capture="all", host="codex", experience_enabled=True,
+    )
+    try:
+        store.put_pending(KEY, "", "", "question")
+        first = service.capture(None, _experience_turn())
+        assert store.get_operation(KEY).status == "experience_pending"
+    finally:
+        store.close()
+
+    service, store = _service(tmp_path, api, capture="all", host="codex")
+    try:
+        result = service.retry(None, first.local_op_id)
+        assert result.status == "committed" and len(api.batches) == 1
+        assert api.add.call_count == 1
+        operation = store.get_operation(KEY)
+        assert operation.receipt["experience_status"] == "stopped"
+        assert operation.request is None
+    finally:
+        store.close()
+
+
+def test_hook_preserves_installation_actor_and_source(tmp_path, request):
+    api = OrdinaryApi()
+    service, store = _service(
+        tmp_path, api, capture="all", host="codex", experience_enabled=True,
+    )
+    request.addfinalizer(store.close)
+    agent = private(service, "_policy").actor
+    agent_security = SimpleNamespace(auth=SimpleNamespace(actor=agent, delegation_id=""))
+    agent_scope = Scope(org="local", space="p1", agent=agent.agent)
+    store.put_pending(KEY, "", "", "frozen question")
+    api.add = Mock(return_value=[])
+    for _ in range(2):
+        assert service.capture(agent_security, _experience_turn()).status == "committed"
+    (_, written_scope, options), = api.batches
+    assert written_scope == agent_scope and options["security"] is agent_security
+    api.add.assert_called_once()
+    experience = api.add.call_args.kwargs
+    assert experience["scope"] == agent_scope and experience["security"] is agent_security
+    assert experience["system_metadata"]["source_app"] == "codex"
+    assert experience["system_metadata"]["memory_type"] == "experience"
+
+
+@pytest.mark.parametrize("committed_before_timeout", [False, True])
+def test_experience_recovery_after_reopen_only_advances_unfinished_write(
+    tmp_path, committed_before_timeout,
+):
+    from jiuwen_memory_entry.local.recovery import NON_TERMINAL
+    from jiuwen_memory_entry.local.turns import captured_experiences
+
+    api = OrdinaryApi()
+    service, store = _service(
+        tmp_path, api, capture="all", host="codex", experience_enabled=True,
+    )
+    store.put_pending(KEY, "", "", "question")
+    api.add = Mock(side_effect=[TimeoutError("result unknown"), []])
+    api.supports_operation_receipt = Mock(return_value=True)
+    api.operation_receipt = Mock(return_value=Mock(units=[]) if committed_before_timeout else None)
+    first = service.capture(None, _experience_turn())
+    assert first.status == "committed" and "pending" in first.reason
+    assert service.capture(None, _experience_turn()).status == "committed"
+    assert len(api.batches) == api.add.call_count == 1
+    write = api.add.call_args.kwargs
+    assert write["scope"] == api.batches[0][1]
+    assert not captured_experiences(tmp_path / "turns.db", "local", "p1")
+    store.close()
+
+    service, store = _service(
+        tmp_path, api, capture="all", host="codex", experience_enabled=True,
+    )
+    try:
+        pending, = store.list_operations(NON_TERMINAL)
+        assert pending.receipt["status"] == "committed" and "payload" not in pending.request
+        for _ in range(2):
+            assert service.retry(None, pending.local_op_id).status == "committed"
+        api.operation_receipt.assert_called_once_with(
+            write["operation_id"], write["scope"], security=None,
+        )
+        assert len(api.batches) == 1
+        assert api.add.call_count == (1 if committed_before_timeout else 2)
+        assert api.add.call_args.kwargs == write and write["operation_id"] != pending.event_id
+        assert store.get_operation(KEY).request is None
+        assert not store.list_operations(NON_TERMINAL)
+        assert captured_experiences(tmp_path / "turns.db", "local", "p1") == {
+            ("s1", write["system_metadata"]["trajectory_id"]): False,
+        }
+        assert not captured_experiences(tmp_path / "turns.db", "other", "p1")
+        assert not captured_experiences(tmp_path / "turns.db", "local", "other")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("error", "attempts", "status"), [
+    (PermissionDeniedError("revoked"), 1, "stopped"), (TimeoutError("unavailable"), 3, "failed"),
+])
+def test_experience_recovery_stops_and_discards_request(tmp_path, error, attempts, status):
+    api = OrdinaryApi()
+    api.add = Mock(side_effect=error)
+    service, store = _service(
+        tmp_path, api, capture="all", host="codex", experience_enabled=True,
+    )
+    store.put_pending(KEY, "", "", "question")
+    try:
+        first = service.capture(None, _experience_turn())
+        for _ in range(4):
+            assert service.retry(None, first.local_op_id).status == "committed"
+        assert len(api.batches) == 1 and api.add.call_count == attempts
+        final = store.get_operation(KEY)
+        assert final.status == "committed" and final.request is None
+        assert final.receipt["experience_status"] == status
+    finally:
+        store.close()

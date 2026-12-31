@@ -430,6 +430,10 @@ KV 租约，按租约竞争处理，不抢占或改写该记录。切换锁协�
 摘要路径和变更记录使用数组。原有计数及通用演进 ID 字段继续沿用字符串格式。
 周期任务的 `last_run_detail` 为以上结构序列化后的 JSON 字符串。取消回执仅将实际发布或条目提交计入部分写入。
 
+经验整理的 `JobInfo.detail.experience_counts` 汇总各组 `participating`、`merged`、`retired` 和
+`skills_created`（本轮新建技能文件数），缺项按零计。任务明细不记录本机目录。
+整理算子报告未完成时，`incomplete` 记录未完成的组数，任务状态为 `FAILED`，可重试。空跑成功且不计数。
+
 普通记忆巩固沿用 EvolveJob 和 API 绑定的授权操作。控制层先完成所有目标的条目判定与写回，成功后才调度目录摘要和个人画像。各阶段内置模型调用最多三个并发，同一组目标与嵌套批次共享工作线程。条目阶段在锁内确认进度，释放锁后再生成文档。条目阶段失败或取消时不确认进度，文档阶段失败不回退条目进度。
 
 **周期取消边界**：父定时器取消或永久停摆后，其既有排队实例和已关联派生任务在执行边界检查共享取消信号，转为 CANCELLED；不得继续开始新的演进桶。EvolveJob 在候选解析前、每桶派发前以及工作线程实际调用 Evolver 前检查，运行中同步调用可以结束。同步调用返回后必须先合并 `EvolveResult` 再响应取消；此时 CANCELLED 的 `JobInfo.detail` 保留变更 ID，并以 `partial_write`、`completed_groups`、`retry_requires_reconciliation` 明示部分写入与人工/上层核对要求。取消不会终止同 scope 的消费循环或影响无关任务。注销后重新注册以持久化 `generation` 隔离旧代驱动；注册状态为 `CANCEL_REQUESTED` 时不得产生新演进，恢复只收口、不重提。协调器不得在短状态锁内调用阻塞式 `Scheduler.cancel/status/submit`。该机制不是存储写入 fencing，检查与同步调用之间不提供跨实例原子性。

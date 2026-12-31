@@ -13,6 +13,7 @@ from jiuwen_memory.common.type_def import Scope
 from jiuwen_memory.control.jobs import Job
 from jiuwen_memory.control.scheduler_impl.async_timer_scheduler import AsyncTimerScheduler
 from jiuwen_memory.control.types import Channel, JobInfo, JobStatus
+from tests.support.whitebox import private
 
 pytestmark = pytest.mark.unit
 
@@ -115,7 +116,7 @@ def test_inflight_job_that_finishes_normally_remains_succeeded(wait: bool) -> No
         scheduler.shutdown()
 
 
-def test_shutdown_cancels_queue_and_waits_for_running_work() -> None:
+def test_shutdown_cancels_queue_and_waits_for_running_work(monkeypatch) -> None:
     scheduler = AsyncTimerScheduler(tick_interval=1)
     running, queued = _GatedJob(), _GatedJob()
     try:
@@ -125,32 +126,35 @@ def test_shutdown_cancels_queue_and_waits_for_running_work() -> None:
         scheduler.shutdown(wait=False)
         with pytest.raises(RuntimeError, match="shut down"):
             _submit(scheduler, _GatedJob())
-        assert scheduler._runner._thread.is_alive()
+        runner = private(scheduler, "_runner")
+        thread = private(runner, "_thread")
+        assert thread.is_alive()
         assert scheduler.status(running_id).status == JobStatus.RUNNING, (
             "status during shutdown must not wait for the running job to finish"
         )
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            waiting = threading.Event()
 
-            def wait_for_close() -> None:
-                waiting.set()
-                scheduler.shutdown()
+        # 在真实的线程等待点放行任务，避免依赖额外线程在 CI 负载下及时启动。
+        join = thread.join
 
-            future = pool.submit(wait_for_close)
-            try:
-                assert waiting.wait(3)
-                assert not future.done(), "shutdown must wait for the running call"
-            finally:
-                running.release.set()
-            future.result(timeout=5)
+        def release_at_join(timeout=None) -> None:
+            assert timeout is None, "shutdown must wait for the running call"
+            assert scheduler.status(running_id).status == JobStatus.RUNNING
+            running.release.set()
+            join(timeout=5)
+            assert not thread.is_alive(), "scheduler did not finish after the job was released"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(thread, "join", release_at_join)
+            scheduler.shutdown()
+        assert running.release.is_set(), "shutdown must join the scheduler thread"
         assert scheduler.status(running_id).status == JobStatus.CANCELLED
         assert scheduler.status(queued_id).status == JobStatus.CANCELLED
         assert not queued.calls
-        assert not scheduler._runner._thread.is_alive()
-        assert scheduler._runner._loop.is_closed()
+        assert not thread.is_alive()
+        assert private(runner, "_loop").is_closed()
         scheduler.cancel(queued_id)
         scheduler.shutdown()
-        assert not scheduler._runner._thread.is_alive(), "history/cancel must not restart loop"
+        assert not thread.is_alive(), "history/cancel must not restart loop"
     finally:
         running.release.set()
         scheduler.shutdown()

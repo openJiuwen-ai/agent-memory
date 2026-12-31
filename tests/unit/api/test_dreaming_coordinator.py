@@ -42,7 +42,12 @@ from jiuwen_memory.api.memory_api_impl.dreaming import (
     _first_delay_from,
 )
 from jiuwen_memory.api.memory_api_impl.dreaming_security import _registration_identity
-from jiuwen_memory.common.errors import BackendError, PermissionDeniedError, ValidationError
+from jiuwen_memory.common.errors import (
+    BackendError,
+    ConflictError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from jiuwen_memory.common.lock import LockTimeoutError
 from jiuwen_memory.common.lock.lock_impl.in_memory_lock import InMemoryLockProvider
 from jiuwen_memory.common.security import internal_context
@@ -70,6 +75,7 @@ from jiuwen_memory.control.types import Channel, JobStatus
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.kv_impl.sqlite_kv_store import SQLiteKVStore
 from tests.support.scoped_authenticator import ScopedAuthenticator
+from tests.support.whitebox import private
 
 pytestmark = pytest.mark.unit
 
@@ -158,6 +164,34 @@ class _FakeApi:
 
 def _coordinator(api: _FakeApi) -> DreamingCoordinator:
     return DreamingCoordinator(api, registry=DreamingRegistry(api._engine.kv))
+
+
+def test_experience_activity_does_not_share_personal_runs_or_submit_twice():
+    mode = EvolveMode.EXPERIENCE_CONSOLIDATE
+    scope = Scope(org="acme", space="coding")
+
+    class Scheduler(_FakeScheduler):
+        def status(self, job_id):
+            return SimpleNamespace(
+                id=job_id, scope=scope, mode=mode.value, status=JobStatus.RUNNING,
+            )
+
+    api = _FakeApi(Scheduler(), InMemoryKVStore())
+    coordinator = _coordinator(api)
+
+    async def submit(automatic):
+        return await coordinator.submit_evolve(
+            scope=scope, mode=mode, channel=Channel.BACKGROUND, candidate=None,
+            buckets=None, denied_scopes=None, security=_SECURITY, automatic=automatic,
+        )
+
+    first = asyncio.run(submit(False))
+    assert coordinator.consolidation_activity(scope, mode)["active"]["job"].id == first
+    assert coordinator.consolidation_activity(scope)["active"] is None
+    assert asyncio.run(submit(True)) is None
+    with pytest.raises(ConflictError):
+        asyncio.run(submit(False))
+    assert len(private(api, "_commands").calls) == 1
 
 
 def test_registration_key_is_unambiguous_for_separator_values() -> None:

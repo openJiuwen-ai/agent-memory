@@ -764,7 +764,17 @@ def test_sdk_portal_reads_experiences_from_the_provider_space(tmp_path, write_do
             assert link, provider.portal_status
             browser = await asyncio.to_thread(Browser, link)
             assert browser.shared is write_document
-            status, page = await asyncio.to_thread(browser.call, "experience_list", {})
+            status, catalog = await asyncio.to_thread(
+                browser.call, "agent_connections", {"action": "status"},
+            )
+            assert status == 200 and catalog["availability"] == "unsupported", catalog
+            status, _ = await asyncio.to_thread(
+                browser.call, "agent_connections", {"action": "scan"},
+            )
+            assert status == 403, "SDK Portal cannot scan local clients"
+            status, page = await asyncio.to_thread(
+                browser.call, "experience_list", {"query": "Validate report"},
+            )
             assert status == 200 and page["available"]
             assert [item["id"] for item in page["items"]] == [unit.id]
             assert page["items"][0]["title"] == "Validate report before export"

@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from jiuwen_memory_entry.local.hosts import HostInstall
-from jiuwen_memory_entry.local.hosts.skill import MemorySkillWriter, _digest, _source_path
+from jiuwen_memory_entry.local.hosts.skill import (
+    MemorySkillWriter,
+    _digest,
+    _source_path,
+    install_skill_document,
+    skill_directory,
+    skill_install_status,
+)
 from jiuwen_memory_entry.local.hosts.transaction import FileSnapshot, restore_snapshots
 
 pytestmark = pytest.mark.unit
@@ -17,6 +25,69 @@ pytestmark = pytest.mark.unit
 
 def _install(install_id: str, host: str, **kwargs) -> HostInstall:
     return HostInstall(install_id, host, install_id, "default", **kwargs)
+
+
+def test_reviewed_skill_uses_profile_and_leaves_connector_untouched(tmp_path):
+    library = skill_directory("hermes", tmp_path, "research")
+    assert library == tmp_path / "profiles" / "research" / "skills"
+    library.mkdir(parents=True)
+    for name in ("../outside", "jiuwen-memory", "nul", "", "x" * 65):
+        assert install_skill_document(library, name, "example") == "conflict"
+    assert not list(library.iterdir())
+    with pytest.raises(ValueError):
+        skill_directory("hermes", tmp_path, "..")
+    (library / "existing").mkdir()
+    assert install_skill_document(library, "existing", "example") == "conflict"
+    assert not list((library / "existing").iterdir())
+
+
+def test_skill_status_observes_external_changes_without_writing(tmp_path):
+    library = tmp_path / "skills"
+    name = "csv-check"
+    assert skill_install_status(library, name, "draft") == "unavailable"
+    assert not library.exists()
+    library.mkdir()
+    assert skill_install_status(library, name, "draft") == "available"
+    assert not list(library.iterdir())
+    assert install_skill_document(library, name, "draft") == "installed"
+    path = library / name / "SKILL.md"
+    assert skill_install_status(library, name, "draft") == "already_installed"
+    path.write_bytes(b"other")
+    assert skill_install_status(library, name, "draft") == "conflict"
+    assert path.read_bytes() == b"other"
+    path.rename(path.parent / "notes.md")
+    assert skill_install_status(library, name, "draft") == "conflict"
+    path.parent.rename(library / "renamed")
+    assert skill_install_status(library, name, "draft") == "available"
+
+
+def test_skill_install_keeps_concurrent_file_and_removes_staging(tmp_path, monkeypatch):
+    def publish(_source, target):
+        target.write_bytes(b"local")
+        raise FileExistsError
+
+    monkeypatch.setattr(os, "link", publish)
+    assert install_skill_document(tmp_path, "csv-check", "generated") == "conflict"
+    assert (tmp_path / "csv-check" / "SKILL.md").read_bytes() == b"local"
+    assert list(tmp_path.iterdir()) == [tmp_path / "csv-check"]
+
+
+def test_skill_install_rejects_linked_destination(tmp_path):
+    library = tmp_path / "skills"
+    library.mkdir()
+    outside = tmp_path / "other"
+    outside.mkdir()
+    # Hard links work on Windows even when the test account cannot create symlinks.
+    existing = outside / "SKILL.md"
+    existing.write_bytes(b"existing")
+    (library / "csv-check").mkdir()
+    os.link(existing, library / "csv-check" / "SKILL.md")
+    assert install_skill_document(library, "csv-check", "existing") == "conflict"
+    assert existing.read_bytes() == b"existing"
+    if os.name != "nt":
+        (library / "alias").symlink_to(outside, target_is_directory=True)
+        assert install_skill_document(library / "alias", "new", "example") == "unavailable"
+        assert not (outside / "new").exists()
 
 
 @pytest.mark.parametrize(

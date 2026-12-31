@@ -252,6 +252,21 @@ UPDATE/SUPERSEDE 和个人对话关联 NOOP 目标时只能引用当前候选自
 `Appraisal(proceed, data)`：`proceed` 为假时本次写入到此结束——不抽取、也不调
 `finalize`；`data` 类型由实现定义，经 `ExtractContext.appraisal` 传给抽取算子。
 
+经验评价器复核工具报错后判为成功或部分成功时，`Appraisal.data.verdict.evidence_msgs`
+依次记录规则未匹配的报错下标和一条支持结论的后续工具结果下标。下标从 0 开始，
+对应 `record.messages` 原始顺序。经验抽取器据此在预算不足时优先保留判定引用的结果和相关调用。
+
+经验提炼的 `memory_api.globals.experience.extraction_input_tokens` 为可选正整数，缺省 32768。
+预算覆盖系统提示、任务信息、脱敏后的执行轨迹与能力列表，另在预算内预留 64 个 token 用于消息封装。
+经验提炼与普通对话记忆提取共用 8192 个 token 的输出上限，重试沿用本次上限。
+若模型声明正整数 `context_window`，输入和输出合计不得超过该窗口。窗口至少 16384 时为输出预留 8192。
+更小的窗口优先给输入留出最多 8192，提炼输出至少预留 2048。输入组装后可用剩余空间增加输出，最多 8192。
+任务判定（含反馈判定）、归因、经验修正和分类的单次输出上限均为 4096，重试沿用相同上限。这些调用显式传入输出上限，优先于 `llm_max_tokens`。
+优先使用模型的 `count_tokens`，没有有效计数时按 UTF-8 字节数保守估算。完整输入能放下时不截取。
+否则先缩短长返回，再缩短参数，尽量保留请求和最终回答。仍超限时将配对的调用和结果作为整体取舍，
+按原顺序展示并标记省略。必要信息仍无法放下时抛出 `ValidationError`，不发出超限请求。
+此预算不改变任务判定、归因和经验修正的输入规则。
+
 Evolver 接线不变量：`appraise` 异常冒泡（不进抽取、不收尾）；抽取异常先
 `finalize(units, appraisal, None)` 再 raise；`finalize` 自身异常不抛（只记
 warning）。关联决策见 [经验记忆与技能沉淀](../features/construction/F14-experience-memory-and-skill.md)。
@@ -690,7 +705,10 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 进度仅在整理、归纳及落盘正常完成后写入同一 message_store 的
 `/experience/consolidation/progress`，保存版本、已处理输入/本轮产物 ID、有害归因事件键与成功时间。
 整理开始后并发写入的条目和归因事件不在本轮快照，不会被误确认；合并产物不会再次触发新增门控。
-失败/部分失败不推进进度；待处理作者清除标记豁免新增门控，不能等待新经验才执行。
+内置 ExperienceCurator 的合并判定只处理含待判断 ID 的相似组。统计、淘汰、竞争与技能维护仍使用完整候选。
+失败或部分失败时保留上次成功快照。在同一 Scope 的 `/experience/consolidation/reviewed`
+单独记录已完成判断的新增 ID、本轮合并产物 ID 与待重试组的成员 ID，不存正文。
+下次手动或定时整理可据此恢复，整轮成功提交后清理该记录。待重试轮次与待处理作者清除均豁免新增门控。
 普通 CONSOLIDATE 及其他 mode 保持原行为，周期注册间隔不在本次变更范围。
 相关决策见 [Evolver 阶段编排](../features/construction/F15-staged-evolver.md)。
 
@@ -702,7 +720,7 @@ EXPERIENCE_CONSOLIDATE 在任何整理副作用前验证输入全部为 `memory_
 普通记忆巩固和目录长期摘要分别由 `MemoryConsolidationProducer` 和 `LongTermSummaryProducer`
 装配。API 绑定权限与执行范围，Job 经选中的 Evolver 执行已授权操作。缺少绑定时构建失败。
 巩固的候选、配对、归簇及写回均按完整 Scope 与 ID 定位。模型使用局部编号。
-普通记忆合并判定、长期摘要与用户画像合并共用 `globals.consolidation_max_tokens`，
+普通记忆合并判定、长期摘要、用户画像合并、经验合并判定和技能归纳共用 `globals.consolidation_max_tokens`，
 内置组件的同名参数优先于全局整理配置。整理额度和模型 `output_token_limit` 均缺失时使用 16384。
 Swarm 单机的全局普通请求默认值不参与此计算，模型实例显式上限仍生效。
 同时设置时取较小的正整数，并遵守端点已知上限。首次请求明确因输出上限被拒时，
@@ -728,7 +746,11 @@ Swarm 单机的全局普通请求默认值不参与此计算，模型实例显�
 非默认项目日记与长期记忆可参与个人画像。本人项目和团队非日记条目可复用个人巩固授权，保留逐条读取检查，排除明确标记为其他作者的材料。群体日记不参与个人画像。无新增证据时仅尝试重排，无效结果保留原画像和游标。
 
 - `CONSOLIDATE` — 冲突消解（近重复融合/矛盾标记失效）
-- `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator
+- `EXPERIENCE_CONSOLIDATE` — 专用经验整理与技能归纳，仅接受经验条目且要求 Curator。
+  `CurateOutcome` 记录合并组数和淘汰条数。成功组的参与条数、合并组数、淘汰条数通过
+  `EvolveResult.experience_counts` 交给任务层。未完成组单独计数，不推进该组进度。
+  `skills_created` 只累计本轮成功新建的 `SKILL.md` 文件。同名跳过、未通过发布检查和仅入索引的产物不计数。
+  技能归纳要求名称、描述和步骤非空。缺少必填内容时重试，耗尽后该组保留为未完成，空对象 `{}` 表示正常无产出。
 - `CONFLICT_CONSOLIDATE` — Schema 属性记忆的簇内冲突巩固（需注入 `ConflictConsolidator`，未注入空跑）
 - `FORGET` — 清理无需继续保留的 SUPERSEDED 旧版本，标记为 FORGOTTEN 并退出检索
 - `HIERARCHY` — 显式创建或重建父节点及双向包含边
@@ -844,7 +866,7 @@ Construction 层的 LLM 实现统一使用 `max_attempts` 与 `retry_backoff_ms`
   `associator_max_attempts`、`classifier_max_attempts`、`layer_annotator_max_attempts`
   和 `router_max_attempts`；对应退避键为各自的 `*_retry_backoff`，Router 使用
   `router_retry_backoff`。技能归纳（`skill` Abstractor）用独立的
-  `skill_max_attempts`（F10）。
+  `skill_max_attempts`（F14）。
 - `max_attempts` 非法时在算子构造期抛出 `ValidationError`，不得等到第一次 LLM
   调用时才失败；最后一次调用失败时原始异常向上抛出。
 - 普通和内置动态 JSON 抽取遇到 `InvalidExtractionJSONError`、`InvalidExtractionCandidateError`
@@ -929,9 +951,12 @@ LLM 的修改型判定（UPDATE/SUPERSEDE）必须绑定具体已有单元：判
 接线不变量：`curate` 异常冒泡（不进升华）；返回集是「参与归纳」的条目，非
 经验类型的条目不得混入。整理器筛选有效经验并按实际 `org + space` 分组，
 不要求预先列举空间；范围仍受任务候选、空间授权及逐桶检查约束。
-技能生成由 `globals.experience.skill` 控制（默认 false），`skill_release` 为
-manual / auto，`repro_unit` 为 auto / user / trajectory；auto 逐实际空间运行时解析。
-旧版 `curated_spaces` 仅兼容逐空间技能与计数策略覆盖，不再限制整理范围。运行摘要条目
+Local 的草稿按 `org + space` 分目录保存并校验文档头，同名保护限定在当前空间。
+仅写文件的技能归纳按草稿 ID 去重后再应用每轮上限，未处理的组保留续跑进度。
+启用经验后，`globals.experience.skill` 默认为 `true`，显式设为 `false` 可关闭技能生成。
+旧版 `curated_spaces` 中省略 `skill` 的空间继承全局开关，显式布尔值覆盖全局设置。
+`skill_release` 仍为 manual / auto（默认 manual），`repro_unit` 为 auto / user / trajectory，auto 逐实际空间运行时解析。
+旧版空间配置不限制整理范围。运行摘要条目
 `memory_type=experience` + `EPISODIC` + 标签 `run-summary`，只写本体不建索引，
 编辑者用 `list` 按 `memory_type` 与标签列出。
 

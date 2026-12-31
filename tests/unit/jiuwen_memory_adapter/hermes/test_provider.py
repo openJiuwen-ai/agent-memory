@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 
 import pytest
 
+from jiuwen_memory_adapter.hermes.__main__ import dispatch
 from jiuwen_memory_adapter.hermes.provider import (
     CONTEXT_CLOSE,
     CONTEXT_OPEN,
+    HermesBridge,
     JiuwenMemoryProvider,
 )
 from jiuwen_memory_entry.local import client as client_module
@@ -75,18 +78,24 @@ def test_prefetch_failure_returns_empty(monkeypatch):
     assert provider.prefetch("anything", session_id="s1") == "", "failures stay empty"
 
 
-def test_on_memory_write_uses_provider_profile(monkeypatch):
+def test_hermes_bridge_mirrors_native_writes_with_provider_profile(monkeypatch):
     client = FakeClient()
     provider = JiuwenMemoryProvider(
-        home="/unused", install_id="hermes-1", profile="dev"
+        home="/unused", install_id="hermes-1", profile="dev", project="p1"
     )
     monkeypatch.setattr(provider, "_connection", lambda: (client, "hermes-1"))
+    bridge = HermesBridge()
+    monkeypatch.setattr(bridge, "_call", partial(dispatch, provider))
 
-    provider.on_memory_write("memory", "a fact")
+    bridge.on_memory_write("add", "memory", "a fact")
+    bridge.on_memory_write("replace", "user", "updated", metadata={"previous_content": "old"})
+    bridge.on_memory_write("remove", "user", "updated")
 
-    assert client.posts[0][1]["profile"] == "dev", (
-        "the provider's own profile must be mirrored, not only an explicit kwarg"
-    )
+    common = {"profile": "dev", "project": "p1", "action": "add"}
+    assert client.posts == [
+        ("/local/sync/mirror", {**common, "target": "memory", "content": "a fact"}),
+        ("/local/sync/mirror", {**common, "target": "user", "content": "updated"}),
+    ], "mirror committed entries even without a turn, leaving deletion to the authorized scan"
 
 
 def _write_install(home: MemoryHome, install_id: str, profile: str, state: str) -> None:
@@ -134,3 +143,29 @@ def test_unselected_install_touches_no_service(tmp_path):
 
     assert provider.prefetch("query", session_id="s") == ""
 
+
+def test_hermes_bridge_captures_only_the_primary_turn_with_matched_tools(monkeypatch):
+    client = FakeClient()
+    bridge = HermesBridge()
+
+    def call(action, **data):
+        # Hermes launches a fresh provider for each callback.
+        provider = _provider(monkeypatch, client)
+        return dispatch(provider, action, **data)
+
+    monkeypatch.setattr(bridge, "_call", call)
+    bridge.initialize("main", agent_context="primary")
+    bridge.prefetch("run")
+    bridge.sync_turn("run", "done", messages=[
+        {"role": "assistant", "tool_calls": [
+            {"id": "1", "function": {"name": "test", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "1", "content": "passed"},
+    ])
+    bridge.sync_turn("run", "done")
+    bridge.initialize("child", agent_context="subagent")
+    bridge.prefetch("child question")
+    bridge.sync_turn("child question", "child answer")
+    (recall, before), (capture, after), (child, _) = client.posts
+    assert recall == child == "/local/hook/recall" and capture == "/local/hook/capture"
+    assert before["turn_id"] == after["turn_id"] and after["steps"][0]["result"] == "passed"

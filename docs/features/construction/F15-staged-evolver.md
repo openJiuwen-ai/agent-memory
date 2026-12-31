@@ -32,7 +32,8 @@
 7. 补齐 DynamicEvolver 装配时的 Curator 依赖：其可选装配规则与父类相同，显式引用
    使用具名共享实例，不再出现配置存在而运行时遗漏整理算子的情况。
 8. `EXPERIENCE_CONSOLIDATE` 在任何整理副作用前校验经验类型与 Curator，随后复用一次
-   整理归纳流程；专用 mode 的调度、筛选与持久化恢复由 control/API 负责。
+   整理归纳流程。control/API 负责调度和候选范围，Evolver 按完整 Scope 管理成功进度与分组重试。
+   内置 Curator 对待判断的经验进行增量合并判定，其余维护步骤仍检查所有候选。
 
 EXTRACT 流程：
 

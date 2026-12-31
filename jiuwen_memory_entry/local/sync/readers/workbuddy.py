@@ -10,7 +10,12 @@ from functools import partial
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts.workbuddy import PERSONAL_DIR, detect_workbuddy
-from jiuwen_memory_entry.local.sync.access import AccessDenied, SourceAccess
+from jiuwen_memory_entry.local.sync.access import (
+    MAX_READ_BYTES,
+    MAX_SESSION_BYTES,
+    AccessDenied,
+    SourceAccess,
+)
 from jiuwen_memory_entry.local.sync.model import (
     ImportItem,
     ImportKind,
@@ -26,6 +31,7 @@ from jiuwen_memory_entry.local.sync.readers import (
     older_than,
     scan_markdown,
 )
+from jiuwen_memory_entry.local.sync.readers.sessions import session_items
 
 _EXCLUDED = {"soul.md", "identity.md", "agents.md", "bootstrap.md"}
 _CACHE_SUFFIXES = ("_memory.md", "_memery.md")
@@ -196,6 +202,47 @@ def _log_date(path: Path, kind: str) -> datetime | None:
         return None
 
 
+def _session_lines(stream, access: SourceAccess, path: Path) -> Iterator[str]:
+    size = 0
+    for line in iter(partial(stream.readline, MAX_READ_BYTES + 1), b""):
+        size += len(line)
+        if len(line) > MAX_READ_BYTES or size > MAX_SESSION_BYTES:
+            access.truncated.append(str(path))
+            raise AccessDenied("conversation exceeds its read budget")
+        yield line.decode("utf-8", errors="replace").lstrip("\ufeff")
+
+
+def _scan_sessions(access, root, *, result, types, since, limit):
+    """Read WorkBuddy project conversations under the authorized root."""
+    kind = "session_turn" if "session_turn" in types else "trajectory"
+    key = RangeKey(str(root), kind)
+    for path in sorted((root / "projects").rglob("*.jsonl")):
+        result.complete.setdefault(key, True)
+        if limit is not None and len(result.items) >= limit:
+            result.complete[key] = False
+            break
+        try:
+            if older_than(path.stat().st_mtime, since):
+                result.complete[key] = False
+                continue
+            with access.open_binary(path, kind=kind) as stream:
+                items = list(session_items(
+                    _session_lines(stream, access, path), "workbuddy",
+                    path.relative_to(root).as_posix(), str(root), types,
+                ))
+        except AccessDenied:
+            result.complete[key] = False
+            continue
+        except OSError:
+            result.complete[key] = False
+            result.skipped.append((str(path), "session file unreadable"))
+            continue
+        if limit is not None and len(items) > limit - len(result.items):
+            result.complete[key] = False
+            items = items[:limit - len(result.items)]
+        result.items.extend(items)
+
+
 class WorkBuddyReader:
     """Read WorkBuddy files by authorized source type and relative path."""
 
@@ -232,6 +279,10 @@ class WorkBuddyReader:
     ) -> ScanResult:
         result = ScanResult()
         for root in access.roots:
+            if types & {"session_turn", "trajectory"}:
+                _scan_sessions(
+                    access, root, result=result, types=types, since=since, limit=limit,
+                )
             for path, kind in _files(root, access=access, result=result):
                 if kind not in types or not path.is_file():
                     continue

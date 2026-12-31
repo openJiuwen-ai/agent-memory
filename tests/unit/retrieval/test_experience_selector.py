@@ -1,10 +1,7 @@
 """ExperienceSelector：经验检索的选取算子（mem2.0 §2.4）。
 
-重点覆盖：复现要求（可执行条目须 2 个复现作者）、排序分（相关性平方 × 质量
-分）、探索名额（归因不足的条目经 ``0.e`` 返回，至多一条）、按能力分组与补满
-的顺序、隔离期（7 天内只经探索名额返回）、副本语义（``system_metadata`` 只留
-类别与三段、分数保持检索分、不原地改入参）。时钟经 ``now_fn`` 固定，隔离期与
-新鲜度边界才有确定性。
+重点覆盖可执行经验的复现状态、排序分、探索名额、按能力分组与补满，
+以及副本的元数据和分数。固定时钟以验证新鲜度的影响。
 """
 
 from __future__ import annotations
@@ -39,7 +36,6 @@ pytestmark = pytest.mark.unit
 
 NOW = datetime(2026, 10, 19, 12, 0, 0, tzinfo=UTC)
 EXP_SCOPE = Scope(org="acme", space="shared-experience")
-# 落盘 30 天前：一切条目默认已出隔离期（7 天），隔离期用例单独覆盖。
 
 
 def _days_ago(days: float) -> datetime:
@@ -87,8 +83,6 @@ def _tip(
     score: float = 1.0,
     category: str = "cat-a",
     capability: str = "bash",
-    # 默认不可执行：不设复现关，其余各组的用例不必逐个种复现记录；
-    # TestReproductionGroup 显式传 executable=True 测关本身。
     executable: bool = False,
     t_ingest: datetime | None = None,
 ) -> ScoredMemoryUnit:
@@ -258,11 +252,11 @@ class TestExploration:
         _seed_stats(kv, "b", covered=5)
         result = _select_full(kv, [_tip("a"), _tip("b")])
         refs = {c.unit.system_metadata["usage_ref"] for c in result}
-        assert refs == {"0.n"}, "全部已验证时无探索名额"
+        assert refs == {"0.n"}, "全部达到归因阈值时无探索名额"
 
     @staticmethod
     def test_explore_quota_is_one():
-        """多个未验证条目也只有 1 条经探索名额返回。"""
+        """多个归因不足的条目也只有 1 条经探索名额返回。"""
         kv = InMemoryKVStore()
         result = _select_full(kv, [_tip("u1"), _tip("u2"), _tip("u3")])
         explore_refs = [
@@ -276,7 +270,7 @@ class TestExploration:
         kv = InMemoryKVStore()
         _seed_stats(kv, "some", covered=3, helpful={"external": 3})
         result = _select_full(kv, [_tip("none"), _tip("some")])
-        assert result[0].unit.id == "some", "探索名额给未验证中排序分最高的"
+        assert result[0].unit.id == "some", "探索名额给归因不足条目中排序分最高的"
         assert result[0].unit.system_metadata["usage_ref"] == "0.e", "该条经探索返回"
 
 
@@ -328,44 +322,49 @@ class TestGrouping:
 
 
 # ====================================================================== #
-# 隔离期
+# 新经验与落盘时间
 # ====================================================================== #
 
 
-class TestIsolation:
+class TestNewEntries:
     @staticmethod
-    def test_isolated_entry_omitted_without_exploration():
-        """隔离期内且已验证（无探索资格）的条目完全不出现。"""
+    def test_fresh_fact_and_tips_can_fill_normal_slots():
+        fact = _fact("bash-error", score=1.0, t_ingest=NOW)
+        fix = _tip("write", capability="Write", score=0.98, t_ingest=NOW)
+        extra = _tip("other-write", capability="Write", score=0.8, t_ingest=NOW)
+        result = _select_full(InMemoryKVStore(), [fact, extra, fix])
+        assert [(c.unit.id, c.unit.system_metadata["usage_ref"]) for c in result] == [
+            ("bash-error", "0.e"), ("write", "0.n"), ("other-write", "0.n"),
+        ], "首条占用探索名额，其余新经验立即参与分组和补满"
+
+    @pytest.mark.parametrize("age", [0, 3, 7, 30])
+    def test_entry_at_coverage_threshold_competes_for_normal_slots(self, age):
         kv = InMemoryKVStore()
-        _seed_stats(kv, "young", covered=6)
-        young = _tip("young", t_ingest=_days_ago(3))
+        _seed_stats(kv, "tip", covered=5)
+        tip = _tip("tip", t_ingest=_days_ago(age))
         old = _tip("old", t_ingest=_days_ago(30))
-        assert _select(kv, [young, old]) == ["old"], "隔离期条目不参与分组与补满"
+        result = _select_full(kv, [tip, old])
+        assert [(c.unit.id, c.unit.system_metadata["usage_ref"]) for c in result] == [
+            ("old", "0.e"), ("tip", "0.n"),
+        ], "达到阈值只退出探索，不影响正常召回"
 
     @staticmethod
-    def test_isolated_entry_returns_via_exploration():
-        """隔离期内的未验证条目仍经探索名额返回。"""
+    def test_recent_entry_still_gets_exploration_slot():
         kv = InMemoryKVStore()
         _seed_stats(kv, "young", covered=3, helpful={"external": 3})
         young = _tip("young", t_ingest=_days_ago(3))
         old = _tip("old", t_ingest=_days_ago(30))
         result = _select_full(kv, [young, old])
-        assert [c.unit.id for c in result] == ["young", "old"], "隔离条目经探索名额排最前"
+        assert [c.unit.id for c in result] == ["young", "old"], "高分新条目仍可优先探索"
         assert result[0].unit.system_metadata["usage_ref"] == "0.e", "标记为探索返回"
 
     @staticmethod
-    def test_isolation_boundary_is_seven_days():
-        """落盘恰好满 7 天：已出隔离期，参与分组。"""
+    def test_missing_ingest_time_keeps_normal_slot():
         kv = InMemoryKVStore()
-        boundary = _tip("boundary", t_ingest=_days_ago(7))
-        assert _select(kv, [boundary]) == ["boundary"], "满 7 天即出隔离期"
-
-    @staticmethod
-    def test_missing_t_ingest_treated_as_released():
-        """落盘时间缺失：按已出隔离期处理，不把条目永久锁死。"""
-        kv = InMemoryKVStore()
-        no_time = _tip("no-time", t_ingest=None)
-        assert _select(kv, [no_time]) == ["no-time"], "缺落盘时间不隔离"
+        _seed_stats(kv, "no-time", covered=5)
+        unit = _unit("no-time", {"category": "cat-a"}, tier=MemoryTier.SEMANTIC, t_ingest=None)
+        missing = ScoredMemoryUnit(unit=unit, score=1.0, channel=RecallChannel.KEYWORD)
+        assert _select(kv, [missing]) == ["no-time"], "缺少时间仍能正常返回"
 
 
 # ====================================================================== #
@@ -379,7 +378,7 @@ class TestCopySemantics:
         """条件动作副本只留类别、三段与引用值；内部元数据不外发。"""
         kv = InMemoryKVStore()
         _seed_repro(kv, "t1", ["alice", "bob"])
-        # 无统计记录 → 未验证 → 经探索名额返回，引用值为 0.e（唯一候选必占名额）。
+        # 无统计记录 → 归因不足 → 经探索名额返回，引用值为 0.e（唯一候选必占名额）。
         result = _select_full(kv, [_tip("t1", executable=True)])
         assert result[0].unit.system_metadata == {
             "category": "cat-a",
@@ -397,7 +396,7 @@ class TestCopySemantics:
         assert result[0].unit.system_metadata == {
             "category": "cat-a",
             "usage_ref": "0.e",
-        }, "环境事实副本只含类别与引用值（未验证经探索名额）"
+        }, "环境事实副本只含类别与引用值（归因不足经探索名额）"
 
     @staticmethod
     def test_score_kept_as_retrieval_score():
