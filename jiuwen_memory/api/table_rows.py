@@ -67,7 +67,6 @@ class TableColumn:
             raise ValueError("column 必须是非空字符串")
         if (
             not isinstance(self.field, str)
-            or not self.field
             or not self.field.isascii()
             or not self.field.isidentifier()
         ):
@@ -155,7 +154,9 @@ def write_table_rows(
             if raw is None:
                 _fail(results, i, row.number, f"列 {col.column} 缺失或为 None")
                 break
-            if type(raw) is not col.kind:
+            raw_type = type(raw)
+            # 不能只检查 isinstance：bool 是 int 的子类，子类值也会被放过
+            if raw_type is not col.kind:
                 _fail(results, i, row.number, f"列 {col.column} 类型不匹配")
                 break
             if isinstance(raw, str) and raw.strip() == "":
