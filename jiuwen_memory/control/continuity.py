@@ -201,7 +201,7 @@ class Continuity(ABC):
         connector: str,
         read: ReadMemory,
         write: WriteMemory,
-        *, query_output=None, request_fingerprint: str = "",
+        *, query_output=None, query_event=None, request_fingerprint: str = "",
     ) -> dict:
         ...
 

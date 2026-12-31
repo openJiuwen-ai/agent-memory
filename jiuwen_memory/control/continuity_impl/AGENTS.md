@@ -21,7 +21,7 @@
 - 显式指定 `binding_id` 的非治理关闭请求在同一 Registry 提交锁内核验绑定归属、活跃状态和 connector 可用性，任务创建者也不能跳过；无绑定的 owner 管理关闭及管理员策略保持原有规则，已提交回执先于新变更准入条件重放。
 - 不直接写记忆正文或图；正文走写回调，图走注入的 IndexBuilder。只有任务/操作回执属于本模块直接管理的控制数据。
 - 真源先提交，再补图投影；unknown 不能按新事件重写。控制回执与修订同记录提交。事件回执的幂等摘要覆盖整个请求（正文、来源、资产、标签、metadata、时间），指纹同时写进 `continuity_envelope` 以便从落盘记录复算。幂等键只由 `event_key(connector, binding, event)` 计算，其他层不得复制该算法。
-- 批量写入顺序：`record_batch` 先把待写事件登记为 `status=unknown` 并落盘，**再**批量写正文，之后逐条转 `partial`、每任务追加一次背景并加一次修订号；已有回执的事件永不重写正文，无 refs 的停在 unknown 等 `recover`。
+- 批量写入顺序：`record_batch` 先把待写事件登记为 `status=unknown` 并落盘，**再**批量写正文，之后逐条转 `partial`、每任务追加一次背景并加一次修订号；已有回执的事件永不重写正文，无 refs 的停在 unknown 等 `recover`。单条 `record` 在既有回执为 `unknown` 且 `refs=[]` 的同事件重试上，仅当调用方注入精确元数据查询回调时核对正文：唯一匹配复用并提交，明确零条才重放一次原写，多条或摘要/内容不符不写；未注入查询能力或查询失败保持 unknown。
 - 关系可用性：`connectors` 由装配作为构造参数注入（启用 + 项目覆盖 + 未隔离，隔离判断复用 `source_quarantine`）；配置缺失时对带连接的关系 fail closed；`resolve_edge`/`repair` 在解析前检查，不可用按「关系不存在」处理，不对外区分原因。`view_result` / `continuity_view_result` 共用 `_view_entry` + `_finalize_view`：条目统一为完整 S11 标注（`kind`/`status`/`discovery`/`required`/`classification_confidence`/`evidence_refs`/`conditions`/`duty_ids`/`valid_duties`/`common`/`path_ids`，缺值给空值不省略；角色档原样取构建器算出的值，只去掉条目级 `id`/`text`；`kind`/`status` 映射由 `common.type_def.continuity.view_kind`/`view_status` 两档共用；条目必需标记只来自必需背景与显式 anchor），按 background → anchor → relation → semantic_candidate 排序后再按 `top_k` 截断（溢出追加 `budget_exhausted`），两档都回 `meta.mode`；API 层只做类型转换与携带底层检索的 `errors`。
 - 关系修订保留历史；自动裁决只依据同条件、已确认、带证据的 supports 保存裁决引用（verifies 不编码验证结果、不单独作为选胜依据），读取时回查验证关系头；不得仅凭写入时间或模型置信选胜者。
 - 管理用旧关系读取只用于已授权复核/撤回，不用于绕过视图的源权限和依赖核验。

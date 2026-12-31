@@ -183,7 +183,7 @@ def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runt
                 "scope": local_scope, "request": {"operation": "get", "task_id": task_id},
             })
             binding_id = current["bindings"][0]["binding_id"]
-            saved = client.call("add", _apply_local_scope("agent_memory_add", {
+            saved = client.call("add", _apply_local_scope("add", {
                 "content": "All calculator deliverables verified and delivered",
                 "continuity": {"task_id": task_id, "binding_id": binding_id, "event_id": "final"},
             }, local_scope, local_source="codex"))
@@ -197,7 +197,7 @@ def test_local_mcp_saves_final_result_before_close_and_updates_portal(tasks_runt
                 "scope": local_scope, "request": {"operation": "get", "task_id": task_id},
             })
             assert latest["revision"] > current["revision"]
-            request = _apply_local_scope("agent_memory_continuity_task", {"request": {
+            request = _apply_local_scope("continuity_task", {"request": {
                 "operation": "close", "request_id": "close-final", "task_id": task_id,
                 "binding_id": binding_id, "expected_revision": latest["revision"],
                 "reason": "All deliverables verified",

@@ -2488,7 +2488,7 @@ HTTP `/v1/<verb>` 与 CLI 由 MemoryAPI 契约反射；MCP 由 `memory_add` / `m
 
 参数映射：正文用 `content`；原事件时间用 `event_time`（t_event），`occurred_at` 仍是消息时间；职责背景用 `tags`（`duty:<id>`）；其余字段由内部写路径写入 `continuity_*` 系统元数据，公开调用方不得直接设置该前缀。
 
-返回：committed 时返回正文单元；同键同内容重放返回已保存单元，不重复写正文；同键异内容 `ConflictError`；回执停在 unknown / partial 时抛 `WriteIncompleteError`，携带 `operation_id`、`status`、`refs`、`retry_action`（partial → `retry_original_write`；unknown → `recover_then_retry`，先调 `continuity_recover` 再重试）。服务端核对绑定连接与当前认证主体相同；`claimed_author` 不能替代此检查。
+返回：committed 时返回正文单元；同键同内容重放返回已保存单元，不重复写正文；同键异内容 `ConflictError`；回执停在 unknown / partial 时抛 `WriteIncompleteError`，携带 `operation_id`、`status`、`refs`、`retry_action`（partial → `retry_original_write`；unknown 通常为 `recover_then_retry`，恢复核对冲突为 `recovery_conflict`，后端无精确查询能力为 `recovery_unavailable`）。unknown 且 `refs=[]` 的同事件键重试在后端支持系统元数据精确等值查询时，以 `system_metadata.continuity_operation_id == operation_id` 核对正文：唯一匹配只补引用并继续提交，明确零条最多重放一次原写，多条或不匹配不写。服务端核对绑定连接与当前认证主体相同；`claimed_author` 不能替代此检查。
 
 `batch_add`：批级与逐项 scope 须为同一项目空间，不同任务可同批；`idempotency_key` 与 `continuity` 同时给出时须一致。处理分五阶段（批量 unknown 回执 → 批量写正文 → 批量转 partial → 每任务一次背景追加 → 批量转 committed），派生与关系发现排入后续阶段。逐项结果在 `BatchWriteOutcome.operation_id` / `continuity_status` 上表达，不抛 `WriteIncompleteError`；单项失败按 `continue_on_error` 归集，被拒绝的接续项给 `continuity_status="rejected"`；`operation_id` 在写入路径回填（回执带下来的事件键）；鉴权拒绝及连接校验之前的失败不回填——事件键要先查绑定，有键/无键的差异会泄露绑定是否存在；连接校验通过后的失败（幂等键不一致、冲突系统键等）带回事件键；`continue_on_error=False` 时其后未执行的项留空串，以 `error_type="Skipped"` 标识。
 
@@ -2566,7 +2566,7 @@ HTTP `/v1/<verb>` 与 CLI 由 MemoryAPI 契约反射；MCP 由 `memory_add` / `m
 | `recovery.operation_id` | 必填 | event、derivation 使用写入回执的 operation_id；relation 使用 relation_id |
 | `recovery.refs` | event 必填非空 | 已实际提交、可核对的 MemoryRef，必须位于当前项目 Scope；relation、derivation 可为空 |
 
-事件恢复返回 `{status, refs, next_action: "retry_original_write"}`，恢复本身不完成背景关联；关系恢复从 KV 关系头核对 `payload_digest` 并补投影，返回 `{status, relation_id, revision}`；派生恢复只核对计划与输出标识。均需项目 WRITE；事件恢复逐条要求 UPDATE 并校验原连接主体。引用/内容与原回执不匹配时报 ConflictError，无可靠引用不能调用此方法猜测成功。MemoryAPI 不提供公开的全量索引重建入口，本方法不重新抽取正文、不做全量记忆迁移。
+事件恢复返回 `{status, refs, next_action: "retry_original_write"}`，恢复本身不完成背景关联，与 `add` 的 unknown 自动核对共用同一摘要、内容和引用校验；关系恢复从 KV 关系头核对 `payload_digest` 并补投影，返回 `{status, relation_id, revision}`；派生恢复只核对计划与输出标识。均需项目 WRITE；事件恢复逐条要求 UPDATE 并校验原连接主体。引用/内容与原回执不匹配时报 ConflictError，无可靠引用不能调用此方法猜测成功。MemoryAPI 不提供公开的全量索引重建入口，本方法不重新抽取正文、不做全量记忆迁移。
 
 ### quarantine_source / release_source：来源隔离与解除
 

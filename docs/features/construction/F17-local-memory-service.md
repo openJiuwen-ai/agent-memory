@@ -243,7 +243,7 @@ JiuwenSwarm 使用 SDK Provider 时，记忆由 agent memory 内核管理并写�
   3. 按安装 ID 查询项目空间：200 表示已有可读访问，直接复用；403/404 时用一次性管理员直接执行创建，返回 200 或 409 均继续，409 时直接补成员，避免首次接入被“先鉴权后判断空间存在”的 403 卡死；
   4. 让运行中的服务载入新连接（见下）；
   5. 经 `GET /local/status` 用该令牌确认：服务已识别该主体、连接已启用、空间授权已生效；
-  6. 对可扫描的客户端，用即将写入的解释器、参数和安装环境启动 stdio 桥，完成 MCP 握手并确认返回 `agent_memory_search` 与 `agent_memory_add`。随后按 MCP、Skill、hook 三层依次合并写入宿主配置，每层回读成功就立即记录归属。MCP SDK 与共享 Skill 资产随基础包安装。
+  6. 对可扫描的客户端，用即将写入的解释器、参数和安装环境启动 stdio 桥，完成 MCP 握手。Local 安装确认返回 `memory_add`、`memory_search`、`task_add`、`task_search` 与 `task_manage`；独立 HTTP Portal 安装确认返回 `memory_add` / `memory_search`。随后按 MCP、Skill、hook 三层依次合并写入宿主配置，每层回读成功就立即记录归属。MCP SDK 与共享 Skill 资产随基础包安装。
 - 安装记录只是进度缓存，**不是真相来源**：重跑时每一步都以实际状态为准，即使某步的副作用已经发生、进度还没记上，也能识别并接着做。`disconnect` 同样按安装 ID 查找并清理所有副作用，不依赖安装记录是否完整。
 - 普通首次接入沿分层 checkpoint：MCP 与本次需要写入的 Skill 层写入并回读成功后才报告"连接完成"，可选的 hook 层失败时，已经验证成功的层仍保留归属记录供后续 `disconnect` 清理。用户明确确认的完整替换使用跨层事务：MCP、Skill 和旧 hook 清理必须全部验证成功后才记录当前条目；任一层失败时恢复全部本次涉及的文件和插件副作用，旧记录不删除，连接结果返回"未完成，可重试"。
 - 合并写入是硬要求：例如用户 `~/.codex/hooks.json` 已有其他工具注册的 8 个事件，不得覆盖。
@@ -524,10 +524,33 @@ Team 场景把一轮问答作为 `system_metadata.sources` 交给内核的 colle
 
 ### D10：MCP 桥补齐
 
-第三方 Agent 调用 `agent_memory_add` 写入原文，工具参数和响应结构保持不变。
-HTTP Portal 使用已认证安装的专用入口。Local 桥仅给无任务的普通写入附加内部请求标志，
-服务重新校验连接状态、安装令牌对应的主体、固定项目和宿主。标志不授予写权限。
-旧桥、普通 SDK、浏览器手写、任务及 Swarm 场景仍走原路径。
+第三方 Local Agent 经 stdio 桥使用按意图拆分的五个模型工具：`memory_add` /
+`memory_search` 负责普通记忆，`task_add` / `task_search` / `task_manage` 负责任务事件、
+任务背景检索与任务管理。桥在入口校验每个工具的必填、可选和操作专属字段，再映射现有
+`add`、`search` 与 `continuity_task`；任务工具缺参时直接报错，不降级成普通记忆调用。
+模型不填写 `scope`、搜索 `context` 或连接器；`task_manage` 的 `bind` 和带 `context_id`
+的 `find` 使用当前安装记录中的连接器。现有后端继续负责绑定归属、权限、修订号和幂等。
+`task_search` 只要求 `task_id`，`query` 可省略；省略或传空串时只读取该任务的登记背景，
+提供 `query` 时才追加语义检索结果；普通 `memory_search` 仍要求非空 `query`。`task_add`
+返回 `unknown` 时，模型用完全相同的 `content`、`task_id`、`binding_id`、`event_id` 重试，
+服务按事件幂等键做精确元数据查询：唯一匹配正文时只补回执并按既有路径提交，明确零条时
+最多重写一次，多条或摘要、内容不匹配时不写并返回 `recovery_conflict`，查询异常保持
+`unknown` 并返回 `recover_then_retry`，后端不支持精确查询时返回 `recovery_unavailable`。
+
+共享 `jiuwen-memory` Skill 统一使用 `memory_search` / `memory_add` 完成两种模式的普通检索
+与写入；Local 另有三个 `task_*` 工具，HTTP Portal 没有任务工具，不调用任务工具或把任务进展
+改写成普通记忆。Skill 要求先检查当前会话实际工具，Local 分支补充模型侧决策与调用顺序：
+每轮先查普通记忆，只有持续交付或恢复历史工作才进入任务流程；接续时按 `find` / `get` /
+用户确认 / `bind` / `task_search` 恢复现场，`task_search` 先只传 `task_id` 读取登记背景，
+需要语义补充时再传 `query`；新建时在创建并绑定后立即用 `task_add` 写入初始计划。Skill
+给出最小请求示例、写入边界、完成前先保存最终结果并按最新修订号关闭，以及 `task_add`
+返回 `unknown` 时用完全相同的四字段同事件重试、冲突或能力不足时停止。工具描述说明各自
+适用边界，schema 表达具体字段约束，Skill 不另复制一套参数校验规则。
+
+HTTP Portal 仍使用已认证安装的专用入口，模型侧统一提供 `memory_add` / `memory_search`
+两个普通记忆工具。Local 桥仅给无任务的普通写入
+附加内部请求标志，服务重新校验连接状态、安装令牌对应的主体、固定项目和宿主；标志本身
+不授予写权限。普通 SDK、浏览器手写、显式远程 MCP 及 Swarm 场景仍走原路径。
 
 两套个人文档模板为 `classifier.agent_direct` 显式绑定服务的具名模型。
 鉴权通过后，服务将主动写入的原文分片发送到配置的模型端点，在同一次请求中
@@ -545,13 +568,18 @@ HTTP Portal 使用已认证安装的专用入口。Local 桥仅给无任务的�
 主动写入不经过会话抽取，避免改写原文或因抽取为空丢失信息。
 
 - `continuity/mcp.py` 按安装配置选择目标。由 HTTP Portal 写入的配置带有明确的 HTTP 地址和凭据目录。由常驻服务写入的配置带有服务数据目录和安装 ID，桥接器据此发现该服务。独立配置的 `AGENT_MEMORY_URL` 仍用于已有远程模式。
-- MCP 按连接模式生成工具清单。常驻服务模式在接续工具之外提供 `add` 和 `search`，HTTP Portal 模式只提供当前实例的 `add` 和 `search`，显式远程模式沿用原有工具。HTTP 客户端保留 409 回执中的 `operation_id`、`status`、`refs` 和 `retry_action`。
+- MCP 按连接模式生成工具清单。常驻服务模式向模型暴露 `memory_add`、`memory_search`、`task_add`、`task_search` 与 `task_manage`，不注册关系与恢复工具；`task_search` 的 `query` 可省略，省略或传空串时只读任务登记背景，普通 `memory_search` 的 `query` 仍保持非空。HTTP Portal 模式只提供当前实例的 `memory_add` / `memory_search`，显式远程模式沿用原有工具。HTTP 客户端保留 409 回执中的 `operation_id`、`status`、`refs` 和 `retry_action`，包括 `recovery_conflict` / `recovery_unavailable` 原样透传。
 - 不支持或未开启 hook 的宿主只经此桥显式调用；宿主接入的默认方式与 hook 开关见 D14。
 - **MCP 桥开放有参与范围的完成操作**：除查找、查看、为自己绑定 / 解绑、写入事件、检索与恢复外，Agent 可凭自己在任务上的有效绑定调用 `close`。创建者走 MCP 也必须提供自己的有效绑定。桥只读核对绑定，禁止夹带任务元数据或背景变更；`attach` 和管理其他连接仍不可用。内核在提交锁内再次核验显式绑定、连接和项目权限，关闭保留修订号和幂等回执，不授予空间治理权限。
 - 限制落在**实际调用路径**：现有桥按工具名分发、`continuity_task` 的 `operation` 是参数，因此在本机模式下桥与服务端都要按 `operation` 校验，拒绝管理类操作；不能只靠工具描述里不提。远程模式沿用既有的工具及调用行为。
 - Portal 任务记忆页只读展示状态；管理程序经标准任务 API 按 D13 的 owner / 管理员规则鉴权，不把管理能力扩展到 MCP 参与入口。
 
-第三方 MCP 关闭前先经 add + continuity 写入简短的最终任务结果，确认成功后再 get 最新 revision 并提交 close，不能依赖关闭后的自动 capture。最终结果 partial/unknown 时先恢复，保持任务开放；关闭后通过 get 与 Portal 复核状态。这样复用已有标准任务协议，并保留 Swarm 的回合结束后自动关闭流程。旧方案把 close 一律视为管理动作，导致已参与任务的 Agent 仍无法完成任务；新规则以自己的有效绑定约束完成范围，禁止其他管理变更。
+第三方本机 MCP 关闭前先用 `task_add` 写入简短的最终任务结果，确认成功后再用
+`task_manage(get)` 取得最新 revision 并提交 close，不能依赖关闭后的自动 capture。
+最终结果 partial/unknown 时先恢复，保持任务开放；关闭后通过 get 与 Portal 复核状态。
+这样复用已有标准任务协议，并保留 Swarm 的回合结束后自动关闭流程。旧方案把 close 一律视为
+管理动作，导致已参与任务的 Agent 仍无法完成任务；新规则以自己的有效绑定约束完成范围，
+禁止其他管理变更。
 
 Swarm 原生任务工具提供 `close`，在用户确认整体任务完成或上下文明确完成时由宿主显式登记完成意图。完成意图绑定当前宿主轮次，持久化后由 capture 先写最终记忆，再使用正常任务接口关闭；关闭失败进入既有恢复流程，重启后先查正文回执，避免重复写入。后台文档分类恢复为只判定日常或长期记忆，不承担完成判定。不能先关闭再捕获，因为 closed 任务拒绝新事件，会丢失本轮完成记录。Portal 继续读取 Registry，不从正文猜测状态。回归覆盖宿主工具转发、服务完成入口、重复回写、跨任务/会话拒绝、关闭冲突后恢复，以及 Portal 的已完成筛选和计数。
 
@@ -690,7 +718,7 @@ xwh 的 `codex/role-memory-mcp-dual-transport` 分支（`b9b2d1cd`、`4e39c533`�
 - 需要安装插件的宿主，开启前展示"将安装插件"并确认；Hermes 检测到已有其他外部记忆插件时，额外提示"将替换 `<原插件>`"，用户确认后才切换，关闭时恢复原设置。
 - **MCP 工具说明随 hook 状态变化**：hook 开启时说明"背景已自动注入，需要时再调用"，减少重复查询；只有 MCP 时说明"开始任务先查背景，得出结论后保存"，提高模型主动调用的概率。MCP 桥从安装记录读取 `hooks`。
 - 两层同时开启不重复：hook 写入的是本轮问答原文（任务事件），MCP 工具写入的是模型整理的结论；查任务、权限、去重均由服务统一处理。
-- 本机 MCP 的 `agent_memory_add` 仅提交 `content` 时始终写普通记忆。创建、绑定任务不会隐式改变后续写入目标。任务进展、决定和结果应显式传入 `continuity`，其中 `task_id`、本连接的有效 `binding_id` 和本次事件的稳定 `event_id` 均不能留空。这样同一连接参与多个任务时，无需靠最近活动时间猜测写入目标。
+- 本机 MCP 的 `memory_add` 只写普通记忆；任务进展、决定和结果必须显式调用 `task_add`，其中 `task_id`、本连接的有效 `binding_id` 和本次事件的稳定 `event_id` 均不能留空。创建或绑定任务不会隐式改变普通写入目标，这样同一连接参与多个任务时无需靠最近活动时间猜测。
 - 新增宿主只需新增 MCP 写入器（必选）与 hook 写入器（可选），按现有写入器注册表扩展，不在核心代码中按宿主名分支。
 
 **安装实例：宿主名不足以标识要接入的对象**
@@ -1459,6 +1487,7 @@ Portal 的 `not_ready` 卡片继续不提供操作 `target`，另带不透明 `i
 - 安装后询问：交互终端执行 `init`，完成后出现扫描授权询问，默认"是"；非交互环境执行 `init` 不扫描，只输出提示命令。
 - 扫描保持客户端配置原状。首次启动前的回归覆盖升级、缺少版本号、安装项标识变更和不同 Windows 注册表视图。安装程序已移除或 WorkBuddy 清单指向其他版别时，该安装不能作为对应桌面客户端的识别依据。
 - 2026-12-02 在 Windows 的空用户配置目录中，经 Portal 扫描并逐个接入。DSH 桌面版 0.2.2-rc.5 的 profile 初始化保留了预写补丁，随后桌面宿主请求并收到 `agent_memory_search` 与 `agent_memory_add`。WorkBuddy 社区版 5.11.3 的内置运行时使用桌面启动环境，从用户目录读取 `mcp.json` 并列出了相同的工具。两次验收均采用无窗口方式。
+- 2026-12-30 Local MCP 工具拆分：真实 stdio 握手确认只暴露 `memory_add`、`memory_search`、`task_add`、`task_search` 与 `task_manage`；HTTP Portal 暴露同名普通记忆工具 `memory_add` / `memory_search`，不注册任务工具。缺参、空白值和操作不允许的字段在 HTTP 调用前返回字段级错误。共享 Skill 安装测试确认正文统一使用普通记忆工具名，并要求 Portal 不尝试任务工具。普通记忆读写、令牌轮换、任务最终结果写入后关闭，以及 HTTP Portal 工具映射和握手校验的定向集成用例通过。`task_add` 的 `unknown` 同事件重试找回已落盘正文且不重复写、明确零条才最多重写一次、冲突或无精确查询能力时不写，以及 `task_search` 只传 `task_id` 时桥转发空 `query` 且只读任务登记背景，均由定向用例覆盖；并发 unknown 重试由 Registry 锁串行提交一次。
 - 识别与实例：Hermes 的每个有效 profile、DSH 的每个已存在支持 profile、WorkBuddy 的每个有效 edition 分别识别为实例；DSH 首次启动前由安装证据形成 desktop 候选，CLI 已安装但 Web profile 未初始化时保留 Web 实例并提示先打开一次，WorkBuddy 显式项目级接入再以 `project_root` 区分。Codex 的 `auth.json`、WorkBuddy 新装产生的 `workbuddy.db/settings.json/models.json` 均属于有效识别特征；只有目录、缺少特征与已验证安装证据的标为"疑似"且不自动接入；DSH 有安装证据和有效 profile 后即可接入基础 MCP，CLI 不可用只影响需要调用 CLI 的 hook 操作。
 - 批量接入：首次确认后四家全部接入，其中一个实例的配置文件不可写时，其余实例照常接入并在报告中列出失败项；重跑后续做失败项，不重复建安装。
 - hook 默认值：扫描接入后只有 Codex 的 hook 开启，DSH、Hermes 不安装代码插件。

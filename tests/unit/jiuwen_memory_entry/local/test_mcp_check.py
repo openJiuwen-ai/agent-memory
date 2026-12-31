@@ -1,6 +1,7 @@
 """Exercise client bridge failures without starting a resident memory service."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,6 +9,15 @@ from jiuwen_memory_entry.local import mcp_check
 from jiuwen_memory_entry.local.hosts import HostInstall
 
 pytestmark = pytest.mark.unit
+
+
+def test_required_tools_follow_connection_mode():
+    assert mcp_check.required_tools(SimpleNamespace(http_url="")) == {
+        "memory_add", "memory_search", "task_add", "task_search", "task_manage",
+    }
+    assert mcp_check.required_tools(
+        SimpleNamespace(http_url="http://127.0.0.1/portal/agent-mcp")
+    ) == {"memory_add", "memory_search"}
 
 
 @pytest.mark.parametrize(
