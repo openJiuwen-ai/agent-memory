@@ -15,9 +15,9 @@ from jiuwen_memory.common.llm.base import LLM
 from jiuwen_memory.common.time_utils import (
     ENGLISH_MONTH_PATTERN,
     ENGLISH_MONTHS,
-    ISO_DATE_RANGE,
     YEAR_MONTH_RANGE,
     local_calendar_boundary,
+    match_date_range,
     next_month,
     relative_time_window,
 )
@@ -180,10 +180,10 @@ def _absolute_range(text: str) -> ExtractedTimeWindow:
             precision = EventTimePrecision.MONTH
         return ExtractedTimeWindow(start, end, precision, TemporalIntentSource.RULE)
 
-    iso_range = ISO_DATE_RANGE.search(text)
-    if iso_range:
-        start, start_precision = _parse_partial_date(iso_range.group("start"))
-        end_start, end_precision = _parse_partial_date(iso_range.group("end"))
+    date_range = match_date_range(text)
+    if date_range:
+        start, start_precision = _parse_partial_date(date_range.group("start"))
+        end_start, end_precision = _parse_partial_date(date_range.group("end"))
         if start is None or end_start is None:
             return ExtractedTimeWindow()
         try:
@@ -334,10 +334,13 @@ def _month_or_year_start(year: str, month: str | None) -> datetime:
 
 
 def _parse_partial_date(value: str) -> tuple[datetime | None, EventTimePrecision]:
-    # strptime 也接受不补零的月、日，先限定 ISO 端点的字段宽度。
-    if not re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", value):
-        return None, EventTimePrecision.UNKNOWN
     try:
+        if value.endswith(("日", "号")):
+            year, month, day = re.split("[年月]", value[:-1])
+            return datetime(int(year), int(month), int(day), tzinfo=UTC), EventTimePrecision.DAY
+        # strptime 也接受不补零的月、日，先限定 ISO 端点的字段宽度。
+        if not re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", value):
+            return None, EventTimePrecision.UNKNOWN
         if len(value) == 7:
             parsed = datetime.strptime(value, "%Y-%m").replace(tzinfo=UTC)
             return parsed, EventTimePrecision.MONTH

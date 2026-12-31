@@ -30,6 +30,11 @@ ISO_DATE_RANGE = re.compile(
     rf"(?<!\d)(?P<start>{_ISO_RANGE_ENDPOINT})\s*(?:至|到|—|~|～)\s*"
     rf"(?P<end>{_ISO_RANGE_ENDPOINT})"
 )
+_CHINESE_RANGE_DAY = r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]"
+_CHINESE_DATE_RANGE = re.compile(
+    rf"(?<!\d)(?P<start>{_CHINESE_RANGE_DAY})\s*(?:至|到|—|-|~|～)\s*"
+    rf"(?P<end>{_CHINESE_RANGE_DAY})"
+)
 _DATE_SEPARATOR = r"[的，,\s]*"
 _ABSOLUTE_DATE_PATTERNS = (
     re.compile(rf"(?<!\d)(\d{{4}})[-/年]{_DATE_SEPARATOR}(\d{{1,2}})[-/月]"
@@ -40,6 +45,11 @@ _ABSOLUTE_MONTH_PATTERN = re.compile(
     rf"(?<![\d年])(?:(\d{{4}})年{_DATE_SEPARATOR})?(\d{{1,2}})月"
     rf"(?!龄|\d|{_DATE_SEPARATOR}\d+\s*[日号])"
 )
+
+
+def match_date_range(text: str) -> re.Match[str] | None:
+    """两端都写明日期时交给时序检索，避免主解析器只选中某一天。"""
+    return ISO_DATE_RANGE.search(text) or _CHINESE_DATE_RANGE.search(text)
 
 
 def _has_year_prefix(text: str, position: int) -> bool:

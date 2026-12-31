@@ -431,12 +431,15 @@ def test_auto_query_detects_english_month_as_half_open_range() -> None:
 @pytest.mark.parametrize(
     ("text", "start", "end", "precision"),
     [
+        ("2026年3月31日至2026年4月2日", "2026-03-31", "2026-04-03", EventTimePrecision.DAY),
+        ("2024年2月28号 到 2024年2月29号", "2024-02-28", "2024-03-01", EventTimePrecision.DAY),
+        ("2026年12月31日至2027年1月1日", "2026-12-31", "2027-01-02", EventTimePrecision.DAY),
         ("2025-09-01至2025-09-03", "2025-09-01", "2025-09-04", EventTimePrecision.DAY),
         ("2025-08 到 2025-09-03", "2025-08-01", "2025-09-04", EventTimePrecision.UNKNOWN),
         ("2025-08-31～2025-09", "2025-08-31", "2025-10-01", EventTimePrecision.UNKNOWN),
     ],
 )
-def test_auto_iso_range_preserves_both_endpoints(text, start, end, precision) -> None:
+def test_auto_date_range_preserves_both_endpoints(text, start, end, precision) -> None:
     time_from, time_to = parse_time(text)
     parsed = ParsedQuery(raw=text, time_from=time_from, time_to=time_to)
     plan = resolve_temporal_query(None, parsed, auto_enabled=True)
@@ -449,6 +452,10 @@ def test_auto_iso_range_preserves_both_endpoints(text, start, end, precision) ->
 @pytest.mark.parametrize(
     "text",
     [
+        "2026年4月2日到2026年3月31日",
+        "2025年2月28日至2025年2月29日",
+        "2026年0月1日至2026年1月2日",
+        "9999年12月30日至9999年12月31日",
         "2025-09-03至2025-08-31",
         "2025-02-01至2025-02-29",
         "2025-08-31至2025-09-030",
@@ -458,7 +465,7 @@ def test_auto_iso_range_preserves_both_endpoints(text, start, end, precision) ->
         "2025-08至2025-090",
     ],
 )
-def test_invalid_iso_range_does_not_apply_a_partial_window(text: str) -> None:
+def test_invalid_date_range_does_not_apply_a_partial_window(text: str) -> None:
     time_from, time_to = parse_time(text)
     assert (time_from, time_to) == (None, None)
     parsed = ParsedQuery(raw=text, time_from=time_from, time_to=time_to)
@@ -1873,6 +1880,7 @@ def test_extractor_llm_preserves_exact_current_time_for_relative_window() -> Non
     [
         ("2025年8月至2025年9月", {"aug", "sep", "aug-month", "sep-month"}),
         ("2025-08至2025-09", {"aug", "sep", "aug-month", "sep-month"}),
+        ("2025年8月1日至2025年9月30日", {"aug", "sep", "aug-month", "sep-month"}),
         ("2025-08-01至2025-09-30", {"aug", "sep", "aug-month", "sep-month"}),
         ("9999年1月", {"jan"}),
     ],

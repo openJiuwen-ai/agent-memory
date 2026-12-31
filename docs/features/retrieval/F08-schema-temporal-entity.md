@@ -258,6 +258,7 @@ as-of 上下文，但 `t_event` 必须保持为空。
 
 - 默认配置不装配选择器，普通检索结果不变；
 - 显式扩展值与条件自动启用均能生成可观测的 Schema Temporal 轨迹；
+- 中文完整日期范围与 ISO 日期范围按同一日历召回，跨月、闰日和跨年时仍包含末日。非法或倒序的日区间不退回单日过滤。
 - 验证 `latest/snapshot/history/range` 及 event-time/knowledge-time 的独立过滤；
 - 验证直达 Property 不受 Entity 名额截断，并扩展非 `default_property` 同属性
   前后各 3 条；
