@@ -335,14 +335,21 @@ class MiddleToLongJob(Job):
     # ---- 候选拉取 ----
 
     async def _list_working_units(self) -> list[MemoryUnit]:
-        """filter tier=WORKING + lifecycle=ACTIVE + metadata["middle"]="true"
+        """filter tier=WORKING + lifecycle=ACTIVE + system_metadata["middle"]="true"
         → 按 t_ingest 升序取最老 max_fetch 条。
 
-        ``kv.list`` 是同步阻塞 IO，推到独立线程跑避免阻塞事件循环。
+        文档候选从写入时绑定的数据面读取，不能从空的 KV 推断已全部转换。
+        两种列表查询均在线程中执行，避免阻塞事件循环。
         """
-        units, _ = await asyncio.to_thread(
-            list_units, self._kv, self.scope, limit=1_000_000
-        )
+        domain = self._index.read_domain_store()
+        should_write = getattr(domain, "should_write_document", None)
+        if should_write is not None and should_write():
+            page = await asyncio.to_thread(domain.list, self.scope, limit=1_000_000)
+            units = page.items
+        else:
+            units, _ = await asyncio.to_thread(
+                list_units, self._kv, self.scope, limit=1_000_000
+            )
         candidates = []
         for u in units:
             if u.tier != MemoryTier.WORKING:
