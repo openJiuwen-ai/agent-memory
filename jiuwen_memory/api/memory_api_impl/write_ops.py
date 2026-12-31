@@ -1374,7 +1374,12 @@ class WriteOpsMixin:
         seen_sequences: set[tuple[str, str, str, str, str, str, int]] = set()
         stopped_index: int | None = None
 
-        pending_logs: list[tuple] = []
+        pending_logs: list[tuple[int, tuple[Scope, str, Scope | None, str, dict[str, str]]]] = []
+
+        def _stop_at(index: int) -> None:
+            nonlocal stopped_index
+            if stopped_index is None or index < stopped_index:
+                stopped_index = index
 
         def _record_failure(
             index: int, raw_item: object, exc: Exception, *, operation_id: str = ""
@@ -1398,11 +1403,14 @@ class WriteOpsMixin:
             )
             pending_logs.append(
                 (
-                    identity,
-                    "add",
-                    error_scope,
-                    "error",
-                    {"error": str(exc), "error_type": type(exc).__name__},
+                    index,
+                    (
+                        identity,
+                        "add",
+                        error_scope,
+                        "error",
+                        {"error": str(exc), "error_type": type(exc).__name__},
+                    ),
                 )
             )
 
@@ -1469,18 +1477,10 @@ class WriteOpsMixin:
                         stopped_index = index
                         break
 
-            if stopped_index is not None:
-                ready = [entry for entry in ready if entry[0] < stopped_index]
-                for index in range(stopped_index + 1, len(items)):
-                    outcomes[index] = BatchWriteOutcome(
-                        index=index,
-                        item=self._batch_error_item(items[index]),
-                        error="skipped after previous item failed",
-                        error_type="Skipped",
-                    )
-
             authorized: list[tuple[int, BatchWriteItem, dict[str, str]]] = []
             for index, item in ready:
+                if stopped_index is not None and index >= stopped_index:
+                    break
                 permission_tags = item.tags
                 if self._privacy is not None and permission_tags is not None:
                     permission_tags = [self._privacy.preview(tag) for tag in permission_tags]
@@ -1505,19 +1505,23 @@ class WriteOpsMixin:
                     if not isinstance(exc, PermissionDeniedError):
                         pending_logs.append(
                             (
-                                identity,
-                                "add",
-                                item.scope,
-                                "error",
-                                {"error": str(exc), "error_type": type(exc).__name__},
+                                index,
+                                (
+                                    identity,
+                                    "add",
+                                    item.scope,
+                                    "error",
+                                    {"error": str(exc), "error_type": type(exc).__name__},
+                                ),
                             )
                         )
                     if not continue_on_error:
                         stopped_index = index
                         break
 
+            preflight_stop = stopped_index
+
             async def flush(run: list[tuple[int, BatchWriteItem, dict]]) -> None:
-                nonlocal stopped_index
                 if not run:
                     return
                 if (
@@ -1527,17 +1531,17 @@ class WriteOpsMixin:
                 ):
                     ordinary = []
                     for entry in run:
-                        if stopped_index is not None:
+                        index = entry[0]
+                        if stopped_index is not None and index >= stopped_index:
                             break
                         if entry[1].source == Modality.VIDEO:
                             await flush(ordinary)
                             ordinary = []
-                            if stopped_index is None:
+                            if stopped_index is None or index < stopped_index:
                                 await flush([entry])
                         else:
                             ordinary.append(entry)
-                    if stopped_index is None:
-                        await flush(ordinary)
+                    await flush(ordinary)
                     return
                 archive = self.video_resources if run[0][1].source == Modality.VIDEO else None
                 archive_id = None
@@ -1557,7 +1561,7 @@ class WriteOpsMixin:
                     except Exception as exc:
                         outcomes[index] = self._batch_outcome(index, item, exc)
                         if not continue_on_error:
-                            stopped_index = index
+                            _stop_at(index)
                         return
                 write_started = datetime.now(UTC)
                 try:
@@ -1612,19 +1616,22 @@ class WriteOpsMixin:
                         ]
                     pending_logs.append(
                         (
-                            identity,
-                            "add",
-                            item.scope,
-                            "allow" if not engine_outcome.error else "error",
-                            {
-                                **auth,
-                                "error": engine_outcome.error,
-                                "error_type": engine_outcome.error_type,
-                            },
+                            index,
+                            (
+                                identity,
+                                "add",
+                                item.scope,
+                                "allow" if not engine_outcome.error else "error",
+                                {
+                                    **auth,
+                                    "error": engine_outcome.error,
+                                    "error_type": engine_outcome.error_type,
+                                },
+                            ),
                         )
                     )
-                    if engine_outcome.error and stopped_index is None and not continue_on_error:
-                        stopped_index = index
+                    if engine_outcome.error and not continue_on_error:
+                        _stop_at(index)
 
             run: list[tuple[int, BatchWriteItem, dict]] = []
             continuity_run: list[tuple[int, BatchWriteItem]] = []
@@ -1636,7 +1643,7 @@ class WriteOpsMixin:
 
             async def flush_continuity() -> None:
                 """One five-phase reliable write for a contiguous continuity run."""
-                nonlocal stopped_index, continuity_run
+                nonlocal continuity_run
                 if not continuity_run:
                     return
                 batch = continuity_run
@@ -1663,7 +1670,7 @@ class WriteOpsMixin:
                             ),
                         )
                         if stopped_index is None:
-                            stopped_index = index
+                            _stop_at(index)
                         continue
                     if isinstance(result, WriteIncompleteError):
                         outcomes[index] = BatchWriteOutcome(
@@ -1675,12 +1682,12 @@ class WriteOpsMixin:
                             error_type="WriteIncompleteError",
                         )
                         if not continue_on_error:
-                            stopped_index = index
+                            _stop_at(index)
                     elif isinstance(result, Exception):
                         _record_failure(index, item, result, operation_id=operation_id)
                         # 与普通项一致：continue_on_error=False 时任何领域错误都停批。
                         if not continue_on_error and isinstance(result, AgentMemoryError):
-                            stopped_index = index
+                            _stop_at(index)
                     else:
                         outcomes[index] = BatchWriteOutcome(
                             index=index,
@@ -1693,7 +1700,7 @@ class WriteOpsMixin:
                     # 其结果可能排在本条之后，提前退出会让它们的下标永远拿不到结果。
 
             for index, item, auth in sorted(authorized, key=lambda entry: entry[0]):
-                # 失败点之前的项已由上面的裁剪保留；之后的项已在 outcomes 里标 skipped。
+                # 写入阶段可以把预检停点提前，后续项不再进入写入。
                 if stopped_index is not None and index >= stopped_index:
                     continue
                 if item.continuity is not None:
@@ -1713,14 +1720,14 @@ class WriteOpsMixin:
 
             if stopped_index is not None:
                 for index in range(stopped_index + 1, len(items)):
-                    outcomes.setdefault(
-                        index,
-                        BatchWriteOutcome(
-                            index=index,
-                            item=self._batch_error_item(items[index]),
-                            error="skipped after previous item failed",
-                            error_type="Skipped",
-                        ),
+                    # 预检停点及其后没有进入写入；只覆盖这些下标的预检错误。
+                    if index in outcomes and (preflight_stop is None or index < preflight_stop):
+                        continue
+                    outcomes[index] = BatchWriteOutcome(
+                        index=index,
+                        item=self._batch_error_item(items[index]),
+                        error="skipped after previous item failed",
+                        error_type="Skipped",
                     )
                 authorized = [entry for entry in authorized if entry[0] < stopped_index]
 
@@ -1736,7 +1743,17 @@ class WriteOpsMixin:
                     )
                     outcome.error = self._privacy.preview_echo(outcome.error)
         finally:
-            await self._run_blocking(_io_lane(), self._flush_audit_logs, pending_logs)
+            if not continue_on_error:
+                # 预检先入队，但实际写入可能把停点提前；只记录最终未被跳过的结果。
+                pending_logs.sort(key=lambda entry: entry[0])
+            logs = []
+            for index, log in pending_logs:
+                if stopped_index is not None and index > stopped_index:
+                    continue
+                if outcomes[index].error_type == "Skipped":
+                    continue
+                logs.append(log)
+            await self._run_blocking(_io_lane(), self._flush_audit_logs, logs)
 
         result = self._commands.collect_batch_result(outcomes, len(items))
         if operation_id:

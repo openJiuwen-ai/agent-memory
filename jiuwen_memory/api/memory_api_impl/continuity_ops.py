@@ -15,9 +15,11 @@ from jiuwen_memory.common.errors import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    PolicyError,
     UnsupportedCapabilityError,
     ValidationError,
     WriteIncompleteError,
+    is_item_level_error,
 )
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.loop_runner import run_coro_sync
@@ -547,8 +549,7 @@ class ContinuityOpsMixin:
         """
         prepared = []
         rejected: list[tuple[int, Exception, str]] = []
-        position = 0
-        for position, (index, item) in enumerate(entries):
+        for index, item in entries:
             continuity = item.continuity
             # 连接校验通过后即可安全携带事件键：调用方已证明该绑定属于自己，
             # 回填不再泄露「绑定是否存在」。之前的失败（含校验本身）保持空串。
@@ -594,11 +595,7 @@ class ContinuityOpsMixin:
             except AgentMemoryError as exc:
                 rejected.append((index, exc, expected_key))
                 if stop_on_error:
-                    # 只跳过失败项**之后**的项：失败项之前的合法项已经通过校验，必须
-                    # 继续写入，否则它们的下标拿不到结果（collect_batch_result 会 KeyError）。
-                    rejected.extend(
-                        (later, _Skipped(), "") for later, _ in entries[position + 1:]
-                    )
+                    # 先写入已通过预检的前缀，再按实际停点补齐跳过项。
                     break
                 continue
             duty_ids = [
@@ -644,8 +641,8 @@ class ContinuityOpsMixin:
                     ),
                 }
             )
-        results: list[tuple[int, list[MemoryUnit] | Exception, str]] = list(rejected)
-        handled = {index for index, _result, _op in results}
+        results: list[tuple[int, list[MemoryUnit] | Exception, str]] = []
+        handled: set[int] = set()
 
         def skip_unhandled() -> None:
             """为尚未有结果的项补 Skipped：绝不能留空洞，否则上层按 range 取会 KeyError。"""
@@ -655,9 +652,6 @@ class ContinuityOpsMixin:
                 results.append((index, _Skipped(), ""))
                 handled.add(index)
 
-        if not prepared:
-            skip_unhandled()
-            return results
         # 同一 record_batch 只能服务一个项目空间：按**输入顺序**切成连续段逐段写入，
         # 既不打乱副作用顺序，也不会在停批时留下没有结果的下标。
         runs: list[list[dict]] = []
@@ -760,9 +754,16 @@ class ContinuityOpsMixin:
                         )
                     handled.add(entry["index"])
             if failed and stop_on_error:
-                skip_unhandled()
-                return results
-        return results
+                # 更早的写入失败只覆盖逐项拒绝；批级异常仍交给上层原样抛出。
+                rejected = [
+                    entry for entry in rejected
+                    if not (is_item_level_error(entry[1]) or isinstance(entry[1], PolicyError))
+                ]
+                break
+        if stop_on_error:
+            handled.update(index for index, _, _ in rejected)
+            skip_unhandled()
+        return rejected + results
 
     async def _add_many_impl(self, writes, scope, prepared, *, security):
         """Write several continuity bodies through one engine batch call.
