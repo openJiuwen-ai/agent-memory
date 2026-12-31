@@ -144,3 +144,17 @@ def test_docker_config_defaults_to_dashscope_with_thinking_disabled(mode: str) -
     llm_config = payload["llm"]["default"]
     assert llm_config["target"] == "dashscope"
     assert llm_config["params"]["enable_thinking"] == "${LLM_ENABLE_THINKING:-false}"
+
+
+def test_ee_index_config_disables_thinking_only_for_ranking() -> None:
+    path, = (_ROOT / "docker" / "jiuwenswarm-ee").glob("config.08-*.example.yml")
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))["memory_api"]
+    default = config["llm"]["default"]
+    ranking = config["llm"][config["reranker"]["default"]["params"]["llm"]]
+
+    assert default["target"] == "openai"
+    assert "enable_thinking" not in default["params"]
+    assert ranking["target"] == "dashscope"
+    assert ranking["params"]["enable_thinking"] is False
+    for key in ("llm_base_url", "llm_model", "llm_api_key"):
+        assert ranking["params"][key] == default["params"][key]

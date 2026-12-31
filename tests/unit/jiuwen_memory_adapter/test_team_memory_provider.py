@@ -31,6 +31,24 @@ from tests.unit.jiuwen_memory_adapter.test_agent_memory_provider_unit import (
 pytestmark = pytest.mark.unit
 
 
+def test_indexed_team_budget_and_version_guidance():
+    client = SimpleNamespace(
+        collective_index=True, team_prefetch_timeout=85.0,
+        search=AsyncMock(return_value=[{"content": "decision", "score": 0.9}]),
+    )
+    ctx = MemorySceneContext(
+        client=client, scope=Scope(org="org", user="user", agent="author"),
+        prepare=str, video_enabled=lambda: False, continuity_enabled=False, continuity_mode="",
+    )
+    scene = TeamMemoryScene("demo")
+    with patch.object(scene, "bounded_recall", wraps=scene.bounded_recall) as bounded:
+        assert "decision" in asyncio.run(scene.prefetch(ctx, "question"))
+    assert [c.kwargs.get("timeout") for c in bounded.call_args_list] == [85.0, None]
+    assert "effective time" in scene.system_prompt(ctx)
+    client.collective_index = False
+    assert "effective time" not in scene.system_prompt(ctx)
+
+
 def test_sdk_team_sharing_isolation_edit_and_watchdog(tmp_path, monkeypatch):
     from jiuwen_memory.api import Context, MemoryPatch, PermissionDeniedError
     from jiuwen_memory.api.collective import Dimension, Member, bind_collective_context

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from jiuwen_memory.common.errors import BackendError
+from jiuwen_memory.common.llm.base import ChatUsage, chat_usage
 from jiuwen_memory.common.llm.llm_impl import LlmProducer
 from jiuwen_memory.common.reranker.base import DuplicateGroup, RerankResolution
 from jiuwen_memory.common.reranker.reranker_impl.llm_reranker import LLMReranker
@@ -206,6 +207,99 @@ def test_resolve_duplicate_conflict_independent() -> None:
     assert resolution.kept_indices == [0, 3, 4]
     assert resolution.duplicates == [DuplicateGroup(representative=0, dropped=[1])]
     assert resolution.conflict_dropped == [2]
+
+
+def _replacement(**fields):
+    change = {
+        "relation": "superseded", "old": [[0, "limit 3"], [1, "old 3"]],
+        "by": 2, "confirmed": "approved", "effective": "2026-06-04 10:00",
+        "as_of": "2026-06-04 12:00",
+    }
+    return {**change, **fields}
+
+
+def _versions():
+    day = datetime(2026, 6, 4, tzinfo=UTC)
+    return [
+        _unit(text, t_event=day)
+        for text in ("limit 3", "old 3", "approved limit 8 from 2026-06-04 10:00", "other 20")
+    ]
+
+
+def _run_change(relations, *, intent="current", units=None, query="2026-06-04 12:00"):
+    llm = Mock()
+    llm.chat.return_value = json.dumps({"intent": intent, "relations": relations})
+    result = _reranker(llm).resolve(query, units or _versions(), scores=[1.0, 0.8, 0.4, 0.5])
+    assert llm.chat.call_args.kwargs == {"temperature": 0}
+    return result
+
+
+def test_confirmed_change_replaces_multiple_older_versions_with_same_event_date():
+    duplicate = {"relation": "duplicate", "pair": [0, 1]}
+    result = _run_change([_replacement(), duplicate])
+    assert result == RerankResolution(kept_indices=[2, 3], conflict_dropped=[0, 1])
+    assert _run_change([_replacement()], intent="history") == RerankResolution.keep_all(4)
+
+
+@pytest.mark.parametrize("fields", [
+    {"confirmed": "not in source"}, {"effective": "2026-06-04 09:00"},
+    {"as_of": "2026-06-04 11:00"}, {"old": [[0, "other 20"]]},
+    {"old": [[True, "old 3"]]}, {"old": [[2, "limit 8"]]}, {"by": 9},
+])
+def test_unverified_replacement_fails_closed(fields):
+    with pytest.raises(ValueError):
+        _run_change([_replacement(**fields)])
+
+
+@pytest.mark.parametrize(("effective", "quote", "as_of"), [
+    ("2026-06-04 10:00", "2026-06-04 10:00", "2026-06-04 09:30"),
+    ("2026-06-04 10:00:59", "2026-06-04 10:00", "2026-06-04 10:00"),
+    ("2026-06-04 10:00Z", "2026-06-04 10:00Z", "2026-06-04 12:00+08:00"),
+])
+def test_future_or_incomplete_clock_does_not_retire_current_version(effective, quote, as_of):
+    units = _versions()
+    units[2] = _unit(f"approved from {effective}")
+    with pytest.raises(ValueError):
+        _run_change([_replacement(as_of=as_of, effective=quote)], units=units, query=as_of)
+
+
+def test_contested_replacement_and_truncated_evidence():
+    conflict = {"pair": [2, 3], "relation": "conflict"}
+    assert _run_change([_replacement(), conflict]) == RerankResolution.keep_all(4)
+    units = _versions()
+    units[2] = _unit("approved from 2026-06-04 10:00 " + "a" * 4000)
+    with pytest.raises(ValueError):
+        _run_change([_replacement()], units=units)
+
+
+def test_partial_resolution_array_must_not_be_salvaged():
+    llm = Mock()
+    llm.chat.return_value = '[{"pair":[0,1],"relation":"duplicate"},'
+    with pytest.raises(ValueError):
+        _reranker(llm).resolve("q", _versions(), scores=[0.9] * 4)
+
+
+def test_unknown_intent_rejects_replacement():
+    with pytest.raises(ValueError, match="unknown resolution intent"):
+        _run_change([_replacement()], intent="uncertain")
+
+
+def test_resolve_rejects_length_stop_even_with_valid_json_and_restores_context():
+    def truncated(*args, **kwargs):
+        chat_usage.get().finish_reason = "length"
+        return '[{"pair":[0,1],"relation":"duplicate"}]'
+
+    llm = Mock()
+    llm.chat.side_effect = truncated
+    outer = ChatUsage()
+    token = chat_usage.set(outer)
+    try:
+        with pytest.raises(ValueError, match="truncated"):
+            _reranker(llm).resolve("q", _versions(), scores=[0.5] * 4)
+        assert chat_usage.get() is outer
+        assert outer.finish_reason is None
+    finally:
+        chat_usage.reset(token)
 
 
 def test_resolve_parallel_facts_are_independent() -> None:

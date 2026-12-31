@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-26 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -98,7 +98,9 @@ KV / PG / ES / Milvus / 内存后端沿用既有 `system_metadata.<key>` 编译�
     （返回保留候选的稳定子序列），不合成/改写内容——内容变更的单一真相源是写侧 Evolver。
     复用精排已算好的相关性分（`scores` 入参），不在读路径二次打分；送 LLM 的候选受
     「条数上限 + 总字符预算」双重约束，被截断/未完整送审的候选只保留不丢——截断适合
-    相关性评分，不足以支撑整条删除。
+    相关性评分，不足以支撑整条删除。消解使用改写前的查询文本，避免模型改写引入
+    原问题中不存在的时点。显式 `as_of` 或 `include_archived` 查询跳过消解并记录
+    `skipped=historical`，保留历史版本供比较。
 20. **TemporalEntity 不是记忆真源**：Schema 时序检索在读取期组装临时实体视图，
     Property/Source 必须先完成点读与有效性复核。正式结果可把每个实体格式化为
     一个 `RetrievedItem`，其 id 是 Entity id；该项不是 synthetic MemoryUnit，

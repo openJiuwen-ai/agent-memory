@@ -127,6 +127,7 @@ from jiuwen_memory.control.engine_impl.update_support import (
     finalize_supersede_or_rollback,
     should_rollback_after_supersede_error,
 )
+from jiuwen_memory.control.executor import ExecutorLane
 from jiuwen_memory.control.ingest_job import (
     check_ingest_cancelled,
 )
@@ -553,7 +554,10 @@ class AgentEngine(GroupedWriteMixin, HumanViewEngineMixin, MemoryEngine):
     async def recall(self, scope: Scope, query: RetrievalQuery) -> RetrievalResult:
         query = self.prepare_retrieval_query(query)
         binding = self._recall_binding(query) if query.pipeline is None else None
-        return self._retrieval_pipelines.retrieve(scope, query, binding)
+        # 同步检索可能等待模型精排，避免阻塞同一事件循环中的其他范围。
+        return await self._run_blocking(
+            ExecutorLane.LLM, self._retrieval_pipelines.retrieve, scope, query, binding
+        )
 
     async def list(
         self,

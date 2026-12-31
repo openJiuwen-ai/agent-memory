@@ -315,6 +315,8 @@ AsyncTimerScheduler 只新增通用 last_run_id/last_run_detail 最近结果摘�
 
 - engine_impl/retrieval_pipelines.py 统一装配白名单与运行期选择；in_memory/cloud/agent 三个
   Engine 都通过它执行 query > profile > default 路由，不改写共享默认实例。
+- AgentEngine 通过 `_run_blocking` 把同步检索交给 LLM 线程池，未装配执行器时使用默认线程池。
+  集体召回的各授权范围可以并行检索，结果仍按输入顺序归并。
 - 装配只通过 RetrieverProducer 与 Retriever.query_parsers 公共声明，不读取插件私有字段，
   不按具体实现类型或 target 增加分支。显式白名单内依赖未知或 parser 不共享则启动失败。
 - MemoryQueryService 转发公共名称校验，API 在空间分流前调用；recall 再兜底校验。

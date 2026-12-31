@@ -37,10 +37,11 @@ memory_api:  # 配置独立记忆服务的身份认证、写入、存储和检�
         llm_temperature: 0.0  # 降低分类和记忆抽取结果的随机性。
         llm_max_tokens: 4096  # 单次响应默认最多生成的 token 数。
         llm_timeout: 60  # 单次模型调用的超时秒数。
-    ranking:
-      target: openai
+    ranking:  # 精排和冲突消解共用此实例，沿用上面的模型地址和凭据。
+      target: dashscope  # 通过 OpenAI 兼容接口发送 enable_thinking。
       params:
         <<: *llm_params
+        enable_thinking: false  # 网关不支持此字段时，改用 target: openai 并移除此行。
         llm_timeout: 3  # 给 5 秒自动召回留出检索时间。精排超时后按融合顺序返回。
 
   tokenizer:  # 为全文索引和查询提供相同的分词规则。
@@ -175,7 +176,10 @@ memory_api:  # 配置独立记忆服务的身份认证、写入、存储和检�
     default:
       target: llm  # 根据记忆与当前问题的相关性重新打分。
       params:
-        llm: ranking  # 复用默认模型和输出预算，仅缩短精排超时。
+        llm: ranking
+        # enable_resolve: true  # 精排成功后再调用一次模型，识别重复和冲突。
+        # 启用时按实测调整 ranking 的 llm_timeout 和 AgentServer 的团队预取超时。
+        # 团队预取需覆盖两次模型调用及检索开销。
   retriever:  # 控制从解析查询到返回记忆的完整检索流程。
     default:  # 供记忆引擎处理搜索请求。
       target: pipeline  # 依次执行查询解析、召回、融合排序、精排和结果整理。

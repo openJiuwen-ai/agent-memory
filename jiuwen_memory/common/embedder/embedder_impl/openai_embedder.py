@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import time
+from threading import RLock
 from typing import TYPE_CHECKING
 
 import openai
@@ -90,6 +91,7 @@ class OpenAIEmbedder(Embedder):
         self._config_source = config_source
         self._config_namespace = config_namespace
         # 惰性创建：装配期不连网；凭证指纹变化时重建
+        self._client_lock = RLock()
         self._client: openai.OpenAI | None = None
         self._client_fingerprint: tuple[str, str | None, bool, str | None] | None = None
 
@@ -142,28 +144,29 @@ class OpenAIEmbedder(Embedder):
 
     def _ensure_client(self):
         """按当前晚绑定凭证确保 client；凭证变化时重建。返回 ``(model, client)``。"""
-        ep = self._endpoint()
-        fingerprint = (ep.api_key, ep.base_url, self._ssl_verify, self._ssl_ca_cert)
-        if self._client is None or self._client_fingerprint != fingerprint:
-            client_kwargs: dict = {
-                "api_key": ep.api_key,
-                "timeout": openai.Timeout(
-                    timeout=self._timeout,
-                    connect=OUTBOUND_CONNECT_TIMEOUT_SECONDS
-                ),
-                "max_retries": self._max_retries,
-            }
-            if ep.base_url is not None:
-                client_kwargs["base_url"] = ep.base_url
-            if self._ssl_verify:
-                # 使用 SDK 默认客户端，在注入信任锚的同时保留连接池等默认参数；
-                # 等待策略由客户端参数显式管理。
-                client_kwargs["http_client"] = openai.DefaultHttpxClient(
-                    verify=outbound_verify(self._ssl_ca_cert)
-                )
-            self._client = openai.OpenAI(**client_kwargs)
-            self._client_fingerprint = fingerprint
-        return ep.model, self._client
+        with self._client_lock:
+            ep = self._endpoint()
+            fingerprint = (ep.api_key, ep.base_url, self._ssl_verify, self._ssl_ca_cert)
+            if self._client is None or self._client_fingerprint != fingerprint:
+                client_kwargs: dict = {
+                    "api_key": ep.api_key,
+                    "timeout": openai.Timeout(
+                        timeout=self._timeout,
+                        connect=OUTBOUND_CONNECT_TIMEOUT_SECONDS
+                    ),
+                    "max_retries": self._max_retries,
+                }
+                if ep.base_url is not None:
+                    client_kwargs["base_url"] = ep.base_url
+                if self._ssl_verify:
+                    # 使用 SDK 默认客户端，在注入信任锚的同时保留连接池等默认参数；
+                    # 等待策略由客户端参数显式管理。
+                    client_kwargs["http_client"] = openai.DefaultHttpxClient(
+                        verify=outbound_verify(self._ssl_ca_cert)
+                    )
+                self._client = openai.OpenAI(**client_kwargs)
+                self._client_fingerprint = fingerprint
+            return ep.model, self._client
 
     def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         """单批次调用 embeddings API。"""

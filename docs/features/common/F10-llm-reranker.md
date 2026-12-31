@@ -64,7 +64,9 @@ class Reranker(Plugin):
         units = [MemoryUnit(segments=[Segment(content=t)]) for t in texts]
         return self.rerank(query, units)
 
-    def resolve(self, query: str, units: list[MemoryUnit]) -> RerankResolution:
+    def resolve(
+        self, query: str, units: list[MemoryUnit], scores: list[float] | None = None
+    ) -> RerankResolution:
         """可选：语义去重 + 冲突消解。默认 keep_all（不丢任何候选）。
         仅 LLMReranker 覆写。任何异常由调用方降级，实现内部不吞。"""
         return RerankResolution.keep_all(len(units))
@@ -131,6 +133,12 @@ reranker:
 `llm_timeout`（`llm` 命名空间装配键，`read_outbound_call_policy`）承担，避免与同名
 配置撞语义。
 
+企业版索引存储示例 `config.08` 将精排和冲突消解绑定到同一个 `llm.ranking` 实例。
+该实例复用默认模型的地址和凭据，使用 `dashscope` 适配器发送 `enable_thinking: false`。
+分类和抽取沿用 `llm.default`。网关不接受该字段时，应使用 `openai` 并移除该字段。
+精排与关系识别分别调用模型，避免把相关性打分和版本判断混在一次输出中。
+启用 `enable_resolve` 时，团队自动召回的总超时需覆盖检索和两次调用。
+
 #### rerank 实现（打分）
 
 - 一次 LLM 调用处理全部候选：prompt 里列 query + N 条 `unit.content`，输出 JSON `[score1, score2, ...]`。
@@ -145,17 +153,20 @@ reranker:
 **步骤 1：LLM 识别关系**
 
 - `resolve` 接收调用方在精排阶段已算好的相关性分（`scores` 入参），**不在读路径二次打分**——单次检索只做 rerank 打分 + 识别关系两次 LLM 调用；缺省 `scores` 时仅用 tokenizer 词重叠兜底，不再请求 LLM 评分。
-- prompt 里列送审候选（`{index, content, tier, t_event, t_ingest}`），让 LLM 一次性输出所有嫌疑对的关系标签。
+- 用查询改写前的文本和候选（`{index, content, tier, t_event, t_ingest}`）识别关系。精排与关系识别各调用一次模型，各自使用所绑定模型的 `llm_max_tokens` 和 `llm_timeout`。推理模型需为思考过程和完整 JSON 同时留出预算。
 - 送审候选受**条数上限（`llm_max_candidates`）+ 总字符预算（`llm_max_chars`）**双重约束，按 score 降序纳满即停——只按条数截断会让 30×4000 字的中文内容顶爆上下文窗口。
-- 输出 JSON：`[{pair: [idx_a, idx_b], relation: "duplicate"|"conflict"|"independent"}]`
-- 保守默认：拿不准判 `independent`（漏判代价=没去掉重复，误判代价=丢信息）。
-- LLM 异常 / 非法 JSON / 引用不存在下标 → 抛异常让调用方降级（keep_all）。
+- 输出对象包含 `intent` 和 `relations`。历史对比返回 `history`，保留全部候选。显式指定 `as_of` 或包含归档的查询在检索层直接跳过消解。
+- 现行规则查询返回 `current`。普通关系仍使用 `pair` 和 `duplicate` 或 `conflict`，不确定的关系省略。旧格式的普通关系数组仍可读取。
+- 有明确生效依据的变更使用 `superseded`。`by` 指向已确认的新记录，`confirmed` 和 `effective` 引用其确认措辞和生效时间，`as_of` 引用问题里的查询时间，`old` 列出被取代的下标和对应的旧事实原文。模型需保留仍含有独有且相关信息的记录。
+- 模型异常、截断、非法 JSON、越界下标或无效证据均由调用方降级保留原候选，不从残缺输出中猜测关系。
 
 成本控制靠批处理：一次 prompt 列 N 条候选，输出所有嫌疑对的关系，不是逐对调用。超量候选先按 score 截断——高分候选更可能进冲突对。
 
 **步骤 2：确定性裁决**
 
-不靠 LLM 裁决，裁决由确定性元数据规则完成——可单测穷举、可审计、可复现。
+先校验明确的版本替代关系。引用必须能在对应原文中找到，时间须有完整日期和时分，且生效时间不晚于查询时间。新旧身份相互矛盾、证据不完整或旧记录事件时间更晚时保留原候选。校验通过后，保留确认记录，只从本轮结果排除被替代的记录，计入 `conflict_dropped`。数据库原文不变。
+
+其余候选继续按下列元数据规则裁决。
 
 - **相关性 score 不参与裁决**——冲突双方对 query 同等相关，score 是"与查询的相关度"不是"真伪度"。
 
@@ -180,9 +191,7 @@ reranker:
 - **歧义只认混合类型**：同一下标同时被「duplicate」与「conflict」两类关系命中才视为歧义、保护不丢；纯 duplicate 簇（三条相同记忆的完整图）与纯 conflict 多路（同一旧记忆被多条更新压制）都正常裁决，不被误判为歧义。
 - **截断候选只保留不丢**：内容超过单条上限、被截断后才送 LLM 的候选（以及因总预算未完整送审的候选）不作为输家删除——两条前缀相同、尾部独有事实不同的记忆，截断后内容一致，不能据此 drop 掉含独有事实的那条。截断适合相关性评分，不足以支撑整条删除。
 
-**为什么不靠 LLM 自由裁决赢家**：
-- 不可复现、不可审计，prompt 一漂移即行为漂移。
-- 确定性规则可单测穷举，LLM 质量只影响识别召回，不影响裁决正确性。
+模型负责识别适用范围、确认状态和语义等价性。原文匹配与时间校验无法证明模型对语义的理解一定正确。无明确时区的时间按同一当地时钟比较，需由模型识别并排除时区不一致的情形。
 
 ### 3.4 既有实现适配
 
@@ -206,16 +215,20 @@ scores = self._reranker.rerank(parsed.rewritten, [c.unit for c in survivors])
 rerank 之后、threshold 之前，新增 resolve 调用：
 
 ```python
-if do_rerank and self._reranker is not None and survivors:
-    # rerank 打分 + 排序（既有逻辑）
-    # ...
-    # 去重/冲突消解
+historical = query.as_of is not None or parsed.as_of is not None or query.include_archived
+if reranked and survivors and historical:
+    record_step("resolve", 0.0, n=len(survivors), detail={"skipped": "historical"})
+elif reranked and survivors:
+    pre_count = len(survivors)
+    t0 = perf_counter()
     try:
-        resolution = self._reranker.resolve(parsed.rewritten, [c.unit for c in survivors])
+        resolution = self._reranker.resolve(
+            parsed.raw, [c.unit for c in survivors], scores=[c.score for c in survivors]
+        )
         survivors = [survivors[i] for i in resolution.kept_indices]
         record_step(
             "resolve",
-            t0,
+            (perf_counter() - t0) * 1000.0,
             n=len(resolution.kept_indices),
             detail={
                 "in": pre_count,
@@ -232,7 +245,7 @@ if do_rerank and self._reranker is not None and survivors:
         )
 ```
 
-resolve 的输出是输入候选的稳定子序列（允许冲突对相邻重排），每个保留下标仍指向真源 MemoryUnit。不在读路径上合并/改写内容——内容变更的单一真相源是写侧 Evolver。
+resolve 只选择候选的稳定子序列，保留原文、顺序和 MemoryUnit 标识。内容更新由写侧 Evolver 负责。
 
 **schema_temporal 路径 `searcher.py` 与 `shrink.py`**：
 
@@ -290,7 +303,7 @@ def rerank(self, query: str, units: list[MemoryUnit]) -> list[float]:
 
 ### 4.1 让 LLM 自由裁决赢家
 
-不可复现、不可审计，prompt 一漂移行为就漂移。本方案限定 LLM 输出为关系标签（duplicate/conflict/independent），裁决由确定性元数据规则完成——规则可单测穷举，LLM 质量只影响识别召回，不影响裁决正确性。
+LLM 只提交关系和原文证据。程序校验下标、原文、时间及关系是否自洽，对普通冲突使用元数据规则。模型不能直接输出应当删除的下标列表或改写候选。
 
 ### 4.2 用相关性 score 裁决冲突
 
