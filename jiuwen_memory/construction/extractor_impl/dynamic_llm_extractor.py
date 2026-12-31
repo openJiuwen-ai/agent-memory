@@ -9,6 +9,7 @@ metadata 只写 prompt 的 **key**（引用 yml ``prompts.extract`` 段的命名
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 
 from jiuwen_memory.common.llm.base import LLM, LlmProducer
@@ -220,7 +221,10 @@ class DynamicLLMExtractor(Extractor):
             f"strategy: {strategy}\n{source_text}"
             + (f"\n{context_block}" if context_block else "")
         )
-        dialogue = context.dialogue if context and self.__class__ is DynamicLLMExtractor else None
+        supports_dialogue = (
+            self.__class__ is DynamicLLMExtractor and self._helper.supports_dialogue(units)
+        )
+        dialogue = context.dialogue if context and supports_dialogue else None
         if dialogue:
             # 分片保留原 ID。只缩小本次可用来源，动作结果仍写回本批共享的字典。
             complete = {}
@@ -231,15 +235,19 @@ class DynamicLLMExtractor(Extractor):
                     complete[unit.id] = unit
             dialogue = replace(dialogue, sources=complete)
             prompt += dialogue.prompt(dialogue.sources, self._prompts)
-        response = self._helper.call_llm_with_retry(
-            [
-                ChatMessage(role="system", content=prompt),
-                ChatMessage(role="user", content=user_text),
-            ]
-        )
-        if dialogue:
+        messages = [
+            ChatMessage(role="system", content=prompt),
+            ChatMessage(role="user", content=user_text),
+        ]
+        if not supports_dialogue:
+            return self.parse_response(self._helper.call_llm_with_retry(messages), units, strategy)
+
+        def parse(response: str) -> list[MemoryUnit]:
             return self.parse_response(response, units, strategy, dialogue=dialogue)
-        return self.parse_response(response, units, strategy)
+
+        return self._helper.call_llm_with_retry(
+            messages, parse_items=parse, dialogue=bool(dialogue and dialogue.sources),
+        )
 
     def _parse_json_candidates(
         self,
@@ -248,16 +256,19 @@ class DynamicLLMExtractor(Extractor):
         strategy: str,
         dialogue: DialogueActions | None = None,
     ) -> list[ExtractionCandidate]:
-        items = self._helper.parse_llm_response(response)
-        if dialogue:
-            items = dialogue.separate(items, dialogue.sources)
-        items = [
-            {**item, "source_id": strip_batch_reference_shell(str(item["source_id"]))}
-            if isinstance(item, dict) and isinstance(item.get("source_id"), (int, str))
-            else item
-            for item in items
-        ]
-        candidates = self._helper.build_candidates(items, sources)
+        def build(items: list, forgotten: Collection[str] = ()) -> list[ExtractionCandidate]:
+            resolved = [
+                {**item, "source_id": strip_batch_reference_shell(str(item["source_id"]))}
+                if isinstance(item, dict) and isinstance(item.get("source_id"), (int, str))
+                else item
+                for item in items
+            ]
+            return self._helper.build_candidates(resolved, sources, forgotten=forgotten)
+
+        items = self._helper.parse_llm_response(response, require_complete_root=bool(dialogue))
+        candidates = (
+            dialogue.separate(items, dialogue.sources, build=build) if dialogue else build(items)
+        )
         for candidate in candidates:
             candidate.metadata[EXTRACTION_STRATEGY_KEY] = strategy
         return candidates

@@ -13,6 +13,7 @@ from jiuwen_memory.api import assemble
 from jiuwen_memory.common.errors import LLMServiceError, LLMTimeoutError
 from jiuwen_memory.common.security.request_context import internal_context
 from jiuwen_memory.common.type_def import Scope
+from jiuwen_memory.construction.evolver import ExtractNotCommittedError
 from jiuwen_memory.construction.evolver_impl.orchestrating_evolver import OrchestratingEvolver
 from jiuwen_memory.construction.extractor_impl.agent_llm_extractor import AgentLlmExtractor
 from jiuwen_memory.control.executor import ExecutorLane
@@ -191,9 +192,13 @@ def test_commit_model_error_is_not_marked_as_an_extraction_failure(monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    ("count", "cause"), [(1, ValueError("invalid response")), (2, LLMTimeoutError("timeout"))],
+    ("count", "cause"), [
+        (1, ValueError("invalid response")),
+        (2, ValueError("invalid response")),
+        (2, LLMTimeoutError("timeout")),
+    ],
 )
-def test_other_uncommitted_extract_failures_fall_back_per_item(monkeypatch, count, cause) -> None:
+def test_only_multi_item_uncommitted_extract_falls_back(monkeypatch, count, cause) -> None:
     from jiuwen_memory.control.types import BatchWriteItem
 
     api = assemble()
@@ -202,9 +207,35 @@ def test_other_uncommitted_extract_failures_fall_back_per_item(monkeypatch, coun
         monkeypatch.setattr(api._engine._evolver._extractor, "extract", extract)
         items = [BatchWriteItem(content=f"条目{i}", scope=_SCOPE) for i in range(count)]
         result = api.batch_add(items, security=_security(), system_metadata={"infer": "true"})
+        if count == 1:
+            outcome, = result.outcomes
+            assert outcome.error_type == "InternalError" and outcome.error_obj is cause
+            assert extract.call_count == 1
+            assert "merge_fallback" not in api._engine.write_signals.counters()
+            return
         assert [outcome.error for outcome in result.outcomes] == [""] * count
         assert [len(call.args[0]) for call in extract.call_args_list] == [count] + [1] * count
         assert api._engine.write_signals.counters()["merge_fallback"] == 1
+    finally:
+        api.close()
+
+
+def test_single_uncommitted_extract_without_cause_preserves_error(monkeypatch):
+    from jiuwen_memory.control.types import BatchWriteItem
+
+    api = assemble()
+    error = ExtractNotCommittedError("nothing committed")
+    grouped = Mock(side_effect=error)
+    try:
+        monkeypatch.setattr(api._engine._evolver, "evolve_grouped", grouped)
+        result = api.batch_add(
+            [BatchWriteItem(content="条目", scope=_SCOPE)],
+            security=_security(), system_metadata={"infer": "true"},
+        )
+        outcome, = result.outcomes
+        assert outcome.error_obj is error and error.__cause__ is None
+        grouped.assert_called_once()
+        assert "merge_fallback" not in api._engine.write_signals.counters()
     finally:
         api.close()
 

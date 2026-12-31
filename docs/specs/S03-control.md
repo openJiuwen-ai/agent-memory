@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/control/ |
-| 最近一次修订日期 | 2026-12-29 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F10-batch-update-api.md |
 | 规划中的变更 | 群体记忆与空间治理（含契约与决策）见 [F07-collective-memory-design.md](../features/control/F07-collective-memory-design.md)；本文描述当前形态 |
 | 关联特性文档 | docs/features/F01-system-spec-design.md，docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F07-memory-write-entry.md，docs/features/control/F02-control-isolation-and-audit.md，docs/features/control/F03-control-pipeline-routing.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/control/F06-middle-term-memory.md，docs/features/control/F08-engine-job-builder-alignment.md，docs/features/construction/F13-dreaming.md，docs/features/common/F08-memory-tree.md，docs/features/common/F03-scope-space-isolation.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/config/F01-config-source.md，docs/features/ingest/F02-assets-ingestor-boundary.md，docs/features/storage/F07-storage-manager-domain-store-split.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
@@ -926,8 +926,8 @@ MemoryAPI 返回用户终端；不把原文附加到 MemoryUnit、普通 get/rec
   空候选直接成功返回。等待提交锁时可取消；已经开始提交时须等落盘与 ID 记账完成再释放锁。
 - `LockTimeoutError` 按条归集为该批条目的失败（`error_type="LockTimeoutError"`），
   不跳过锁；锁后端不可用按后端错误失败，不降级为无锁。
-- 合批段仅含一条输入，且 `ExtractNotCommittedError` 的直接原因为 `LLMTimeoutError` 时，
-  该条目以原始超时异常结束，跳过逐条回退。
+- 合批段仅含一条输入时，`ExtractNotCommittedError` 按直接原因返回失败，无原因则保留该异常，
+  不触发 `merge_fallback`。抽取 JSON 或候选格式错误映射为 `LLMServiceError(response_error=True)`。
 - 锁释放时机：获取失败、fail-fast、取消均在 `finally` 释放；取消时先等已提交的写入
   线程跑完再抛 `CancelledError`，避免「锁已释放但写入仍在进行」。
 - **顺序路径（第 3、4 行）一律逐项提交**：`continue_on_error=false` 时每提交一项前检查
@@ -982,7 +982,11 @@ MemoryAPI 返回用户终端；不把原文附加到 MemoryUnit、普通 get/rec
 ## 个人对话的显式遗忘
 
 本地引擎校验个人文本的认证作者与消息角色。单条和批量写入复用原有抽取或分类批次，
-按来源角色校验动作，不按角色另发请求。合并抽取仅执行一次，分段提交不重复抽取。
+按来源角色校验动作，不按角色另发请求。普通合并抽取或直写分类在提交前仍有非法动作时，
+只拆分出错的多来源子批，按输入顺序逐条处理。保留其他子批的结果和错误回执。
+单来源子批用完纠错机会后直接返回 `InvalidDialogueAction`。混批中任一来源被标记失败时，
+所属输入整条返回失败，不提交原文及候选。此规则同样适用于非对话条目。
+分段提交不重复抽取，取消和提交状态未知均不触发回退。
 用户遗忘指令划分提交边界，等前段落盘后才读取同一完整 Scope 下本人的有效记忆并选择目标。
 `ingest_forget` 由 API 绑定请求内的授权操作工厂，按 Scope 提供 `ForgetAccess` 的近期读取、
 检索 ID、按 ID 读取和删除回调。身份与鉴权不下沉，回调不进公开元数据。

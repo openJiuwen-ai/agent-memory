@@ -6,11 +6,11 @@
 import io
 import json
 import logging
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from jiuwen_memory.common.errors import ValidationError
+from jiuwen_memory.common.errors import LLMServiceError, ValidationError
 from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.type_def import (
     LifecycleState,
@@ -24,7 +24,8 @@ from jiuwen_memory.construction.extractor_impl.llm_extractor import (
     InvalidExtractionCandidateError,
     InvalidExtractionJSONError,
 )
-from jiuwen_memory.construction.message_role import DialogueActions
+from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
+from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS
 from jiuwen_memory.construction.prompt_registry import PromptRegistry
 from tests.support.whitebox import private
 from tests.unit.construction.fixtures import (
@@ -41,12 +42,13 @@ def _make_extractor(
     llm_responses: list[str] | None = None,
     *,
     extract_batch_size: int | None = None,
+    max_attempts: int = 3,
 ) -> ExtractorImpl:
     """创建测试用 ExtractorImpl。"""
     kwargs: dict = {
         "llm": MockLLM(responses=llm_responses),
         "min_confidence": 0.5,
-        "max_attempts": 3,
+        "max_attempts": max_attempts,
         "retry_backoff_ms": 1000,
     }
     if extract_batch_size is not None:
@@ -696,6 +698,7 @@ def test_extract_prompt_includes_merge_rule():
     # 跨 source 不合并的约束
     assert "combine across source lines" in _EXTRACT_SYSTEM_PROMPT
     assert "Scope and precedence" in _EXTRACT_SYSTEM_PROMPT
+    assert "no eligible content or control item remains" in " ".join(_EXTRACT_SYSTEM_PROMPT.split())
     assert "eligible matter" in _EXTRACT_SYSTEM_PROMPT
     assert "every matter the line raises becomes an item" not in _EXTRACT_SYSTEM_PROMPT
     assert "skip generic" not in _EXTRACT_SYSTEM_PROMPT.casefold()
@@ -794,6 +797,7 @@ def test_extract_continues_after_one_sub_batch_fails():
     extractor = _make_extractor(
         [
             "not valid JSON",
+            "still not valid JSON",
             json.dumps([
                 {
                     "source_id": 1,
@@ -965,7 +969,7 @@ def test_extract_prompt_uses_batch_number_not_true_id():
 
 def test_extract_does_not_hide_failed_sub_batch_as_empty_result():
     extractor = _make_extractor(
-        ["not valid JSON", "[]"],
+        ["not valid JSON", "still not valid JSON", "[]"],
         extract_batch_size=8,  # 9 条 unit 需拆成 8+1 两子批
     )
     units = [create_test_unit(f"u{i}", f"source {i}") for i in range(1, 10)]
@@ -1331,6 +1335,7 @@ def test_mixed_batch_advice_prompt_assembly_and_user_fact_passthrough():
     assert "skip generic" not in system.content.casefold()
     assert message.content.count("Skip generic tips") == 1
     assert "one object per tip" not in message.content
+    assert "depends on a specific user" in message.content
     assert "named recommendations" in message.content
     assert "same source_id" in message.content
     assert "Return [] only if the entire batch" in message.content
@@ -1357,54 +1362,6 @@ def test_advice_is_separate_from_reference_context_and_scoped_to_assistant_batch
     assert assistant_batch.content.endswith(f"- The user likes quiet places.\n\n{advice}")
     assert assistant_batch.content.count(advice) == 1
     assert advice not in user_batch.content
-
-
-@pytest.mark.unit
-def test_assistant_only_advice_prompt_assembly_allows_empty_response():
-    """Verify assistant-only batches assemble advice rules and accept an empty LLM response."""
-    reply = create_test_unit("a", "Drink water and take regular breaks.")
-    reply.system_metadata["message_role"] = "assistant"
-    dialogue = DialogueActions({reply.id: reply})
-    llm = _RecordingLLM(["[]"])
-    extracted = ExtractorImpl(llm).extract([reply], context=ExtractContext(dialogue=dialogue))
-    (system, message), = llm.captured_messages
-    assert extracted == []
-    assert "Scope and precedence" in system.content
-    assert "no eligible content or control item remains" in " ".join(system.content.split())
-    assert "Skip generic tips" in message.content
-
-
-@pytest.mark.unit
-def test_assistant_advice_prompt_assembly_and_multi_item_passthrough():
-    """Verify advice prompt assembly and multi-item passthrough under one assistant source_id."""
-    reply = create_test_unit(
-        "a",
-        "Since you use a fountain pen, try Clairefontaine pads. For reading, pick Deep Work.",
-    )
-    reply.system_metadata["message_role"] = "assistant"
-    dialogue = DialogueActions({reply.id: reply})
-    llm = _RecordingLLM([json.dumps([
-        {
-            "source_id": 1,
-            "content": "Recommended Clairefontaine pads for the user's fountain pen.",
-            "confidence": 0.9,
-        },
-        {
-            "source_id": 1,
-            "content": "Recommended the book Deep Work.",
-            "confidence": 0.9,
-        },
-    ])])
-    extracted = ExtractorImpl(llm).extract([reply], context=ExtractContext(dialogue=dialogue))
-    (system, message), = llm.captured_messages
-    assert [u.content for u in extracted] == [
-        "Recommended Clairefontaine pads for the user's fountain pen.",
-        "Recommended the book Deep Work.",
-    ]
-    assert {u.source_ref for u in extracted} == {reply.id}
-    assert "Scope and precedence" in system.content
-    assert "depends on a specific user" in message.content
-    assert "named recommendations" in message.content
 
 
 @pytest.mark.unit
@@ -1525,11 +1482,40 @@ def test_partial_dialogue_extraction_keeps_actions_and_valid_empty_batches():
         ]),
         json.dumps([{"source_id": 1, "action": "forget", "text": "第2项"}]),
         "[]",
-    ], extract_batch_size=2)
+    ], extract_batch_size=2, max_attempts=1)
     assert not extractor.extract(units, context=ExtractContext(dialogue=dialogue))
     assert private(extractor, "_llm").call_count == 3
     assert set(dialogue.failures) == {"u-0", "u-1"}
+    for error in dialogue.failures.values():
+        assert isinstance(error, LLMServiceError) and error.during_extraction
+        assert not error.retryable
     assert dialogue.subjects == {"u-2": "第2项"}
+
+
+@pytest.mark.unit
+def test_invalid_chunk_discards_short_message_actions_before_isolation():
+    user = create_test_unit("user", "Forget my bike.")
+    reply = create_test_unit("reply", "I will forget it.")
+    long = create_test_unit("long", "x" * (CONTENT_MAX_UNIT_CHARS + 1))
+    units = [user, reply, long]
+    for unit in units:
+        unit.system_metadata["role"] = "assistant" if unit is reply else "user"
+    splits = []
+    dialogue = DialogueActions({u.id: u for u in units}, on_fallback=splits.append)
+    llm = MockLLM([
+        json.dumps([
+            {"source_id": 1, "action": "forget", "text": "my bike"},
+            {"source_id": 2, "action": "acknowledge", "text": reply.content},
+        ]),
+        '[{"source_id":1,"action":"forget","text":"x"}]',  # 分片不能授权动作
+        '[{"source_id":1,"content":"User has a bike.","confidence":1}]',
+        "[]", "[]", "[]",  # 助手重试和长消息的两个分片
+    ])
+    extractor = ExtractorImpl(llm, max_attempts=1)
+    facts = extractor.extract(units, context=ExtractContext(dialogue=dialogue))
+    assert splits == [3] and llm.call_count == 6
+    assert [(f.source_ref, f.content) for f in facts] == [(user.id, "User has a bike.")]
+    assert not dialogue.subjects and not dialogue.acknowledgements and not dialogue.failures
 
 
 @pytest.mark.unit
@@ -1542,3 +1528,184 @@ def test_dialogue_extraction_preserves_error_when_all_batches_fail():
     with pytest.raises(InvalidExtractionJSONError):
         extractor.extract(units, context=ExtractContext(dialogue=dialogue))
     assert set(dialogue.failures) == {"u-0", "u-1"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("action", "text"), [
+    (None, ""), ("", ""), ("none", ""), ("NoNe", ""), ("  NoNe ", " \t"), ("  ", None),
+])
+def test_empty_action_is_ordinary_fact(action, text, caplog):
+    unit = create_test_unit("source", "I like hiking.")
+    unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({unit.id: unit})
+    item = {"source_id": 1, "content": unit.content, "confidence": 1}
+    response = {**item, "action": action, "text": text}
+    llm = _RecordingLLM([json.dumps([response])])
+    facts = ExtractorImpl(llm).extract([unit], context=ExtractContext(dialogue=dialogue))
+    assert [fact.content for fact in facts] == [unit.content]
+    assert llm.call_count == 1 and "Ignoring empty action" in caplog.text
+    assert dialogue.separate([response], {"1": unit}) == [item]
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("prefix", "text"), [
+    ("I will\n  forget it.", ' "I  will forget it." '),
+    ("“I  will forget it.”", "I will\tforget it."),
+    ("已\t 移除。", "‘已 移除。’"),
+    ("“钢笔”这件事我已从记忆中移除。", "“钢笔”这件事我已从记忆中移除。"),
+    ('"Your bike" has been removed.', '"Your  bike" has been removed.'),
+])
+def test_acknowledgement_preserves_original_prefix_and_remainder(prefix, text):
+    unit = create_test_unit("reply", f"  {prefix}  “Keep this.”")
+    unit.system_metadata["role"] = "assistant"
+    dialogue = DialogueActions({unit.id: unit})
+    action = {"source_id": 1, "action": "acknowledge", "text": text}
+    assert dialogue.separate([action], {"1": unit}) == []
+    assert dialogue.acknowledgements == {unit.id: prefix}
+    assert dialogue.remainder(unit) == "“Keep this.”"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", ['"forget it."', "“ ”", "I will forget it!"])
+def test_acknowledgement_never_searches_past_the_start_or_changes_punctuation(text):
+    unit = create_test_unit("reply", "I will forget it.")
+    unit.system_metadata["role"] = "assistant"
+    dialogue = DialogueActions({unit.id: unit})
+    with pytest.raises(InvalidDialogueAction):
+        dialogue.separate([{"source_id": 1, "action": "acknowledge", "text": text}], {"1": unit})
+    assert not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+def test_extract_unwraps_one_container_without_hiding_actions():
+    extractor = _make_extractor()
+    items = [{"source_id": 1, "content": "hello", "confidence": 1}]
+    for key in ("items", "memories", "facts", "results"):
+        assert extractor.parse_llm_response(json.dumps({key: items})) == items
+    assert extractor.parse_llm_response(json.dumps([items])) == items
+    assert extractor.parse_llm_response(json.dumps([items, items])) == items + items
+    action = {"source_id": 2, "action": "forget", "text": "hello", "items": []}
+    assert extractor.parse_llm_response(json.dumps(action)) == [action]
+    for empty in ('{"items": []}', "[[]]"):
+        assert extractor.parse_llm_response(empty) == []
+        response = f"Turn 1: {empty}\nTurn 2: {json.dumps([action])}"
+        assert extractor.parse_llm_response(response) == [action]
+
+
+@pytest.mark.unit
+def test_tool_fact_cannot_mask_invalid_user_fact_or_commit_rejected_action():
+    user = create_test_unit("u", "I ride my bike.")
+    user.system_metadata["message_role"] = "user"
+    tool = create_test_unit("t", "Bike search results")
+    tool.system_metadata["message_role"] = "tool"
+    dialogue = DialogueActions({user.id: user})
+    llm = _RecordingLLM([
+        json.dumps([
+            {"source_id": 1, "action": "forget", "text": "my bike"},
+            {"source_id": 1, "content": user.content},
+            {"source_id": 2, "content": tool.content, "confidence": 1},
+        ]),
+        json.dumps([{"source_id": 1, "content": user.content, "confidence": 1}]),
+    ])
+    facts = ExtractorImpl(llm).extract([user, tool], context=ExtractContext(dialogue=dialogue))
+    assert llm.call_count == 2
+    assert [(fact.source_ref, fact.content) for fact in facts] == [(user.id, user.content)]
+    assert not dialogue.subjects and not dialogue.failures
+
+
+@pytest.mark.unit
+def test_extract_correction_shares_total_attempt_budget_with_service_retries():
+    llm = Mock()
+    llm.chat.side_effect = [LLMServiceError(503), "invalid JSON", "[]"]
+    extractor = ExtractorImpl(llm, max_attempts=2, retry_backoff_ms=0)
+    with pytest.raises(InvalidExtractionJSONError):
+        extractor.extract([create_test_unit("u", "source")])
+    assert llm.chat.call_count == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [LLMServiceError(503), LLMServiceError(empty_response=True)])
+def test_extract_service_retry_after_correction_keeps_corrected_prompt(error):
+    llm = Mock()
+    llm.chat.side_effect = ["invalid JSON", error, "[]"]
+    extractor = ExtractorImpl(llm, max_attempts=3, retry_backoff_ms=0)
+    assert extractor.extract([create_test_unit("u", "source")]) == []
+    first, corrected, retried = llm.chat.call_args_list
+    assert corrected == retried
+    hint = corrected.args[0][0].content.removeprefix(first.args[0][0].content)
+    assert "JSON array" in hint and "content" in hint and "confidence" in hint
+    assert not any(word in hint for word in ("tier", "action", "forget", "acknowledge"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reply", [
+    {"items": [], "facts": [{"source_id": 1, "content": "source", "confidence": 1}]},
+    {"items": [], "content": "source", "confidence": 1},
+])
+def test_ambiguous_wrapper_requires_candidate_correction(reply):
+    fact = {"source_id": 1, "content": "source", "confidence": 1}
+    llm = _RecordingLLM([json.dumps(reply), json.dumps([fact])])
+    facts = ExtractorImpl(llm).extract([create_test_unit("u", "source")])
+    assert llm.call_count == 2
+    assert [item.content for item in facts] == ["source"]
+
+
+_BAD_REPLIES = [
+    ("invalid JSON", InvalidExtractionJSONError),
+    ('[{"source_id":1,"action":"forget","text":"my bike"},{"source_id":2,',
+     InvalidExtractionJSONError),
+    ('["no new facts"]', InvalidExtractionCandidateError),
+    (json.dumps({"facts": [], "actions": [
+        {"source_id": 1, "action": "forget", "text": "my bike"},
+    ]}), InvalidExtractionCandidateError),
+    (json.dumps([
+        {"source_id": 1, "action": "none", "text": "my bike"},
+        {"source_id": 2, "content": "a valid fact", "confidence": 1},
+    ]), InvalidDialogueAction),
+    ('[{"source_id":1,"action":"forget","text":"absent"}]', InvalidDialogueAction),
+    (json.dumps([
+        {"source_id": 1, "action": "forget", "text": "my bike"},
+        {"source_id": "[ID: 1]", "content": "User has a bike.", "confidence": 1},
+        {"source_id": 2, "action": "acknowledge", "text": "I will forget it."},
+        {"source_id": 2, "content": "missing confidence"},
+    ]), InvalidExtractionCandidateError),
+]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("bad_reply", "error"), _BAD_REPLIES)
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_invalid_reply_never_commits_partial_actions(bad_reply, error, attempts):
+    user = create_test_unit("u", "Forget my bike.")
+    user.system_metadata["role"] = "user"
+    reply = create_test_unit("a", "I will forget it.")
+    reply.system_metadata["role"] = "assistant"
+    dialogue = DialogueActions({user.id: user, reply.id: reply})
+    llm = _RecordingLLM([bad_reply])
+    with pytest.raises(error):
+        ExtractorImpl(llm, max_attempts=attempts).extract(
+            [user, reply], context=ExtractContext(dialogue=dialogue),
+        )
+    assert llm.call_count == min(attempts, 2)
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_reply", [reply for reply, _ in _BAD_REPLIES])
+def test_extract_corrects_once_without_reusing_rejected_response(bad_reply):
+    user = create_test_unit("u", "Forget my bike.")
+    user.system_metadata["role"] = "user"
+    reply = create_test_unit("a", "I will forget it. Bring water.")
+    reply.system_metadata["role"] = "assistant"
+    dialogue = DialogueActions({user.id: user, reply.id: reply})
+    corrected = [{"source_id": 2, "content": "Bring water.", "confidence": 1}]
+    llm = _RecordingLLM([bad_reply, json.dumps(corrected)])
+    facts = ExtractorImpl(llm).extract([user, reply], context=ExtractContext(dialogue=dialogue))
+    first, second = llm.captured_messages
+    assert first[1:] == second[1:]
+    hint = second[0].content.removeprefix(first[0].content)
+    assert "JSON array" in hint and "action" in hint and bad_reply not in hint
+    assert "forget" in hint and "acknowledge" in hint and "tier" not in hint
+    assert [fact.content for fact in facts] == ["Bring water."]
+    assert not dialogue.failures and not dialogue.subjects and not dialogue.acknowledgements

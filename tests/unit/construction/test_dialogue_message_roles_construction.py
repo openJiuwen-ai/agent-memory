@@ -100,6 +100,7 @@ from jiuwen_memory.construction.message_role import (
     ingest_sort_key,
     message_role_of,
 )
+from jiuwen_memory.construction.prompt_guard import CONTENT_MAX_UNIT_CHARS
 from jiuwen_memory.construction.prompt_registry import PHASE_EXTRACT, PromptRegistry
 from jiuwen_memory.storage.fulltext_impl.in_memory_fulltext_store import InMemoryFulltextStore
 from jiuwen_memory.storage.kv import list_units
@@ -223,11 +224,12 @@ def test_extractor_prompts_byte_identical_without_role_and_attributed_with_role(
         [
             {
                 "content": "User dislikes Indian food because they cannot eat spicy food",
-                    "source_id": 1,
+                "source_id": 1,
                 "tier": "semantic",
                 "tags": ["food"],
                 "confidence": 0.9,
-            }
+            },
+            {"source_id": 2, "content": "User prefers spicy food", "confidence": 1.0},
         ]
     )
     llm_role = _RecordingLLM([reply])
@@ -265,8 +267,18 @@ def test_extractor_prompts_byte_identical_without_role_and_attributed_with_role(
         "- [ROLE: assistant] <message_content>\n印度菜呢？\n</message_content>"
     )
     assert pos_r1 < pos_r2, "recent_originals 必须按 (as_utc(t_ingest), id) 升序"
-    assert len(derived) == 1
+    assert [unit.source_ref for unit in derived] == [cur.id], "工具消息只能作为上下文"
     assert MESSAGE_ROLE_KEY not in derived[0].system_metadata, "派生事实必须剥离 message_role"
+
+
+def test_extractor_skips_tool_only_batch_including_oversized_output():
+    llm = _RecordingLLM()
+    tools = [
+        _unit("short", "Menu search results", role="tool"),
+        _unit("long", "x" * (CONTENT_MAX_UNIT_CHARS + 1), role="TOOL"),
+    ]
+    assert ExtractorImpl(llm=llm).extract(tools) == []
+    assert not llm.calls, "纯工具子批和超长工具分片都不应调用模型"
 
 
 def test_agent_extractor_cn_suffix_and_truncation_preserves_role_header():

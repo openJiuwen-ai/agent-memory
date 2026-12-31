@@ -30,6 +30,7 @@ from jiuwen_memory.construction.base import OperatorType
 from jiuwen_memory.construction.classifier_impl import llm_classifier
 from jiuwen_memory.construction.classifier_impl.keyword_classifier import KeywordClassifier
 from jiuwen_memory.construction.classifier_impl.llm_classifier import LLMClassifier
+from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
 from tests.unit.construction.fixtures import MockLLM
 
 _CLASSIFY_PROMPT_48BE7B3_SHA256 = "366045fdafc5acd1b7323e289f7b21020d5df9027ca269c1d82b0bd5f09ff222"
@@ -320,6 +321,50 @@ class _RecordingLLM(MockLLM):
         return super().chat(messages, **options)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_classifier_corrects_action_before_applying_any_classification(attempts):
+    unit = _make_unit(content="I like hiking.")
+    unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({unit.id: unit})
+    llm = _RecordingLLM([
+        _classify_response([
+            {"source_id": 1, "tier": "episodic", "tags": ["discard"]},
+            {"source_id": 1, "action": "acknowledge", "text": unit.content},
+        ]),
+        _classify_response([{"source_id": 1, "tier": "semantic", "action": None}]),
+    ])
+    classifier = LLMClassifier(llm, max_attempts=attempts)
+    if attempts == 1:
+        with pytest.raises(InvalidDialogueAction):
+            classifier.classify_dialogue([unit], dialogue)
+        assert llm.call_count == 1
+    else:
+        classifier.classify_dialogue([unit], dialogue)
+        first, second = llm.captured_messages
+        hint = second[0].content.removeprefix(first[0].content)
+        assert "JSON array" in hint and "tier" in hint and "confidence" not in hint
+        assert "forget" in hint and "acknowledge" in hint
+        assert first[1:] == second[1:] and unit.tier is MemoryTier.SEMANTIC
+    assert not unit.tags and not dialogue.failures
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("action", [None, "", "none", " None "])
+def test_empty_action_with_subject_rejects_classification(action):
+    unit = _make_unit(content="Forget my bike.")
+    unit.system_metadata["role"] = "user"
+    dialogue = DialogueActions({unit.id: unit})
+    llm = _RecordingLLM([_classify_response([
+        {"source_id": 1, "tier": "semantic", "action": action, "text": "my bike"},
+    ])])
+    with pytest.raises(InvalidDialogueAction):
+        LLMClassifier(llm).classify_dialogue([unit], dialogue)
+    assert llm.call_count == 2 and unit.tier is MemoryTier.EPISODIC
+    assert not dialogue.subjects and not dialogue.acknowledgements
+
+
 class _FailingLLM(MockLLM):
     """chat 固定抛指定异常并计数（验证超时/非超时的重试分叉）。"""
 
@@ -500,6 +545,18 @@ def test_classifier_rejects_invalid_batch_references(caplog):
         if "invalid batch reference" in record.getMessage()
     ]
     assert len(invalid_warnings) == 4, "0/01/UUID/布尔违规告警；越界 3 只 debug"
+
+
+@pytest.mark.unit
+def test_mixed_classification_timeout_only_fails_dialogue_sources():
+    user, document = _make_unit("user"), _make_unit("document")
+    user.system_metadata["role"] = "user"
+    document.source_ref = "doc:1"
+    dialogue = DialogueActions({user.id: user})
+    LLMClassifier(_FailingLLM(TimeoutError())).classify_dialogue([user, document], dialogue)
+    assert set(dialogue.failures) == {user.id}
+    assert isinstance(dialogue.failures[user.id], LLMTimeoutError)
+    assert document.system_metadata["importance"] == "0.50"
 
 
 def test_timeout_exception_is_not_retried():

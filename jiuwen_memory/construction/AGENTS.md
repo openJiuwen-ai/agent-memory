@@ -13,11 +13,21 @@ IndexBuilder、Router、Dedup、LayerAnnotator 与 Evolver（默认 `Orchestrati
 
 ## 模块地图
 
-message_role.py 的 DialogueActions 只接收当前请求授权的完整来源。普通 LLM 抽取、动态 JSON
+`DialogueActions.sources` 只包含当前请求授权执行动作的完整来源。普通 LLM 抽取、动态 JSON
 抽取或直写的 LLMClassifier 在原请求中识别动作。OrchestratingEvolver.prepare_dialogue
 先读历史，再抽取，最后按来源分段提交原文及候选。resolve_forget 只选择本轮可见的候选。
-普通对话抽取和直写分类共用 `DialogueActions.failures`，以真实来源 ID 反馈识别失败。
-抽取子批失败时丢弃该子批暂存的动作。成功子批只含动作或合法空数组也无需重放。
+`DialogueActions.failures` 按真实来源 ID 记录错误。普通抽取向 `record_failure` 传入失败
+子批的全部来源，包括非对话条目。直写分类只传入参与动作识别的完整来源。
+空动作只有在没有正文时才按普通项处理，携带正文时拒绝整次响应。确认只匹配开头，
+保留原文前缀供切片，遗忘对象仍逐字校验。抽取只展平一层嵌套数组或解包白名单单键数组，
+保留多键对象中的动作和凭据供校验。解包后为空时从该 JSON 末尾继续扫描。
+对话抽取拒绝从损坏的外层 JSON 恢复动作。遗忘来源的事实不计入可用候选。
+普通及动态 JSON 抽取在候选构建成功后登记动作。格式或动作纠错复用 `llm_retry` 的总尝试
+预算，至多纠错一次，服务错误和空响应仍按剩余预算重试。纠错提示只描述当前任务。
+对话分类只纠正无效动作，EchoLLM 和自定义动态响应协议不追加 JSON 纠错指令。
+普通抽取和直写分类按子批隔离非法动作。单来源子批直接反馈错误，其他子批无需重放。
+抽取子批失败时，拆分重试或返回错误前先清除该子批暂存的遗忘和确认动作。
+成功子批可以只含动作或合法空数组。
 直写时参与动作识别的完整来源必须返回分类或动作，不允许用默认分类掩盖未识别的指令。
 非对话分类的降级行为不变。
 普通和动态 Evolver 将 NOOP 命中的记忆 ID 关联到近期原文，不改已索引记忆的 provenance 和写入回执。
@@ -165,6 +175,7 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
   空响应在一次调用内共用一次重试机会，遇到其他错误不重置；耗尽后保留原异常，
   置 `retryable=False` 并提示自动重试已结束。所有重试仍受原有总尝试次数及退避
   预算约束，不按 SDK 异常类型分流。可选 ReplyCheck 将文本解析和调用统计纳入同一重试预算。
+  `reply_check` 与抽取和分类的 `parse_items` 互斥。
 - 经验抽取、评价、整理通过 `experience.call_experience_llm` 将调用和 JSON 解析
   纳入同一重试预算，不嵌套重试循环。仅抽取的 `allow_empty=True` 将有 choice 的
   空正文视为无候选；缺失 choices、评价和整理的空正文仍是服务错误。
@@ -285,8 +296,10 @@ Dynamic 的 `_persist_decisions` 在反思完成后对实际待提交候选执�
     注入 `PromptRegistry`，非空即整段替换内置三路文本，空白回退。
     个人对话按固定键 `prompts.forget` 下的 `actions`、`advice`、`targets`、`retry` 取值，
     缺失或空白回退 `prompts.yaml` 对应项。普通 LLM 抽取仅在当前子批含 `assistant` 来源时
-    独立成段追加一次 `advice`，不依赖 `DialogueActions`。角色归因段明确 `tool` 消息仅供
-    参考，不重复定义助手筛选策略。保真核对只面向筛选后符合条件的内容。
+    独立成段追加一次 `advice`，不依赖 `DialogueActions`。角色归因段不重复定义助手筛选策略。
+    保真核对只面向筛选后符合条件的内容。普通抽取保留混批中的短 `tool` 消息作上下文，
+    跳过纯工具子批和超长工具消息。`_build_batch_candidates` 在结构校验前按来源排除工具项，
+    不改变动态策略共用的 `build_candidates`。
     识别动作复用抽取或分类请求，仅在有明确遗忘请求且有完整候选时调用模型选择目标。
     来源、角色、原文和候选引用校验由代码执行。
 

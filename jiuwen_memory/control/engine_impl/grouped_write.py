@@ -23,7 +23,6 @@ from jiuwen_memory.common.errors import (
     AgentMemoryError,
     ConflictError,
     LLMServiceError,
-    LLMTimeoutError,
     NotFoundError,
     UnsupportedCapabilityError,
     ValidationError,
@@ -44,6 +43,10 @@ from jiuwen_memory.construction import (
     UnitCommitStatus,
 )
 from jiuwen_memory.construction.evolver import ForgetCapability
+from jiuwen_memory.construction.extractor import (
+    InvalidExtractionCandidateError,
+    InvalidExtractionJSONError,
+)
 from jiuwen_memory.construction.index_builder import align_unit_receipts
 from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
 from jiuwen_memory.control.executor import finish_on_cancel
@@ -341,6 +344,7 @@ class GroupedWriteMixin:
         indices: list[int],
         exc: Exception,
     ) -> None:
+        exc = _normalize_write_error(exc)
         if not isinstance(exc, AgentMemoryError):
             logger.exception("grouped write failed for %d items", len(segment))
         for index in indices:
@@ -406,9 +410,8 @@ class GroupedWriteMixin:
                     return
                 grouped = await self._evolve_units(segment, units, grouped=True, guard=guard)
             except ExtractNotCommittedError as exc:
-                cause = exc.__cause__
-                if len(segment) == 1 and isinstance(cause, (LLMTimeoutError, LLMServiceError)):
-                    _set_failure(outcomes[indices[0]], cause)
+                if len(segment) == 1:
+                    _set_failure(outcomes[indices[0]], exc.__cause__ or exc)
                     return
                 self.write_signals.record(
                     DegradeEvent.MERGE_FALLBACK,
@@ -470,7 +473,16 @@ class GroupedWriteMixin:
         if not isinstance(capability, ForgetCapability):
             raise UnsupportedCapabilityError("dialogue_forget", "contract", type(evolver).__name__)
         units = [u for entry in segment for u in entry.units]
-        dialogue = DialogueActions(eligible)
+
+        def record_fallback(size: int) -> None:
+            self.write_signals.record(
+                DegradeEvent.MERGE_FALLBACK, scope=_segment_scope(segment),
+                batch_size=size, reason=InvalidDialogueAction.__name__,
+            )
+
+        dialogue = DialogueActions(
+            eligible, on_fallback=record_fallback if len(segment) > 1 else None,
+        )
         direct = segment[0].path is WritePath.DIRECT
         if direct:
             classifier = segment[0].classifier
@@ -483,9 +495,8 @@ class GroupedWriteMixin:
                 commit = await self._run_blocking(
                     _llm_lane(), evolver.prepare_dialogue, units, dialogue,
                 )
-            except (IngestCancelled, InvalidDialogueAction):
-                raise
             except Exception as exc:
+                _raise_if_cancelled(exc)
                 if merged:
                     raise ExtractNotCommittedError("dialogue extraction failed") from exc
                 raise
@@ -517,11 +528,14 @@ class GroupedWriteMixin:
 
         pending, positions = [], []
         for entry, index in zip(segment, indices):
+            failure = next(
+                (dialogue.failures[u.id] for u in entry.units if u.id in dialogue.failures), None,
+            )
+            if failure is not None:
+                _set_failure(outcomes[index], failure)
+                continue
             if entry.extra.get("dialogue"):
                 source = entry.units[0]
-                if source.id in dialogue.failures:
-                    _set_failure(outcomes[index], dialogue.failures[source.id])
-                    continue
                 if source.id in dialogue.subjects:
                     await flush(pending, positions)
                     pending, positions = [], []
@@ -741,11 +755,18 @@ def _is_infer_item(item: BatchWriteItem) -> bool:
     return str(metadata.get("infer", "")).strip().lower() == "true"
 
 
+def _normalize_write_error(exc: Exception) -> Exception:
+    if isinstance(exc, (InvalidExtractionJSONError, InvalidExtractionCandidateError)):
+        return LLMServiceError(response_error=True, during_extraction=True)
+    return exc
+
+
 def _set_failure(outcome: BatchWriteOutcome, exc: Exception) -> None:
     """把异常写成一条失败回执；域内异常保留类型与消息，其余按内部错误。
 
     非领域异常必须留下堆栈：回执对调用方屏蔽了原文，日志是唯一现场来源。
     """
+    exc = _normalize_write_error(exc)
     domain_error = isinstance(exc, AgentMemoryError)
     if not domain_error:
         # 只记位置与异常类型：记忆正文是隐私能力保护的数据，不能进运行日志。

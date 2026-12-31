@@ -17,6 +17,14 @@ from jiuwen_memory.common.type_def import MemoryUnit, Modality
 from .base import ConstructionOperator, ExtractContext
 
 
+class InvalidExtractionJSONError(ValueError):
+    """LLM 抽取结果不是合法 JSON；与模型明确返回空数组区分。"""
+
+
+class InvalidExtractionCandidateError(ValueError):
+    """LLM 抽取候选不满足最小结构契约。"""
+
+
 class ExtractorProducer(Factory):
     """Extractor 的注册式工厂（与契约同处接口层，消费方只依赖接口即可取实例）。
 

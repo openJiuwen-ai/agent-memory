@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextvars import copy_context
 
@@ -51,7 +52,12 @@ from jiuwen_memory.construction.common import (
 )
 from jiuwen_memory.construction.document_classification import classify_agent_document
 from jiuwen_memory.construction.llm_retry import call_llm_with_retry
-from jiuwen_memory.construction.message_role import DialogueActions, InvalidDialogueAction
+from jiuwen_memory.construction.message_role import (
+    ACTION_CORRECTION,
+    DialogueActions,
+    InvalidDialogueAction,
+    source_batches,
+)
 from jiuwen_memory.construction.prompt_guard import truncate_unit_content
 from jiuwen_memory.construction.prompt_registry import PromptRegistry
 
@@ -222,10 +228,11 @@ class LLMClassifier(Classifier):
                 classify_agent_document(unit, {})
 
         # 按子批拼 prompt 逐批调用（单批失败不波及其余）
-        for start in range(0, len(accepted), _CLASSIFY_BATCH_SIZE):
+        pending = source_batches(accepted, _CLASSIFY_BATCH_SIZE)
+        while pending:
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            sub = accepted[start:start + _CLASSIFY_BATCH_SIZE]
+            start, sub = pending.popleft()
             references = batch_source_table(sub)
             required = {}
             for key, unit in references.items():
@@ -236,7 +243,12 @@ class LLMClassifier(Classifier):
                     required[key] = unit
             try:
                 classified = self._classify_batch(references, dialogue, required, deadline)
-            except (InvalidDialogueAction, IngestCancelled):
+            except InvalidDialogueAction as exc:
+                if not dialogue:
+                    raise
+                dialogue.isolate_invalid(start, sub, exc, pending)
+                continue
+            except IngestCancelled:
                 raise
             except Exception as exc:
                 logger.warning(
@@ -277,19 +289,20 @@ class LLMClassifier(Classifier):
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_text),
         ]
-        if deadline is None:
-            response = self._call_llm_with_retry(messages)
+
+        def parse(response: str) -> list[dict]:
+            if isinstance(self._llm, EchoLLM) and response == user_text:
+                logger.debug("LLMClassifier: skipping echoed prompt (%d units)", len(references))
+                return []
+            items = self._parse_response(response)
+            return dialogue.separate(items, required) if dialogue and required else items
+
+        if deadline is not None:
+            items = parse(self._agent_response(messages, deadline))
+        elif dialogue and required:
+            items = self._call_llm_with_retry(messages, parse_items=parse)
         else:
-            response = self._agent_response(messages, deadline)
-        if isinstance(self._llm, EchoLLM) and response == user_text:
-            logger.debug(
-                "LLMClassifier: skipping JSON parse for echoed prompt under EchoLLM (%d units)",
-                len(references),
-            )
-            return set()
-        items = self._parse_response(response)
-        if dialogue and required:
-            items = dialogue.separate(items, required)
+            items = parse(self._call_llm_with_retry(messages))
         if self._classify_memory_class:
             # The first response per source wins. A conflicting duplicate must not
             # hide a credential flag behind an earlier profile prediction.
@@ -386,7 +399,9 @@ class LLMClassifier(Classifier):
             raise TimeoutError("document classification response arrived too late")
         return response
 
-    def _call_llm_with_retry(self, messages: list, deadline: float | None = None) -> str:
+    def _call_llm_with_retry(
+        self, messages: list, deadline: float | None = None, *, parse_items: Callable | None = None,
+    ) -> str | list:
         """调用 LLM.chat()——统一走构建层重试入口（超时确定性失败不重试）。"""
         options = {}
         if deadline is not None:
@@ -401,6 +416,11 @@ class LLMClassifier(Classifier):
             backoff_ms=self._retry_backoff_ms,
             logger=logger,
             label="LLMClassifier",
+            parse_items=parse_items,
+            correction=(
+                "Return only a JSON array of objects with current source_id values. "
+                "Include tier for classifications." + ACTION_CORRECTION
+            ),
             temperature=0,
             max_tokens=4096,
             **options,

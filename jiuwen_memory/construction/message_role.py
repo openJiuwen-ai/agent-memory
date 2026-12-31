@@ -11,7 +11,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+from collections import deque
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -21,11 +22,13 @@ from jiuwen_memory.common.errors import (
     LLMTimeoutError,
     ValidationError,
 )
+from jiuwen_memory.common.log import get_logger
 from jiuwen_memory.common.time_utils import as_utc
 from jiuwen_memory.common.type_def import MESSAGE_ROLE_KEY, MemoryUnit
 from jiuwen_memory.common.type_def.memory import sanitize_message_role
 from jiuwen_memory.construction.prompt_registry import PHASE_FORGET, PromptRegistry
 
+logger = get_logger(__name__)
 IGNORED_EXTRACT_ROLES = frozenset({"system", "developer"})
 IGNORED_PROCEDURAL_ROLES = frozenset({"system"})
 
@@ -95,7 +98,39 @@ def ingest_sort_key(unit: MemoryUnit) -> tuple[datetime, str]:
 
 
 class InvalidDialogueAction(ValidationError):
-    """不能确定动作来源时整批拒绝，禁止降级重放或使用部分动作。"""
+    """不能确定动作来源时拒绝本次响应，禁止执行部分动作。"""
+
+
+def source_batches(units: list[MemoryUnit], size: int) -> deque[tuple[int, list[MemoryUnit]]]:
+    """保留原始偏移，动作校验失败时只拆分当前子批。"""
+    return deque((i, units[i:i + size]) for i in range(0, len(units), size))
+
+
+ACTION_CORRECTION = (
+    " Omit action and text on ordinary items. For authorized controls only, copy text "
+    "verbatim: user forget subject or assistant acknowledge prefix confirming memory removal."
+)
+
+
+_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
+
+
+def _acknowledgement_prefix(content: str, text: str) -> str:
+    """仅折叠空白和外层引号，返回可从原文直接切除的前缀。"""
+    content, text = content.lstrip(), text.strip()
+    if _QUOTES.get(text[:1]) == text[-1:]:
+        text = text[1:-1].strip()
+    if not text:
+        raise InvalidDialogueAction("Empty acknowledgement")
+    pattern = r"\s+".join(re.escape(word) for word in text.split())
+    match = re.match(pattern, content)
+    closing = _QUOTES.get(content[:1])
+    if not match and closing:
+        pattern = rf"{re.escape(content[0])}\s*{pattern}\s*{re.escape(closing)}"
+        match = re.match(pattern, content)
+    if not match:
+        raise InvalidDialogueAction("Unverified acknowledgement prefix")
+    return match.group()
 
 
 @dataclass
@@ -106,8 +141,27 @@ class DialogueActions:
     subjects: dict[str, str] = field(default_factory=dict)
     acknowledgements: dict[str, str] = field(default_factory=dict)
     failures: dict[str, AgentMemoryError] = field(default_factory=dict)
+    on_fallback: Callable[[int], None] | None = None
 
-    def record_failure(self, units: Iterable[MemoryUnit], exc: Exception) -> None:
+    def isolate_invalid(
+        self, start: int, units: list[MemoryUnit], exc: InvalidDialogueAction,
+        pending: deque[tuple[int, list[MemoryUnit]]],
+    ) -> None:
+        """合批写入在提交前逐条隔离，单来源已经用完纠错机会，直接反馈原错误。"""
+        # 超长消息的分片可能在同一子批的短消息已登记动作后才失败。
+        self._discard_actions(units)
+        if self.on_fallback is None:
+            raise exc
+        if len(units) == 1:
+            self.failures[units[0].id] = exc
+            return
+        self.on_fallback(len(units))
+        for i in reversed(range(len(units))):
+            pending.appendleft((start + i, [units[i]]))
+
+    def record_failure(
+        self, units: Iterable[MemoryUnit], exc: Exception, *, during_extraction: bool = False,
+    ) -> None:
         """按本轮真实来源反馈子批错误，撤销该子批失败前暂存的动作。"""
         if isinstance(exc, (LLMServiceError, LLMTimeoutError)):
             error = exc
@@ -115,12 +169,20 @@ class DialogueActions:
             error = LLMTimeoutError("Dialogue processing timed out")
         else:
             error = LLMServiceError(response_error=isinstance(exc, ValueError))
+        if during_extraction:
+            error.during_extraction = True
+        self._discard_actions(units, failure=error)
+
+    def _discard_actions(
+        self, units: Iterable[MemoryUnit], *, failure: AgentMemoryError | None = None,
+    ) -> None:
         for unit in units:
-            if self.sources.get(unit.id) is not unit:
-                continue
-            self.subjects.pop(unit.id, None)
-            self.acknowledgements.pop(unit.id, None)
-            self.failures[unit.id] = error
+            # 只有授权来源可撤销动作，失败回执覆盖调用方传入的全部来源。
+            if self.sources.get(unit.id) is unit:
+                self.subjects.pop(unit.id, None)
+                self.acknowledgements.pop(unit.id, None)
+            if failure is not None:
+                self.failures[unit.id] = failure
 
     def prompt(self, references: dict[str, MemoryUnit], registry: PromptRegistry) -> str:
         roles = ", ".join(
@@ -133,8 +195,11 @@ class DialogueActions:
         # 只替换来源占位符，保留模板中 JSON 对象的花括号。
         return "\n" + template.replace("{roles}", roles)
 
-    def separate(self, items: list, references: dict[str, MemoryUnit]) -> list:
-        """先校验整批控制项，再返回普通项。历史上下文、截断和分片不能成为指令。"""
+    def separate(
+        self, items: list, references: dict[str, MemoryUnit],
+        *, build: Callable[[list, Collection[str]], list] | None = None,
+    ) -> list:
+        """整批动作及普通候选都校验成功后才登记动作，失败响应不影响纠错。"""
         ordinary = []
         seen = set()
         subjects, acknowledgements = {}, {}
@@ -142,8 +207,20 @@ class DialogueActions:
             if not isinstance(item, dict) or "action" not in item:
                 ordinary.append(item)
                 continue
-            source = references.get(str(item.get("source_id")))
+            action = item["action"]
             text = item.get("text")
+            if action is None or (
+                isinstance(action, str) and action.strip().casefold() in ("", "none")
+            ):
+                if text is not None and (not isinstance(text, str) or text.strip()):
+                    raise InvalidDialogueAction("Empty dialogue action with nonempty text")
+                logger.warning("Ignoring empty action on ordinary dialogue item")
+                item = item.copy()
+                del item["action"]
+                item.pop("text", None)
+                ordinary.append(item)
+                continue
+            source = references.get(str(item.get("source_id")))
             invalid_source = (
                 source is None or self.sources.get(source.id) is not source or source.id in seen
             )
@@ -151,11 +228,10 @@ class DialogueActions:
                 raise InvalidDialogueAction("Invalid dialogue action source or text")
             seen.add(source.id)
             role = message_role_of(source).casefold()
-            if role == "user" and item["action"] == "forget" and text in source.content:
+            if role == "user" and action == "forget" and text in source.content:
                 subjects[source.id] = text
-            elif (role == "assistant" and item["action"] == "acknowledge"
-                  and source.content.lstrip().startswith(text)):
-                acknowledgements[source.id] = text
+            elif role == "assistant" and action == "acknowledge":
+                acknowledgements[source.id] = _acknowledgement_prefix(source.content, text)
             else:
                 raise InvalidDialogueAction("Unverified dialogue action")
         for existing, proposed in (
@@ -163,9 +239,10 @@ class DialogueActions:
         ):
             if any(existing.get(uid, text) != text for uid, text in proposed.items()):
                 raise InvalidDialogueAction("Inconsistent dialogue actions")
+        result = build(ordinary, subjects.keys()) if build else ordinary
         self.subjects.update(subjects)
         self.acknowledgements.update(acknowledgements)
-        return ordinary
+        return result
 
     def remainder(self, source: MemoryUnit) -> str:
         prefix = self.acknowledgements[source.id]
