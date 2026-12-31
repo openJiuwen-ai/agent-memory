@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/api/ |
-| 最近一次修订日期 | 2026-12-30 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md) |
 | 关联特性文档 | docs/features/api/F01-memory-api-impl-design.md，docs/features/api/F02-write-infer-extract.md，docs/features/api/F03-batch-write-api.md，docs/features/api/F04-memory-metadata-separation.md，docs/features/api/F05-http-memory-api-alignment.md，docs/features/api/F06-access-parameter-forwarding.md，docs/features/api/F07-access-surface-error-semantics.md，docs/features/api/F09-sdk-runtime-logging.md，docs/features/api/F10-batch-update-api.md，docs/features/F01-system-spec-design.md，docs/features/construction/F02-dynamic-extraction-consolidation.md，docs/features/construction/F04-cc-memory-compat.md，docs/features/construction/F05-construction-spec-multimodal-design.md，docs/features/construction/F08-entity-schema-extension.md，docs/features/construction/F16-dialogue-message-roles.md，docs/features/construction/F17-local-memory-service.md，docs/features/common/F01-memory-layer.md，docs/features/common/F03-scope-space-isolation.md，docs/features/common/F08-memory-tree.md，docs/features/common/F09-log-privacy.md，docs/features/retrieval/F03-metadata-filtering.md，docs/features/retrieval/F09-query-rewrite.md，docs/features/control/F04-permission-context-routing.md，docs/features/control/F05-cloud-engine-design.md，docs/features/config/F01-config-source.md，docs/features/control/F07-collective-memory-design.md，docs/features/construction/F13-dreaming.md，docs/features/ingest/F02-assets-ingestor-boundary.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md，docs/features/control/F10-async-write-orchestration.md |
 
@@ -865,6 +865,13 @@ JIUWEN_MEMORY_MCP_AUTH_MODE=dev 才启用固定 DEV 及临时 permission 兼容�
 生产认证从 memory_api.security 装配完整 Runtime；未配置认证时逐请求 fail-closed。
 MCP 在工作线程内认证并注入 security，payload 不能覆盖身份。PR2 必须统一接管上游
 多身份 HTTP、旧空间/成员权限与作者归属链路，不能另建一条平行授权通道。
+
+### JiuwenSwarm 的 Work 工具项目参数
+
+宿主可在构造 `AgentMemoryMemoryProvider` 时通过 `tool_default_project` 指定 Work 工具的缺省项目。空串关闭注入；非空值须为无首尾空白的单个目录名，禁止点目录、路径分隔符及 NUL。
+Provider 只给声明可选 `project` 的工具补值，并同步参数说明。传入的非空项目优先。
+声明 `md_filename` 的文档工具显式传入 `project=""` 仍表示根目录。
+未配置缺省项目时保留独立调用语义。Code、Team 的绑定规则及 Memory API 请求格式不变。
 
 ### JiuwenSwarm EE 的 Work 自动预取
 
