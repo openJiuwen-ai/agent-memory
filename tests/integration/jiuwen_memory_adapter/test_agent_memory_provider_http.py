@@ -187,6 +187,34 @@ def test_conclude_then_search_tool_roundtrip(memory_http_url):
     asyncio.run(_run())
 
 
+def test_host_project_is_used_for_http_write_and_search(memory_http_url):
+    async def _run() -> None:
+        provider = AgentMemoryMemoryProvider(
+            base_url=memory_http_url, tool_default_project="host"
+        )
+        await provider.initialize(user_id="hosted", scope_id="tenant-http", session_id="")
+        try:
+            for project in ({}, {"project": "other"}):
+                text = "偏好深色主题" if not project else "偏好浅色主题"
+                result = await provider.handle_tool_call(
+                    "agent_memory_conclude", {"conclusion": text, **project}
+                )
+                assert json.loads(result) == {"success": True}
+            for project, expected, excluded in (
+                ({}, "深色", "浅色"), ({"project": "other"}, "浅色", "深色"),
+            ):
+                result = await provider.handle_tool_call(
+                    "agent_memory_search", {"query": "主题", **project}
+                )
+                texts = [item["memory"] for item in json.loads(result)["results"]]
+                assert any(expected in text for text in texts)
+                assert all(excluded not in text for text in texts)
+        finally:
+            await provider.shutdown()
+
+    asyncio.run(_run())
+
+
 def test_unregistered_profile_tool_still_callable(memory_http_url):
     """未注册 ≠ 删除：profile 不在 get_tool_schemas（LLM 不可见）。
 

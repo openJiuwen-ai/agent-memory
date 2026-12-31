@@ -1802,6 +1802,15 @@ class _LocalHttpServer(HttpServer):
                 body = self._json_body(handler)
                 if body is None:
                     return
+                if isinstance(body, dict) and body.keys() == {"media"}:
+                    if not self._service.is_connected_swarm(security):
+                        raise PermissionDeniedError(message="connected Swarm installation required")
+                    models = getattr(self.video_library, "models", None)
+                    if models is None:
+                        raise ValidationError("video model configuration unavailable")
+                    models.update_host_defaults(body["media"], security)
+                    handler.send(200, {"applied": True}, request_id=security.request_id)
+                    return
                 if body.keys() != {"changes"} or not isinstance(body["changes"], dict):
                     raise ValidationError("model defaults require a changes mapping")
                 changes = body["changes"]

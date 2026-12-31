@@ -136,11 +136,19 @@ def tail_within_budget(
     return kept
 
 
+def is_project_basename(project: object) -> bool:
+    """Return whether a project is a single non-empty directory key."""
+    return (
+        isinstance(project, str) and project not in {"", ".", ".."}
+        and not any(c in project for c in "/\\\x00")
+    )
+
+
 class BaseDocumentScene:
     """Reuse document mechanics without inheriting another scene's tools or policy."""
 
     def __init__(self, project: str) -> None:
-        if not project or project in {".", ".."} or any(c in project for c in "/\\\x00"):
+        if not is_project_basename(project):
             raise ValueError("Document memory requires a project basename")
         self.project = project
 

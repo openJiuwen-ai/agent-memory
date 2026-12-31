@@ -149,3 +149,5 @@
 Access 规则：本目录与 `jiuwen_memory_adapter/` 只能导入 `jiuwen_memory.api`，不得导入内核其他子模块（`tests/unit/api/test_access_api_boundary.py` 强制）。
 宿主适配器（Codex/DSH/JiuwenSwarm/MCP）只翻译事件与转发；recall/capture 决策在本目录的 `hooks.py`。
 Portal 共享工具（启动锁、私有目录、IPC）来自本目录 `locks.py`；Portal 自身不承载内核。
+
+已连接的 Swarm 安装可通过 `/local/swarm/model-defaults` 同步视频理解与 ASR 的宿主默认配置。Portal 手动保存过的槽位优先，其他槽位继续跟随宿主。
