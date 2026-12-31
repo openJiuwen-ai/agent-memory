@@ -3235,8 +3235,8 @@ class LocalService:
     def _scan_tick(self, now: float) -> bool:
         """Run one periodic check; ``True`` when a scan was started.
 
-        A scan is due when the last one was started at least
-        :data:`SCAN_INTERVAL` before ``now``, or none is known. It only runs
+        The shared interval check accounts for unreadable timestamps and
+        backward clock adjustments of at least one scan interval. It only runs
         while the user allows scanning and auto-connect is on, and always as a
         separate process: ``connect`` asks this service to reload, and a reload
         stops and joins the thread the check runs on — each would wait for the

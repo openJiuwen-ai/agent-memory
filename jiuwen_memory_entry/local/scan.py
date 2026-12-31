@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -391,7 +392,9 @@ def update_scan_grant(
 
 def scan_due(last: float | None, now: float, interval: float = SCAN_INTERVAL) -> bool:
     """Check the interval since the last authorized scan."""
-    return last is None or now - last >= interval
+    # A clock correction can leave a persisted start far in the future.
+    # Tolerate small adjustments without suppressing scans for days.
+    return last is None or not math.isfinite(last) or abs(now - last) >= interval
 
 
 def last_scan_start(home: MemoryHome) -> float | None:
