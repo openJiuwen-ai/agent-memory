@@ -354,3 +354,7 @@ CLM `content` 已是视觉片段描述，ELM `content` 已是事件摘要，当�
 任意路径。`temp_root` 仅用于临时处理文件。接口参数、原资产引用及输出投影保持原样；
 配置语义见 [S08](../../specs/S08-config.md#视频本地媒体目录配置)，安全设计见
 [F04](../common/F04-security-interfaces-and-encryption.md#本地视频源文件准入)。
+
+### Swarm 模型配置继承
+
+个人版托管 HTTP 和 Local 在启动及智能体多模态设置变更时同步视频理解、ASR 模型和启用状态。Portal 手工保存的槽位独立保留。相同宿主配置不重复发布，凭据沿用 Portal 凭据存储。

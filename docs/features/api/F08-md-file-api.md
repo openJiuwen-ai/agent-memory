@@ -192,6 +192,13 @@ agent-core 的 `ExternalMemoryRail` 是纯透传机制（从 provider 拿 schema
 | 接口 ABC | `memory_api.py` +2 个 `@abstractmethod`（签名见 `jiuwen-memory-md文件接口设计.md` §2.1.1 / §2.1.2） |
 | 接口实现 | 新建 `memory_api_impl/md_ops.py`（`MdOpsMixin`）；`local_memory_api.py` 继承列表 +`MdOpsMixin` |
 
+### Work 工具的项目选择
+
+Swarm 通过 Rail 传入当前项目，并向 Provider 指定未选项目时的默认值。
+Provider 根据工具声明的可选 `project` 同步生成说明和调用参数，避免宿主维护第二份工具名单。
+文档工具省略项目时沿用宿主默认值，显式空串仍访问旧根文件。回归覆盖读、编辑、删除的
+根目录选择，以及通过 HTTP 写入后切换项目检索的隔离性。
+
 ### md 路径解析（basename + project → 磁盘路径）
 
 `resolve_md_path` 与现有 `_md_path`（`local_markdown_store.py:339-371`，按 memory_class 映射）产出同一路径，但入参是 basename + project（不依赖完整 MemoryUnit）：

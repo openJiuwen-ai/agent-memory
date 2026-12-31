@@ -4800,3 +4800,78 @@ def test_http_model_failures_do_not_block_reads(explicit, failure, caplog):
         assert "api_key=<redacted>" in warnings[0]
     assert "test-secret" not in caplog.text
     assert "private upstream body" not in caplog.text
+
+
+@pytest.mark.parametrize("invalid", [
+    None, False, 1, [], " ", " team", "team ", ".", "..", "a/b", "a\\b", "a\x00b",
+])
+def test_host_project_rejects_invalid_directory_keys(invalid):
+    with pytest.raises(ValueError, match="tool_default_project"):
+        AgentMemoryMemoryProvider(tool_default_project=invalid)
+
+
+def test_continuity_only_tools_cache_empty_project_rules(monkeypatch):
+    provider = AgentMemoryMemoryProvider(
+        continuity_enabled=True, continuity_mode="continuity",
+        security_provider=Mock(), tool_default_project="host",
+    )
+    schemas = Mock(wraps=provider.get_tool_schemas)
+    monkeypatch.setattr(provider, "get_tool_schemas", schemas)
+    for _ in range(2):
+        assert provider.resolve_tool_arguments("agent_memory_continuity_task", {}) == {}
+    schemas.assert_called_once()
+
+
+def test_direct_video_submit_after_late_enable_uses_host_project(monkeypatch):
+    provider = AgentMemoryMemoryProvider(tool_default_project="host")
+    tool = "agent_memory_video_submit"
+    monkeypatch.setattr(provider, "_video_tools_enabled", lambda: False)
+    assert tool not in {schema["name"] for schema in provider.get_tool_schemas()}
+    client = Mock(submit_video=AsyncMock(return_value={"job_id": "job"}))
+    client.is_unavailable.return_value = False
+    provider._client = client
+    provider._initialized = True
+    monkeypatch.setattr(provider, "_video_tools_enabled", lambda: True)
+    result = asyncio.run(provider.handle_tool_call(tool, {"uri": "file:///video.mp4"}))
+    assert json.loads(result)["job_id"] == "job"
+    assert client.submit_video.await_args.kwargs["project"] == "host"
+
+
+def test_host_project_follows_tool_schema_without_changing_standalone_defaults(monkeypatch):
+    from jiuwen_memory_adapter.jiuwenswarm.work_memory import WorkMemoryScene
+
+    def schemas(self, context):
+        return [
+            {"name": "future_tool", "parameters": {"properties": {"project": {}}}},
+            {"name": "other", "parameters": {"properties": {}}},
+            {"name": "required", "parameters": {
+                "properties": {"project": {}}, "required": ["project"],
+            }},
+        ]
+
+    monkeypatch.setattr(WorkMemoryScene, "get_tool_schemas", schemas)
+    hosted = AgentMemoryMemoryProvider(tool_default_project="host")
+    args = {}
+    assert hosted.resolve_tool_arguments("future_tool", args) == {"project": "host"}
+    assert args == {}
+    assert hosted.resolve_tool_arguments("other", args) == {}
+    assert hosted.resolve_tool_arguments("required", args) == {}
+    assert hosted.resolve_tool_arguments("unknown", args) == {}
+    project = hosted.get_tool_schemas()[0]["parameters"]["properties"]["project"]
+    assert "current Swarm project" in project["description"]
+    standalone = AgentMemoryMemoryProvider()
+    assert standalone.resolve_tool_arguments("future_tool", args) == {}
+    assert standalone.get_tool_schemas() == schemas(None, None)
+
+
+@pytest.mark.parametrize("verb", ["read", "edit", "delete"])
+def test_host_project_preserves_explicit_root_for_markdown(verb):
+    provider = AgentMemoryMemoryProvider(tool_default_project="host")
+    name = f"agent_memory_{verb}_md_file"
+    assert provider.resolve_tool_arguments(name, {}) == {"project": "host"}
+    for project in ("", "selected"):
+        args = {"project": project}
+        assert provider.resolve_tool_arguments(name, args) == args
+    assert provider.resolve_tool_arguments("agent_memory_search", {"project": ""}) == {
+        "project": "host"
+    }

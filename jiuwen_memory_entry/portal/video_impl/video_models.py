@@ -60,6 +60,7 @@ class VideoModels:
         result = {}
         for name, value in self._items(values).items():
             item = dict(value)
+            item.pop("host_default", None)
             reference = item.pop("key_ref", None)
             item["api_key"] = self.credentials.get(reference) if reference else ""
             result[name] = item
@@ -71,19 +72,18 @@ class VideoModels:
     def read(self, security):
         self._check(security, "read")
         snapshot = self.store.read()
+        video_restart = self.recovery or self._video_requires_restart(snapshot.values)
+        embedding_restart = (
+            snapshot.values.get("embedding", self.embedding_defaults) != self._applied_embedding
+        )
         return {
             "available": True,
             "version": snapshot.version,
-            "requires_restart": self.recovery or self._restart_state(snapshot.values),
+            "requires_restart": video_restart or embedding_restart,
             **({"recovery": self.recovery, "embedding_rejected": self.embedding_rejected}
                if self.embedding_guard or self.recovery else {}),
-            "video_requires_restart": self.recovery or any(
-                snapshot.values.get(name, {}) != self._applied_video[name]
-                for name in ("vision", "asr")
-            ),
-            "embedding_requires_restart": (
-                snapshot.values.get("embedding", self.embedding_defaults) != self._applied_embedding
-            ),
+            "video_requires_restart": video_restart,
+            "embedding_requires_restart": embedding_restart,
             "hashing_available": self.embedding_guard is not None,
             "video_hot_update": (
                 self.model_updates is not None and bool(self.model_updates.available)
@@ -106,17 +106,61 @@ class VideoModels:
             },
         }
 
-    def _restart_state(self, values):
-        return (
-            any(values.get(name, {}) != self._applied_video[name] for name in ("vision", "asr"))
-            or values.get("embedding", self.embedding_defaults) != self._applied_embedding
+    def _video_requires_restart(self, values):
+        def runtime_fields(slot):
+            return {key: value for key, value in slot.items() if key != "host_default"}
+
+        return any(
+            runtime_fields(values.get(name, {})) != runtime_fields(self._applied_video[name])
+            for name in ("vision", "asr")
         )
 
     def save(self, body, security):
         with self.lock:
             return self._save(body, security)
 
-    def _save(self, body, security):
+    def update_host_defaults(self, models, security):
+        """Apply changed host slots while preserving individual Portal overrides."""
+        self._check(security, "write")
+        if not isinstance(models, dict) or not models.keys() <= {"vision", "asr"}:
+            raise ValidationError("invalid host media slots")
+        with self.lock:
+            snapshot = self.store.read()
+            changes = {}
+            for name, item in models.items():
+                current = snapshot.values.get(name, {})
+                if current and not current.get("host_default"):
+                    continue
+                if not isinstance(item, dict):
+                    raise ValidationError("invalid host media settings")
+                if set(item) == {"enabled"}:
+                    if not isinstance(item["enabled"], bool):
+                        raise ValidationError("enabled must be a boolean")
+                    if current.get("enabled", True) != item["enabled"]:
+                        changes[name] = item
+                    continue
+                item = dict(item)
+                item.setdefault("api_key", "")
+                for field in ("model", "base_url", "api_key"):
+                    if isinstance(item.get(field), str):
+                        item[field] = item[field].strip()
+                if not isinstance(item["api_key"], str):
+                    raise ValidationError("invalid host media API key")
+                reference = current.get("key_ref")
+                fields_changed = any(
+                    current.get(key) != value for key, value in item.items() if key != "api_key"
+                )
+                # Blank keys reuse credentials on the same endpoint, just like _save.
+                key_changed = (
+                    not item.get("no_auth") and bool(item["api_key"])
+                    and (not reference or self.credentials.get(reference) != item["api_key"])
+                )
+                if not current or fields_changed or key_changed:
+                    changes[name] = item
+            if changes:
+                self._save({"version": snapshot.version, "models": changes}, security, host=True)
+
+    def _save(self, body, security, *, host=False):
         self._check(security, "write")
         if not isinstance(body, dict) or set(body) != {"version", "models"}:
             raise ValidationError("invalid video model settings")
@@ -241,6 +285,11 @@ class VideoModels:
                     "key_ref": reference,
                     "no_auth": item["no_auth"],
                 }
+            for name in names & {"vision", "asr"}:
+                if host:
+                    values[name]["host_default"] = True
+                else:
+                    values[name].pop("host_default", None)
             if "embedding" in names and self.embedding_guard is not None:
                 self.embedding_guard.validate(values["embedding"])
             video_changed = bool(names & {"vision", "asr"})

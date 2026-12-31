@@ -6,7 +6,7 @@
 |---|---|
 | 关联特性文档（文本模型） | [Anthropic Messages](../features/common/F14-anthropic-messages.md)、[网关请求头](../features/common/F15-llm-gateway-headers.md) |
 | 关联模块 | `jiuwen_memory/config/` |
-| 最近一次修订日期 | 2026-12-30 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性文档 | `docs/features/config/F01-config-source.md`；Storage 实例动态配置见 `docs/features/config/F02-routing-storage.md`；Schema 抽取与更新装配见 `docs/features/construction/F08-entity-schema-extension.md`；Schema TemporalEntity 检索见 `docs/features/retrieval/F08-schema-temporal-entity.md`；SDK 运行日志接管见 `docs/features/api/F09-sdk-runtime-logging.md`；[个人记忆 Portal 设计](../features/entry/F01-personal-memory-portal.md)；写入真异步与批量编排见 `docs/features/control/F10-async-write-orchestration.md`、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 | 关联特性补充 | [可配置的 HTTPS JSON 向量化](../features/common/F13-http-json-embedding.md) |
 
@@ -989,6 +989,8 @@ POST 支持 `{version, models: {vision: {enabled: false}}}`，asr 同理；完�
 Swarm 托管的 Local 默认服务、支持延迟加载的内置 HTTP 服务和启用配置管理的文档 SDK 实例在未配齐模型时预留视频路由，不创建占位客户端。仅保存一项时保留配置并提示补齐另一项。两项齐全后原子发布客户端，新任务使用最新配置。缺少或停用任一模型时禁止新建上传和传输视频内容，已有记忆仍可查看。SDK 仍通过原生接口摄入视频。共享 Portal 的模型设置请求使用 `X-Memory-Portal-Instance` 指定当前配置实例，使用该实例的授权检查。
 其他宿主保存完整但尚未配齐的模型配置时，开关仍独立发布。未应用的客户端配置继续报告需重启或待生效。
 宿主初始化模型设置服务时恢复开关，禁用状态必须有可绑定的共享视频目标；无目标不得静默忽略禁用配置。
+
+个人版 Swarm 托管 HTTP 与 Local 在启动及多模态配置变更时同步视频理解和 ASR 默认值。Local 仅接受已连接且具备配置写权限的 Swarm 安装。同步按槽位生效，Portal 手工保存的槽位优先，相同配置不增加版本。
 
 停用保留连接与加密凭据，阻止新视频准入和规约。视频解析需要同时启用视频理解及 ASR，
 已进入规约并持有客户端快照的任务继续使用原快照；既有卡片和图片读取不受影响。

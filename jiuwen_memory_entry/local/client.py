@@ -145,6 +145,11 @@ class ServiceClient:
             raise ServiceUnavailable(f"model configuration update failed: HTTP {status}")
         return body
 
+    def update_media_defaults(self, models: dict) -> None:
+        status, _ = self.post("/local/swarm/model-defaults", {"media": models})
+        if status != 200:
+            raise ServiceUnavailable(f"media configuration update failed: HTTP {status}")
+
     def egress(self) -> list[dict]:
         status, body = self._call("GET", "/local/egress")
         if status != 200:
