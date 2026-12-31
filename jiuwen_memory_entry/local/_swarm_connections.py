@@ -14,7 +14,7 @@ from typing import TypeGuard
 from jiuwen_memory.api import ConflictError, PermissionDeniedError, Scope, ValidationError
 from jiuwen_memory_entry.local.client import ServiceClient
 from jiuwen_memory_entry.local.discovery import live_discovery
-from jiuwen_memory_entry.local.hosts import _restore_host_home
+from jiuwen_memory_entry.local.hosts import HostConfigConflict, _restore_host_home
 from jiuwen_memory_entry.local.hosts.macos_apps import application_roots
 from jiuwen_memory_entry.local.hosts.registry import HOSTS
 from jiuwen_memory_entry.local.install import (
@@ -23,6 +23,7 @@ from jiuwen_memory_entry.local.install import (
     STATE_INSTALLING,
     Installation,
     InstanceRef,
+    ProjectSpaceDenied,
     _all_installs,
     _entry_record,
     _load_install,
@@ -238,6 +239,8 @@ def _resume_instance(
         status, _ = ServiceClient(service, token).post(
             "/v1/get_space", {"org": install.actor.org, "space": install.project}
         )
+        if status == 403:
+            raise ProjectSpaceDenied("project membership denied")
         if status != 200 or stopping.is_set():
             raise PermissionDeniedError(message="project membership must be confirmed")
 
@@ -255,7 +258,7 @@ def _resume_instance(
         else:
             written = step_hosts(home, install)
             commit(written.entries)
-    except Exception:
+    except Exception as exc:
         current = _load_install(home, install.install_id) or install
         if replacements:
             _revoke_install_token(home, current)
@@ -266,6 +269,9 @@ def _resume_instance(
                 mcp_check=original.mcp_check,
                 replacement_record_ids=original.replacement_record_ids,
             )
+            if isinstance(exc, HostConfigConflict):
+                # Recheck the plan after rollback, just as for a stale preflight token.
+                return False
         else:
             _cleanup(home, _mark_and_revoke(home, current))
         raise
@@ -280,13 +286,13 @@ def _resume_instance(
     return True
 
 
-def restore_replacement_confirmation(home, install: Installation) -> dict | None:
+def restore_replacement_confirmation(
+    home, install: Installation, *, manual_retry: bool = False,
+) -> dict | None:
     """Return the shared Portal replacement plan for a pending Swarm restore."""
-    if (
-        not install.swarm_restore
-        or install.state != STATE_DISCONNECTED
-        or install.swarm_pending not in {"paused", "restore_failed", "cleanup"}
-    ):
+    if not (manual_retry or install.swarm_restore):
+        return None
+    if not _can_restore(install, replacement_confirmed=True):
         return None
     try:
         with _restore_environment(install) as ref:
@@ -339,8 +345,11 @@ def _restore_grant(install: Installation) -> _RestoreGrant:
 def _can_restore(
     install: Installation | None, *, replacement_confirmed: bool = False
 ) -> TypeGuard[Installation]:
-    if not install or not install.swarm_restore or install.state != STATE_DISCONNECTED:
+    if not install or install.state != STATE_DISCONNECTED:
         return False
+    # A targeted, token-checked retry grants one reconnect, never future startup consent.
+    if not install.swarm_restore:
+        return replacement_confirmed and install.swarm_pending == "cleanup"
     if replacement_confirmed:
         return install.swarm_pending in {"paused", "restore_failed", "cleanup"}
     return not install.entries and install.swarm_pending in {"paused", "restore_failed"}
@@ -386,5 +395,7 @@ def _restore_clients(
                         _update_record(home, failed, swarm_pending="restore_failed")
                     raise
         except Exception as exc:  # noqa: BLE001 - isolate clients, do not log secrets
+            if replacement_confirmed:
+                raise
             logger.warning("Swarm restore pending for %s (%s)", client.host, type(exc).__name__)
     return verified
