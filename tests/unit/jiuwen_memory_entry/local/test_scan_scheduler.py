@@ -166,14 +166,32 @@ def test_scan_is_due_again_a_day_later(home, spawned):
     assert _last_scan(home) == NOW + DAY
 
 
-def test_unreadable_last_scan_time_means_due(home, spawned):
+@pytest.mark.parametrize("marker", ["yesterday", "nan", "inf", "1e999"])
+def test_unreadable_last_scan_time_means_due(home, spawned, marker):
     home.data_dir.mkdir(parents=True)
-    (home.data_dir / "scan.last").write_text("yesterday", encoding="utf-8")
+    (home.data_dir / "scan.last").write_text(marker, encoding="utf-8")
 
     LocalService(home).scan_tick(NOW)
 
     assert len(spawned) == 1, "a marker that is not a timestamp is no proof of a recent scan"
     assert _last_scan(home) == NOW, "it is replaced by a real one"
+
+
+def test_scan_schedule_recovers_after_clock_moves_back_by_days(home, spawned):
+    LocalService(home).scan_tick(NOW + 3 * DAY)
+    LocalService(home).scan_tick(NOW)
+    LocalService(home).scan_tick(NOW + 60.0)
+
+    assert len(spawned) == 2
+    assert _last_scan(home) == NOW
+
+
+def test_small_clock_adjustment_does_not_repeat_scan(home, spawned):
+    LocalService(home).scan_tick(NOW + 1.0)
+    LocalService(home).scan_tick(NOW)
+
+    assert len(spawned) == 1
+    assert _last_scan(home) == NOW + 1.0
 
 
 def test_failed_spawn_keeps_the_scan_due(home, monkeypatch):
