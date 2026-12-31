@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 import uuid
@@ -10,7 +11,12 @@ from dataclasses import replace
 
 import pytest
 
-from jiuwen_memory.common.errors import ConflictError, NotFoundError, PermissionDeniedError
+from jiuwen_memory.common.errors import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from jiuwen_memory.common.type_def import (
     FilterClause,
     FilterGroup,
@@ -372,6 +378,181 @@ def test_pgvector_none_mode_runs_against_preexisting_hnsw(pg_vector) -> None:
         exact.close()
 
     assert [hit.id for hit in hits] == ["x", "y"]
+
+
+def test_pgvector_upsert_inserts_updates_and_preserves_scope_isolation(pg_vector) -> None:
+    store, scope, _ = pg_vector
+    other = Scope(org=scope.org, space=f"{scope.space}-other", user=scope.user)
+
+    store.upsert(
+        scope,
+        [
+            VectorRecord(id="u1", vector=_vector(0), metadata={"v": 1}),
+            VectorRecord(id="u2", vector=_vector(1), metadata={"v": 1}),
+        ],
+    )
+    store.upsert(other, [VectorRecord(id="u1", vector=_vector(2), metadata={"v": "other"})])
+    store.upsert(
+        scope,
+        [
+            VectorRecord(id="u1", vector=_vector(3), metadata={"v": 2}),
+            VectorRecord(id="u1", vector=_vector(4), metadata={"v": 3}),
+            VectorRecord(id="u3", vector=_vector(5), metadata={"v": 1}),
+        ],
+    )
+
+    got_scope = {rec.id: rec for rec in store.get(scope, ["u1", "u2", "u3"])}
+    assert set(got_scope) == {"u1", "u2", "u3"}
+    assert got_scope["u1"].metadata == {"v": 3}
+    assert got_scope["u1"].vector == pytest.approx(_vector(4))
+    assert store.get(other, ["u1"])[0].metadata == {"v": "other"}
+
+
+def _angle_vector(angle_deg: float) -> list[float]:
+    rad = math.radians(angle_deg)
+    vec = [0.0] * DIM
+    vec[0] = math.cos(rad)
+    vec[1] = math.sin(rad)
+    vec[2] = 0.05 * math.sin(2.0 * rad)
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec]
+
+
+def test_pgvector_ivfflat_post_load_index_search_and_recall() -> None:
+    _require_postgres()
+    import asyncpg
+
+    schema = f"itest_ivf_{uuid.uuid4().hex[:12]}"
+    store = PgVectorStore(
+        dsn=PG_DSN,
+        schema=schema,
+        dim=DIM,
+        index_type="ivfflat",
+        ivfflat_lists=4,
+        ivfflat_probes=1,
+        ivfflat_max_probes=4,
+    )
+    scope = Scope(org="itest", space=uuid.uuid4().hex, user=uuid.uuid4().hex)
+    other_scope = Scope(org="itest", space=f"{scope.space}-other", user=scope.user)
+    idx_name = "agent_memory_vectors_embedding_ivfflat_idx"
+
+    async def _fetch_ivfflat_indexdef() -> str | None:
+        conn = await asyncpg.connect(PG_DSN, timeout=3)
+        try:
+            return await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
+                schema,
+                idx_name,
+            )
+        finally:
+            await conn.close()
+
+    async def _explain_ivfflat_plan(qvec_text: str) -> str:
+        conn = await asyncpg.connect(PG_DSN, timeout=3)
+        try:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL enable_seqscan = off")
+                await conn.execute("SET LOCAL ivfflat.probes = 1")
+                await conn.execute("SET LOCAL ivfflat.iterative_scan = relaxed_order")
+                await conn.execute("SET LOCAL ivfflat.max_probes = 4")
+                rows = await conn.fetch(
+                    f"""
+                    EXPLAIN (FORMAT TEXT)
+                    WITH relaxed_results AS MATERIALIZED (
+                        SELECT id, (embedding <=> $1::vector) AS _dist
+                        FROM "{schema}"."agent_memory_vectors"
+                        WHERE scope_org = $2 AND scope_space = $3 AND scope_user = $4
+                        ORDER BY embedding <=> $5::vector
+                        LIMIT 5
+                    )
+                    SELECT id, 1.0 - (_dist) AS score
+                    FROM relaxed_results
+                    ORDER BY _dist + 0
+                    """,
+                    qvec_text,
+                    scope.org,
+                    scope.space,
+                    scope.user,
+                    qvec_text,
+                )
+                return "\n".join(str(r[0]) for r in rows)
+        finally:
+            await conn.close()
+
+    try:
+        # 1. 空表初始化跳过自动建 IVFFlat 索引；空表显式 build_index() 必须拒绝
+        store.health()
+        assert asyncio.run(_fetch_ivfflat_indexdef()) is None
+        with pytest.raises(ValidationError, match="empty table"):
+            store.build_index()
+
+        # 2. 先批量写入足够数据（远大于 lists=4），含目标 scope/filter 与隔离干扰项
+        work_records: list[tuple[str, float]] = []
+        batch_scope: list[VectorRecord] = []
+        for idx in range(36):
+            angle = float(idx * 2.5)
+            kind = "work" if idx % 3 == 0 else "life"
+            rec_id = f"doc-{idx:02d}"
+            if kind == "work":
+                work_records.append((rec_id, angle))
+            batch_scope.append(
+                VectorRecord(
+                    id=rec_id,
+                    vector=_angle_vector(angle),
+                    metadata={"user_metadata.kind": kind, "user_metadata.seq": idx},
+                )
+            )
+        batch_other = [
+            VectorRecord(
+                id=f"other-{idx:02d}",
+                vector=_angle_vector(float(idx)),
+                metadata={"user_metadata.kind": "work", "user_metadata.seq": idx},
+            )
+            for idx in range(12)
+        ]
+        store.upsert(scope, batch_scope)
+        store.upsert(other_scope, batch_other)
+
+        # 3. 数据写入后建 IVFFlat 索引并确认 pg_indexes 存在 USING ivfflat
+        assert store.build_index() is True
+        indexdef = asyncio.run(_fetch_ivfflat_indexdef())
+        assert indexdef is not None and "USING ivfflat" in indexdef
+
+        # 4. 关闭 seqscan 验证查询计划确实走 IVFFlat 索引且带外层 Sort 重排
+        qvec = _angle_vector(0.0)
+        qvec_text = "[" + ",".join(str(v) for v in qvec) + "]"
+        plan = asyncio.run(_explain_ivfflat_plan(qvec_text))
+        assert idx_name in plan, f"expected IVFFlat index scan in EXPLAIN plan:\n{plan}"
+        assert "Sort" in plan, f"expected outer Sort re-ordering in EXPLAIN plan:\n{plan}"
+
+        # 5. 真库执行 search() 与 recall(output_fields=["metadata"])（带高选择性过滤）
+        query = VectorQuery(
+            vector=qvec,
+            top_k=5,
+            filters=FilterClause("kind", FilterOp.EQ, "work"),
+        )
+        search_hits = store.search(scope, query)
+        recall_hits = store.recall(scope, query, output_fields=["metadata"])
+        expected_top5 = [rec_id for rec_id, _ in sorted(work_records, key=lambda item: item[1])[:5]]
+
+        assert len(search_hits) == 5
+        assert [hit.id for hit in search_hits] == [hit.id for hit in recall_hits]
+        assert search_hits[0].id == expected_top5[0]
+        assert [hit.score for hit in search_hits] == sorted(
+            (hit.score for hit in search_hits), reverse=True
+        )
+        assert [hit.score for hit in recall_hits] == sorted(
+            (hit.score for hit in recall_hits), reverse=True
+        )
+        assert all(hit.metadata.get("user_metadata.kind") == "work" for hit in recall_hits)
+        assert all(not hit.id.startswith("other-") for hit in search_hits)
+
+        # 6. 验证 rebuild=True 重建质心后检索仍正常
+        assert store.build_index(rebuild=True) is True
+        rebuilt_hits = store.search(scope, query)
+        assert len(rebuilt_hits) == 5 and rebuilt_hits[0].id == expected_top5[0]
+    finally:
+        _drop_schema(store, schema)
 
 
 def test_pgvector_recall_returns_metadata_in_one_query(pg_vector) -> None:

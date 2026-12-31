@@ -532,7 +532,7 @@ key_provider:
 |---|---|---|---|---|
 | `memory` | `InMemoryVectorStore` | 进程内穷举向量检索，适合测试和小数据集 | 无 | 无 |
 | `milvus` | `MilvusVectorStore` | Milvus ANN + 元数据过滤，支持召回时回带 metadata | `uri`，以及正数 `dim`（可回退 `globals.embedder_dim`） | `token`、`collection`、`metric_type`、`consistency_level`、`scope_field_max_length`、`id_max_length`、`ssl_verify`、`ssl_ca_cert` |
-| `pgvector` | `PgVectorStore` | PostgreSQL + pgvector，支持 HNSW、Scope/元数据过滤下推和连接池 | `dsn`，以及正数 `dim`（可回退 `globals.embedder_dim`） | `schema`、`table`、`metric_type`、`index_type`、`hnsw_m`、`hnsw_ef_construction`、`ef_search`、`max_scan_tuples`、`create_metadata_index`、`pool_min_size`、`pool_max_size`、`connect_timeout`、`application_name`、`auto_create_schema`、`create_extension`、`ssl_verify`、`ssl_ca_cert` |
+| `pgvector` | `PgVectorStore` | PostgreSQL + pgvector，支持 HNSW / IVFFlat、原生 `upsert`、非 `public` 扩展 schema、Scope/元数据过滤下推和连接池 | `dsn`，以及正数 `dim`（可回退 `globals.embedder_dim`） | `schema`、`table`、`extension_schema`、`metric_type`、`index_type`（`hnsw\|ivfflat\|none`）、`hnsw_m`、`hnsw_ef_construction`、`ef_search`、`max_scan_tuples`、`ivfflat_lists`、`ivfflat_probes`、`ivfflat_max_probes`、`create_metadata_index`、`pool_min_size`、`pool_max_size`、`connect_timeout`、`application_name`、`auto_create_schema`、`create_extension`、`ssl_verify`、`ssl_ca_cert` |
 
 ```yaml
 globals:
@@ -565,6 +565,8 @@ vector_store:
 向量维度必须与 Embedder 输出一致。生产 Retriever 的 MaxP 和降序融合要求“分越大越相关”；Milvus 使用 `L2` 时会声明为距离语义并在 `VectorRecaller` 装配阶段被拒绝，检索链路应使用 `COSINE` 或 `IP`。`pgvector` 会把 `L2` 距离转换为高分优先，因此支持 `COSINE`、`IP`、`L2`。
 
 `milvus` 开启 `ssl_verify=true` 时会设置 `secure=True` 和 `server_pem_path`；`pgvector` 的 SSL 行为与 PostgreSQL KV 一致。
+
+`pgvector` 使用 `index_type: ivfflat` 时，空表初始化会跳过自动建索引以避免在 0 行上训练空质心；请先装载向量数据后再调用 `PgVectorStore.build_index()`（或手工执行 `CREATE INDEX ... USING ivfflat`）。检索阶段使用 `ivfflat.iterative_scan = relaxed_order` 并在 `MATERIALIZED` CTE 外显式重排保证严格距离顺序。在已有表上切换 `index_type`（如 `hnsw` 与 `ivfflat` 互切）时不会自动删除旧 ANN 索引，请按需人工 `DROP INDEX`。
 
 ### 13.5 FulltextStore 实现
 

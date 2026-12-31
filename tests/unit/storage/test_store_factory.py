@@ -134,7 +134,7 @@ def test_pgvector_validates_dim_metric_and_index() -> None:
         PgVectorStore(
             dsn="postgresql://example.invalid/db",
             dim=8,
-            index_type="ivfflat",
+            index_type="diskann",
         )
 
 

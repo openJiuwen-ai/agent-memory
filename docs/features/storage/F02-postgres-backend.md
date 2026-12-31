@@ -30,20 +30,33 @@
 4. KV 用 scope 五列加 key 的复合主键；TTL 使用数据库时钟和 Unix 秒。过期行读时过滤，
    初版不内建清理调度。
 5. Vector id 在完整 scope 内唯一，scope 五列加 id 组成复合主键。`update` 只更新
-   embedding/metadata，scope 不符视为缺失，不允许借 update 迁移 scope。
-6. 默认 HNSW + COSINE，同时保留 L2/IP 高分归一和 `index_type=none`。none 模式在查询
-   事务内关闭 index scan，保证已有 HNSW 索引时仍执行精确搜索。
-7. `FilterExpr` 完整下推到 jsonb SQL：`EQ` / `IN` 只匹配标量，
+   embedding/metadata，scope 不符视为缺失，不允许借 update 迁移 scope。`upsert`
+   走单条 `INSERT ... ON CONFLICT (scope 五列, id) DO UPDATE` 原子覆盖写入
+   （同批重复 id 校验维度后按最后一条去重），零预读且不跨 scope 覆盖。
+6. 默认 HNSW + COSINE，同时支持 `L2`/`IP` 高分归一、`index_type=ivfflat`
+   （`ivfflat_lists` / `ivfflat_probes` / `ivfflat_max_probes` +
+   `ivfflat.iterative_scan = relaxed_order`，并在 `MATERIALIZED` CTE 外以
+   `ORDER BY _dist + 0` 显式重排保证严格距离顺序）与 `index_type=none`。初始化时
+   若 `index_type=ivfflat` 且表为空，跳过自动建索引以避免在 0 行上训练空质心，
+   由调用方先装载数据后调用 `PgVectorStore.build_index(rebuild=...)` 创建/重建索引。
+   检索事务按索引模式独立下发 `SET LOCAL` 参数，none 模式仅关闭 index scan，保证
+   已有 ANN 索引时仍执行精确搜索；在存量表上切换 `index_type` 时不会自动删除旧 ANN
+   索引，需由运维按需清理。
+7. 支持可选 `extension_schema`（默认 `None` 沿用裸 `vector`），在 Supabase 等将
+   pgvector 安装于非 `public` schema（如 `extensions`）的托管 PostgreSQL 环境中，
+   自动使用 schema 限定的类型、距离操作符（`OPERATOR("extensions".<=>)`）与索引
+   opclass，并在建池阶段校验扩展实际所在 schema。
+8. `FilterExpr` 完整下推到 jsonb SQL：`EQ` / `IN` 只匹配标量，
    `CONTAINS` 通过 `jsonb_typeof(...)= 'array'` 只匹配数组成员，`NE` / `NOT_IN`
    按对应正向谓词取反；缺失 key 与数值类型语义保持一致。值和 scope 全部参数化，
    schema/table/index 使用安全标识符。
-8. 实现 `recall`：与 `search` 共用同条 KNN SELECT（同一套 HNSW 调优 + scope/filters
+9. 实现 `recall`：与 `search` 共用同条 KNN SELECT（同一套索引检索调优 + scope/filters
    下推），仅在 SELECT 列追加 `metadata` 一次回带——pgvector 本就一条 SELECT，
    合并"召回 + 取 payload"比远端后端（milvus）更直接，省去调用方再 `get` 的往返。
    `output_fields` 仅认 `"metadata"`，其余值忽略并记日志。
-9. 新增独立 `postgres` profile，以 online 配置为基线，只替换 KV 与三层 Vector；
-   Compose 同时启动 PostgreSQL/pgvector 与 Elasticsearch，应用等待两者健康后启动。
-10. `agent-memory` 镜像的构建阶段以 root 安装依赖，运行阶段固定切换为
+10. 新增独立 `postgres` profile，以 online 配置为基线，只替换 KV 与三层 Vector；
+    Compose 同时启动 PostgreSQL/pgvector 与 Elasticsearch，应用等待两者健康后启动。
+11. `agent-memory` 镜像的构建阶段以 root 安装依赖，运行阶段固定切换为
     UID/GID `10001:10001`；应用源码、bootstrap 与配置只读挂载，不依赖 root 权限。
 
 ## 拒绝的方案
@@ -60,9 +73,10 @@
 ## 验证
 
 - 工厂注册、必填参数、metric/index 白名单和 PostgreSQL FilterExpr 编译由离线单测覆盖。
-- 真库集成测试覆盖 KV CRUD/TTL/scope、Vector 原子冲突/update scope、过滤、排序、
-  `recall` 一次回带 metadata（与 `search` 同源、scope 隔离、filters 下推、未知
-  `output_fields` 忽略）及预存 HNSW 下的 none 精确模式；无 `AGENT_MEMORY_TEST_PG_DSN`
+- 真库集成测试覆盖 KV CRUD/TTL/scope、Vector 原子冲突/upsert/update scope、过滤、排序、
+  IVFFlat 后置建索引（空表跳过 → 批量写入 → `build_index()` → `pg_indexes` 与
+  `EXPLAIN` 索引路径断言 → `search`/`recall` 严格排序与 `rebuild=True`）、`recall`
+  一次回带 metadata 及预存 HNSW 下的 none 精确模式；无 `AGENT_MEMORY_TEST_PG_DSN`
   时按既有约定 skip。
 - `postgres` Compose 包含应用、PostgreSQL/pgvector 和 Elasticsearch，不包含 Redis、
   Milvus、etcd 或 MinIO；初始化 DDL 只在空 PostgreSQL 数据卷首次启动时执行。
@@ -72,6 +86,6 @@
 ## 已知遗留
 
 - 不提供 Redis/Milvus 存量迁移、双写、切流和回滚工具。
-- 不提供过期 KV 定时清理器、共享池、schema 版本迁移器或 `ivfflat`。
+- 不提供过期 KV 定时清理器、共享池或 schema 版本迁移器。
 - 不做批量 update 的统一加锁顺序、多进程 schema 竞态压测和大规模 ANN recall/SLO 基准。
 - `relaxed_order`、HNSW 参数自动调优及 pgvector 版本 warning 分层按真实负载后续评估。

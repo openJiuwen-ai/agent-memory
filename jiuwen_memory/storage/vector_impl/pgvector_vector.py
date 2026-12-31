@@ -31,24 +31,27 @@ _METRICS = {
     "COSINE": {
         "operator": "<=>",
         "opclass": "vector_cosine_ops",
-        "score": "1.0 - (embedding <=> %s::vector)",
     },
     "L2": {
         "operator": "<->",
         "opclass": "vector_l2_ops",
-        "score": "1.0 / (1.0 + (embedding <-> %s::vector))",
     },
     "IP": {
         "operator": "<#>",
         "opclass": "vector_ip_ops",
-        "score": "-(embedding <#> %s::vector)",
     },
 }
-_INDEX_TYPES = {"hnsw", "none"}
+_INDEX_TYPES = {"hnsw", "ivfflat", "none"}
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValidationError(f"pgvector store requires positive '{name}'")
+    return value
 
 
 class PgVectorStore(PgStoreBase, VectorStore):
-    """PostgreSQL + pgvector 的 CRUD、过滤下推与 HNSW 近邻搜索。"""
+    """PostgreSQL + pgvector 的 CRUD、原生 upsert、过滤下推与 HNSW/IVFFlat 近邻搜索。"""
 
     def __init__(
         self,
@@ -63,6 +66,10 @@ class PgVectorStore(PgStoreBase, VectorStore):
         hnsw_ef_construction: int = 64,
         ef_search: int = 40,
         max_scan_tuples: int = 20000,
+        ivfflat_lists: int = 100,
+        ivfflat_probes: int = 10,
+        ivfflat_max_probes: int | None = None,
+        extension_schema: str | None = None,
         create_metadata_index: bool = True,
         pool_min_size: int = 1,
         pool_max_size: int = 8,
@@ -75,8 +82,7 @@ class PgVectorStore(PgStoreBase, VectorStore):
         config_source=None,
         config_namespace: str = "vector_store",
     ) -> None:
-        if dim <= 0:
-            raise ValidationError("pgvector store requires positive 'dim'")
+        dim = _require_positive_int(dim, "dim")
         metric = str(metric_type).upper()
         if metric not in _METRICS:
             raise ValidationError(
@@ -89,6 +95,17 @@ class PgVectorStore(PgStoreBase, VectorStore):
                 f"unsupported pgvector index_type {index_type!r}; "
                 f"expected one of {sorted(_INDEX_TYPES)}"
             )
+        ivfflat_lists = _require_positive_int(ivfflat_lists, "ivfflat_lists")
+        ivfflat_probes = _require_positive_int(ivfflat_probes, "ivfflat_probes")
+        if ivfflat_max_probes is not None:
+            ivfflat_max_probes = _require_positive_int(
+                ivfflat_max_probes, "ivfflat_max_probes"
+            )
+        normalized_ext_schema: str | None = None
+        if extension_schema is not None:
+            if not isinstance(extension_schema, str) or not extension_schema.strip():
+                raise ValidationError("pgvector extension_schema must be a non-empty string")
+            normalized_ext_schema = extension_schema.strip()
         super().__init__(
             dsn=dsn,
             schema=schema,
@@ -111,8 +128,69 @@ class PgVectorStore(PgStoreBase, VectorStore):
         self._hnsw_ef_construction = hnsw_ef_construction
         self._ef_search = ef_search
         self._max_scan_tuples = max_scan_tuples
+        self._ivfflat_lists = ivfflat_lists
+        self._ivfflat_probes = ivfflat_probes
+        self._ivfflat_max_probes = ivfflat_max_probes
+        self._extension_schema = normalized_ext_schema
         self._create_metadata_index = create_metadata_index
         self._create_extension = create_extension
+
+    @property
+    def _vector_type_ref(self) -> str:
+        if self._extension_schema is None:
+            return "vector"
+        return f"{_quote_ident(self._extension_schema)}.vector"
+
+    @property
+    def _operator_ref(self) -> str:
+        operator = _METRICS[self._metric]["operator"]
+        if self._extension_schema is None:
+            return operator
+        return f"OPERATOR({_quote_ident(self._extension_schema)}.{operator})"
+
+    @property
+    def _opclass_ref(self) -> str:
+        opclass = _METRICS[self._metric]["opclass"]
+        if self._extension_schema is None:
+            return opclass
+        return f"{_quote_ident(self._extension_schema)}.{opclass}"
+
+    def _score_from_distance_sql(self, dist_expr: str) -> str:
+        if self._metric == "COSINE":
+            return f"1.0 - ({dist_expr})"
+        if self._metric == "L2":
+            return f"1.0 / (1.0 + ({dist_expr}))"
+        return f"-({dist_expr})"
+
+    def _score_sql(self) -> str:
+        return self._score_from_distance_sql(
+            f"embedding {self._operator_ref} %s::{self._vector_type_ref}"
+        )
+
+    @property
+    def _ann_index_name(self) -> str | None:
+        if self._index_type == "hnsw":
+            return f"{self._table}_embedding_hnsw_idx"
+        if self._index_type == "ivfflat":
+            return f"{self._table}_embedding_ivfflat_idx"
+        return None
+
+    def _ann_index_ddl(self) -> str | None:
+        idx_name = self._ann_index_name
+        if idx_name is None:
+            return None
+        if self._index_type == "hnsw":
+            return (
+                f"CREATE INDEX IF NOT EXISTS {_quote_ident(idx_name)} "
+                f"ON {self._table_ref} USING hnsw (embedding {self._opclass_ref}) "
+                f"WITH (m = {int(self._hnsw_m)}, "
+                f"ef_construction = {int(self._hnsw_ef_construction)})"
+            )
+        return (
+            f"CREATE INDEX IF NOT EXISTS {_quote_ident(idx_name)} "
+            f"ON {self._table_ref} USING ivfflat (embedding {self._opclass_ref}) "
+            f"WITH (lists = {int(self._ivfflat_lists)})"
+        )
 
     @staticmethod
     def _first_duplicate(ids: list[str]) -> str | None:
@@ -161,6 +239,46 @@ class PgVectorStore(PgStoreBase, VectorStore):
     def health(self) -> None:
         self._health()
 
+    def build_index(self, *, rebuild: bool = False) -> bool:
+        """按当前 ``index_type`` 创建或重建向量 ANN 索引（推荐 IVFFlat 先装载数据后再调用）。
+
+        - ``index_type="none"``：无 ANN 索引，返回 ``False``；
+        - ``index_type="ivfflat"``：要求表内已有数据，否则抛 :class:`ValidationError`，
+          防止在空表上训练出空质心；``rebuild=True`` 时先删除同名索引再重建并执行
+          ``ANALYZE``；
+        - ``index_type="hnsw"``：幂等创建（``rebuild=True`` 时重建）HNSW 索引并
+          ``ANALYZE``。
+        """
+        ddl = self._ann_index_ddl()
+        idx_name = self._ann_index_name
+        if ddl is None or idx_name is None:
+            return False
+        pool = self.pool
+        idx_ref = f"{_quote_ident(self._schema)}.{_quote_ident(idx_name)}"
+
+        async def go() -> bool:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await self._lock_schema(conn)
+                    if self._index_type == "ivfflat":
+                        has_rows = await conn.fetchrow(
+                            f"SELECT EXISTS (SELECT 1 FROM {self._table_ref} LIMIT 1)"
+                        )
+                        if not (has_rows and bool(has_rows[0])):
+                            raise ValidationError(
+                                f"cannot build ivfflat index on empty table "
+                                f"{self._schema}.{self._table}; insert vectors before "
+                                "calling build_index()"
+                            )
+                    if rebuild:
+                        await conn.execute(f"DROP INDEX IF EXISTS {idx_ref}")
+                    await conn.execute(ddl)
+                await conn.execute(f"ANALYZE {self._table_ref}")
+                return True
+
+        with wrap_backend("pgvector build_index"):
+            return self._run(go())
+
     def score_higher_is_better(self) -> bool:
         return True
 
@@ -179,7 +297,7 @@ class PgVectorStore(PgStoreBase, VectorStore):
             raise ConflictError(entity="vector", key=duplicate)
         for record in records:
             self._vector_text(record.vector)
-        row = "(%s, %s::vector, %s, %s, %s, %s, %s, %s::jsonb)"
+        row = f"(%s, %s::{self._vector_type_ref}, %s, %s, %s, %s, %s, %s::jsonb)"
         values = ", ".join(row for _ in records)
         statement = f"""
             INSERT INTO {self._table_ref} (
@@ -221,7 +339,7 @@ class PgVectorStore(PgStoreBase, VectorStore):
             raise ValidationError(f"duplicate vector id in update batch: {duplicate!r}")
         for record in records:
             self._vector_text(record.vector)
-        row = "(%s, %s::vector, %s::jsonb)"
+        row = f"(%s, %s::{self._vector_type_ref}, %s::jsonb)"
         values = ", ".join(row for _ in records)
         scope_clause, scope_params = pg_scope_clause(scope, exact=True)
         where = "target.id = incoming.id"
@@ -255,6 +373,33 @@ class PgVectorStore(PgStoreBase, VectorStore):
 
         with wrap_backend("pgvector update"):
             self._run(go())
+
+    def upsert(self, scope: Scope, records: list[VectorRecord]) -> None:
+        """在 ``scope`` 内按 id 原生原子覆盖写入（``ON CONFLICT DO UPDATE``），无需预读。"""
+        if not records:
+            return
+        for record in records:
+            self._vector_text(record.vector)
+        # PostgreSQL 单条 ON CONFLICT DO UPDATE 不允许同一主键在 VALUES 中重复出现；
+        # 保留同批同 id 的最后一条记录，与幂等覆盖语义对齐。
+        deduped = list({record.id: record for record in records}.values())
+        row = f"(%s, %s::{self._vector_type_ref}, %s, %s, %s, %s, %s, %s::jsonb)"
+        values = ", ".join(row for _ in deduped)
+        statement = f"""
+            INSERT INTO {self._table_ref} (
+                id, embedding, scope_org, scope_space, scope_user, scope_agent,
+                scope_session, metadata
+            )
+            VALUES {values}
+            ON CONFLICT (
+                scope_org, scope_space, scope_user, scope_agent, scope_session, id
+            ) DO UPDATE SET
+                embedding = EXCLUDED.embedding,
+                metadata = EXCLUDED.metadata
+        """
+        params = [value for record in deduped for value in self._record_params(scope, record)]
+        with wrap_backend("pgvector upsert"):
+            self._execute(statement, params)
 
     def delete(self, scope: Scope, ids: list[str]) -> None:
         if not ids:
@@ -355,7 +500,9 @@ class PgVectorStore(PgStoreBase, VectorStore):
     async def _ensure_schema(self, pool: Any) -> None:
         async with pool.acquire() as conn:
             if not self._auto_create_schema:
-                await self._require_vector_extension(conn)
+                await self._require_vector_extension(
+                    conn, expected_schema=self._extension_schema
+                )
                 await self._require_table(conn)
                 await self._require_dimension(conn)
                 return
@@ -365,18 +512,29 @@ class PgVectorStore(PgStoreBase, VectorStore):
                 await self._lock_schema(conn)
                 if self._create_extension:
                     try:
-                        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                        if self._extension_schema is not None:
+                            ext_schema_ref = _quote_ident(self._extension_schema)
+                            await conn.execute(
+                                f"CREATE SCHEMA IF NOT EXISTS {ext_schema_ref}"
+                            )
+                            await conn.execute(
+                                f"CREATE EXTENSION IF NOT EXISTS vector SCHEMA {ext_schema_ref}"
+                            )
+                        else:
+                            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
                     except Exception as exc:
                         raise BackendError(
                             "创建 pgvector 扩展失败；请由 DBA/云平台预建 vector 扩展"
                         ) from exc
-                await self._require_vector_extension(conn)
+                await self._require_vector_extension(
+                    conn, expected_schema=self._extension_schema
+                )
                 await self._create_schema(conn)
                 await conn.execute(
                     f"""
                     CREATE TABLE IF NOT EXISTS {self._table_ref} (
                         id text NOT NULL,
-                        embedding vector({int(self._dim)}) NOT NULL,
+                        embedding {self._vector_type_ref}({int(self._dim)}) NOT NULL,
                         scope_org text NOT NULL DEFAULT '',
                         scope_space text NOT NULL DEFAULT '',
                         scope_user text NOT NULL DEFAULT '',
@@ -402,14 +560,27 @@ class PgVectorStore(PgStoreBase, VectorStore):
                         f"ON {self._table_ref} USING gin (metadata jsonb_path_ops)"
                     )
                 if self._index_type == "hnsw":
-                    opclass = _METRICS[self._metric]["opclass"]
-                    await conn.execute(
-                        f"CREATE INDEX IF NOT EXISTS "
-                        f"{_quote_ident(self._table + '_embedding_hnsw_idx')} "
-                        f"ON {self._table_ref} USING hnsw (embedding {opclass}) "
-                        f"WITH (m = {int(self._hnsw_m)}, "
-                        f"ef_construction = {int(self._hnsw_ef_construction)})"
+                    hnsw_ddl = self._ann_index_ddl()
+                    if hnsw_ddl is not None:
+                        await conn.execute(hnsw_ddl)
+                elif self._index_type == "ivfflat":
+                    # IVFFlat 依赖 k-means 训练聚类质心：仅在表已有数据时自动建索引；
+                    # 新建空表跳过自动建索引，避免产生空质心导致检索漏召回。
+                    has_rows = await conn.fetchrow(
+                        f"SELECT EXISTS (SELECT 1 FROM {self._table_ref} LIMIT 1)"
                     )
+                    if has_rows and bool(has_rows[0]):
+                        ivf_ddl = self._ann_index_ddl()
+                        if ivf_ddl is not None:
+                            await conn.execute(ivf_ddl)
+                    else:
+                        logger.warning(
+                            "PgVectorStore: table %s.%s is empty; skipping automatic "
+                            "IVFFlat index creation to avoid untrained centroids. "
+                            "Load vectors first and call build_index() afterward.",
+                            self._schema,
+                            self._table,
+                        )
                 await self._require_dimension(conn)
 
     async def _require_dimension(self, conn: Any) -> None:
@@ -475,29 +646,58 @@ class PgVectorStore(PgStoreBase, VectorStore):
     def _knn_statement(self, where: str, *, extra_columns: str = "") -> str:
         """构造 ANN 检索语句；``extra_columns`` 追加在 SELECT 列（如 ``metadata``）。
 
-        ``search`` 与 ``recall`` 共用同款 HNSW 调优（ef_search / iterative_scan /
-        max_scan_tuples / none 精确模式）与 scope+filters 下推，``recall`` 仅在
-        SELECT 列上追加 ``metadata``，把"召回 + 取 payload"合并为一次查询，省掉
-        调用方再发一次 ``get`` 的往返。``where`` 是已参数化的 SQL 片段字符串
-        （``TRUE`` 或 scope/filter 子句拼接）。
+        ``search`` 与 ``recall`` 共用同款索引检索调优（HNSW / IVFFlat / none 精确模式）
+        与 scope+filters 下推，``recall`` 仅在 SELECT 列上追加 ``metadata``，把
+        "召回 + 取 payload"合并为一次查询，省掉调用方再发一次 ``get`` 的往返。``where``
+        是已参数化的 SQL 片段字符串（``TRUE`` 或 scope/filter 子句拼接）。
         """
-        score = _METRICS[self._metric]["score"]
-        operator = _METRICS[self._metric]["operator"]
-        columns = "id, " + (f"{extra_columns}, " if extra_columns else "") + f"{score} AS score"
+        operator = self._operator_ref
+        vec_type = self._vector_type_ref
+        extra = f"{extra_columns}, " if extra_columns else ""
+        if self._index_type == "ivfflat":
+            # pgvector 0.8+ 的 ivfflat.iterative_scan 仅支持 relaxed_order；
+            # 按 pgvector 官方做法在 MATERIALIZED CTE 外用 `_dist + 0` 显式重排，
+            # 既保证结果严格按距离有序，也防止 PostgreSQL 17+ 规划器消去外层 Sort。
+            score_from_dist = self._score_from_distance_sql("_dist")
+            return f"""
+                WITH relaxed_results AS MATERIALIZED (
+                    SELECT id, {extra}(embedding {operator} %s::{vec_type}) AS _dist
+                    FROM {self._table_ref}
+                    WHERE {where}
+                    ORDER BY embedding {operator} %s::{vec_type}
+                    LIMIT %s
+                )
+                SELECT id, {extra}{score_from_dist} AS score
+                FROM relaxed_results
+                ORDER BY _dist + 0
+            """
+        score = self._score_sql()
+        columns = f"id, {extra}{score} AS score"
         return f"""
             SELECT {columns}
             FROM {self._table_ref}
             WHERE {where}
-            ORDER BY embedding {operator} %s::vector
+            ORDER BY embedding {operator} %s::{vec_type}
             LIMIT %s
         """
 
     async def _apply_knn_settings(self, conn: Any, query: VectorQuery) -> None:
-        """在一次事务内设置 HNSW 检索参数（随事务结束即失效）。"""
-        actual_ef = min(1000, max(self._ef_search, query.top_k * 4))
-        await conn.execute(f"SET LOCAL hnsw.ef_search = {int(actual_ef)}")
-        await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
-        await conn.execute(f"SET LOCAL hnsw.max_scan_tuples = {int(self._max_scan_tuples)}")
+        """在一次事务内按索引类型设置检索参数（随事务结束即失效）。"""
+        if self._index_type == "hnsw":
+            actual_ef = min(1000, max(self._ef_search, query.top_k * 4))
+            await conn.execute(f"SET LOCAL hnsw.ef_search = {int(actual_ef)}")
+            await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+            await conn.execute(f"SET LOCAL hnsw.max_scan_tuples = {int(self._max_scan_tuples)}")
+            return
+        if self._index_type == "ivfflat":
+            await conn.execute(f"SET LOCAL ivfflat.probes = {int(self._ivfflat_probes)}")
+            # pgvector 0.8+ 中 ivfflat.iterative_scan 仅接受 off 与 relaxed_order。
+            await conn.execute("SET LOCAL ivfflat.iterative_scan = relaxed_order")
+            if self._ivfflat_max_probes is not None:
+                await conn.execute(
+                    f"SET LOCAL ivfflat.max_probes = {int(self._ivfflat_max_probes)}"
+                )
+            return
         if self._index_type == "none":
             await conn.execute("SET LOCAL enable_indexscan = off")
 
@@ -523,6 +723,10 @@ def _build(config):
         hnsw_ef_construction=Factory.cfg_get(config, "hnsw_ef_construction", 64),
         ef_search=Factory.cfg_get(config, "ef_search", 40),
         max_scan_tuples=Factory.cfg_get(config, "max_scan_tuples", 20000),
+        ivfflat_lists=Factory.cfg_get(config, "ivfflat_lists", 100),
+        ivfflat_probes=Factory.cfg_get(config, "ivfflat_probes", 10),
+        ivfflat_max_probes=Factory.cfg_get(config, "ivfflat_max_probes", None),
+        extension_schema=Factory.cfg_get(config, "extension_schema", None),
         create_metadata_index=Factory.cfg_get(config, "create_metadata_index", True),
         pool_min_size=Factory.cfg_get(config, "pool_min_size", 1),
         pool_max_size=Factory.cfg_get(config, "pool_max_size", 8),
