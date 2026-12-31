@@ -41,6 +41,7 @@ from jiuwen_memory_entry.local.http_agents import HttpAgentTarget
 from jiuwen_memory_entry.local.install import (
     STATE_CONNECTED,
     Installation,
+    ProjectSpaceDenied,
     _load_install,
     covered_instances,
     current_mcp_config_matches,
@@ -440,6 +441,18 @@ def _pending_replacement_state(home, snapshot, grant, http=None):
                 result.host, result.instance, checked,
             ), issues
     return None, issues
+
+
+def _manual_retry_confirmation(home, failed):
+    if not failed:
+        return None
+    for client in _installs(home):
+        if client.install_id not in failed:
+            continue
+        confirmation = restore_replacement_confirmation(home, client, manual_retry=True)
+        if confirmation:
+            return confirmation
+    return None
 
 
 def _pending_restore_state(home, installs):
@@ -862,8 +875,9 @@ class PortalAgentConnections:
 
         def restore():
             try:
+                failed = []
                 if retry and not target:
-                    _suspend_clients(self.home, retry_only=True)
+                    failed = _suspend_clients(self.home, retry_only=True)
                 if target:
                     restored = _restore_clients(
                         self.home,
@@ -871,14 +885,29 @@ class PortalAgentConnections:
                         target=target,
                         replacement_token=replacement_token,
                     )
+                    if target not in restored:
+                        failed = [target]
                 else:
                     restored = _restore_clients(self.home, self._stopping)
+                confirmation = _manual_retry_confirmation(self.home, failed)
+                if confirmation and confirmation["replacement_token"] == replacement_token:
+                    confirmation = None
                 with self._lock:
                     self._restored.update(restored)
+                    self._confirmation = confirmation
+                    if confirmation:
+                        self._issues = ["replacement_required"]
+                    elif target and target not in restored:
+                        self._issues = ["restore_failed"]
             except Exception as exc:  # noqa: BLE001 - isolate background failures
                 logger.warning("Swarm recovery incomplete (%s)", type(exc).__name__)
                 with self._lock:
-                    self._issues = ["worker_failed"]
+                    if isinstance(exc, ProjectSpaceDenied):
+                        self._issues = ["restore_project_denied"]
+                    elif isinstance(exc, OSError):
+                        self._issues = ["restore_io_failed"]
+                    else:
+                        self._issues = ["restore_failed"]
             finally:
                 finish()
 
@@ -892,6 +921,7 @@ class PortalAgentConnections:
                 activity.restoring = True
             self._busy = True
             self._issues = []
+            self._confirmation = None
         try:
             threading.Thread(target=restore, name="swarm-restore", daemon=True).start()
         except RuntimeError:
@@ -1019,7 +1049,10 @@ class PortalAgentConnections:
             }
         grant = load_scan_grant(self.home)
         snapshot = max((snapshot, read_snapshot(self.home)), key=snapshot_order)
-        if confirmation is None and not busy:
+        recovery_failed = bool(set(issues) & {
+            "restore_project_denied", "restore_io_failed", "restore_failed",
+        })
+        if confirmation is None and not busy and not recovery_failed:
             confirmation, pending_issues = _pending_replacement_state(
                 self.home, snapshot, grant, self.http,
             )
