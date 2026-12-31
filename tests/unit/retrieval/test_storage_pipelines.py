@@ -303,6 +303,41 @@ def test_rerank_failure_skips_resolve_to_avoid_double_backend_call() -> None:
     assert "resolve" not in {step.stage for step in result.trajectory}
 
 
+def test_archived_versions_are_not_filtered_by_current_decisions():
+    reranker = _ResolveTrackingReranker(BackendError("unused"))
+    retriever, _, _, scope = _build_retriever(
+        RetrievalPipeline.RECALL_GET_RANK,
+        [IdRecaller(RecallChannel.KEYWORD, "u1")],
+        reranker=reranker,
+    )
+    with patch.object(reranker, "rerank", return_value=[0.8]):
+        result = retriever.retrieve(
+            scope, RetrievalQuery(text="one", top_k=1, include_archived=True, with_trajectory=True)
+        )
+    assert [item.unit_id for item in result.items] == ["u1"]
+    assert reranker.resolve_calls == 0
+    step = next(s for s in result.trajectory if s.stage == "resolve")
+    assert step.detail["skipped"] == "historical"
+
+
+def test_rewrite_cannot_supply_an_effective_time_for_resolution():
+    reranker = _ResolveTrackingReranker(BackendError("unused"))
+    retriever, _, _, scope = _build_retriever(
+        RetrievalPipeline.RECALL_GET_RANK,
+        [IdRecaller(RecallChannel.KEYWORD, "u1")],
+        reranker=reranker,
+    )
+    parsed = ParsedQuery(raw="one", rewritten="one on 2026-06-04 12:00")
+    with (
+        patch.object(StaticParser, "parse", return_value=parsed),
+        patch.object(reranker, "rerank", return_value=[0.8]) as rank,
+        patch.object(reranker, "resolve", wraps=reranker.resolve) as resolve,
+    ):
+        retriever.retrieve(scope, RetrievalQuery(text="one", top_k=1))
+    assert rank.call_args.args[0] == parsed.rewritten
+    assert resolve.call_args.args[0] == parsed.raw
+
+
 def test_missing_flagembedding_dependency_degrades_reranker(tmp_path):
     """本地模型存在但 FlagEmbedding 缺失时，检索走未精排降级。"""
     reranker = BGEReranker(model_name_or_path=str(tmp_path))

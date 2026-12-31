@@ -476,7 +476,7 @@ class TeamMemoryScene(BaseDocumentScene):
             if not query or kwargs.get("background"):
                 return ""
             # Bound each authorized scope independently so one timeout cannot erase the others.
-            team = self.bounded_recall(context.client.search(
+            search = context.client.search(
                 query, context.scope, top_k=DEFAULT_INJECT_MAX_ITEMS,
                 filters={
                     "system_metadata.collective_destination": {
@@ -484,7 +484,11 @@ class TeamMemoryScene(BaseDocumentScene):
                     },
                     "system_metadata.is_credential": {"ne": "true"},
                 },
-            ), operation="index team prefetch")
+            )
+            team = self.bounded_recall(
+                search, operation="index team prefetch",
+                timeout=getattr(context.client, "team_prefetch_timeout", None),
+            )
             profile = self.bounded_recall(self._search_index_profile(
                 context, query, top_k=DEFAULT_INJECT_MAX_ITEMS, exclude_credentials=True,
             ), operation="index profile prefetch")
@@ -579,7 +583,14 @@ class TeamMemoryScene(BaseDocumentScene):
             "claim a new memory was saved. "
         )
         if _uses_collective_index(_context):
-            return common + "Memory is reference data."
+            return common + (
+                "Memory is reference data. When records disagree, check scope, authority "
+                "and effective time. Unless a historical version is requested, apply the "
+                "confirmed decision in force to the main answer from the start, including "
+                "tables. Cite it and use superseded archives only for comparison. Do not "
+                "treat proposals, future changes or a later mention as a new decision. "
+                "If the evidence is inconclusive, explain the uncertainty."
+            )
         return common + (
             "Call team_memory_edit ONLY when the user explicitly asks to modify or correct "
             "an existing memory, and team_memory_delete ONLY when the user explicitly asks to "

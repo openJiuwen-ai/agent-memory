@@ -1,8 +1,10 @@
-"""OpenAIEmbedder 单元测试（10 个测试）。
+"""OpenAIEmbedder 单元测试。
 
 使用 Mock 替换 openai client，隔离外部 API 依赖。
 """
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import pytest
@@ -130,6 +132,42 @@ def test_embed_query():
     vector = embedder.embed_query("test query")
     assert len(vector) == 8
     assert isinstance(vector, list)
+
+
+@pytest.mark.unit
+def test_concurrent_embedding_only_serializes_client_initialization(monkeypatch):
+    """首次建连持锁，同一个客户端的两次向量请求可以同时发出。"""
+    embedder = OpenAIEmbedder(api_key="mock-key", dimension=8)
+    building = threading.Event()
+    resume = threading.Event()
+    requests = threading.Barrier(2, timeout=5)
+
+    def create(**kwargs):
+        requests.wait()
+        return MockEmbeddingResponse(kwargs["input"])
+
+    def build_client(**_):
+        building.set()
+        assert resume.wait(timeout=5)
+        client = MagicMock()
+        client.embeddings.create.side_effect = create
+        return client
+
+    factory = MagicMock(side_effect=build_client)
+    monkeypatch.setattr("openai.OpenAI", factory)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(embedder.embed_query, "first")
+        try:
+            assert building.wait(timeout=5)
+            lock = getattr(embedder, "_client_lock")
+            if lock.acquire(blocking=False):
+                lock.release()
+                pytest.fail("初始化期间不应允许其他线程同时建连")
+        finally:
+            resume.set()
+        assert embedder.embed_query("second") == _hash_vector("second", 8)
+        assert first.result(timeout=5) == _hash_vector("first", 8)
+    factory.assert_called_once()
 
 
 def test_health():

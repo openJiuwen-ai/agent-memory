@@ -657,14 +657,17 @@ class PipelineRetriever(StagedRetriever):
         #      keep_all（不丢候选），轨迹记 degraded + 脱敏 error。
         #      仅在精排成功（reranked）后运行：精排已降级时后端不可用，resolve 会
         #      对同一故障后端再打一次（超时翻倍，见 issue #231），须跳过。
-        if reranked and survivors:
+        historical = query.as_of is not None or parsed.as_of is not None or query.include_archived
+        if reranked and survivors and historical:
+            record_step("resolve", 0.0, n=len(survivors), detail={"skipped": "historical"})
+        elif reranked and survivors:
             t0 = perf_counter()
             pre_count = len(survivors)
             try:
                 # resolve 复用精排已算好的 score（不二次打分），候选送完整真源；限长
                 # 护栏与总预算在 LLMReranker 内部处理，被截断的候选只保留不丢。
                 resolution = self._reranker.resolve(
-                    parsed.rewritten,
+                    parsed.raw,
                     [candidate.unit for candidate in survivors],
                     scores=[candidate.score for candidate in survivors],
                 )

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
@@ -52,8 +53,11 @@ from jiuwen_memory.construction.index_builder_impl.document_index_builder import
 from jiuwen_memory.construction.index_builder_impl.forward_index_builder import (
     ForwardIndexBuilder,
 )
+from jiuwen_memory.control import collective
 from jiuwen_memory.control.base import ControlOperatorType
 from jiuwen_memory.control.engine_impl.agent_engine import AgentEngine
+from jiuwen_memory.control.executor import ExecutorLane
+from jiuwen_memory.control.executor_impl.thread_pool import ThreadPoolBlockingExecutor
 from jiuwen_memory.control.jobs import Job, JobFactory, JobType
 from jiuwen_memory.control.jobs_impl.evolve_job import EvolveJobSpec
 from jiuwen_memory.control.lifecycle import LifecycleManager, SweepTransition
@@ -72,7 +76,7 @@ from jiuwen_memory.ingest.base import IngestOperatorType
 from jiuwen_memory.ingest.ingestor import Ingestor
 from jiuwen_memory.retrieval.base import RetrievalOperatorType
 from jiuwen_memory.retrieval.retriever import Retriever
-from jiuwen_memory.retrieval.types import RetrievalQuery, RetrievalResult
+from jiuwen_memory.retrieval.types import RetrievalQuery, RetrievalResult, RetrievedItem
 from jiuwen_memory.storage.domain_store_impl import CompositeDomainStore
 from jiuwen_memory.storage.kv_impl.in_memory_kv_store import InMemoryKVStore
 from jiuwen_memory.storage.markdown_impl.local_markdown_store import (
@@ -242,7 +246,7 @@ def _doc_engine(tmp_path) -> tuple[AgentEngine, dict]:
     }
 
 
-def _kv_engine() -> tuple[AgentEngine, dict]:
+def _kv_engine(*, retriever=None, executor=None) -> tuple[AgentEngine, dict]:
     """装配非文档模式 AgentEngine：KV 即真源，list/get 经 DomainStore 非文档分支走 KV。"""
     kv = InMemoryKVStore()
     manager = make_storage(kv=kv)
@@ -251,12 +255,13 @@ def _kv_engine() -> tuple[AgentEngine, dict]:
     engine = AgentEngine(
         _DocIngestor(),
         index_builder,
-        _NoopRetriever(),
+        retriever or _NoopRetriever(),
         domain_store,
         InProcessScheduler(),
         _StubEvolver(),
         _AssertingLifecycle(),
         kv=kv,
+        executor=executor,
     )
     return engine, {"kv": kv, "domain_store": domain_store}
 
@@ -644,6 +649,38 @@ def test_doc_evolve_resolver_reads_shadow(tmp_path) -> None:
 
 
 # -- 非文档模式回归：list/get 仍走 KV --------------------------------------- #
+
+
+def test_collective_recall_overlaps_and_preserves_member_order() -> None:
+    """让第二个成员先完成，验证同步检索确实重叠且合并仍按成员顺序。"""
+    both_running = threading.Barrier(2, timeout=5)
+    second_done = threading.Event()
+
+    class BlockingRetriever(_NoopRetriever):
+        def retrieve(self, scope: Scope, query: RetrievalQuery) -> RetrievalResult:
+            assert executor.current_lane() is ExecutorLane.LLM
+            both_running.wait()
+            if scope.agent == "first":
+                assert second_done.wait(timeout=5), "等待期间事件循环应能处理第二个结果"
+            return RetrievalResult(items=[RetrievedItem(unit_id=scope.agent, content=scope.agent)])
+
+    async def recall(scope: Scope, query: RetrievalQuery) -> RetrievalResult:
+        result = await engine.recall(scope, query)
+        if scope.agent == "second":
+            second_done.set()
+        return result
+
+    targets = [
+        collective.SpaceRecallTarget(Scope(org="acme", user="u1", agent=agent))
+        for agent in ("first", "second")
+    ]
+    with closing(ThreadPoolBlockingExecutor(llm_workers=2)) as executor:
+        engine, _ = _kv_engine(retriever=BlockingRetriever(), executor=executor)
+        merged, failures = asyncio.run(collective.recall_spaces(
+            targets, RetrievalQuery(text="验收"), top_k=2, recall=recall, bucket=lambda s: s.agent,
+        ))
+    assert not failures, failures
+    assert [item.unit_id for item in merged.items] == ["first", "second"]
 
 
 def test_kv_mode_write_then_list_get_hit() -> None:
