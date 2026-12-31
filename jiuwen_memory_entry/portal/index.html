@@ -1241,6 +1241,8 @@ const messages = {
   agentCleanupIncomplete: ["已断开，部分插件或配置仍需清理。请查看客户端卡片。", "Disconnected. Some plugins or settings still need cleanup. Check the client card."],
   agentCleanupRetry: ["排查后在本机终端运行以下命令重试。Windows 请使用 PowerShell。", "To retry cleanup, run this command in a local terminal. Use PowerShell on Windows."],
   agentFailed: ["操作未完成，请查看客户端状态后重试。", "The operation did not complete. Check the client status and try again."],
+  agentRestoreDenied: ["恢复接入失败。本机记忆服务拒绝了项目空间请求（HTTP 403）。请检查项目访问权限。", "Reconnection failed. Check project access permissions (HTTP 403)."],
+  agentRestoreIoFailed: ["恢复接入时读写失败。请检查配置文件的权限和占用情况。", "Reconnection failed during I/O. Check configuration file permissions and locks."],
   agentConnectFailed: [host => `${host} 接入未完成。`, host => `Could not connect ${host}.`],
   agentScanStateFailed: [host => `${host} 已接入，但扫描状态未能恢复。请检查扫描配置的写入权限后重试。`, host => `${host} is connected, but its scan state could not be restored. Check write permission for the scan configuration and try again.`],
   agentScanIgnoreRestoreFailed: [host => `${host} 已接入，但旧的忽略状态未能清除。请检查扫描配置的写入权限，恢复后使用 jiuwen-memory scan include 清除该实例的忽略状态。`, host => `${host} is connected, but its previous ignored state could not be cleared. Check write permission for the scan configuration, then run jiuwen-memory scan include to clear this instance’s ignored state.`],
@@ -3212,6 +3214,8 @@ function renderAgentIssues() {
     }
     return msg({target_changed:'agentChanged', kept_changes:'agentKept',
       restore_not_saved:'agentRestoreNotSaved',
+      restore_project_denied:'agentRestoreDenied', restore_io_failed:'agentRestoreIoFailed',
+      restore_failed:'agentSwarmFailed',
       cleanup_incomplete:'agentCleanupIncomplete',
       worker_timeout:'agentWorkerTimeout',
       operator_homes_unavailable:'agentOperatorHomes', agent_import_busy:'agentImportBusy'}[issue] || 'agentFailed');

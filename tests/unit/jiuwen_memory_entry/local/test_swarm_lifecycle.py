@@ -1310,6 +1310,10 @@ def _prepare_restore(home, record, monkeypatch):
     install.step_connector(home, record)
     _set_restore(home, record.install_id, True)
     assert not _suspend_clients(home)
+    return _mock_restore_service(home, record, monkeypatch)
+
+
+def _mock_restore_service(home, record, monkeypatch):
     host = record.host
     found = scan.ProbeResult(host, asdict(record.instance), (), (), (), "found")
     spec = install.HOSTS[host]
@@ -1320,6 +1324,79 @@ def _prepare_restore(home, record, monkeypatch):
     monkeypatch.setattr(_swarm_connections, "ServiceClient", client)
     monkeypatch.setattr(install, "check_bridge", lambda *_: None)
     return client
+
+
+@pytest.mark.parametrize(("host", "variant"), [
+    ("codex", ""), ("hermes", "default"), ("hermes", "work"), ("dsh", "web"),
+    ("dsh", "desktop"), ("workbuddy", "community"), ("workbuddy", "enterprise"),
+])
+def test_manual_retry_confirms_skill_drift_without_auto_restore(home, monkeypatch, host, variant):
+    record, _ = _swarm_client(home, monkeypatch, host, variant)
+    install.step_connector(home, record)
+    entries = install.HOSTS[host].skill_writer().merge(_host_install(home, record))
+    _update_record(home, record, entries=[_entry_record(entry) for entry in entries])
+    skill = entries[0].path
+    original = skill.read_bytes()
+    modified = original + b"\n<!-- regression R3b drift marker -->\n"
+    skill.write_bytes(modified)
+    _suspend_clients(home)
+    assert _load_install(home, record.install_id).swarm_pending == "cleanup"
+    client = _mock_restore_service(home, record, monkeypatch)
+    monkeypatch.setattr(portal_agents, "_check_connection", lambda *_: None)
+    operator = PortalAgentConnections(
+        home, lambda *_: True, stopping=threading.Event(), worker_generation=lambda: "first",
+    )
+
+    def retry(**options):
+        operator.request({"action": "retry_swarm", **options}, "op")
+        deadline = time.monotonic() + 5
+        while operator.busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not operator.busy
+        return operator.request({}, "op")
+
+    assert not operator.request({}, "op").get("confirmation")
+    assert not _restore_clients(home, threading.Event())
+    plan = retry()["confirmation"]
+    assert plan and plan["operation"] == "restore" and plan["install_id"] == record.install_id
+    assert skill.read_bytes() == modified
+    client.assert_not_called()
+    newer = modified + b"<!-- changed after preview -->\n"
+    skill.write_bytes(newer)
+    stale = retry(
+        target=record.install_id, replace=True, replacement_token=plan["replacement_token"],
+    )
+    assert skill.read_bytes() == newer
+    client.assert_not_called()
+    assert stale["confirmation"]["replacement_token"] != plan["replacement_token"]
+    plan = stale["confirmation"]
+    client.return_value.post.return_value = (403, {})
+    denied = retry(
+        target=record.install_id, replace=True, replacement_token=plan["replacement_token"],
+    )
+    assert denied["issues"] == ["restore_project_denied"] and not denied["confirmation"]
+    assert _load_install(home, record.install_id).swarm_pending == "cleanup"
+    assert skill.read_bytes() == newer
+    client.return_value.post.return_value = (200, {})
+    plan = retry()["confirmation"]
+    during_write = newer + b"<!-- changed during bridge check -->\n"
+    with monkeypatch.context() as patch:
+        patch.setattr(install, "check_bridge", lambda *_: skill.write_bytes(during_write))
+        raced = retry(
+            target=record.install_id, replace=True, replacement_token=plan["replacement_token"],
+        )
+    assert skill.read_bytes() == during_write
+    assert _load_install(home, record.install_id).swarm_pending == "cleanup"
+    assert raced["issues"] == ["replacement_required"]
+    assert raced["confirmation"]["replacement_token"] != plan["replacement_token"]
+    plan = raced["confirmation"]
+    result = retry(
+        target=record.install_id, replace=True, replacement_token=plan["replacement_token"],
+    )
+    assert not result.get("confirmation") and not result["swarm_pending"]
+    assert skill.read_bytes() == original
+    current = _load_install(home, record.install_id)
+    assert current.state == install.STATE_CONNECTED and not current.swarm_restore
 
 
 def test_manual_disconnect_continues_past_busy_skill_manifest(home, monkeypatch):
