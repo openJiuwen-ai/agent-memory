@@ -12,11 +12,11 @@ from agent_gateway.auth.service import ModelAuthRequired, live_session
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.extensions.sdk import ApplicationPluginExtension, FrontendContribution
 
-from jiuwen_memory_adapter.jiuwenswarm.security_control import (
+from .security_control import (
     StateConflict,
     SwarmProtectionStore,
 )
-from jiuwen_memory_adapter.jiuwenswarm.security_install import (
+from .security_install import (
     load_memory_config,
     read_installation,
     swarm_infra_dir,
@@ -159,7 +159,7 @@ class MemoryVaultWorker(ApplicationPluginExtension):
     _close = None
 
     async def initialize(self, config):
-        from jiuwen_memory_adapter.jiuwenswarm.security_worker import (
+        from .security_worker import (
             MemoryConfigurationError,
             guard_unavailable_worker,
             start_installed_worker,

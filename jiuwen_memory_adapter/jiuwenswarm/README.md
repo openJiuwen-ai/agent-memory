@@ -260,7 +260,7 @@ Provider 退出只释放租约，
 「脱敏外发」使用插件复检后的文本。「中止外发」取消本次操作。凭据使用另有一张审批卡。
 扫描页面的分级只影响使用阶段。SDK 标记的等级不能降低，读取时始终检查凭据，保护历史明文。
 若本地检测器无法从还原结果重建相同的脱敏候选，插件只交付脱敏文本。
-WorkSwarm 0.2.10 没有通用的 Agent 发消息前 Rail 回调。子 Agent 策略覆盖插件已装配的
+子 Agent 策略覆盖插件已装配的
 派发、追发和回传路径，不覆盖其他通信渠道。只有主 Agent 可以从记忆中读取授权原文。
 例如主 Agent 可以转发获准的手机号。若选择脱敏外发，子 Agent 只能收到 `[PRIVATE]`，
 不能凭继承的来源取回号码。受保护的子 Agent 不开放独立的原生记忆检索工具。
@@ -316,7 +316,7 @@ WorkSwarm 0.2.10 没有通用的 Agent 发消息前 Rail 回调。子 Agent 策�
 - 模型认证只接受可信宿主在限定单一目标的请求客户端中显式提供的 Bearer 引用。
   每次实际发送均需单独审批，包括重试。普通 Work／Code 使用原有 Swarm 密钥，
   插件不会从对话或记忆列表自动挑选推理密钥。
-- 受控文本子 Agent 可按通信权限接收引用。WorkSwarm 0.2.10 的浏览器子 Agent
+- 受控文本子 Agent 可按通信权限接收引用。WorkSwarm 的浏览器子 Agent
   无法在当前接线核验最终页面和字段，暂不支持凭据代填。普通无引用业务沿用原有流程。
   插件不添加登录工具、取回原文的工具或网页自动化脚本。
 
@@ -365,10 +365,9 @@ Swarm 的覆盖范围以本节为准，`plugin.coverage()` 描述 `plugin.agent(
 派发和回传分别按记忆来源与实际内容判定。选用「每次询问」时，审批卡在原会话显示。
 运行时发生重建后，需要新建会话登记可信来源。
 
-要复验，在同一个 Python 环境安装记忆 SDK、插件和 Swarm 运行依赖。源码基线为
-[WorkSwarm 0.2.10 发布分支](https://github.com/openJiuwen-ai/jiuwenswarm/tree/releases/0.2.10)，
-已验证提交 [`e8064cb`](https://github.com/openJiuwen-ai/jiuwenswarm/tree/e8064cb5dd47e49bb933c0cde7a465d77f5a1cbe)，
-使用该提交锁定的 agent-core、Agent Gateway 和 E2A。
+要复验原生会话，在同一个 Python 环境安装记忆 SDK、插件和 WorkSwarm 0.2.12，
+使用对应构建锁定的 agent-core、Agent Gateway 和 E2A。对照 Windows 桌面版时，
+可在 `resources/backend/_internal/workswarm-0.2.12.dist-info/METADATA` 核对依赖版本。
 从仓库根目录执行：
 
 ```bash
@@ -383,9 +382,10 @@ MCP 实际收件及回显隔离。用例使用合成数据，无需真实账号�
 
 ### 安装到个人版 Swarm
 
-使用个人单机版 WorkSwarm `0.2.10`。
-Gateway 和常驻 AgentServer Worker 从同一实例的数据目录加载 Application Plugin，
-并从各自的 Python 环境导入本插件和支持公开脱敏视图的 jiuwen memory。
+memoryVault 面向个人版 WorkSwarm 0.2.12，Python 环境和 Windows 桌面包共用一个安装入口。
+桌面安装时指定 WorkSwarm 安装目录，安装器在写入前核对前端和后端版本。
+Gateway 和常驻 AgentServer Worker 从同一实例的数据目录加载 Application Plugin。
+宿主必须包含支持公开脱敏视图的九问记忆 SDK、框架和 regex 等运行依赖。
 使用本地记忆模式及 harness 驱动。默认对话模型须配置为 API Key 鉴权的 OpenAI
 Chat Completions；仅支持该默认模型，登录模型和自定义模型请求头不在当前范围内。
 远程模型地址必须使用 HTTPS，本地联调可对 `localhost`、`127.0.0.1` 或 `::1` 使用 HTTP。
@@ -399,27 +399,34 @@ Chat Completions；仅支持该默认模型，登录模型和自定义模型请�
    `grant_store` 或 `delegation_store` 段时，Worker 会报告冲突并拒绝装配。
    如果要验收工具外发，在 Swarm 的 `mcp.servers` 中登记启用的 Streamable HTTP 服务。
    勾选此工具之前，还需在安装命令中用 `--mcp` 明确授权其服务名。
-3. 退出这个 Swarm 实例及其常驻 Worker。在本仓库根目录使用 Swarm 的 Python 环境安装
-   九问记忆与 memoryVault，然后运行扩展安装命令。
-
-   升级已安装的评审版时，先卸载旧的独立安全插件分发包，将旧扩展移出 Gateway 的搜索目录。
-   如果已有需要保留的保护设置，将原状态目录整体迁移到 `infra/memoryvault` 再安装。
+3. 退出对应的 Swarm 实例和常驻 Worker。在仓库根目录准备安装环境。
+   Windows 桌面版可用独立的 Python 3.11 及以上环境，源码版用 Swarm 的 Python 环境。
+   两个包应来自同一份代码。升级时先把旧的 `memoryvault` 扩展目录移出搜索路径，
+   保留实例内的 `infra/memoryvault`。桌面安装器遇到已有扩展时会停止，避免覆盖。
+   若写入或替换 `installation.json` 失败，安装器会清理临时配置并撤回本次发布的扩展。
+   解除文件占用或修复目录写入权限后，可直接重试原命令。
 
    ```bash
    python -m pip install ".[security]" ./jiuwen_memory_adapter/agent_security
    ```
 
-   安装器将管理页和 Worker 扩展放入 Gateway 为该实例解析的 `application_plugins/memoryvault`，
-   WorkSwarm 0.2.10 可将该目录解析到实例根目录或 `domain` 分区。Gateway 和 Worker 共用实例的
-   `infra/memoryvault`，用于保存安装配置和保护状态。
+   以下命令中的 `--workswarm-dir` 指向含 `WorkSwarm.exe` 的程序目录，
+   `--data-dir` 指向这个实例的数据根。Python 源码版省略 `--workswarm-dir`，
+   安装器会使用当前 Gateway 的目录接口。
 
 ```powershell
 python -m jiuwen_memory_adapter.jiuwenswarm.security_install `
+  --workswarm-dir 'D:/WorkSwarm' `
   --data-dir 'C:/path/to/.jiuwenswarm' `
   --owner '从 Swarm 登录状态取得的 userId' `
   --origin 'http://127.0.0.1:5173' `
   --memory-config 'C:/path/to/jiuwen-memory.yaml'
 ```
+
+   安装器会核对实例声明的配置版本。遇到版本冲突，请先用 WorkSwarm 0.2.12
+   打开该实例完成配置迁移后再退出。扩展位于 `profile/application_plugins/memoryvault`。
+   扩展自带 memoryVault 核心、适配代码和网页资源，程序安装目录保持原样。
+   文档行范围由扩展内的 `document_range.py` 解析，无需宿主提供 `memory_tools.py`。
 
 4. 用 Swarm 原有方式启动。Python 环境的标准命令为
    `python -m jiuwenswarm.start_services all`。打开启动提示中的 Web 地址，然后用
@@ -453,6 +460,5 @@ Swarm 登录 Cookie，复用实例所有者身份，不回显模型密钥或 SDK
 首版允许列表只支持无自定义认证头的 Streamable HTTP MCP，远程地址使用 HTTPS，
 回环验收可用 HTTP。原生记忆工具仍可按权限写入，插件不自动写回。
 
-本地验收使用发布分支源码、标准启动命令和原生 Web 会话，登录使用隔离的测试会话。
-冻结桌面安装包须单独验证内置 Python 环境是否能加载独立插件 wheel、读取用户扩展目录并
-导入所需依赖。
+请分开检查模型请求与工具收件。模型返回的工具参数在进入框架前已经过结果检查，
+「继续外发」不会还原这个阶段已遮盖的内容。用接收方的记录核对每一步的实际结果。

@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from jiuwen_memory.api import install_privacy_filter, redact_for_log
+from jiuwen_memory_adapter.jiuwenswarm.document_range import parse_line_range as parse_line_range
 from jiuwen_memory_adapter.jiuwenswarm.memory_scene import MemorySceneContext
 from jiuwen_memory_adapter.jiuwenswarm.recall_contract import MAX_TOP_K as MAX_TOP_K
 
@@ -14,7 +15,6 @@ logger = logging.getLogger(
     "jiuwenswarm.agents.harness.common.memory.external.agent_memory_provider"
 )
 install_privacy_filter(logger)
-_UNBOUNDED_END = 10**9
 
 VIDEO_SUBMIT_SCHEMA: dict[str, Any] = {
     "name": "agent_memory_video_submit",
@@ -257,23 +257,6 @@ DELETE_MD_SCHEMA: dict[str, Any] = {
         "required": ["md_filename"],
     },
 }
-
-
-def parse_line_range(args: dict) -> tuple[int, int] | None:
-    """read 工具 ``offset``/``limit`` → 内核 ``line_range``（1-based 闭区间，md文件接口 F08）。
-
-    offset 缺省 1；limit 缺省 → 无上界（end 传 ``_UNBOUNDED_END``，内核 clamp
-    到文件实际行数）；两者都缺省 → None（整文件）。``limit <= 0`` 得
-    ``end < start``，内核切出空串（读 0 行），如实返回空。
-    """
-    offset = args.get("offset")
-    limit = args.get("limit")
-    if offset is None and limit is None:
-        return None
-    start = max(int(offset or 1), 1)
-    if limit is None:
-        return (start, _UNBOUNDED_END)
-    return (start, start + int(limit) - 1)
 
 
 async def read_document(context: MemorySceneContext, args: dict[str, Any]) -> str:
