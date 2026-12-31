@@ -552,7 +552,9 @@ class WriteIncompleteError(PartialFailureError):
       unit 说明。
 
     HTTP 映射 409；``status`` 为 unknown 或 partial，``retry_action`` 为
-    ``retry_original_write``（partial）或 ``recover_then_retry``（unknown）。
+    ``retry_original_write``（partial）或 ``recover_then_retry``（unknown）；
+    恢复核对发现冲突或后端无精确查询能力时分别为 ``recovery_conflict`` /
+    ``recovery_unavailable``。
     """
 
     def __init__(

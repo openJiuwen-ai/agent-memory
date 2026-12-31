@@ -34,7 +34,7 @@ from jiuwen_memory.common.type_def.continuity import (
     fingerprint,
 )
 from jiuwen_memory.common.type_def.memory import MEMORY_CLASS_KEY
-from jiuwen_memory.control.continuity import TaskPolicy
+from jiuwen_memory.control.continuity import EventBodyLookup, TaskPolicy
 from jiuwen_memory.control.types import BatchWriteItem
 
 from .local_support import (
@@ -68,6 +68,7 @@ def _accepts_continue_on_error(plugin_type: type) -> bool:
 
 
 _WARNED_LEGACY_PLUGINS: set[type] = set()
+_CONTINUITY_EVENT_PAGE_SIZE = 100
 
 
 def _call_record_batch(
@@ -841,6 +842,49 @@ class ContinuityOpsMixin:
         connector = service.binding_connector(scope, continuity.task_id, continuity.binding_id)
         return service.event_key(connector, continuity.binding_id, continuity.event_id)
 
+    def _continuity_metadata_lookup(
+        self,
+        scope: Scope,
+        security: RequestSecurityContext,
+        field: str,
+        value: str,
+        *,
+        limit: int,
+        offset: int = 0,
+    ) -> list[MemoryUnit]:
+        """List currently visible units with one continuity metadata equality."""
+        return self.list(
+            scope,
+            security=security,
+            offset=offset,
+            limit=limit,
+            filters={f"system_metadata.{field}": {"eq": value}},
+        ).items
+
+    def _continuity_event_lookup(
+        self,
+        scope: Scope,
+        security: RequestSecurityContext,
+        operation_id: str,
+    ) -> list[MemoryUnit]:
+        """Return the visible units matching one event, across pages."""
+        by_id: dict[str, MemoryUnit] = {}
+        offset = 0
+        while True:
+            page = self._continuity_metadata_lookup(
+                scope,
+                security,
+                "continuity_operation_id",
+                operation_id,
+                limit=_CONTINUITY_EVENT_PAGE_SIZE,
+                offset=offset,
+            )
+            for unit in page:
+                by_id.setdefault(unit.id, unit)
+            if len(page) < _CONTINUITY_EVENT_PAGE_SIZE:
+                return list(by_id.values())
+            offset += len(page)
+
     def _continuity_add(
         self,
         content: str,
@@ -929,6 +973,7 @@ class ContinuityOpsMixin:
                    if document_memory_class is not None else {}),
             }
         )
+        exact_lookup = self._queries.supports_exact_metadata_lookup
         receipt = service.record(
             scope,
             event,
@@ -942,17 +987,17 @@ class ContinuityOpsMixin:
                 document_memory_class=document_memory_class,
             ),
             query_output=(
-                lambda output_key: (
-                    self.list(
-                        scope,
-                        security=security,
-                        limit=2,
-                        filters={"system_metadata.continuity_output": {"eq": output_key}},
-                    ).items
+                lambda output_key: self._continuity_metadata_lookup(
+                    scope, security, "continuity_output", output_key, limit=2,
                 )
             )
-            if self._queries.supports_exact_metadata_lookup
-            else None,
+            if exact_lookup else None,
+            query_event=lambda operation_id: EventBodyLookup(
+                units=tuple(
+                    self._continuity_event_lookup(scope, security, operation_id)
+                ),
+                absence_confirmed=exact_lookup,
+            ),
             request_fingerprint=request_fingerprint,
         )
         self._log(security.auth.actor, "add", continuity.event_id, target_scope=scope)
@@ -962,9 +1007,12 @@ class ContinuityOpsMixin:
                 status=receipt["status"],
                 refs=tuple(MemoryRef.parse(item) for item in receipt.get("refs", [])),
                 retry_action=(
-                    "retry_original_write"
-                    if receipt["status"] == "partial"
-                    else "recover_then_retry"
+                    receipt.get("retry_action")
+                    or (
+                        "retry_original_write"
+                        if receipt["status"] == "partial"
+                        else "recover_then_retry"
+                    )
                 ),
             )
         return [read(MemoryRef.parse(item)) for item in receipt.get("refs", [])]

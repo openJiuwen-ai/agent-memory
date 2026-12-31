@@ -95,7 +95,7 @@ class _TaskContractPlugin(Continuity):
         return ""
 
     def record(self, scope, event, connector, read, write, *,
-               query_output=None, request_fingerprint=""):
+               query_output=None, query_event=None, request_fingerprint=""):
         return {}
 
     def relation(self, *args, **kwargs):

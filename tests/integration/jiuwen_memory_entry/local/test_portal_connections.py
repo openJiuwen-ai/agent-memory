@@ -1343,7 +1343,7 @@ async def _verified_codex_session(launch, stderr):
             async with ClientSession(*streams) as mcp:
                 await mcp.initialize()
                 tools = await mcp.list_tools()
-                assert {"agent_memory_add", "agent_memory_search"} <= {t.name for t in tools.tools}
+                assert {"memory_add", "memory_search"} <= {t.name for t in tools.tools}
                 yield mcp
 
 
@@ -1387,9 +1387,9 @@ def test_http_portal_connects_codex_to_its_own_instance(tmp_path, monkeypatch):
 
         async def mcp_write_and_search(stderr, launch_config, text):
             async with _verified_codex_session(launch_config, stderr) as mcp:
-                written = await mcp.call_tool("agent_memory_add", {"content": text})
+                written = await mcp.call_tool("memory_add", {"content": text})
                 assert not written.isError and text in written.content[0].text
-                hits = await mcp.call_tool("agent_memory_search", {"query": text})
+                hits = await mcp.call_tool("memory_search", {"query": text})
                 assert not hits.isError and text in hits.content[0].text
 
         def write_and_search(launch_config, text):
@@ -2145,7 +2145,7 @@ def test_codex_mcp_writes_only_to_the_portal_that_connected_it(
 
         async def write_memory(stderr):
             async with _verified_codex_session(launch, stderr) as mcp:
-                result = await mcp.call_tool("agent_memory_add", {"content": marker})
+                result = await mcp.call_tool("memory_add", {"content": marker})
                 assert not result.isError, result.content
                 payload = json.loads(result.content[0].text)
                 assert isinstance(payload, list) and payload, payload
@@ -3291,7 +3291,7 @@ def test_operator_portal_imports_history_into_the_default_space(
 
         async def mcp_search(stderr):
             async with _verified_codex_session(launch, stderr) as mcp:
-                result = await mcp.call_tool("agent_memory_search", {"query": marker})
+                result = await mcp.call_tool("memory_search", {"query": marker})
                 assert not result.isError, result.content
                 assert f"shared {marker}" in result.content[0].text
 

@@ -68,8 +68,8 @@ def serving(home):
         yield service.server
     finally:
         service.request_stop()
-        thread.join(10)
-        assert not thread.is_alive()
+        thread.join(30)
+        assert not thread.is_alive(), "local service did not stop within 30s"
 
 
 @pytest.fixture

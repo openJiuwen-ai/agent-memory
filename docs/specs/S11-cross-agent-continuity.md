@@ -4,9 +4,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
+| 状态 | 2026-11-05 设计修订已实现：两档模式、接续参数并入 `add`/`batch_add`/`search`、关系真源改存 Registry KV、`list` 过滤下推、接口改名与删减；2026-11-24 增加参与 Agent 自绑定与凭自身有效绑定关闭任务的权限；2026-12-03 本机 MCP 固定使用安装项目 Scope，不再让 Agent 填写；2026-12-30 本机 MCP 将普通记忆与任务接续拆成五工具并在桥入口校验参数，`task_search` 支持只凭 `task_id` 读取任务背景，`task_add` 的 `unknown` 回执通过同事件键精确查询自动核对恢复，多个 unit 必须具备 `_part`/`_parts` 并按分片完整还原后恢复；事件恢复只认 `continuity_operation_id`、不保留旧 `continuity_event` 幂等键格式。剩余实现差距见 [F11 12.2](../features/construction/F11-role-memory.md#122-实现差距)。真实产品 G0 联调、外部 Agent 记忆统一导入与真实存量验收待完成 |
 | 关联模块 | jiuwen_memory_adapter/、jiuwen_memory_entry/、jiuwen_memory/api/、jiuwen_memory/control/、jiuwen_memory/common/、jiuwen_memory/storage/ |
-| 最近一次修订日期 | 2026-12-29 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性文档 | [F11-role-memory](../features/construction/F11-role-memory.md) |
 | 关联规约 | [S02](S02-memory-api.md)、[S03](S03-control.md)、[S04](S04-retrieval.md)、[S06](S06-storage.md)、[S07](S07-common.md)、[S09](S09-plugin-development.md) |
 
@@ -162,7 +162,7 @@ Binding：`binding_id`（由任务与 bind 的 `request_id` 计算）、`connect
 | `source_locator` | string 或 null | `null` | 原始消息、工具输出或导入文件位置；写入 `MemoryUnit.source_ref` |
 | `schema_version` | string | `"continuity-write/1"` | 其他值拒绝 |
 
-字段映射：正文取 `add` 的 `content`；原始时间取 `add` 的 `event_time`（写 `temporal.t_event`），`occurred_at` 保持消息时间（t_message）语义；职责背景取 `tags`（`duty:<id>`），不产生权限；`kind` 写 `continuity_kind`，原始事件统一 `tier=episodic`（不经 classifier 改写）；其余字段由内部写路径注入 `continuity_*` 系统元数据（`continuity_task`、`continuity_binding`、`continuity_event`、`continuity_connector`、`continuity_confidence`、`continuity_evidence_refs`、`continuity_claimed_author`、`continuity_envelope_digest`）。公开调用方不得直接设置 `continuity_*`。
+字段映射：正文取 `add` 的 `content`；原始时间取 `add` 的 `event_time`（写 `temporal.t_event`），`occurred_at` 保持消息时间（t_message）语义；职责背景取 `tags`（`duty:<id>`），不产生权限；`kind` 写 `continuity_kind`，原始事件统一 `tier=episodic`（不经 classifier 改写）；其余字段由内部写路径注入 `continuity_*` 系统元数据（`continuity_task`、`continuity_binding`、`continuity_event`（业务事件 ID）、`continuity_operation_id`（内部事件幂等键）、`continuity_connector`、`continuity_confidence`、`continuity_evidence_refs`、`continuity_claimed_author`、`continuity_envelope_digest`）。公开调用方不得直接设置 `continuity_*`。
 
 本机 JiuwenSwarm Hook 为新原始事件附加 `source_app`、`project` 和文档 `memory_class`。来源取认证安装，项目取已校验的任务空间；分类限定为 `daily_memory` 或 `long_term_memory`，缺少有效判定时用 `daily_memory`。这些字段随原写入请求冻结并参与请求指纹，重试须原样复用。文档分类不改变任务事件的正文、层级和事件类型。
 
@@ -198,9 +198,11 @@ Binding：`binding_id`（由任务与 bind 的 `request_id` 计算）、`connect
 | `build_id`、`build_plan` | 启用派生构建时：构建批次标识和冻结的构建计划 |
 | `derived`、`derivation_status`、`derivation_conflicts` | 启用派生构建时：实际输出、派生状态和冲突项 |
 
-返回语义：`add` 返回类型仍为 `list[MemoryUnit]`。committed 时返回本次（或同键重放时已保存的）正文单元；同键异内容返回 `ConflictError`；回执为 unknown 或 partial 时抛 `WriteIncompleteError`（`PartialFailureError` 子类，HTTP 409），携带 `operation_id`、`status`（unknown / partial）、`refs`（已确认保存的 MemoryRef）与 `retry_action`（`retry_original_write` / `recover_then_retry`）。
+返回语义：`add` 返回类型仍为 `list[MemoryUnit]`。committed 时返回本次（或同键重放时已保存的）正文单元；同键异内容返回 `ConflictError`；回执为 unknown 或 partial 时抛 `WriteIncompleteError`（`PartialFailureError` 子类，HTTP 409），携带 `operation_id`、`status`（unknown / partial）、`refs`（已确认保存的 MemoryRef）与 `retry_action`。`partial` 的 `retry_action` 为 `retry_original_write`；`unknown` 通常为 `recover_then_retry`，恢复核对发现分片不完整、分片元数据冲突或摘要/内容不符时为 `recovery_conflict`，没有候选查询能力或零条不能确认不存在时为 `recovery_unavailable`。
 
 提交顺序：先保存 unknown 回执 → 写正文 → 保存引用并转 partial → 把引用加入任务背景并递增修订 → 转 committed。这不是跨记录事务：背景已保存而最终回执未保存时，同键重试复用引用，按值去重补齐背景，不重写正文；任务修订号可能多递增一次。未保存可靠引用时保持 unknown，必须通过恢复接口核对。关系发现失败不撤销已提交事件，只把 `association_status` 置为 partial 并记录不含原文和异常消息的错误类别。
+
+`unknown` 且 `refs=[]` 的同事件键重试不直接重写正文：`query_event` 以 `system_metadata.continuity_operation_id == operation_id` 在当前 Scope 与调用者权限下分页取回全部可见候选 unit，并返回 `EventBodyLookup(units, absence_confirmed)`。查到候选不是“确认存在可重写”，而是只能进入恢复核对：每个 unit 的操作 ID 与信封摘要必须匹配；单个 unit 直接核对正文；多个 unit 必须具备完整、连续的 `_part`/`_parts`，据此排序，缺失、重复、混合或分片总数不符即冲突；只有排序后的分片可按实际切分边界（空串或 `\n\n`）完整还原冻结 envelope 的正文时，才把全部引用补入原回执并按既有路径提交。零条只有 `absence_confirmed=true` 才能证明正文不存在并最多重放一次原写；零条但后端不能确认不存在时保持 `unknown` 并返回 `recovery_unavailable`，不得重写。查询异常保持 `unknown` 并返回 `recover_then_retry`。文档模式可以通过同步影子索引给出正命中，但因其通用元数据查询不保证写后完整，`absence_confirmed` 仍为 `false`，且不影响派生构建对精确能力的判断。已有 `partial` 引用完全沿用原重试逻辑。手工 `continuity_recover(kind=event)` 与自动重试共用同一摘要、排序、内容和引用校验。事件幂等身份只认 `continuity_operation_id`，`continuity_event` 仅承载业务事件 ID。
 
 派生构建：原始事件持久化之后，抽取、去重、巩固和关系发现作为第二阶段。回执另记 `build_id`（事件幂等键 ＋ 构建器与模型版本摘要）、`derivation_status`（pending / committed / partial / failed）、冻结的构建计划，以及 `derived` 列表（每项 `{output_key, ref, action}`，`action` 为 created / reused）。计划持久化前禁止任何派生写入；已有计划则复用、不重新调用模型，没有计划时允许重新生成；同一 `build_id` 只能以"尚无计划"为条件写入一份计划（由单写者 Registry 串行保证）；新构建器或模型版本发起的重建产生新的 `build_id`。created 新建输出在系统元数据带 `continuity_build`、`continuity_output`；reused 保留目标既有标识。核对入口对 created 校验批次、输出标识与计划摘要，对 reused 校验冻结目标引用及其摘要，不接受其他内容版本。恢复规则：created 以 `system_metadata.continuity_output` 在真源上做精确等值查询（不依赖向量或全文索引），查到已存在且摘要一致则采用，否则新建，摘要不一致标冲突；reused 的来源关联以"事件 ＋ 被复用记忆"为键，集合语义。前置能力：写入链须保证系统元数据等值查询写后可读，缺失时不得启用派生构建。首版不提供 updated（原地更新已有记忆），也不依赖 KV CAS 或带期望摘要的条件更新，见 construction/F11 §12.3。`continuity_recover` 另支持 `kind=derivation`（只核对、不写新内容）。零条派生视为 committed；派生记忆来源指向原始事件引用；派生失败不影响原始事件已提交的结论。
 
@@ -375,7 +377,7 @@ supported_in_conditions 由已确认 `supports` 关系提升其语义 target 的
 | `operation_id` | string | event、derivation 为回执的 `operation_id`；relation 为 `relation_id` |
 | `refs` | MemoryRef[] | event 时非空，必须位于当前项目 Scope；relation、derivation 可为空 |
 
-事件恢复核对每个引用的 `continuity_event`、信封摘要和拼接后的正文，一致时把回执置为 partial，返回 `next_action=retry_original_write`；调用方用原写入请求重试完成背景关联。关系恢复从 KV 读取关系头与当前修订，核对 `payload_digest` 后补建投影并置 committed（关系真源单记录提交，不需要客户端提供引用）。派生恢复只核对已保存计划和输出标识，不写业务正文。不匹配返回 `ConflictError`；恢复不创建第二份内容，也不自动认定写入失败。
+事件恢复核对每个引用的 `continuity_operation_id`、信封摘要，按 `_part`/`_parts` 排序（缺失、重复、混合即冲突）后验证分片可按切分边界完整还原原正文，一致时把排序后的全部引用置入 partial 回执，返回 `next_action=retry_original_write`；调用方用原写入请求重试完成背景关联。关系恢复从 KV 读取关系头与当前修订，核对 `payload_digest` 后补建投影并置 committed（关系真源单记录提交，不需要客户端提供引用）。派生恢复只核对已保存计划和输出标识，不写业务正文。不匹配返回 `ConflictError`；恢复不创建第二份内容，也不自动认定写入失败。
 
 ### `continuity_connectors`
 
@@ -572,6 +574,7 @@ Swarm 的安装策略由插件开关控制。接入时省略 `--capture` 或传�
 - `Continuity.record_batch` 的逐项语义对两档实现一致（含契约默认回退）：可归因到单条、需先修正再提交的失败（事件摘要冲突、引用缺失、校验或权限拒绝）返回 `{status: rejected, operation_id, error}`；状态可原样重试的故障（后端不可用、搬迁中、限流）仍向上抛，由批次级失败处理，不得降级成 rejected。`continue_on_error` 是该契约的一部分：覆盖 `record_batch` 的插件必须接受它；`continue_on_error=false` 时其后的项返回 `{status: skipped}` 且不再写入，已写入的前缀仍如实报告成功——不得用抛错把整段记成同一个错误。
 - **插件接口升级（S09 §14）**：`Continuity.record_batch` 新增 `continue_on_error` 关键字参数。继承默认实现、没有覆写该方法的插件不受影响；覆写者必须在签名中接受该参数。调用方在**调用前**按插件方法签名判定一次：能以关键字接受该参数（或声明 `**kwargs`）就带参数调用；同名但仅限位置的参数不算接受，否则退回不带该关键字的调用并输出一条 warning；该路径不提供逐项 rejected/skipped 语义。判定只在调用前发生，**不得在失败后重试**——整批可能已写入一部分，重试会重复执行。无法自省签名时按新契约调用、让插件如实报错。插件升级完成后删除兼容入口，不长期保留两套事实来源。
 - **任务变更插件契约（S09 §14）**：`Continuity.task` 要求 `connector_policy` 策略回调，在 Registry 单写锁内按同一任务记录完成 owner、绑定归属、回执归属与绑定状态判定；connector 配置校验由 API 以策略回调注入。装配期校验 `task` 签名接受 `connector_policy`，未迁移的实现直接装配失败，不提供旧签名回退或兼容方法；`binding_connector()` 保留原签名供接续事件等调用方使用。内置 `ContinuityService` 提供完整语义，参与者回执记录服务端提交主体与确认 connector；仓外实现须迁移到新版端口后再装配。
+- **事件恢复插件契约（S09 §14）**：`Continuity.record` 的 `query_event` 回调返回 `EventBodyLookup(units, absence_confirmed)`，把候选命中与零条确认分开。查到 unit 时可进入现有恢复核对；零条只有 `absence_confirmed=true` 才可按明确不存在重试原写。`query_event=None` 或零条但 `absence_confirmed=false` 时保持 `unknown`，不得重写正文。
 - 整批重放安全：已 committed 的项返回已保存单元，partial 的项补齐背景，unknown 的项须先核对。不同项的提交不构成事务，任务修订号可能比项数少（按任务合并），也可能因重试多递增一次。
 
 ### 历史导入交换格式
@@ -738,9 +741,15 @@ general 使用同一关系集合的有界通用展开。所有策略对返回判
 
 ### Agent 能力发现与工具暴露
 
-`memory_search` 工具 schema 描述 query/anchor/task_id/duty/view_budget 及错误语义；接续模式下 duty 说明标注"当前服务未启用关系扩展"；工具说明明确“定位记忆并按职责扩展关系”，暴露支持的 duty 与缺省行为。系统提示词或 Skill 仅补充何时调用：恢复任务先读取背景、缺证时展开、形成结果后记录。不得仅靠一段提示词宣称已实现工具能力。
+显式远程 MCP 与原生适配器的 `memory_search` 工具 schema 描述 query/anchor/task_id/duty/view_budget 及错误语义；接续模式下 duty 说明标注"当前服务未启用关系扩展"；工具说明明确“定位记忆并按职责扩展关系”，暴露支持的 duty 与缺省行为。系统提示词或 Skill 仅补充何时调用：恢复任务先读取背景、缺证时展开、形成结果后记录。不得仅靠一段提示词宣称已实现工具能力。
 
 工具命名：内核 MCP 沿用 `memory_<方法名>`（`memory_add`、`memory_search`、`memory_continuity_task`、`memory_continuity_recover`，角色模式另有 `memory_continuity_relation`）；JiuwenSwarm 适配器为 `agent_memory_<方法名>`。服务端无法报告 `continuity_mode` 时适配器按接续模式注册（少注册优于误注册）。
+
+第三方 Local Agent 经 stdio 桥只暴露五个模型工具：`memory_add` / `memory_search` 负责普通记忆，`task_add` / `task_search` / `task_manage` 负责任务事件、任务背景检索与任务管理。两类名称不得互换或共享旧混用入口；`task_add` 缺少任务或绑定身份时不能降级为 `memory_add`，`task_search` 缺少 `task_id` 时不能降级普通检索，`task_manage` 缺少当前操作必填字段时直接拒绝。`task_search` 只要求 `task_id`；`query` 可省略，省略或传空串时只读取该任务登记背景，提供 `query` 时才追加语义检索结果；普通 `memory_search` 仍要求非空 `query`。`task_add` 返回 `unknown` 时模型以完全相同的 `content`、`task_id`、`binding_id`、`event_id` 重试，由后端按事件幂等键核对正文并恢复，不新增恢复工具，也不得改用 `memory_add`。Local 桥不注册关系与恢复工具，二者继续由远程 MCP、原生适配器或内部接口提供。独立 HTTP Portal 的能力仍限于普通记忆，但模型入口统一使用 `memory_add` / `memory_search`；显式远程 MCP 工具与行为不变。
+
+共享 `jiuwen-memory` Skill 同时服务 Local 与独立 HTTP Portal。两种模式统一使用 `memory_add` / `memory_search` 完成普通记忆；Local 另提供 `task_add` / `task_search` / `task_manage`，HTTP Portal 不提供任务工具。Skill 让模型先检查当前会话实际工具，缺少任务工具时不执行或伪造任务调用，也不把任务进展描述成可降级为普通记忆。
+
+Local 工具的公开 schema 与桥入口使用同一组必填、可选和互斥字段规则。桥在调用现有 `add` / `search` / `continuity_task` 前拒绝缺参、空白值、错误类型、未知字段和当前 `task_manage.operation` 不允许的字段，错误信息必须指出工具、字段和期望值；`task_search` 的 `task_id` 必填、`query` 可选且允许空串，`memory_search` 的 `query` 保持非空，`task_manage(find)` 至少提供 `query` 或 `context_id`，`bind` 使用当前安装的连接器，模型不填写连接器、`scope` 或搜索 `context`。现有后端仍负责绑定归属、权限、修订号、幂等和恢复检查。
 
 Provider/MCP Adapter 只负责注册、可信上下文、参数转换及结构化回写，不执行图算法。已固定职责可经连接配置提供默认值；多职责 Agent 可显式选择。宿主不能表达所需 schema 时由适配器显式转换并测试，不静默丢弃职责或路径。Agent 不需掌握全部边类型，关系策略由服务端维护。
 
