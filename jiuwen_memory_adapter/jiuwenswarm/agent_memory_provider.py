@@ -111,6 +111,7 @@ from jiuwen_memory.api import Scope as ApiScope
 from jiuwen_memory_adapter.jiuwenswarm.base_document_scene import (
     RECALL_TIMEOUT,
     is_credential_item,
+    is_project_basename,
 )
 from jiuwen_memory_adapter.jiuwenswarm.experience_author_key import configure_experience_author_key
 from jiuwen_memory_adapter.jiuwenswarm.memory_background import (
@@ -934,6 +935,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         member: str = "",
         collective_coordinates: Mapping[str, str] | None = None,
         ordinary_project: str = "",
+        tool_default_project: str = "",
         personal_daily_source: Callable[[], str] | None = None,
         document_runtime_holder: Any = None,
         connection: str | None = None,
@@ -1025,6 +1027,15 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         self._team = team
         self._collective_coordinates = dict(collective_coordinates or {})
         self._ordinary_project = ordinary_project
+        # Standalone clients keep their original cross-project semantics.
+        default_project = tool_default_project if scene == "agent" else ""
+        if default_project != "" and (
+            not is_project_basename(default_project) or default_project != default_project.strip()
+        ):
+            raise ValueError("tool_default_project requires a basename without outer whitespace")
+        self._tool_default_project = default_project
+        # The schema cache maps project-aware tools to whether "" targets the root.
+        self._tool_project_fields: dict[str, bool] | None = None
         self._personal_daily_source = personal_daily_source
         if scene == "team" and not self._collective_coordinates.get("team"):
             raise ValueError("Team memory requires host-bound team coordinates")
@@ -1543,19 +1554,49 @@ class AgentMemoryMemoryProvider(MemoryProvider):
         }
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        if self._connection == "local":
-            return [
-                *self._scene.get_tool_schemas(self._scene_context()),
-                _LOCAL_TASK_TOOL,
-            ]
-        if self._continuity_enabled and not self._base_url:
+        if self._connection != "local" and self._continuity_enabled and not self._base_url:
             from jiuwen_memory_adapter.continuity import tool_schemas
 
+            # Continuity-only tools have no project coordinates.
+            self._tool_project_fields = {}
             return tool_schemas(mode="continuity")
         schemas = self._scene.get_tool_schemas(self._scene_context())
+        if self._tool_default_project:
+            from jiuwen_memory_adapter.jiuwenswarm.memory_tools import VIDEO_SUBMIT_SCHEMA
+
+            # Direct submission can refresh video availability after registration.
+            project_fields = {VIDEO_SUBMIT_SCHEMA["name"]: False}
+            for schema in schemas:
+                params = schema.get("parameters", {})
+                fields = params.get("properties", {})
+                project = fields.get("project")
+                if not isinstance(project, dict) or "project" in params.get("required", ()):
+                    continue
+                project_fields[schema["name"]] = "md_filename" in fields
+                project["description"] = (
+                    "Omit to use the current Swarm project or the host default. "
+                    "Only specify a project coordinate to target a different stored memory group."
+                )
+            self._tool_project_fields = project_fields
+        if self._connection == "local":
+            return [*schemas, _LOCAL_TASK_TOOL]
         if self._experience_enabled:
             schemas.append(EXPERIENCE_SCHEMA)
         return schemas
+
+    def resolve_tool_arguments(self, tool_name: str, args: dict) -> dict:
+        """Apply the host fallback to optional project fields, including direct calls."""
+        if not self._tool_default_project or args.get("project"):
+            return args
+        if self._tool_project_fields is None:
+            self.get_tool_schemas()
+        fields = self._tool_project_fields or {}
+        if tool_name not in fields:
+            return args
+        # An explicit empty Markdown coordinate addresses the legacy root file.
+        if fields[tool_name] and args.get("project") == "":
+            return args
+        return {**args, "project": self._tool_default_project}
 
     async def handle_tool_call(
         self, tool_name: str, args: dict, *, host_session_id: str | None = None,
@@ -1659,6 +1700,7 @@ class AgentMemoryMemoryProvider(MemoryProvider):
                     }
                 )
 
+            args = self.resolve_tool_arguments(tool_name, args)
             if isinstance(self._client, _LocalClient):
                 args = self._client.resolve_document_tool_args(tool_name, args)
             return await self._scene.handle_tool_call(self._scene_context(), tool_name, args)

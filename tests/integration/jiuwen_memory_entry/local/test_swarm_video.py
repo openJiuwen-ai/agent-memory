@@ -780,3 +780,55 @@ def test_damaged_video_config_preserves_active_embedding_and_damaged_bytes(swarm
         assert config["embedder_model"] == "vectors"
         assert config["embedder_api_key"] == "key-a"
     assert damaged.read_bytes() == b"damaged database"
+
+
+def test_connected_swarm_media_defaults_follow_host_until_portal_override(swarm_home):
+    install = select_install(swarm_home, "jiuwenswarm")
+    token = step_token(swarm_home, install)
+    with closing(LocalTokenStore(str(swarm_home.data_dir / "tokens.db"))) as store:
+        security = new_request_context(store.resolve(token), surface=Surface.HTTP)
+    with serving(swarm_home) as server:
+        client = ServiceClient(live_discovery(swarm_home), token)
+        slot = {"model": "one", "base_url": "https://example.invalid/v1",
+                "api_key": "test-media-key", "no_auth": False, "enabled": True}
+        host = {"vision": dict(slot, provider="openai"),
+                "asr": dict(slot, provider="openai_transcription")}
+        path = "/local/swarm/model-defaults"
+        assert client.post(path, {"media": host})[0] == 403
+        _write_record(swarm_home, replace(install, state="connected"))
+        client.update_media_defaults({"asr": {"enabled": False}})
+        models = server.video_library.models
+        assert not models.read(security)["models"]["asr"]["enabled"]
+        client.update_media_defaults(host)
+        first = models.read(security)
+        assert first["models"]["vision"]["model"] == "one"
+        assert first["models"]["asr"]["key_configured"]
+        assert "test-media-key" not in json.dumps(first)
+        client.update_media_defaults({"vision": dict(
+            host["vision"], model=" one ",
+            base_url=" https://example.invalid/v1 ", api_key=" test-media-key ",
+        )})
+        without_key = {k: v for k, v in host["asr"].items() if k != "api_key"}
+        client.update_media_defaults({"asr": without_key})
+        assert models.read(security)["version"] == first["version"]
+        for enabled in (False, True):
+            client.update_media_defaults({"asr": {"enabled": enabled}})
+            first = models.read(security)
+            assert first["models"]["asr"]["enabled"] is enabled
+            client.update_media_defaults({"asr": {"enabled": enabled}})
+            assert models.read(security)["version"] == first["version"]
+        toggle = {"version": first["version"], "models": {"vision": {"enabled": False}}}
+        models.save(toggle, security)
+        first = models.read(security)
+        assert not first["models"]["vision"]["enabled"]
+        assert not first["video_requires_restart"]
+        assert not first["requires_restart"]
+        models.save({"version": first["version"], "models": {
+            "vision": dict(host["vision"], model="manual"),
+        }}, security)
+        client.update_media_defaults({name: dict(item, model="two") for name, item in host.items()})
+        updated = models.read(security)["models"]
+        assert updated["vision"]["model"] == "manual"
+        assert updated["asr"]["model"] == "two"
+        client.update_media_defaults({"asr": {"enabled": False}})
+        assert not models.read(security)["models"]["asr"]["enabled"]

@@ -38,6 +38,7 @@ Provider 构造参数：
 |---|---|---|
 | `scene` | `agent` | 内置 `agent` / `code` / `team`；未注册值抛出 `ValueError` |
 | `project` | `default` | Code 项目目录键；禁止空值、点目录、路径分隔符及 NUL；Work 忽略此构造参数 |
+| `tool_default_project` | 空串 | Work 宿主可指定工具的缺省项目。空串关闭注入；非空值须为字符串，禁止首尾空白、点目录、路径分隔符及 NUL。已传入的非空项目优先，Markdown 工具显式传空串仍指向根目录。独立调用默认关闭，Code、Team 忽略。 |
 
 身份通过 `initialize(user_id, scope_id, agent_id, session_id)` 绑定。session 显式值原样保留，
 不自动绑定聊天会话 ID。SDK 文档读取匹配 session；影子索引搜索按 org/space/user/agent

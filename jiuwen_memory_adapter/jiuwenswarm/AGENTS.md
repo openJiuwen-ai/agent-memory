@@ -27,6 +27,10 @@
 
 ## 行为铁律
 
+- Work 的工具项目默认值由 Provider 按工具声明的可选 `project` 处理。宿主指定
+  `tool_default_project` 时才启用，保留传入的项目和 Markdown 工具显式空串的根目录语义。
+  独立调用及 Code、Team 的项目绑定保持各自规则。
+
 - 默认装配将全局 `llm_max_tokens` 标记为普通请求默认值，读取 `JIUWEN_MEMORY_MAX_TOKENS` 后仍允许宿主覆盖。Dreaming 单独计算额度，保留模型实例显式限制。
 
 - 仅 Work HTTP 前台主检索使用默认条数时发送[预取策略标记](../../docs/specs/S02-memory-api.md#jiuwenswarm-ee-的-work-自动预取)，请求体保留旧服务兼容值。显式条数、主动搜索、补召和 Local 共享检索保持原路。请求头按次合并，不修改共享客户端状态。
