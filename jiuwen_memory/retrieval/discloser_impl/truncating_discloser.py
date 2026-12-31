@@ -52,6 +52,8 @@ class TruncatingDiscloser(Discloser):
                     level=effective_level,
                     system_metadata=dict(unit.system_metadata),
                     parent_id=unit.hierarchy.parent_id,
+                    event_time=unit.temporal.t_event,
+                    message_time=unit.temporal.t_message,
                 )
             )
         return items
