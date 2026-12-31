@@ -178,6 +178,8 @@ class RetrievedItem:
     system_metadata: dict[str, MetadataValueType] = field(default_factory=dict)
     parent_id: str = ""  # 真源父节点 id；未挂父或普通查询时为空
     view: ViewAnnotation | None = None  # 职责视图条目标注；普通检索为 None
+    event_time: datetime | None = None  # 事件发生时间（unit.temporal.t_event）
+    message_time: datetime | None = None  # 消息陈述时间（unit.temporal.t_message）
 
 
 @dataclass

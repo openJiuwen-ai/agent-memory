@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | jiuwen_memory/retrieval/ |
-| 最近一次修订日期 | 2026-12-26 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性补充 | docs/features/api/F04-memory-metadata-separation.md |
 | 关联特性文档 | docs/features/F01-system-spec-design.md、docs/features/construction/F04-cc-memory-compat.md、docs/features/construction/F05-construction-spec-multimodal-design.md、docs/features/construction/F16-dialogue-message-roles.md、docs/features/retrieval/F02-retrieval-threshold-topk-design.md、docs/features/retrieval/F03-metadata-filtering.md、docs/features/retrieval/F04-score-max-fusion.md、docs/features/retrieval/F05-storage-retrieval-pipelines.md、docs/features/retrieval/F08-schema-temporal-entity.md、docs/features/retrieval/F09-query-rewrite.md、docs/features/retrieval/F11-recency-importance-secondary-rank.md、docs/features/retrieval/F14-experience-retrieval.md、docs/features/retrieval/F15-content-pack.md、docs/features/common/F01-memory-layer.md、docs/features/common/F08-memory-tree.md、docs/features/common/F10-llm-reranker.md、docs/features/storage/F06-composite-recaller-assembly.md、[F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md)，docs/features/common/F11-new-trace.md |
 
@@ -18,6 +18,11 @@
 FilterExpr 以 `user_metadata.<key>` 表示用户字段，以 `system_metadata.<key>` 表示
 内部系统谓词，两者不 fallback。`RetrievedItem` 同时返回两个命名空间；接入层可按
 信任边界裁剪 `system_metadata`，但 Core API 的检索结果保留完整字段。
+
+普通检索结果的 `event_time`（事件发生时间）和 `message_time`（消息陈述时间）分别
+原样取自 `unit.temporal.t_event` 和 `unit.temporal.t_message`。两个字段均为
+`datetime | None`，缺失时各自为 `None`，不互相补值。普通及自适应披露遵循同一规则，
+不改写正文。Schema 实体聚合项和职责视图项的两个字段均为 `None`。
 
 ## 对话原话的角色检索
 
@@ -615,7 +620,7 @@ SDK Adapter 在目标 `org + space` 的授权范围内按经验类型检索。qu
 |------|----------|
 | `ScoredUnit` | unit_id / score / channel / evidence: list[ChannelEvidence] |
 | `ChannelEvidence` | channel / rank / score / weight / contribution |
-| `RetrievedItem` | unit_id / score / content / user_metadata / system_metadata / parent_id / level: DisclosureLevel |
+| `RetrievedItem` | unit_id / score / abstract / overview / content / user_metadata / level: DisclosureLevel / system_metadata / parent_id / view / event_time / message_time |
 | `TrajectoryStep` | stage / channel / candidate_count / cost_ms / detail |
 | `ScoredMemoryUnit` | unit: MemoryUnit / score / channel / evidence |
 | `ChannelError` | channel / source / error_type / message |
@@ -685,7 +690,7 @@ NodeKey 为 `(org, space, user, agent, session, id)`。issues 不包含被排除
 |---|---|
 | `ScoredUnit` | `unit_id` / `score` / `channel` / `evidence` |
 | `ChannelEvidence` | `channel` / `rank` / `score` / `weight` / `contribution` |
-| `RetrievedItem` | `unit_id` / `score` / `abstract` / `overview` / `content` / `user_metadata` / `system_metadata` / `level` / `parent_id` |
+| `RetrievedItem` | `unit_id` / `score` / `abstract` / `overview` / `content` / `user_metadata` / `level` / `system_metadata` / `parent_id` / `view` / `event_time` / `message_time` |
 | `TrajectoryStep` | `stage` / `channel` / `candidate_count` / `cost_ms` / `detail` |
 | `RetrievalResult` | `items` / `trajectory` / `errors` |
 | `SchemaTemporalRetrievalResult` | 继承 `RetrievalResult`，仅在有结构化结果时增加 `schema_temporal` |

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from jiuwen_memory.config import AssemblyContext
@@ -17,6 +19,24 @@ from jiuwen_memory.retrieval.types import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("discloser", [TruncatingDiscloser(), StructuredDiscloser()])
+@pytest.mark.parametrize("level", [DisclosureLevel.L0, DisclosureLevel.ADAPTIVE])
+def test_disclosure_preserves_independent_times(unit_factory, discloser, level) -> None:
+    event = datetime.fromisoformat("2023-06-24T10:00:00+08:00")
+    message = datetime.fromisoformat("2023-06-26T17:49:00Z")
+    units = {
+        "both": unit_factory("both", "busy", t_event=event, t_message=message),
+        "message": unit_factory("message", "yesterday", t_message=message),
+        "event": unit_factory("event", "scheduled", t_event=event),
+        "neither": unit_factory("neither", "undated"),
+    }
+    candidates = [ScoredUnit(uid, 1.0, RecallChannel.KEYWORD) for uid in units]
+    items = discloser.disclose(ParsedQuery(raw="busy"), candidates, units, level)
+    assert [(item.event_time, item.message_time) for item in items] == [
+        (event, message), (None, message), (event, None), (None, None),
+    ]
 
 
 def test_l0_truncates_and_l2_returns_full_content(unit_factory) -> None:
