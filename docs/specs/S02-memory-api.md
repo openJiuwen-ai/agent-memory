@@ -1258,7 +1258,7 @@ results = write_table_rows(
 
 - `TableSource(form_id, version, sheet)` 接收非空的表单号、版本和工作表名称。`TableRow(number, values)` 使用原始正整数行号和按列名取值的映射。行号无需连续，同批内同一行号的所有项都标为错误。
 - `TableColumn(column, field, kind)` 声明源列名、目标字段名和类型。源列名及目标字段名分别唯一，字段名使用 ASCII 标识符。只接收声明类型的 `str`、`int`、`float` 或 `bool` 值，编码保留为字符串。缺列、空白字符串、空值、非有限浮点数和类型不匹配按行报错。未映射的列不进入写入项。
-- 每个有效行生成一个普通文本 `BatchWriteItem`，使用 `system_metadata={"infer": False}` 直写。内容和 `user_metadata` 均包含映射字段及来源定位。只映射允许保存的列。来源字段由调用方声明，不充当授权依据。所有行沿用调用方的 `scope` 和 `security`。
+- 每个有效行生成一个普通文本 `BatchWriteItem`，使用 `system_metadata={"infer": False}` 直写。写入项的 JSON 正文（`content`）与 `user_metadata` 均包含映射字段及来源定位，字段与值一致。映射字段的键名统一加上 `cell_` 前缀，例如调用方声明 `field="sku"` 时写入 `cell_sku`，检索时使用 `user_metadata.cell_sku`。只映射允许保存的列。来源字段由调用方声明，不充当授权依据。所有行沿用调用方的 `scope` 和 `security`。
 - 返回值按原始输入顺序排列。`TableRowResult.index` 从 0 开始，`number` 是原行号。校验失败时 `outcome` 为空，`error` 说明原因。提交给批写接口的行保留逐项 `outcome`，其 `index` 只在有效行子批内有意义。整批调用异常向上传递。辅助函数不指定操作号，不自动重试或覆盖旧版本。
 
 跨表检索时，用 `api.list` 同时筛选三个字段。只有同一条明细满足全部条件才会命中。
