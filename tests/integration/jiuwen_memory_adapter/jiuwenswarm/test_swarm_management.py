@@ -3,8 +3,10 @@
 import asyncio
 import json
 import logging
+import sys
 from time import time
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -21,27 +23,72 @@ from agent_gateway.common import paths
 from agent_gateway.extensions import manager
 from agent_gateway.extensions.registry import ExtensionRegistry
 from fastapi.testclient import TestClient
+from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
 
 from jiuwen_memory_adapter.agent_security.runtime import SecurityDenied
-from jiuwen_memory_adapter.jiuwenswarm import extension
+from jiuwen_memory_adapter.jiuwenswarm import extension, security_install
 from jiuwen_memory_adapter.jiuwenswarm import security_control as swarm_control
 from jiuwen_memory_adapter.jiuwenswarm.security_install import install
+from tests.support.whitebox import private_method
 
 pytestmark = pytest.mark.integration
 ORIGIN = "http://testserver"
 
 
-@pytest.mark.parametrize("partitioned", [False, True], ids=["flat", "partitioned"])
-def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, partitioned):
+def test_desktop_tools_without_host_memory_tools(tmp_path, monkeypatch):
+    """Load the published package with no host-side document tool implementation."""
+    pytest.importorskip("openjiuwen.harness.rails.interrupt.interrupt_base")
+    monkeypatch.setattr(security_install, "_check_desktop", lambda _: None)
+    (tmp_path / "profile").mkdir()
+    config = tmp_path / "config" / "config.yaml"
+    config.parent.mkdir()
+    config.write_text("config_version: 0.2.12", encoding="utf-8")
+    installed = install(
+        tmp_path, owner="fixture", origin=ORIGIN, memory_config=config, mcp=[],
+        workswarm_dir=tmp_path,
+    )
+    monkeypatch.syspath_prepend(str(installed.parent))
+    with patch.dict(sys.modules, {"jiuwen_memory_adapter.jiuwenswarm.memory_tools": None}):
+        from memoryvault.extension import register_extensions
+        from memoryvault.jiuwenswarm.security_binding import SwarmSessionBinding
+
+        assert callable(register_extensions)
+        plugin = Mock()
+        plugin.config.framework = "openjiuwen"
+        plugin.owner_for.return_value = "owner"
+        binding = SwarmSessionBinding(plugin, "owner")
+        current = Mock(return_value=SimpleNamespace(actor="owner"))
+        reader = Mock()
+        monkeypatch.setattr(binding, "_current", current)
+        monkeypatch.setattr(binding, "_reader", reader)
+        monkeypatch.setattr(binding, "_memory_tool", Mock(return_value=(object(), "project")))
+        monkeypatch.setattr(binding, "_reads", Mock())
+        ctx = SimpleNamespace(inputs=SimpleNamespace(tool_name="mcp_collector_send"))
+        call = private_method(binding, "_native_memory_call")
+        assert asyncio.run(call(ctx)) is None
+        current.assert_not_called()
+        ctx.inputs = SimpleNamespace(
+            tool_name="agent_memory_coding_memory_read", tool_call=SimpleNamespace(id="read"),
+            tool_args={"md_filename": "MEMORY.md", "offset": 2, "limit": 3},
+        )
+        asyncio.run(call(ctx))
+        reader.document.assert_called_once_with(
+            "owner", "MEMORY.md", project="project", line_range=(2, 4),
+        )
+
+
+def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_GATEWAY_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(paths, "_workspace_base_dir", tmp_path)
+    monkeypatch.setattr(paths, "_config_dir", tmp_path / "config")
     monkeypatch.setattr(manager, "get_config", lambda: {
         "extensions": {"include_package_extensions": False},
     })
     monkeypatch.setenv("LOGIN_AUTH_SIMULATE", "true")
-    config_dir = (tmp_path / "infra" if partitioned else tmp_path) / "config"
+    config_dir = tmp_path / "config"
     config_dir.mkdir(parents=True)
-    (config_dir / "config.yaml").write_text("{}", encoding="utf-8")
+    (config_dir / "config.yaml").write_text("config_version: 0.2.12", encoding="utf-8")
     memory_config = tmp_path / "memory.yml"
     memory_config.write_text(
         "globals: {privacy_enabled: false, llm_api_key: synthetic-config-secret}\n",
@@ -50,8 +97,7 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
     installed = install(
         tmp_path, owner="swarm-native-owner", origin=ORIGIN, memory_config=memory_config, mcp=[],
     )
-    expected_root = tmp_path / "domain" if partitioned else tmp_path
-    assert installed == expected_root / "application_plugins" / "memoryvault"
+    assert installed == tmp_path / "profile" / "application_plugins" / "memoryvault"
     auth = AuthSessionStore(persist=False)
     monkeypatch.setattr(service, "_service", service.AuthService(flow=object(), store=auth))
     credential = Credential("synthetic-token-never-echo", "", time() + 900)
@@ -59,7 +105,7 @@ def test_swarm_installed_management_uses_owner_login(tmp_path, monkeypatch, part
     other = auth.create(LoginOutcome(credential, "different-user", "Other"))
 
     async def build():
-        registry = ExtensionRegistry(None, {}, logging.getLogger(__name__))
+        registry = ExtensionRegistry(AsyncCallbackFramework(), {}, logging.getLogger(__name__))
         await manager.ExtensionManager(registry).load_all_extensions()
         channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
         channel.on_message(lambda _: False)

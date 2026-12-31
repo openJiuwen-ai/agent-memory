@@ -21,6 +21,7 @@ from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannel
 from agent_gateway.common import paths
 from agent_gateway.extensions import manager
 from agent_gateway.extensions.registry import ExtensionRegistry
+from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
 from playwright.async_api import async_playwright, expect
 
 from jiuwen_memory_adapter.jiuwenswarm.extension import MemoryVaultWorker
@@ -29,14 +30,16 @@ from jiuwen_memory_adapter.jiuwenswarm.security_install import install
 
 def configure_gateway(root, monkeypatch, user):
     monkeypatch.setenv("JIUWENSWARM_DATA_DIR", str(root))
+    monkeypatch.setenv("AGENT_GATEWAY_DATA_DIR", str(root))
     monkeypatch.setattr(paths, "_workspace_base_dir", root)
+    monkeypatch.setattr(paths, "_config_dir", root / "config")
     monkeypatch.setattr(manager, "get_config", lambda: {
         "extensions": {"include_package_extensions": False},
     })
     monkeypatch.setenv("LOGIN_AUTH_SIMULATE", "true")
-    config = root / "infra" / "config"
+    config = root / "config"
     config.mkdir(exist_ok=True, parents=True)
-    (config / "config.yaml").write_text("{}", encoding="utf-8")
+    (config / "config.yaml").write_text("config_version: 0.2.12", encoding="utf-8")
     auth = AuthSessionStore(persist=False)
     monkeypatch.setattr(service, "_service", service.AuthService(flow=object(), store=auth))
     credential = Credential("local-fixture", "", time() + 900)
@@ -155,7 +158,7 @@ async def installed_application(vault, root, owner, mode):
         install(
             root, owner=owner.user_id, origin=origin, memory_config=vault.path, mcp=["local"],
         )
-        registry = ExtensionRegistry(None, {}, logger)
+        registry = ExtensionRegistry(AsyncCallbackFramework(), {}, logger)
         await manager.ExtensionManager(registry).load_all_extensions()
         channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
         channel.on_message(lambda _: False)

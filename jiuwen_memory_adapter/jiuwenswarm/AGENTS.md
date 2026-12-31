@@ -2,7 +2,8 @@
 
 ## 模块地图
 
-- `extension.py` 和 `security_install.py` 安装个人版 WorkSwarm 应用扩展。
+- `security_install.py` 选择个人版 WorkSwarm 的安装布局。`sdk_entry.py` 从 Python 环境加载，
+  `desktop_entry.py` 从扩展私有包加载，均由 `extension.py` 注册管理页和 Worker。
   `security_control.py` 与 `security_policy.py` 维护所有者设置、版本及 Worker 回执。
   `security_host.py`、`security_worker.py` 和 `security_binding.py` 装配原生 Work 与 Code 会话。
   security_credentials.py 复核实际 MCP 接收方和模型认证目标，调用通用凭据服务。
@@ -20,6 +21,7 @@
 | memory_background.py | 按文档目录共享普通短事实巩固和画像后台运行时，登记文档模式的用户任务；同一目录按用户共享进行中的记忆操作计数，运行时装配时绑定就绪判断 |
 | pipeline_profiles.py | 普通文档的具名写入配置与 Team 抽取器装配 |
 | memory_tools.py | 共用工具定义与文档读取、编辑操作 |
+| document_range.py | Provider 和桌面扩展共用的文档行范围解析，不依赖宿主工具模块 |
 | recall_contract.py | Work 预取策略请求头、协议版本、旧服务兼容值与搜索上限 |
 | sdk_runtime.py | 同进程共享 runtime、lease、统一有界执行池和真实在途操作计数、关闭状态机 |
 
@@ -35,10 +37,13 @@
   独立配置，默认自动继续。原样发送未获准时仅可改发允许且复检通过的脱敏候选。
   升级不扩大已有授权，缺失策略的旧配置保留逐次审批。
 - 策略和使用保护开关共用修订号。新会话取 Worker 已应用的策略快照，已有会话保留原快照，原文读取、外发和凭据使用还要检查当前权限。
-- memoryVault 使用 WorkSwarm 0.2.10 的 Gateway 解析配置和扩展目录。管理页和 Worker 共用实例的 `infra/memoryvault`。
+- memoryVault 的安装目标为个人版 WorkSwarm 0.2.12。Python 宿主使用 Gateway 的目录接口，
+  Windows 桌面版校验前后端版本，扩展位于 `profile/application_plugins`，复用宿主 SDK。
+  管理页和 Worker 共用实例的 `infra/memoryvault`。桌面安装最后替换 `installation.json`，
+  替换失败时只撤回本次发布的扩展，保留已有配置。
 - Gateway 拒绝损坏安装清单和无有效所有者会话的管理请求。Worker 保留记忆后端既有安全配置，遇到装配冲突时拒绝启动受保护路径。
 - 控制库初始化校验检测类别的展示标签、分组和默认分级。
-- 0.2.10 原生 JiuwenMemoryRail 和 JiuwenMemoryCodingRail 仅在受保护会话内代理预取。
+- 原生 JiuwenMemoryRail 和 JiuwenMemoryCodingRail 仅在受保护会话内代理预取。
   版本相关的 Provider 绑定、缓存清理与工具归属核验集中在 `_NativeProvider`。
   Code 主子 Agent 共享 Provider，分别核验工具注册和缓存，保留原生写入和
   生命周期，退出时恢复。原生记忆读取需验证注册卡和实时策略，不能绕过 SDK 来源登记。

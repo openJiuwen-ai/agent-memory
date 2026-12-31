@@ -14,6 +14,7 @@ from ..agent_security.hooks import Hook
 from ..agent_security.memory import SdkMemoryReader
 from ..agent_security.results import text_result
 from ..agent_security.runtime import SecurityDenied, encode_payload
+from .document_range import parse_line_range
 from .security_delivery import stream_native_rounds
 from .security_memory_tools import (
     ACTIONS,
@@ -40,7 +41,7 @@ def _json_value(value):
 
 
 class _NativeProvider:
-    """WorkSwarm 0.2.10 has no public rail provider or tool ownership API.
+    """Bind the native rail provider and verify tool ownership for this session.
 
     Keep its version-specific layout here. Never replace another session's provider.
     """
@@ -558,8 +559,6 @@ class SwarmSessionBinding:
         )
 
     async def _native_memory_call(self, ctx):
-        from .memory_tools import parse_line_range
-
         name = ctx.inputs.tool_name
         if name not in NATIVE_TOOLS:
             return None
