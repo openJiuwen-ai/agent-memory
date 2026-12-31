@@ -83,6 +83,8 @@ def configure_native_swarm(tmp_path, model_root, monkeypatch, *, coding=False):
     """Keep the original Swarm rail and use local fixtures for its external dependencies."""
     monkeypatch.setenv("JIUWENSWARM_HOME", str(tmp_path))
     monkeypatch.setenv("JIUWENSWARM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AGENT_GATEWAY_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_GATEWAY_DATA_DIR", str(tmp_path / "data"))
     from jiuwenswarm.common import config as swarm_config
     from openjiuwen.core.memory.external.provider import MemoryProvider
     from openjiuwen.harness.rails.memory.jiuwen_memory_rail import JiuwenMemoryRail

@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 关联模块 | `jiuwen_memory/common/security/`、`jiuwen_memory_entry/`、`jiuwen_memory/api/`、`jiuwen_memory/storage/`、`jiuwen_memory_adapter/agent_security/` |
-| 最近一次修订日期 | 2026-12-28 |
+| 最近一次修订日期 | 2026-12-31 |
 | 关联特性文档 | [F04 安全能力与设计决策](../features/common/F04-security-interfaces-and-encryption.md) |
 
 ## Portal 视频媒体入口
@@ -978,7 +978,12 @@ Work／Code 安全装配绑定 Swarm 原生 DeepAgent，无法取得当前会话
 接收会话，继承记忆来源。记忆衍生的子 Agent 答复须经交付门禁后，才可进入父侧
 结果聚合及 transcript。普通记忆文本无额外风险时直接交付。未知的恢复状态不得
 作为新来源放行。
-个人版 Swarm 的管理请求必须重验 Swarm 登录会话及实例所有权。安装清单损坏或登录
+个人版 WorkSwarm 0.2.12 的扩展位于 `profile/application_plugins/memoryvault`。
+Python 安装由 Gateway 定位目录。Windows 桌面安装须核对前后端版本，将插件依赖
+封装在扩展私有目录，复用宿主记忆内核。实例声明的配置版本不匹配时停止安装。
+桌面安装配置写入失败时，保留原有配置并撤回本次新发布的扩展，允许直接重试。
+扩展自行解析文档行范围，工具调用不依赖宿主的 `memory_tools` 模块。Gateway 和 Worker
+必须指向同一实例的安装配置及保护状态。管理请求必须重验 Swarm 登录会话及实例所有权。安装清单损坏或登录
 会话未解析时拒绝管理请求。Worker 装配不得覆盖既有 SDK 认证与授权配置。设置写入应检查当前
 修订号。公开读状态须区分期望开关、已应用开关及不可用，并以实际处理受保护会话的
 Worker 回执为依据。Worker 只有在回执写入成功后才可应用该状态，状态读写失败或回执
