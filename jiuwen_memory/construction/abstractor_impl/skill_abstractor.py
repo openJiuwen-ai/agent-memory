@@ -10,10 +10,9 @@
    不低于基线）须同时满足；每轮至多处理 20 组，新证据多的优先。
 3. **生成**：每组选至多 5 条来源轨迹（成功的、证据等级高的、新的优先，
    每个用户先各取一条）读出，连同组内经验、已有技能名、``prev`` 的
-   SKILL.md 交模型，每组一次调用，按七项分项输出。
-4. **校验**：技能名规则（仍重名加序号）、脱敏检查（命中即丢弃）、命令覆盖
-   检查（步骤命令 ≥ 一半能在选出轨迹的工具调用中找到）。通过后渲染
-   SKILL.md、装成技能草稿返回。
+   SKILL.md 交模型，逐组校验七项输出，必填内容不完整时重试。
+4. **校验**：检查技能名（重名加序号），渲染 SKILL.md 后检查脱敏。
+   命中主体标识的技能直接丢弃。
 
 三种输入里只有经验条目经入参 ``units`` 传入；复现事件在 ``abstract`` 内部扫
 ``/utility/`` 前缀取得，来源轨迹按复现事件所记的键点读——系统特权：只点读
@@ -35,6 +34,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from jiuwen_memory.common.embedder.base import Embedder
@@ -67,7 +67,11 @@ from jiuwen_memory.common.type_def import (
 from jiuwen_memory.common.type_def.memory_codec import dumps, loads
 from jiuwen_memory.construction.abstractor import Abstractor, AbstractorProducer
 from jiuwen_memory.construction.base import OperatorType
-from jiuwen_memory.construction.common import resolve_message_store
+from jiuwen_memory.construction.common import (
+    consolidation_output_limit,
+    consolidation_token_budget,
+    resolve_message_store,
+)
 from jiuwen_memory.construction.experience import (
     RELEASE_AUTO,
     REPRO_UNIT_TRAJECTORY,
@@ -78,6 +82,11 @@ from jiuwen_memory.construction.experience import (
     risky_operation_hit,
     tool_call_digest,
 )
+from jiuwen_memory.construction.experience_consolidation import (
+    current_merge_progress,
+    record_skill_failure,
+)
+from jiuwen_memory.construction.llm_retry import call_llm_with_retry
 
 if TYPE_CHECKING:
     from jiuwen_memory.construction.router import SpaceNaming
@@ -106,11 +115,6 @@ TIP_KEYS = ("condition", "capability", "action")
 # RELEASE_* / REPRO_UNIT_* 的取值域定义在 ``construction/experience.py``
 # （部署配置的解析处，v3 §2），本模块按本空间的配置取值。
 
-# 步骤命令的提取：反引号片段优先（模型写步骤时命令自然用反引号包裹），
-# 无反引号时退到英文 token——纯中文描述性步骤提不出候选，覆盖检查通过。
-_COMMAND_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
-_COMMAND_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\\/=-]*")
-
 
 # -- 内部数据类 ---------------------------------------------------------- #
 
@@ -132,6 +136,15 @@ class _Group:
     events: list[ReproductionEvent]           # 来源轨迹（按 author+tid 去重）
     prev: MemoryUnit | None                   # 这一组已有的技能（版本最大）
     new_evidence: int                         # 排序键：晚于 prev 截止的事件数
+    failed: bool = False
+
+    @cached_property
+    def evidence_cutoff(self) -> str:
+        return max((e.occurred_at for e in self.events), default="")
+
+    @cached_property
+    def draft_id(self) -> str:
+        return _draft_id([u.id for u in self.entries], self.evidence_cutoff)
 
 
 @dataclass
@@ -174,6 +187,8 @@ class SkillAbstractor(Abstractor):
         trajectories_per_group: int = TRAJECTORIES_PER_GROUP,
         max_attempts: int = MAX_ATTEMPTS,
         publish_files_only: bool = False,
+        drafts_only: bool = False,
+        max_tokens: int | None = None,
     ) -> None:
         self._utility = UtilityStore(kv)
         self._trajectories = TrajectoryStore(kv)
@@ -191,7 +206,9 @@ class SkillAbstractor(Abstractor):
         self._max_groups = int(max_groups)
         self._trajectories_per_group = int(trajectories_per_group)
         self._max_attempts = max(1, int(max_attempts))
-        self._publish_files_only = bool(publish_files_only)
+        self._publish_files_only = bool(publish_files_only or drafts_only)
+        self._drafts_only = drafts_only
+        self._max_tokens = consolidation_token_budget(max_tokens)
 
     def operator_type(self) -> OperatorType:
         return OperatorType.ABSTRACTOR
@@ -236,12 +253,21 @@ class SkillAbstractor(Abstractor):
             group = self._check_group(round_, group_entries, events_by_entry, skills)
             if group is not None:
                 candidates.append(group)
+        # File-only drafts have no skill unit in the store. Filter completed
+        # evidence before applying the per-round quota so later groups get a turn.
+        progress = current_merge_progress(scope) if self._publish_files_only else None
+        if progress is not None:
+            progress.skill_ids.intersection_update(g.draft_id for g in candidates)
+            candidates = [g for g in candidates if g.draft_id not in progress.skill_ids]
+            progress.more_skills = len(candidates) > self._max_groups
         candidates.sort(key=lambda g: g.new_evidence, reverse=True)
 
         drafts: list[MemoryUnit] = []
         experience_only = 0
         for group in candidates[: self._max_groups]:
             draft = self._generate_group(round_, group, skills)
+            if progress is not None and not group.failed:
+                progress.staged_skills.add(group.draft_id)
             if draft is None:
                 continue
             if int(draft.system_metadata.get("trajectories_read", 0)) == 0:
@@ -350,7 +376,7 @@ class SkillAbstractor(Abstractor):
                     prev = skill
 
         # 草稿允许同一作者提供证据，包括应用本组经验后的工具验证。
-        # 独立复现门槛在 _auto_ok 中判断。
+        # 独立复现门槛只决定能否自动试用。
         # 至少 1 条可靠成功，且成功比例达标。
         successes = [e for e in events if e.outcome == OUTCOME_SUCCESS]
         strong = [
@@ -412,8 +438,7 @@ class SkillAbstractor(Abstractor):
         """读轨迹 → 幂等检查 → 模型生成 → 校验 → 渲染 → 装配草稿。"""
         # 幂等（§2.5.3）：条目 id 由来源经验集合与证据截止时间算出，同组
         # 同批证据已存在时不再产出。放在读轨迹与模型调用之前。
-        evidence_cutoff = max((e.occurred_at for e in group.events), default="")
-        unit_id = _draft_id([u.id for u in group.entries], evidence_cutoff)
+        unit_id = group.draft_id
         if not self._publish_files_only and self._skill_exists(round_.scope, unit_id):
             logger.info("SkillAbstractor: draft %s already exists, skip", unit_id[:16])
             return None
@@ -440,17 +465,15 @@ class SkillAbstractor(Abstractor):
         if self._identifiers and desensitization_hit(content, self._identifiers):
             logger.info("SkillAbstractor: desensitization hit, drop %s", name)
             return None
-        if not _command_coverage_ok(generated.steps, records, group.entries):
-            logger.info("SkillAbstractor: command coverage check failed, drop %s", name)
-            return None
 
         tag = "draft"
-        if (round_.release == RELEASE_AUTO or self._publish_files_only) and self._auto_ok(
-            round_, group, content, trajectories_read
-        ):
-            tag = "trial"
-        if self._publish_files_only and tag == "draft":
-            return None
+        if round_.release == RELEASE_AUTO or self._publish_files_only:
+            safe = trajectories_read > 0 and risky_operation_hit(content) is None
+            eligible = safe and (self._drafts_only or self._enough_reproductions(round_, group))
+            if self._publish_files_only and not eligible:
+                return None
+            if eligible and not self._drafts_only:
+                tag = "trial"
         return _draft_unit(
             round_=round_,
             group=group,
@@ -458,7 +481,7 @@ class SkillAbstractor(Abstractor):
             name=name,
             content=content,
             tag=tag,
-            evidence_cutoff=evidence_cutoff,
+            evidence_cutoff=group.evidence_cutoff,
             trajectories_read=trajectories_read,
             tools=generated.tools,
         )
@@ -495,45 +518,29 @@ class SkillAbstractor(Abstractor):
         records: list[tuple[ReproductionEvent, ExecutionTrajectoryRecord | None]],
         existing_names: set[str],
     ) -> _GeneratedSkill | None:
-        """每组一次模型调用，按七项分项输出；凑不出可执行流程返回 ``None``。"""
+        """按组生成技能，模型调用和必填字段校验共用尝试次数。"""
         prompt = _build_prompt(group, records, existing_names)
         messages = [ChatMessage(role="user", content=prompt)]
-        for _attempt in range(self._max_attempts):
-            try:
-                response = self._llm.chat(messages, temperature=0, max_tokens=4096)
-            except Exception as exc:  # noqa: BLE001 —— 生成失败重试，见统一尝试次数语义
-                logger.warning("SkillAbstractor: llm chat failed: %s", exc)
-                continue
-            parsed = _parse_llm_json(response)
-            if parsed is None:
-                logger.info("SkillAbstractor: llm response not valid JSON, retry")
-                continue
-            skill = _GeneratedSkill(
-                name=str(parsed.get("name", "")).strip(),
-                description=str(parsed.get("description", "")).strip(),
-                tools=[str(t) for t in parsed.get("tools", []) or []],
-                scenarios=str(parsed.get("scenarios", "")).strip(),
-                preconditions=[str(p) for p in parsed.get("preconditions", []) or []],
-                steps=[str(s) for s in parsed.get("steps", []) or []],
-                failures=[str(f) for f in parsed.get("failures", []) or []],
-            )
-            # 名字与步骤是可执行技能的最小集；模型输出空对象表示凑不出。
-            if not skill.name or not skill.steps:
-                return None
-            return skill
-        logger.warning(
-            "SkillAbstractor: generation failed after %d attempts", self._max_attempts
-        )
-        return None
 
-    def _auto_ok(
-        self, round_: _Round, group: _Group, content: str, trajectories_read: int
-    ) -> bool:
-        """auto 发布的附加条件（§2.5.5）：复现更多、读到了轨迹、无危险操作。"""
-        if trajectories_read < 1:
-            return False
-        if risky_operation_hit(content) is not None:
-            return False
+        def generate(messages, **options):
+            return _parse_generated_skill(self._llm.chat(messages, **options))
+
+        try:
+            return call_llm_with_retry(
+                generate, messages, label="Skill generation", logger=logger,
+                max_attempts=self._max_attempts, backoff_ms=0, temperature=0,
+                max_tokens=consolidation_output_limit(self._llm, self._max_tokens, messages),
+                allow_output_fallback=True,
+            )
+        except Exception as exc:  # Keep the group available for a later consolidation.
+            logger.warning("Skill generation failed (%s)", type(exc).__name__)
+            group.failed = True
+            record_skill_failure()
+            return None
+
+    @staticmethod
+    def _enough_reproductions(round_: _Round, group: _Group) -> bool:
+        """只统计未使用本组经验的独立复现。"""
         entry_ids = {u.id for u in group.entries}
         independent = [e for e in group.events if not (set(e.retrieved_ids) & entry_ids)]
         if round_.repro_unit == REPRO_UNIT_TRAJECTORY:
@@ -744,72 +751,33 @@ def _unique_skill_name(raw: str, existing_names: set[str]) -> str | None:
     return None
 
 
-def _parse_llm_json(response: str) -> dict | None:
-    """解析模型输出：直接 ``json.loads``，失败剥 ``` 围栏再试；空对象是合法输出。"""
+def _parse_generated_skill(response: str) -> _GeneratedSkill | None:
+    """空对象表示没有可执行流程。草稿不完整时抛错，交给本组重试。"""
     text = str(response or "").strip()
-    if not text:
-        return None
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
         stripped = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
-            return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _step_commands(steps: list[str]) -> list[str]:
-    """提取步骤中的候选命令：反引号片段优先，无则退到英文 token。"""
-    commands: list[str] = []
-    for step in steps:
-        text = str(step)
-        found = [m.strip() for m in _COMMAND_BACKTICK_RE.findall(text) if m.strip()]
-        if not found:
-            found = [w for w in _COMMAND_WORD_RE.findall(text) if len(w) >= 2]
-        commands.extend(found)
-    return commands
-
-
-def _command_coverage_ok(
-    steps: list[str],
-    records: list[tuple[ReproductionEvent, ExecutionTrajectoryRecord | None]],
-    entries: list[MemoryUnit],
-) -> bool:
-    """命令覆盖检查（§2.5.3）：步骤命令 ≥ 一半能在证据中找到。
-
-    证据优先取选出轨迹的工具调用（``(工具名, 主要参数)``）；一组选出的
-    轨迹都读不到时，改与组内经验的执行动作比对（条件动作的 action 段与
-    正文）。提取不出候选命令（纯描述性步骤）时无从检查，视为通过。
-    """
-    commands = _step_commands(steps)
-    if not commands:
-        return True
-    evidence: list[tuple[str, str]] = []
-    for _event, record in records:
-        if record is not None:
-            evidence.extend(tool_call_digest(record.messages))
-    if not evidence:
-        for unit in entries:
-            metadata = unit.system_metadata
-            action = str(metadata.get("action", "")).strip()
-            if action:
-                evidence.append(("", action))
-            if unit.content:
-                evidence.append(("", unit.content))
-    hits = sum(1 for command in commands if _command_found(command, evidence))
-    return hits * 2 >= len(commands)
-
-
-def _command_found(command: str, evidence: list[tuple[str, str]]) -> bool:
-    """候选命令命中证据：等于工具名，或是某次调用的主要参数的子串。"""
-    for name, primary in evidence:
-        if command == name:
-            return True
-        if primary and command in primary:
-            return True
-    return False
+        parsed = json.loads(stripped)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected a skill object")
+    if not parsed:
+        return None
+    steps = parsed.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Expected a non-empty list of skill steps")
+    for value in (parsed.get("name"), parsed.get("description"), *steps):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Skill name, description and steps must be non-empty strings")
+    return _GeneratedSkill(
+        name=parsed["name"].strip(),
+        description=parsed["description"].strip(),
+        tools=[str(t) for t in parsed.get("tools", []) or []],
+        scenarios=str(parsed.get("scenarios", "")).strip(),
+        preconditions=[str(p) for p in parsed.get("preconditions", []) or []],
+        steps=steps,
+        failures=[str(f) for f in parsed.get("failures", []) or []],
+    )
 
 
 def _render_skill_md(skill: _GeneratedSkill, name: str) -> str:
@@ -955,6 +923,11 @@ def _build_prompt(
         '"steps": ["步骤1", "步骤2"], '
         '"failures": ["常见失败与处置"]}',
         "凑不出可执行流程时输出 {}。",
+        "技能应能被不同客户端识别和复用。名称概括任务，描述写清触发场景、输入和预期结果。",
+        "步骤用操作目的、执行方法和验收标准表达。对等的工具用通用能力描述，"
+        "例如写“在终端运行测试，核对退出码和测试结果”，不要求调用特定客户端的命令工具。",
+        "保留有证据的具体命令、参数、失败处置和必要依赖。确实依赖特定平台时写明前置条件，"
+        "不要假设其他客户端有同名工具。tools 仅列实际需要的工具，不虚构替代品。",
         "步骤中出现的命令必须来自来源轨迹的工具调用或组内经验，不要编造。",
         "不要在输出中出现具体用户名、路径主目录等主体相关信息。",
     ])
@@ -1003,4 +976,6 @@ def _build(config):
         space_naming=space_naming_of(config),
         max_attempts=config.get("skill_max_attempts", MAX_ATTEMPTS),
         publish_files_only=config.get("publish_files_only", False),
+        drafts_only=config.get("drafts_only", False),
+        max_tokens=config.get("consolidation_max_tokens"),
     )

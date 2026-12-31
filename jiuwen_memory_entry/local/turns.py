@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -127,6 +128,23 @@ class Selection:
     host_session_id: str
     task_id: str
     binding_id: str
+
+
+def captured_experiences(path: Path, org: str, project: str) -> dict[tuple[str, str], bool]:
+    """Read only confirmed Hook fingerprints for a Local shared project import."""
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT host_session_id, json_extract(receipt, '$.experience_id') AS fingerprint, "
+            "MAX(json_extract(receipt, '$.experience_output')) "
+            "FROM turn_operation WHERE project=? AND status='committed' AND association_until>? "
+            "AND json_extract(receipt, '$.experience_org')=? "
+            "AND json_extract(receipt, '$.experience_status')='committed' "
+            "GROUP BY host_session_id, fingerprint",
+            (project, time.time(), org),
+        )
+        return {(session, fingerprint): bool(outputs) for session, fingerprint, outputs in rows}
 
 
 class TurnStore:
@@ -430,6 +448,16 @@ class TurnStore:
             if operation is not None:
                 operations.append(operation)
         return operations
+
+    def stop_experience(self, local_op_id: str) -> None:
+        """Keep the committed dialogue receipt after authorization or retention ends."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE turn_operation SET status='committed', request=NULL, "
+                "receipt=json_set(receipt, '$.experience_status', 'stopped') "
+                "WHERE local_op_id=? AND status='experience_pending'",
+                (local_op_id,),
+            )
 
     def expire_requests(self, now: float | None = None) -> int:
         """Discard frozen requests past their retention; status and association stay."""

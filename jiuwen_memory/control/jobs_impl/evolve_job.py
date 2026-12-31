@@ -185,6 +185,7 @@ class EvolveJob(Job):
         superseded: list[str] = []
         forgotten: list[str] = []
         completed_groups = 0
+        experience_counts: dict[str, int] = {}
         for group in outcome.groups:
             # 空桶仍调 evolver（空 units）——单桶空跑是既有契约（与
             # InProcessScheduler 行为一致）；fan-out 桶来自 scopes()，本身
@@ -218,6 +219,9 @@ class EvolveJob(Job):
                 )
             # 在线程实际取得执行机会后再检查，覆盖线程池排队期间的取消。
             result = await asyncio.to_thread(self._evolve_group, units)
+            if self._mode is EvolveMode.EXPERIENCE_CONSOLIDATE:
+                for key, count in result.experience_counts.items():
+                    experience_counts[key] = experience_counts.get(key, 0) + count
             # 同步 Evolver 返回意味着其写入可能已经提交；必须先收集结果，
             # 再响应取消，否则状态只剩 CANCELLED，实际落盘 ID 全部丢失。
             created.extend(result.created_ids)
@@ -247,6 +251,11 @@ class EvolveJob(Job):
             completed_groups=completed_groups,
             cancelled=False,
         )
+        if self._mode is EvolveMode.EXPERIENCE_CONSOLIDATE:
+            detail["experience_counts"] = experience_counts
+            if experience_counts.get("incomplete"):
+                detail["error_type"] = "ExperienceConsolidationIncomplete"
+                return JobInfo(scope=self.scope, status=JobStatus.FAILED, detail=detail)
         return JobInfo(scope=self.scope, status=JobStatus.SUCCEEDED, detail=detail)
 
     def _result_detail(

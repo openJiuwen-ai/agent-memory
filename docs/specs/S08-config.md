@@ -320,9 +320,10 @@ Portal 普通模型设置仅展示和提交 target、llm_model、llm_base_url、
 - target、llm_model、llm_base_url、llm_api_key；
 - llm_temperature、llm_max_tokens、llm_timeout、llm_max_retries；
 - OpenAI 和 DashScope 的静态参数 `llm_context_window` 为可选正整数，表示输入与输出合计的上下文窗口。长期摘要优先使用模型窗口，缺失时取摘要组件 `params.context_window`。
-- 普通记忆合并判定、长期摘要和用户画像合并依次读取组件 `params.consolidation_max_tokens`、`globals.consolidation_max_tokens`。整理额度与模型 `output_token_limit` 仅设置一项时用该值，同时设置取较小值，均未设置时默认 16384。已知端点上限 `max_output_tokens` 始终生效。未指定输出额度的普通请求仍默认使用 4096。
+- 普通记忆合并判定、长期摘要、用户画像合并、经验合并判定和技能归纳依次读取组件 `params.consolidation_max_tokens`、`globals.consolidation_max_tokens`。整理额度与模型 `output_token_limit` 仅设置一项时用该值，同时设置取较小值，均未设置时默认 16384。已知端点上限 `max_output_tokens` 始终生效。未指定输出额度的普通请求仍默认使用 4096。
 - 内置模型通常将 `llm_max_tokens` 作为显式输出额度。Swarm 内置装配和专属本机服务默认设置 `globals.llm_max_tokens_as_default: true`，此时 `globals.llm_max_tokens` 只提供普通请求的默认值。`llm.<实例>.params.llm_max_tokens` 始终作为显式输出额度。独立部署默认保留全局限制。
-- 长期摘要在已知窗口内最多预留一半输出，窗口未知时仅用 32768 估算输入分批大小，允许显式输出额度超过 16384。模型声明窗口时，判重和画像扣除输入和消息封装占用，画像还受窗口一半限制。三者将实际额度作为请求的 `max_tokens`，降额重试不改变共享模型配置。
+- 经验合并判定兼容显式的 `curator_max_tokens`，该值优先于整理配置，仍受模型上限约束。启用 `globals.experience` 后，`skill` 默认开启，仅生成 Local 草稿，不自动安装。`tool_call_threshold` 默认 3，显式值优先。
+- 长期摘要在已知窗口内最多预留一半输出，窗口未知时仅用 32768 估算输入分批大小，允许显式输出额度超过 16384。模型声明窗口时，判重和画像扣除输入和消息封装占用，画像还受窗口一半限制。各流程将实际额度作为请求的 `max_tokens`，降额重试不改变共享模型配置。
 - DashScope 的 enable_thinking。
 
 字段键使用 llm.<name>.target 或 llm.<name>.params.<parameter>。保留实例的配置命名

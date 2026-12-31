@@ -32,7 +32,7 @@
 | `query_parser_impl/` | QueryParser 实现目录（simple_query_parser / sanitize / time_parse，复用 common 的绝对日期和相对时间窗，保留属性问过滤与解析优先级） |
 | `fuser_impl/` | Fuser 实现目录（rrf【默认】/ weighted_rrf / score_max）+ `layered_merge` 分层归并前处理；`secondary_scorer/` 子目录是次级排序算子（`SecondaryScorer` 接口 + `default` 分带实现，非 Fuser） |
 | `discloser_impl/` | Discloser 实现目录（structured / truncating） |
-| `selector_impl/` | Selector 实现目录（experience：复现要求 → 排序分 → 探索名额 → 按能力分组；效用部件读 `common/experience.py`）|
+| `selector_impl/` | Selector 实现目录（experience 按排序分分配探索名额，其余候选从写入起即可按能力分组并补满。可执行条目附带复现状态，复现作者数不参与过滤。效用部件读 `common/experience.py`）|
 | `retriever_impl/` | Retriever 实现目录；pipeline 经 `StoreManagerProducer.resolve` 取全局 manager 并持其 `domain_store()`；multimodal 组合原生、CLM、ELM 三个过滤分支并执行 RRF 融合 |
 | `schema_temporal/` | 只读 Schema TemporalEntity 视图：双轴查询、实体/Property 双路、实体内裁剪、邻居扩展与最终 Source fallback；正式输出为每 Entity 一个结果 |
 | `bootstrap.py` | 统一触发所有检索算子注册 |

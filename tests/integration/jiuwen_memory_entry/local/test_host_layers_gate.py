@@ -30,7 +30,7 @@ def test_host_specific_unverified_capabilities_are_explicit():
     assert CAPABILITIES["hermes"].session_import == "supported"
     assert CAPABILITIES["workbuddy"].auto_recall == "unverified"
     assert CAPABILITIES["workbuddy"].auto_capture == "unverified"
-    assert CAPABILITIES["workbuddy"].session_import == "unsupported"
+    assert CAPABILITIES["workbuddy"].session_import == "supported"
 
 
 def test_workbuddy_enterprise_accepts_project_root_mcp_file(tmp_path, monkeypatch):

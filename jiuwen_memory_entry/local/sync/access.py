@@ -12,6 +12,7 @@ from typing import BinaryIO
 from jiuwen_memory_entry.local.sync.grant import SyncGrant
 
 MAX_READ_BYTES = 2 * 1024 * 1024
+MAX_SESSION_BYTES = 16 * 1024 * 1024
 TRUNCATED_FILE_REASON = "file exceeds 2 MiB"
 
 

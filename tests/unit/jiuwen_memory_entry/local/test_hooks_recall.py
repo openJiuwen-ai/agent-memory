@@ -503,6 +503,42 @@ def test_ordinary_profile_merge_deduplicates_and_preserves_source_view():
     assert [item.unit_id for item in view.items] == ["known"]
 
 
+@pytest.mark.parametrize("top_k", [None, 2])
+def test_ordinary_recall_keeps_separate_experience_slots(top_k):
+    actor = Scope(org="local", agent="dsh-1")
+    policy = InstallPolicy("id", "dsh-1", "off", "p1", ("p1",), "local", actor, "dsh")
+    security = SimpleNamespace(auth=SimpleNamespace(actor=actor, delegation_id=""))
+    ordinary = [
+        SimpleNamespace(unit_id=f"m{i}", content=f"fact{i}", score=0.7 - i / 100)
+        for i in range(10)
+    ]
+    lessons = [
+        SimpleNamespace(unit_id=f"e{i}", content=f"tip{i}", score=1 - i / 5)
+        for i in range(6)
+    ]
+
+    class RecallApi(FakeApi):
+        def search(self, query, context, *, security, top_k, **kwargs):
+            if context.extensions.get("memory_type") == "experience":
+                # The Hook must enforce its own limit even if a backend returns extra hits.
+                return View(lessons)
+            return View(ordinary[:top_k])
+
+    profiles = Mock(spec=RecallExecutor)
+    profiles.start.return_value.wait.return_value = [
+        {"unit_id": "profile", "score": 0.9, "content": "preference"},
+    ]
+    hook = HookService(
+        RecallApi(), None, policy, profile_executor=profiles, experience_enabled=True,
+    )
+    result = hook.recall(security, _request(top_k=top_k))
+    expected = ["profile", *(item.unit_id for item in ordinary[:(top_k or 10) - 1])]
+    expected.extend(item.unit_id for item in lessons[:top_k or 5])
+    assert [item["unit_id"] for item in result.view["items"]] == expected, (
+        "普通记忆与画像共用条数，经验独立追加，两组分数不互相挤占"
+    )
+
+
 def test_recall_executor_bounds_slow_workers_and_drains():
     executor = RecallExecutor(max_workers=1)
     gate = threading.Event()

@@ -35,6 +35,7 @@ from typing import Any
 
 from jiuwen_memory.common.errors import (
     BackendError,
+    ConflictError,
     NotFoundError,
     PermissionDeniedError,
     UnsupportedCapabilityError,
@@ -369,6 +370,7 @@ class DreamingCoordinator:
         self._mode_validator = mode_validator
         self._registry = registry
         self._active_jobs: dict[str, str] = {}
+        self._submitting_experience: set[str] = set()
         self._consolidation_activity: OrderedDict[
             str, deque[tuple[str | None, bool, str]]
         ] = OrderedDict()
@@ -798,23 +800,43 @@ class DreamingCoordinator:
             partial(operation, scope, security)
             if mode is EvolveMode.MEMORY_CONSOLIDATE and operation is not None else None
         )
-        job_id = await self._commands.evolve(
-            scope,
-            mode,
-            channel,
-            candidate=candidate,
-            buckets=buckets,
-            denied_scopes=denied_scopes,
-            **({"consolidate_memory": consolidate_memory} if consolidate_memory else {}),
-        )
-        if job_id and mode is EvolveMode.MEMORY_CONSOLIDATE:
-            self.note_consolidation_activity(scope, job_id, automatic=automatic)
-        return job_id
+        key = None
+        if mode is EvolveMode.EXPERIENCE_CONSOLIDATE:
+            key = self._registration_key(scope, mode)
+            # Reserve only the submission window. Never await the scheduler under the lock.
+            with self._mutation_lock:
+                if key in self._submitting_experience:
+                    if automatic:
+                        return None
+                    raise ConflictError(message="Experience consolidation is being submitted")
+                self._submitting_experience.add(key)
+        try:
+            if key is not None and self.consolidation_activity(scope, mode)["active"]:
+                if automatic:
+                    return None
+                raise ConflictError(message="Experience consolidation already running")
+            job_id = await self._commands.evolve(
+                scope,
+                mode,
+                channel,
+                candidate=candidate,
+                buckets=buckets,
+                denied_scopes=denied_scopes,
+                **({"consolidate_memory": consolidate_memory} if consolidate_memory else {}),
+            )
+            if job_id and (key is not None or mode is EvolveMode.MEMORY_CONSOLIDATE):
+                self.note_consolidation_activity(scope, job_id, automatic=automatic, mode=mode)
+            return job_id
+        finally:
+            if key is not None:
+                with self._mutation_lock:
+                    self._submitting_experience.discard(key)
 
     def note_consolidation_activity(
         self, scope: Scope, job_id: str | None, *, automatic: bool,
+        mode: EvolveMode = EvolveMode.MEMORY_CONSOLIDATE,
     ) -> None:
-        key = self._registration_key(scope, EvolveMode.MEMORY_CONSOLIDATE)
+        key = self._registration_key(scope, mode)
         with self._mutation_lock:
             runs = self._consolidation_activity.setdefault(key, deque(maxlen=16))
             runs.appendleft((job_id, automatic, datetime.now(UTC).isoformat()))
@@ -822,8 +844,10 @@ class DreamingCoordinator:
             if len(self._consolidation_activity) > 1024:
                 self._consolidation_activity.popitem(last=False)
 
-    def consolidation_activity(self, scope: Scope) -> dict:
-        key = self._registration_key(scope, EvolveMode.MEMORY_CONSOLIDATE)
+    def consolidation_activity(
+        self, scope: Scope, mode: EvolveMode = EvolveMode.MEMORY_CONSOLIDATE,
+    ) -> dict:
+        key = self._registration_key(scope, mode)
         with self._mutation_lock:
             runs = tuple(self._consolidation_activity.get(key, ()))
         latest = active = completed = None
@@ -835,7 +859,7 @@ class DreamingCoordinator:
                 info = self._scheduler.status(job_id)
             except NotFoundError:
                 continue
-            if info.scope != scope or info.mode != EvolveMode.MEMORY_CONSOLIDATE.value:
+            if info.scope != scope or info.mode != mode.value:
                 continue
             run = {"job": info, "at": at, "automatic": automatic}
             latest = latest or run

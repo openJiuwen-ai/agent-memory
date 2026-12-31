@@ -521,6 +521,46 @@ def test_classified_credential_is_never_injected_by_ordinary_hooks(local_service
         assert _ordinary_recall(port, install_token) == {shared}
 
 
+def test_local_experience_mcp_checks_installation_before_extraction(local_service, monkeypatch):
+    api, _, port, clients = local_service
+    install, token, _ = clients["dsh"]
+    scope = {"org": "local", "space": install.project, "agent": install.actor.agent}
+    task = {"prompt": "verify", "answer": "done", "steps": [{"tool": "test", "result": "ok"}]}
+
+    def submission(**extras):
+        return _apply_local_scope("agent_memory_submit_experience", task | extras, scope,
+                                  local_source="dsh")
+
+    payload = submission()
+    writes = Mock(return_value=[])
+    monkeypatch.setattr(api, "add", writes)
+    headers = {"Authorization": f"Bearer {token}", "X-Jiuwen-Local-MCP": "add"}
+    with httpx.Client(
+        base_url=f"http://127.0.0.1:{port}", headers=headers, trust_env=False,
+    ) as client:
+        for axis in ("space", "agent"):
+            forged = {**payload, "scope": {**scope, axis: "other"}}
+            assert client.post("/v1/add", json=forged).status_code == 403
+        assert client.post("/v1/add", json={**payload, "content": "changed"}).status_code == 400
+        writes.assert_not_called()
+        response = client.post("/v1/add", json=payload)
+        assert response.status_code == 200, response.text
+        writes.assert_called_once()
+        assert writes.call_args.kwargs["security"].auth.actor == install.actor
+
+        refs = [{"id": "lesson", "ref": "0.e"}]
+        with_refs = submission(retrieved=refs)
+        changed = with_refs["content"].replace("0.e", "0.n")
+        assert client.post("/v1/add", json={**with_refs, "content": changed}).status_code == 400
+        writes.assert_called_once()
+        response = client.post("/v1/add", json=with_refs)
+        assert response.status_code == 200 and writes.call_count == 2, response.text
+        submitted = writes.call_args.kwargs
+        original_id = payload["system_metadata"]["trajectory_id"]
+        assert submitted["system_metadata"]["trajectory_id"] == original_id
+        assert json.loads(submitted["content"])["retrieved"] == refs
+
+
 def test_local_add_requires_live_installation_and_fixed_shape(local_service, monkeypatch):
     _, service, port, clients = local_service
     install, token, _ = clients["dsh"]

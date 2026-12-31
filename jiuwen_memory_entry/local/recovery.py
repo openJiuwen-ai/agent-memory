@@ -17,7 +17,7 @@ from jiuwen_memory_entry.local.turns import Operation, TurnStore
 
 logger = logging.getLogger("agent-memory.local")
 
-NON_TERMINAL = ("prepared", "partial", "unknown")
+NON_TERMINAL = ("prepared", "partial", "unknown", "experience_pending")
 RECOVERY_INTERVAL_SECONDS = 5.0
 
 
@@ -77,6 +77,10 @@ class OperationRecovery:
         return tries
 
     def _probe(self, operation, *, permission_lost: bool = False) -> None:
+        if operation.status == "experience_pending":
+            if permission_lost or not operation.request:
+                self._turns.stop_experience(operation.local_op_id)
+            return
         if self._receipt_probe is None:
             return
         if not operation.request:

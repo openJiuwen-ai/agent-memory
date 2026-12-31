@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
@@ -10,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from jiuwen_memory_entry.local.hosts.codex import codex_home
-from jiuwen_memory_entry.local.sync.access import AccessDenied
+from jiuwen_memory_entry.local.sync.access import MAX_SESSION_BYTES, AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
 from jiuwen_memory_entry.local.sync.readers import (
     _source,
@@ -18,8 +17,9 @@ from jiuwen_memory_entry.local.sync.readers import (
     markdown_items,
     older_than,
 )
+from jiuwen_memory_entry.local.sync.readers.sessions import SessionTurns, jsonl_events
 
-_MAX_EVENT_BYTES = 16 * 1024 * 1024
+_MAX_EVENT_BYTES = MAX_SESSION_BYTES
 _EVENT_TOO_LARGE = "session event exceeds 16 MiB"
 
 
@@ -40,15 +40,15 @@ def _event_time(event: dict) -> datetime | None:
     return moment if moment.utcoffset() is not None else None
 
 
-def _rollout_turns(lines: Iterable[str]) -> Iterable[tuple[str, str, datetime | None]]:
+def _rollout_turns(
+    lines: Iterable[str], *, session: SessionTurns | None = None,
+) -> Iterable[tuple[str, str, datetime | None] | ImportItem]:
     pending = ""
     pending_at = None
-    for raw_line in lines:
-        try:
-            event = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or event.get("type") != "response_item":
+    for event in jsonl_events(lines):
+        if session is not None:
+            yield from session.feed(event)
+        if event.get("type") != "response_item":
             continue
         payload = event.get("payload")
         if not isinstance(payload, dict) or payload.get("type") != "message":
@@ -215,9 +215,10 @@ def _scan_codex(self, access, *, types, since, limit):
                     result.complete[key] = False
                 result.items.extend(available)
                 count += len(available)
-        if "session_turn" in types:
+        if types & {"session_turn", "trajectory"}:
+            kind = "session_turn" if "session_turn" in types else "trajectory"
             for path in sorted((root / "sessions").rglob("rollout-*.jsonl")):
-                key = RangeKey(str(root), "session_turn")
+                key = RangeKey(str(root), kind)
                 result.complete.setdefault(key, True)
                 if limit is not None and count >= limit:
                     result.complete[key] = False
@@ -232,10 +233,11 @@ def _scan_codex(self, access, *, types, since, limit):
                     if older_than(path.stat().st_mtime, since):
                         result.complete[key] = False
                         continue
-                    with access.open_binary(path, kind="session_turn") as stream:
+                    with access.open_binary(path, kind=kind) as stream:
                         items = _rollout_from_lines(
                             _rollout_lines(stream, mark_oversized),
-                            path.name, root=str(root),
+                            path.name, root=str(root), types=types,
+                            collection=path.relative_to(root).as_posix(),
                         )
                         for item in items:
                             if limit is not None and count >= limit:
@@ -257,15 +259,21 @@ def _scan_codex(self, access, *, types, since, limit):
     return finish_scan(access, result)
 
 
-def _rollout_from_lines(lines: Iterable[str], name, root=""):
+def _rollout_from_lines(lines, name, root="", *, types=("session_turn",), collection=""):
     from jiuwen_memory_entry.local.sync.model import ItemId
-    return (
-        ImportItem(
-            item_id=ItemId("session_turn", name, f"turn:{turn}"),
-            text=f"user: {user}\nassistant: {assistant}",
-            occurred_at=occurred_at,
-            locator=f"{name}#{turn + 1}",
-            root=root,
-        )
-        for turn, (user, assistant, occurred_at) in enumerate(_rollout_turns(lines))
-    )
+
+    session = None
+    if "trajectory" in types:
+        session = SessionTurns("codex", collection, root, types)
+    turn = 0
+    for record in _rollout_turns(lines, session=session):
+        if isinstance(record, ImportItem):
+            yield record
+        elif "session_turn" in types:
+            user, assistant, occurred_at = record
+            yield ImportItem(
+                item_id=ItemId("session_turn", name, f"turn:{turn}"),
+                text=f"user: {user}\nassistant: {assistant}", occurred_at=occurred_at,
+                locator=f"{name}#{turn + 1}", root=root,
+            )
+            turn += 1

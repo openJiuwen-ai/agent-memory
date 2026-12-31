@@ -24,6 +24,8 @@ class CurateOutcome:
 
     units: list[MemoryUnit]
     succeeded: bool
+    merged_count: int = 0
+    retired_count: int = 0
 
 
 class CuratorProducer(Factory):

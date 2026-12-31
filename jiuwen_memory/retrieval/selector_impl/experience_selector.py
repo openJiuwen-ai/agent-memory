@@ -7,16 +7,13 @@
 2. **排序分** = 相关性^α × 质量分^β（α=2、β=1；相关性 =
    检索分 ÷ 本次候选最高检索分；质量分 = 0.7 × 有效性 + 0.3 × 新鲜度。
    公式与取值都在 ``common/experience``，本模块只组合）。
-3. **探索名额**：归因次数（统计记录 ``covered``）不足阈值的条目算未经验证，
-   其中排序分最高的一条先入选，引用值 ``0.e``。
+3. **探索名额**：从归因样本数（``covered``）不足阈值的条目中，
+   优先选取排序分最高的一条，引用值 ``0.e``。
 4. **按能力分组**：类别与能力名相同的条目一组，每组先取排序分最高的一条；
-   隔离期（落盘不满 7 天）内的条目只经探索名额返回，不参与分组与补满；
    余下名额按排序分从高到低补满。
 
-返回的每个候选换成条目副本：``system_metadata`` 只留类别、三段（条件动作）
-与引用值 ``usage_ref``；``score`` 保持检索分——返回给 agent 的分数仍是「与
-检索句的匹配程度」，质量分只在排序时用。统计记录与类别基线由周期整理的
-聚合步骤写入（Curator），两样都没有时（冷启动）有效性取中性基线
+选取返回带引用值和复现状态的条目副本，保留原检索分，质量分只在排序时用。
+周期整理（Curator）聚合并写入统计记录与类别基线。冷启动时有效性取中性基线
 :data:`DEFAULT_BASELINE`，见 F09 决策。
 """
 
@@ -30,7 +27,6 @@ from jiuwen_memory.common.errors import ValidationError
 from jiuwen_memory.common.experience import (
     DEFAULT_BASELINE,
     EXPLORATION_THRESHOLD,
-    ISOLATION_PERIOD_DAYS,
     RANK_ALPHA,
     RANK_BETA,
     REPRO_AUTHOR_LIMIT,
@@ -50,13 +46,13 @@ from jiuwen_memory.storage.store_manager import StoreManagerProducer, resolve_na
 
 
 class ExperienceSelector(Selector):
-    """经验条目的选取算子（mem2.0 §2.4）：复现要求、排序分、探索名额、按能力分组。"""
+    """经验条目的选取算子（mem2.0 §2.4）：复现标记、排序分、探索名额、按能力分组。"""
 
     def __init__(
         self, kv: KVStore, *, now_fn: Callable[[], datetime] | None = None
     ) -> None:
         self._store = UtilityStore(kv)
-        # 时钟注入点：单测用它固定「现在」，隔离期与新鲜度才有确定性边界。
+        # 时钟注入点：单测用它固定「现在」，新鲜度才有确定性边界。
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
 
     def operator_type(self) -> RetrievalOperatorType:
@@ -84,17 +80,12 @@ class ExperienceSelector(Selector):
                 if candidate.unit.system_metadata.get("category") == preferred:
                     ranks[candidate.unit.id] *= 1.15
 
-        # 第 1 步：探索名额——未经验证的候选中排序分最高的一条先入选。
-        explore_pick: ScoredMemoryUnit | None = None
-        unproven = [
+        # 探索名额只决定谁优先返回，不限制其他新经验参与分组和补满。
+        exploration_candidates = (
             c for c in survivors if self._covered(stats[c.unit.id]) < EXPLORATION_THRESHOLD
-        ]
-        if unproven:
-            explore_pick = max(unproven, key=lambda c: ranks[c.unit.id])
-        rest = [c for c in survivors if c is not explore_pick]
-
-        # 第 2 步：按能力分组——隔离期内的条目不参与（只经探索名额返回）。
-        active = [c for c in rest if not self._in_isolation(c, now)]
+        )
+        explore_pick = max(exploration_candidates, key=lambda c: ranks[c.unit.id], default=None)
+        active = [c for c in survivors if c is not explore_pick]
         active.sort(key=lambda c: ranks[c.unit.id], reverse=True)
         seen_groups: set[tuple[str, str]] = set()
         grouped: list[ScoredMemoryUnit] = []
@@ -107,7 +98,7 @@ class ExperienceSelector(Selector):
             else:
                 fill.append(candidate)
 
-        # 第 3 步：补满——分组余下与各组内部第二名之后都按排序分降序排在尾部。
+        # 补满——分组余下与各组内部第二名之后都按排序分降序排在尾部。
         ordered = ([] if explore_pick is None else [explore_pick]) + grouped + fill
         return [
             self._copy_with_ref(
@@ -142,20 +133,6 @@ class ExperienceSelector(Selector):
     @staticmethod
     def _covered(stats: StatsRecord | None) -> int:
         return stats.covered if stats is not None else 0
-
-    @staticmethod
-    def _in_isolation(candidate: ScoredMemoryUnit, now: datetime) -> bool:
-        """隔离期：落盘不满 7 天只经探索名额返回。
-
-        落盘时间取 ``t_ingest``（``datetime``，记录侧统一 aware）；缺失按已出
-        隔离期处理（不因元数据缺失把条目永久锁死，方向见 F09 决策）。
-        """
-        t_ingest = candidate.unit.temporal.t_ingest
-        if t_ingest is None:
-            return False
-        at = t_ingest if t_ingest.tzinfo else t_ingest.replace(tzinfo=UTC)
-        days = max(0.0, (now - at).total_seconds() / 86400.0)
-        return days < ISOLATION_PERIOD_DAYS
 
     def _rank_scores(
         self,
@@ -195,7 +172,7 @@ class ExperienceSelector(Selector):
     def _copy_with_ref(
         candidate: ScoredMemoryUnit, *, explore: bool, reproduction_verified: bool | None,
     ) -> ScoredMemoryUnit:
-        """换条目副本：``system_metadata`` 只留类别与三段，加引用值；分数保持检索分。"""
+        """用副本附加引用和复现标记，保留原检索分。"""
         meta = _stripped_metadata(candidate)
         meta["usage_ref"] = encode_usage_ref(explore=explore)
         if reproduction_verified is not None:

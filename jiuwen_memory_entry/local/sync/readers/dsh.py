@@ -11,12 +11,14 @@ from pathlib import Path
 import zstandard
 
 from jiuwen_memory_entry.local.hosts.dsh import dsh_home
-from jiuwen_memory_entry.local.sync.access import AccessDenied
+from jiuwen_memory_entry.local.sync.access import MAX_SESSION_BYTES, AccessDenied
 from jiuwen_memory_entry.local.sync.model import ImportItem, SourceFile
 from jiuwen_memory_entry.local.sync.readers import _source, finish_scan, older_than
+from jiuwen_memory_entry.local.sync.readers.sessions import jsonl_events, session_items
+from jiuwen_memory_entry.local.trajectory import explicit_failure
 
 _VERSION = re.compile(r"session\.v(\d+)\.jsonl\.zstd$")
-_MAX_SESSION_BYTES = 16 * 1024 * 1024
+_MAX_SESSION_BYTES = MAX_SESSION_BYTES
 _COMPRESSED_CHUNK_BYTES = 256
 
 
@@ -114,6 +116,63 @@ def _turns(raw: bytes) -> Iterator[tuple[str, datetime | None]]:
         yield f"user: {user}\nassistant: {assistant}", assistant_at or user_at
 
 
+def _tool_output(data: dict, message: dict):
+    """Only a structured foreground result can attest to a DSH command's exit."""
+    parts = (data.get("value"), data.get("result"), message, data)
+    text = _text(message)
+    if not text:
+        for part in parts:
+            output = part.get("output") if isinstance(part, dict) else part
+            if isinstance(output, str) and output.strip():
+                text = output
+                break
+    for part in parts:
+        if not isinstance(part, dict) or part.get("kind", "foreground") != "foreground":
+            continue
+        if "exitCode" in part or "exit_code" in part:
+            return {**part, "output": text}
+    return text or data.get("result") or data.get("output")
+
+
+def _session_events(raw: bytes, *, tools: bool):
+    for event in jsonl_events(raw.decode("utf8", errors="replace").splitlines()):
+        if not event:
+            yield {}
+            continue
+        kind = event.get("type")
+        data = event.get("payload")
+        if not isinstance(data, dict):
+            data = event.get("data", event)
+        if not isinstance(data, dict):
+            continue
+        if kind == "session":
+            yield {"type": "session", "id": event.get("id")}
+        elif kind == "turn/start":
+            yield {"type": "task_started"}
+        elif kind == "user/message":
+            source = data.get("source") or event.get("source")
+            if isinstance(source, dict):
+                source = source.get("kind")
+            if isinstance(source, str) and source.lower() in ("user", "human", "external"):
+                yield {"type": "message", "role": "user", "content": _text(data)}
+        elif tools and kind == "tool/call":
+            yield {"type": kind, "callId": data.get("callId"), "name": data.get("name"),
+                   "arguments": data.get("arguments")}
+        elif tools and kind == "tool/result":
+            msg = data.get("message", data)
+            if isinstance(msg, dict):
+                yield {"type": kind, "callId": msg.get("toolCallId") or data.get("callId"),
+                       "output": _tool_output(data, msg),
+                       "is_error": explicit_failure(msg) or explicit_failure(data)}
+        elif kind in ("assistant/message", "assistant/final", "assistant"):
+            yield {"type": "message", "role": "assistant", "content": _text(data)}
+        elif kind == "turn/end":
+            reason = data.get("reason")
+            if isinstance(reason, dict):
+                reason = reason.get("kind")
+            yield {"type": "task_complete" if reason in (None, "completed") else "turn_aborted"}
+
+
 class DshReader:
     host = "dsh"
 
@@ -160,13 +219,14 @@ def _scan_dsh(access, *, types, since, limit):
     from jiuwen_memory_entry.local.sync.model import ItemId, RangeKey, ScanResult
 
     result = ScanResult()
-    if "session_turn" not in types:
+    if not types & {"session_turn", "trajectory"}:
         return result
+    kind = "session_turn" if "session_turn" in types else "trajectory"
     decompressor = zstandard.ZstdDecompressor()
     count = 0
     for root in access.roots:
         for path in sorted((root / "sessions").glob("*/session-*/session.v*.jsonl.zstd")):
-            key = RangeKey(str(root), "session_turn")
+            key = RangeKey(str(root), kind)
             result.complete.setdefault(key, True)
             if limit is not None and count >= limit:
                 result.complete[key] = False
@@ -181,7 +241,7 @@ def _scan_dsh(access, *, types, since, limit):
                     result.complete[key] = False
                     continue
                 truncated_before = len(access.truncated)
-                data = access.open_bytes(path, kind="session_turn")
+                data = access.open_bytes(path, kind=kind)
                 if len(access.truncated) != truncated_before:
                     result.complete[key] = False
                     continue
@@ -207,7 +267,8 @@ def _scan_dsh(access, *, types, since, limit):
             # wrong turns. ``collection`` keeps same-named files in other session
             # directories apart.
             collection = path.relative_to(root).as_posix()
-            for turn, (text, occurred_at) in enumerate(_turns(raw)):
+            turns = _turns(raw) if "session_turn" in types else ()
+            for turn, (text, occurred_at) in enumerate(turns):
                 if limit is not None and count >= limit:
                     result.complete[key] = False
                     break
@@ -221,4 +282,12 @@ def _scan_dsh(access, *, types, since, limit):
                     )
                 )
                 count += 1
+            if "trajectory" in types:
+                events = _session_events(raw, tools=True)
+                for item in session_items(events, "dsh", collection, str(root), types):
+                    if limit is not None and count >= limit:
+                        result.complete[key] = False
+                        break
+                    result.items.append(item)
+                    count += 1
     return finish_scan(access, result)
