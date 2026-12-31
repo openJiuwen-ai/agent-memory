@@ -81,6 +81,7 @@ USER.md 共享编辑按物理正文合并重复命中，对各 agent Scope 逐�
 | `memory_api_impl/collective_ops.py` | 结构化来源写入和成员治理的 PEP。daily 和 personal_daily 单源日记均校验绑定维度成员资格并跳过抽取。personal_daily 另需企业网关绑定普通项目及本人 main_agent 的用户来源，只写入个人日记。日期后的个人日程标签仅供正文定位，不能据此授予召回权限。读取成员事实后由 PDP 生成群体召回计划 |
 | `_credential_maintenance.py` / `_credential_config.py` | 私有 Compose 运维入口，选择实际共享的 SQLite 认证配置，仅装配认证、审计及密码学。授权事件先写，结果事件落盘后才输出。 |
 | `memory_api_impl/capability_ops.py` | 仅通过 AutoSwarm 可信安装绑定保存和召回验收样本，沿用 Add、Search 鉴权。仅该安装绑定项目的 AutoSwarm Portal 可列举和读取样本 |
+| `table_rows.py` | Python SDK 可选的表格明细映射。只读取调用方声明的列，生成普通批写项，并按原输入位置回填逐行结果。表单号、版本、工作表和原行号属于用户元数据。授权上下文、写入范围只取调用参数，沿用 `batch_add` 的逐项检查。 |
 | `memory_api.py` | MemoryAPI 抽象接口：统一语义定义（add/batch_add/check_write/supports_video_ingest/prepare_video_ingest/submit_ingest/search/list/get/update/delete/evolve/read_md_file/edit_md_file/admin/inspect/trace/audit/grant/revoke/space 管理）；另有写入回执的进程内可信探测（`supports_operation_receipt` / `operation_receipt` / `receipt_evicted` / `receipt_epoch`）和项目共享记忆装配能力（`supports_project_shared_memory`），均为非抽象默认成员、不进传输契约 |
 | `memory_api_impl/` | 具体实现目录 |
 | `memory_api_impl/assembly.py` / `managed_assembly.py` | 公开装配及托管配置注入（含写入编排：执行器、per-user 锁、`WriteOrchestrator`，并在 `deployment.multi_instance=true` 配进程内锁时装配失败）：assemble 返回 MemoryAPI；assemble_runtime 返回 api/authenticate/start/start_background/close 句柄，并在创建 SDK 时设置进程共用的日志输出；assemble_server_runtime 增量提供安全组合与共享 audit。私有 Kernel 持有原始端口。close 先停止准入，再等待 watcher/摄入/调度任务结束；wait=False 由单个收尾线程完成屏障与资源释放，wait=True 等待并报告异常；共享所有者统一关闭 shadow 和安全依赖 |

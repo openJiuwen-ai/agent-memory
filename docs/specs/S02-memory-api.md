@@ -1235,6 +1235,47 @@ async def batch_add_async(...) -> BatchWriteResult: ...  # 签名同 batch_add
 
 接续批量写入：`BatchWriteItem.continuity` 逐项声明可靠写入，用于外部 Agent 历史快速导入，分阶段处理与逐项回执见[角色关系记忆入口 / 可靠写入](#add--batch_add-的-continuity-参数可靠写入)。
 
+##### Python SDK 按行写入已解析的表格明细
+
+`jiuwen_memory.api.table_rows` 提供可选的同步辅助函数。调用方先解析文件，给出数据行、列映射及来源。
+例如，一张明细表的第 2 行是每件 100 元的商品 A，编码为 `001`。在已有的 `api`、`scope` 和 `security` 下使用下列接口。
+
+```python
+from jiuwen_memory.api.table_rows import TableColumn, TableRow, TableSource, write_table_rows
+
+source = TableSource("乙单", "v1", "明细")
+columns = [
+    TableColumn("编码", "code", str),
+    TableColumn("品名", "sku", str),
+    TableColumn("价格", "price", int),
+    TableColumn("单位", "unit", str),
+]
+rows = [TableRow(2, {"品名": "A", "编码": "001", "单位": "件", "价格": 100})]
+results = write_table_rows(
+    api, rows, source=source, columns=columns, scope=scope, security=security
+)
+```
+
+- `TableSource(form_id, version, sheet)` 接收非空的表单号、版本和工作表名称。`TableRow(number, values)` 使用原始正整数行号和按列名取值的映射。行号无需连续，同批内同一行号的所有项都标为错误。
+- `TableColumn(column, field, kind)` 声明源列名、目标字段名和类型。源列名及目标字段名分别唯一，字段名使用 ASCII 标识符。只接收声明类型的 `str`、`int`、`float` 或 `bool` 值，编码保留为字符串。缺列、空白字符串、空值、非有限浮点数和类型不匹配按行报错。未映射的列不进入写入项。
+- 每个有效行生成一个普通文本 `BatchWriteItem`，使用 `system_metadata={"infer": False}` 直写。内容和 `user_metadata` 均包含映射字段及来源定位。只映射允许保存的列。来源字段由调用方声明，不充当授权依据。所有行沿用调用方的 `scope` 和 `security`。
+- 返回值按原始输入顺序排列。`TableRowResult.index` 从 0 开始，`number` 是原行号。校验失败时 `outcome` 为空，`error` 说明原因。提交给批写接口的行保留逐项 `outcome`，其 `index` 只在有效行子批内有意义。整批调用异常向上传递。辅助函数不指定操作号，不自动重试或覆盖旧版本。
+
+跨表检索时，用 `api.list` 同时筛选三个字段。只有同一条明细满足全部条件才会命中。
+
+```python
+conditions = {
+    "user_metadata.cell_sku": "A",
+    "user_metadata.cell_price": 100,
+    "user_metadata.cell_unit": "件",
+}
+page = api.list(scope, security=security, filters=conditions, offset=0, limit=100)
+```
+
+读取命中项 `user_metadata` 中的 `table_form_id`、`table_version`、`table_sheet` 与 `table_row` 即可定位原行。
+已知来源时，可将 `source.filters(number=2)` 传给 `api.list` 的 `filters` 参数。省略 `number` 时筛选整个工作表的指定版本。
+每个输入行返回的记忆单元以 `outcome.units` 为准。逐页读取时，以返回的 `count` 为总数，按实际读到的单元数推进 `offset`，再按上述四个定位字段归组。需要原始文件内容时，按定位回到对应版本的源表。
+
 #### check_write
 
 **状态：已实现**
